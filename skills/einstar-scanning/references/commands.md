@@ -22,10 +22,13 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.list` | reads | Saved scans |
 | `scan.open` *b* | changes | Opens a saved scan; lights go off; then wait for ready |
 | `scan.copy` | files | Copies a saved scan under a new name |
+| `exstar.open` *b* | files | Makes a new scan from an EXStar project and opens it; then wait for ready |
+| `exstar.show` *b* | changes | Shows the finished model EXStar made of a project, to look at, measure and export |
+| `exstar.save` *b* | files | Saves the scan as a new EXStar project in a new folder; then wait for ready |
 | `scan.match` | reads | How two saved scans lie to each other, by numbered tags both saw |
 | `scan.back` *b* | overwrites | Takes the last frames out for good |
 | `scan.refine` *b* | overwrites | Better places for all frames, then wait for ready |
-| `scan.cancel` *b* | changes | Stops opening, refining or taking back |
+| `scan.cancel` *b* | changes | Stops opening, refining, taking back or saving for EXStar |
 | `model.result` *b* | changes | Surface or points |
 | `model.table` *b* | changes | Hides the table, or shows it again |
 | `model.holes` *b* | changes | Fills no holes, small ones or all |
@@ -35,7 +38,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.measure` | reads | Distance between two points |
 | `model.stickers` | reads | Stickers and tags the scan knows, and where |
 | `model.picture` | reads | The model from any side (tool `screenshot`) |
-| `model.export` | files | Saves PLY, STL or OBJ. Needs a confirmation only to replace a file |
+| `model.export` | files | Saves PLY, STL, OBJ or ASC. Needs a confirmation only to replace a file |
 | `tags.sheet` | files | Saves an A4 sheet of numbered tags to print. Needs a confirmation only to replace a file |
 | `camera.picture` | reads | What a camera sees (tool `screenshot`) |
 | `calibration.read` | reads | How a check or calibration goes, its result, which one is in use; `wait_s` waits for the end |
@@ -48,6 +51,9 @@ those marked with *b*; when one step is refused, none of it is done.
 Good to know:
 - `scan.open`, `scan.refine` and `scan.back` only begin the work. Until it is done, more work of
   this kind and exports are refused, and while opening also settings. `scan.new` and `scan.cancel` stop it. Failures of the work itself show as `message` in the state.
+- `exstar.save` needs a scanner that was connected at the start, for its cameras. Its result is the `message`
+  in the state. It never replaces anything and never writes into a folder called EXStar.
+- A model from `exstar.show` has no frames: cutting, holes, table and refining need `exstar.open`.
 - Opening a scan brings its own detail, range, cuts and holes. Change settings after it is ready.
 - A picture's number goes with `model.cut` and `model.measure`. The last 12 are known.
 - `scan.new` and `scan.open` refuse to leave a scan that could not be saved, for example with a full disk.

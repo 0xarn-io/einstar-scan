@@ -57,7 +57,7 @@ For saved scans only, no live view is needed. Add these words after `--mcp`:
   lights go off when the agent leaves, or 5 minutes after it last did anything, unless the page is open.
 - **Your scans.** An agent cannot delete a scan. Refining and taking back frames change a saved scan; an
   agent has to confirm that too, as well as undoing all cuts at once, and is told to work on a copy.
-- **Files.** An agent can save models anywhere on this computer's drives, but only as PLY, STL or OBJ, and it
+- **Files.** An agent can save models anywhere on this computer's drives, but only as PLY, STL, OBJ or ASC, and it
   has to confirm before it replaces a file. Pictures it takes from the shell never replace one.
 - **The scanner itself.** Nothing an agent can call changes the scanner's calibration, firmware or memory.
   An agent can check the calibration and make a better one, which is kept on this computer; it has to confirm

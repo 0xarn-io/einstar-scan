@@ -5,6 +5,7 @@ mod calibrate;
 mod camera;
 mod compass;
 mod follow;
+mod hidden;
 mod look;
 mod pictures;
 mod scene;
@@ -30,20 +31,42 @@ pub struct Next {
     pub pictures: Vec<Raw>,
 }
 
-/// A joined model as the program keeps it.
+/// A joined model as the program keeps it: many small parts, of which few change at a time.
 pub trait Mesh: Send + Sync {
     fn version(&self) -> u64;
+    /// Parts belong together only while this stays the same.
+    fn epoch(&self) -> u64;
     fn spacing(&self) -> f64;
     /// From its own space to the levelled one, column by column.
     fn level(&self) -> [f64; 16];
-    /// Packed: x, y and z in 16 bits each, in 32nds of the spacing; the direction in 8 and 8;
-    /// red, green and blue; four times how well it was seen.
-    fn corners(&self) -> &[[u32; 4]];
-    fn triangles(&self) -> &[[u32; 3]];
+    /// Where most of it is, in the levelled space.
+    fn bounds(&self) -> Option<[[f64; 3]; 2]>;
+    /// Whether it is points without a surface.
+    fn cloud(&self) -> bool;
+    /// The parts that changed after a stamp, the latest last.
+    fn since(&self, stamp: u64) -> Vec<Piece<'_>>;
     /// The stickers and tags the scan knows, in the levelled space, as the page gets them.
     fn marks(&self) -> Value {
         Value::Null
     }
+}
+
+/// A part of a model.
+pub struct Piece<'a> {
+    /// Which part it is. A new one with the same key takes its place.
+    pub key: u32,
+    /// Counts the changes; every part has another one.
+    pub stamp: u64,
+    /// The lowest and the highest step of the grid in it.
+    pub span: [[u32; 3]; 2],
+    /// Packed: the low 16 bits of x, y and z, in 32nds of the spacing; the direction in 8 and 8;
+    /// red, green and blue; four times how well it was seen in 8 bits, then the high 8 bits of
+    /// x, y and z. None when there is nothing left of this part.
+    pub corners: &'a [[u32; 4]],
+    /// All of its triangles, a quarter and a sixteenth of them.
+    pub triangles: [&'a [[u16; 3]]; 3],
+    /// Of a cloud, how many corners from the first on do for the same purpose.
+    pub points: [usize; 3],
 }
 
 /// A kind of stickers or tags the program can look for.
@@ -63,7 +86,7 @@ pub trait Host: Send + Sync {
     fn model(&self) -> Option<Arc<dyn Mesh>>;
     /// Where scans are kept, and their names and sizes, newest first.
     fn scans(&self) -> (PathBuf, Vec<(String, u64)>);
-    /// What goes into a file of the model. The kind is ply, stl or obj.
+    /// What goes into a file of the model. The kind is ply, stl, obj or asc.
     fn file(&self, kind: &str) -> Result<Vec<u8>, String>;
     /// How a check or a calibration goes and what it found, as the web page gets it.
     fn calibration(&self) -> Value;

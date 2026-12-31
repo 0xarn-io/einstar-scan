@@ -225,9 +225,15 @@ impl Surface {
     /// The point the scanner is aimed at: on the surface that fills most of the middle of
     /// the image. None when hardly anything is in range.
     pub fn middle(&self) -> Option<Vec3> {
+        self.middle_of(2000)
+    }
+
+    /// The same as soon as this many pixels are known. Few are enough when it is known where
+    /// the image was taken from.
+    pub fn middle_of(&self, least: usize) -> Option<Vec3> {
         let (w, h) = self.size;
         let known: Vec<usize> = (0..self.depth.len()).filter(|&i| self.facing[i] > 0.0).collect();
-        if known.len() < 2000 {
+        if known.len() < least {
             return None;
         }
         let aside = |i: usize| ((i % w) as f64 - w as f64 / 2.0).hypot((i / w) as f64 - h as f64 / 2.0);

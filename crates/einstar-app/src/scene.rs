@@ -1,12 +1,14 @@
 //! Draws the 3D view with the graphics card the program computes with, into a picture that the
 //! window shows. The model is drawn from the card's own memory.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::camera::{dot, Axes, Camera, M4, V3};
+use crate::camera::{dot, multiply, Axes, Camera, M4, V3};
+use crate::hidden::Hidden;
 use crate::pictures::{spots, ColorCamera, Depth, Geometry, Spot};
-use crate::Mesh;
+use crate::{Mesh, Piece};
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -15,8 +17,8 @@ const SAMPLES: u32 = 4;
 const NUMBERS: usize = 4 * 16 + 10 * 4;
 /// How far around the pointer a point is looked for, in pixels.
 const AROUND: u32 = 4;
-/// Much is copied to the card in parts of this size, so that drawing gets its turn.
-const PART: usize = 8 << 20;
+/// So many bytes are copied to the card at once, so that drawing gets its turn.
+const AT_ONCE: u64 = 8 << 20;
 const BACKGROUND: wgpu::Color = wgpu::Color { r: 46.0 / 255.0, g: 52.0 / 255.0, b: 64.0 / 255.0, a: 1.0 };
 
 /// How surfaces are coloured, by the numbers the shaders know.
@@ -35,74 +37,130 @@ pub struct Model {
     pub level: M4,
     /// Where most of it is.
     pub bounds: Option<[V3; 2]>,
-    corners: wgpu::Buffer,
-    triangles: Option<wgpu::Buffer>,
+    cloud: bool,
+    parts: Vec<Arc<Part>>,
     /// The stickers and tags the scan knows.
     pub spots: Vec<Spot>,
 }
 
 impl Model {
-    /// Copies a model to the card. This takes a while and belongs on a thread of its own.
-    pub fn load(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &dyn Mesh) -> Result<Self, String> {
-        // Whatever goes wrong here must not be taken for a mistake of the scanning, which uses the
-        // same card and would stop.
-        let scopes = [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::OutOfMemory].map(|f| device.push_error_scope(f));
-        let model = Self::copy(device, queue, mesh);
-        let problems: Vec<_> = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).collect();
-        match problems.first() {
-            Some(e) if model.is_ok() => Err(format!("The graphics card could not take the model: {e}")),
-            _ => model,
-        }
-    }
-
-    fn copy(device: &wgpu::Device, queue: &wgpu::Queue, mesh: &dyn Mesh) -> Result<Self, String> {
-        let buffer = |data: &[u8], usage| {
-            let size = data.len() as u64;
-            if size > device.limits().max_buffer_size {
-                return Err("The model is too big for the graphics card to show".to_string());
-            }
-            let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let made = device.create_buffer(&wgpu::BufferDescriptor { label: Some("model"), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-            if pollster::block_on(scope.pop()).is_some() {
-                return Err("The graphics card has no room to show the model".to_string());
-            }
-            for (i, part) in data.chunks(PART).enumerate() {
-                queue.write_buffer(&made, (i * PART) as u64, part);
-                queue.submit([]);
-            }
-            Ok(made)
-        };
-        let (corners, triangles) = (mesh.corners(), mesh.triangles());
-        Ok(Model {
-            version: mesh.version(),
-            spacing: mesh.spacing(),
-            level: mesh.level(),
-            bounds: bounds(corners, mesh.spacing(), &mesh.level()),
-            corners: buffer(bytemuck::cast_slice(corners), wgpu::BufferUsages::VERTEX)?,
-            triangles: (!triangles.is_empty()).then(|| buffer(bytemuck::cast_slice(triangles), wgpu::BufferUsages::INDEX)).transpose()?,
-            spots: spots(&mesh.marks()),
-        })
-    }
-
     pub fn cloud(&self) -> bool {
-        self.triangles.is_none()
+        self.cloud
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
     }
 }
 
-/// Where most of a model is; a few far bits should not decide what is shown.
-fn bounds(corners: &[[u32; 4]], spacing: f64, level: &M4) -> Option<[V3; 2]> {
-    let k = spacing / 32.0;
-    let some: Vec<V3> = corners
-        .iter()
-        .step_by(corners.len() / 20_000 + 1)
-        .map(|c| crate::camera::place(level, [f64::from(c[0] & 0xffff) * k, f64::from(c[0] >> 16) * k, f64::from(c[1] & 0xffff) * k]))
-        .collect();
-    let sides: [[f64; 2]; 3] = [0, 1, 2].map(|axis| {
-        let mut v: Vec<f64> = some.iter().map(|p| p[axis]).collect();
-        v.sort_unstable_by(f64::total_cmp);
-        [0.02, 0.98].map(|share| v.get((v.len() as f64 * share) as usize).copied().unwrap_or(0.0))
-    });
-    (!some.is_empty()).then(|| [0, 1].map(|end| sides.map(|s| s[end])))
+struct Part {
+    span: [[u32; 3]; 2],
+    /// The corners and after them the triangles, from fine to coarse.
+    data: wgpu::Buffer,
+    corners: u64,
+    /// Where the numbers of the triangles begin and end, and how many corners do for a cloud.
+    triangles: [[u32; 2]; 3],
+    points: [u32; 3],
+}
+
+/// Keeps the parts of the model that are in the card's memory, so that only what changed has
+/// to be copied there.
+#[derive(Default)]
+pub struct Shelf {
+    epoch: u64,
+    stamp: u64,
+    parts: BTreeMap<u32, Arc<Part>>,
+}
+
+impl Shelf {
+    /// Copies what is new to the card. This can take a while and belongs on a thread of its own.
+    pub fn take(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &dyn Mesh) -> Result<Model, String> {
+        if self.epoch != mesh.epoch() {
+            // Makes room first; what is on the screen stays until the new model is complete.
+            *self = Shelf { epoch: mesh.epoch(), ..Shelf::default() };
+        }
+        let (mut stamp, mut parts) = (self.stamp, self.parts.clone());
+        // Whatever goes wrong here must not be taken for a mistake of the scanning, which uses the
+        // same card and would stop.
+        let watched = || [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::OutOfMemory].map(|f| device.push_error_scope(f));
+        let mut scopes = watched();
+        let mut waiting = 0;
+        for piece in mesh.since(stamp) {
+            stamp = piece.stamp;
+            if piece.corners.is_empty() {
+                parts.remove(&piece.key);
+                continue;
+            }
+            let part = Part::new(device, queue, &piece);
+            waiting += part.data.size();
+            parts.insert(piece.key, Arc::new(part));
+            if waiting > AT_ONCE {
+                queue.submit([]);
+                waiting = 0;
+                // Without room for one part, the others must not take what the scanning needs.
+                checked(scopes)?;
+                scopes = watched();
+            }
+        }
+        queue.submit([]);
+        checked(scopes)?;
+        (self.stamp, self.parts) = (stamp, parts);
+        Ok(Model { version: mesh.version(), spacing: mesh.spacing(), level: mesh.level(), bounds: mesh.bounds(), cloud: mesh.cloud(), parts: self.parts.values().cloned().collect(), spots: spots(&mesh.marks()) })
+    }
+}
+
+/// What went wrong on the card meanwhile.
+fn checked(scopes: [wgpu::ErrorScopeGuard; 3]) -> Result<(), String> {
+    // The last one first, as they were put on top of each other. All must be taken off.
+    let problems: Vec<_> = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).collect();
+    match problems.first() {
+        Some(wgpu::Error::OutOfMemory { .. }) => Err("The graphics card has no room to show the model".into()),
+        Some(e) => Err(format!("The graphics card could not take the model: {e}")),
+        None => Ok(()),
+    }
+}
+
+impl Part {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, piece: &Piece) -> Self {
+        let corners = size_of_val(piece.corners);
+        let mut data = Vec::with_capacity(corners + piece.triangles.iter().map(|t| size_of_val(*t)).sum::<usize>() + 4);
+        data.extend_from_slice(bytemuck::cast_slice(piece.corners));
+        let mut from = 0;
+        let triangles = piece.triangles.map(|t| {
+            data.extend_from_slice(bytemuck::cast_slice(t));
+            let range = [from, from + t.len() as u32 * 3];
+            from = range[1];
+            range
+        });
+        // The card takes four bytes at a time.
+        data.resize(data.len().next_multiple_of(4), 0);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("part"),
+            size: data.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&buffer, 0, &data);
+        Part { span: piece.span, data: buffer, corners: corners as u64, triangles, points: piece.points.map(|n| n as u32) }
+    }
+
+    /// How coarse this part may be drawn, from 0 to 2; None when it is not in the picture.
+    /// `whole` goes from its grid to the picture, `size` is a step in pixels at distance 1.
+    fn detail(&self, whole: &M4, size: f64, nearest: f64, enough: f64) -> Option<usize> {
+        let at = |i: usize, p: V3| whole[i] * p[0] + whole[4 + i] * p[1] + whole[8 + i] * p[2] + whole[12 + i];
+        let mut out = [0; 5];
+        let mut near = f64::INFINITY;
+        for k in 0..8 {
+            let p = std::array::from_fn(|axis| f64::from(self.span[k >> axis & 1][axis]));
+            let (x, y, w) = (at(0, p), at(1, p), at(3, p));
+            near = near.min(w);
+            for (count, outside) in out.iter_mut().zip([x < -w, x > w, y < -w, y > w, w < nearest]) {
+                *count += i32::from(outside);
+            }
+        }
+        let pixels = size / near.max(nearest);
+        (!out.contains(&8)).then_some(if pixels * 4.0 < enough { 2 } else { usize::from(pixels * 2.0 < enough) })
+    }
 }
 
 /// The latest depth picture in the card's memory.
@@ -144,6 +202,8 @@ pub struct Look<'a> {
     pub used: [f64; 2],
     /// The scanner itself, and whether it lost its way.
     pub scanner: Option<(&'a M4, bool)>,
+    /// Triangles may be this many pixels wide; what is finer is drawn coarser.
+    pub enough: f64,
 }
 
 pub struct Scene {
@@ -168,6 +228,9 @@ pub struct Scene {
     targets: Option<Targets>,
     live: Option<Live>,
     pub model: Option<Arc<Model>>,
+    /// How it was last seen.
+    camera: Option<Camera>,
+    pub hidden: Hidden,
 }
 
 impl Scene {
@@ -270,6 +333,8 @@ impl Scene {
             targets: None,
             live: None,
             model: None,
+            camera: None,
+            hidden: Hidden::default(),
         }
     }
 
@@ -373,15 +438,24 @@ impl Scene {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.bound, &[]);
-            if let Some(m) = self.model.as_ref().filter(|m| m.corners.size() > 0) {
-                pass.set_vertex_buffer(0, m.corners.slice(..));
-                if let Some(triangles) = &m.triangles {
-                    pass.set_pipeline(&self.mesh);
-                    pass.set_index_buffer(triangles.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..(triangles.size() / 4) as u32, 0, 0..1);
-                } else {
-                    pass.set_pipeline(&self.dots);
-                    pass.draw(0..4, 0..(m.corners.size() / 16) as u32);
+            if let Some(m) = &self.model {
+                let aspect = f64::from(look.size[0]) / f64::from(look.size[1].max(1));
+                let k = m.spacing;
+                let grid = [k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, 1.0];
+                let whole = multiply(&multiply(&look.camera.view(aspect), &m.level), &grid);
+                let size = k * f64::from(look.size[1]) / 2.0 / look.camera.slope(aspect)[1];
+                pass.set_pipeline(if m.cloud { &self.dots } else { &self.mesh });
+                for part in &m.parts {
+                    let Some(detail) = part.detail(&whole, size, look.camera.clip()[0], look.enough) else { continue };
+                    pass.set_vertex_buffer(0, part.data.slice(..part.corners));
+                    if m.cloud {
+                        // The shader makes the points bigger from the number of their first vertex.
+                        let first = detail as u32 * 4;
+                        pass.draw(first..first + 4, 0..part.points[detail]);
+                    } else if let Some([from, to]) = part.triangles[..=detail].iter().rev().find(|t| t[0] < t[1]) {
+                        pass.set_index_buffer(part.data.slice(part.corners..), wgpu::IndexFormat::Uint16);
+                        pass.draw_indexed(*from..*to, 0, 0..1);
+                    }
                 }
             }
             if let (Some(live), Some(_)) = (&self.live, look.live) {
@@ -416,6 +490,14 @@ impl Scene {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([commands.finish()]);
+        self.camera = Some(*look.camera);
+        self.hidden.drawn();
+    }
+
+    /// Finds out which stickers and tags are behind something. True while that takes.
+    pub fn look_at_marks(&mut self) -> bool {
+        let (Some(t), Some(camera), Some(model)) = (&self.targets, &self.camera, &self.model) else { return false };
+        self.hidden.update(&self.device, &self.queue, &t.found, camera, &model.spots)
     }
 
     fn describe(&self, look: &Look) -> Vec<f32> {
@@ -517,14 +599,27 @@ mod tests {
 
     const SAME: M4 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
-    struct Plate {
+    /// Part of a sheet: its number, its corners, its triangles from fine to coarse, its span.
+    struct Patch {
+        key: u32,
+        stamp: u64,
         corners: Vec<[u32; 4]>,
-        triangles: Vec<[u32; 3]>,
+        triangles: [Vec<[u16; 3]>; 3],
+        span: [[u32; 3]; 2],
     }
 
-    impl Mesh for Plate {
+    struct Sheet {
+        epoch: u64,
+        cloud: bool,
+        patches: Vec<Patch>,
+    }
+
+    impl Mesh for Sheet {
         fn version(&self) -> u64 {
             1
+        }
+        fn epoch(&self) -> u64 {
+            self.epoch
         }
         fn spacing(&self) -> f64 {
             1.0
@@ -532,24 +627,104 @@ mod tests {
         fn level(&self) -> [f64; 16] {
             SAME
         }
-        fn corners(&self) -> &[[u32; 4]] {
-            &self.corners
+        fn bounds(&self) -> Option<[V3; 2]> {
+            None
         }
-        fn triangles(&self) -> &[[u32; 3]] {
-            &self.triangles
+        fn cloud(&self) -> bool {
+            self.cloud
         }
+        fn since(&self, stamp: u64) -> Vec<Piece<'_>> {
+            let new = self.patches.iter().filter(|p| p.stamp > stamp);
+            new.map(|p| Piece {
+                key: p.key,
+                stamp: p.stamp,
+                span: p.span,
+                corners: &p.corners,
+                triangles: p.triangles.each_ref().map(|t| &t[..]),
+                points: [1, 4, 16].map(|n| p.corners.len() / n),
+            })
+            .collect()
+        }
+    }
+
+    /// A sheet of so many patches along each side. They have `n` squares along each side, which
+    /// are `step` 32nds of a mm wide.
+    fn sheet(surface: bool, patches: u32, n: u32, step: u32, height: impl Fn(u32, u32) -> u32) -> Sheet {
+        let row = n + 1;
+        // Those that also do for the coarser ones come first.
+        let mut order: Vec<u32> = (0..row * row).collect();
+        order.sort_by_key(|i| std::cmp::Reverse((i % row | i / row | 4).trailing_zeros()));
+        let mut number = vec![0u16; order.len()];
+        order.iter().zip(0..).for_each(|(&i, k)| number[i as usize] = k);
+        let triangles = [1, 2, 4].map(|wide| {
+            let mut all = Vec::new();
+            for i in (0..n * row).filter(|i| surface && i % row < n && i % row % wide == 0 && i / row % wide == 0) {
+                let [a, b, c, d] = [i, i + wide, i + wide * row, i + wide * row + wide].map(|i| number[i as usize]);
+                all.extend([[a, b, c], [b, d, c]]);
+            }
+            all
+        });
+        let patch = |key: u32| {
+            let [px, py] = [key % patches, key / patches].map(|v| v * n);
+            let corner = |&i: &u32| {
+                let [x, y] = [(px + i % row) * step, (py + i / row) * step];
+                let z = height(x, y);
+                [x & 0xffff | y << 16, z & 0xffff | 0x8080 << 16, 0x80a0c0, 40 | (x >> 16) << 8 | (y >> 16) << 16 | (z >> 16) << 24]
+            };
+            let corners: Vec<_> = order.iter().map(corner).collect();
+            let z = |c: &[u32; 4]| ((c[1] & 0xffff) | (c[3] >> 24) << 16) / 32;
+            let span = [[px * step / 32, py * step / 32, corners.iter().map(z).min().unwrap()], [(px + n) * step / 32 + 1, (py + n) * step / 32 + 1, corners.iter().map(z).max().unwrap() + 1]];
+            Patch { key, stamp: u64::from(key) + 1, corners, triangles: triangles.clone(), span }
+        };
+        Sheet { epoch: 1, cloud: !surface, patches: (0..patches * patches).map(patch).collect() }
     }
 
     /// A plate of 200 by 200 mm at a height of 50 mm, a corner every 2 mm.
-    fn plate(surface: bool) -> Plate {
-        let side = 101u32;
-        let corners = (0..side * side).map(|i| [(i % side * 64) | (i / side * 64) << 16, 1600 | 0x8080 << 16, 0x80a0c0, 40]).collect();
-        let square = |i: u32| [[i, i + 1, i + side], [i + 1, i + side + 1, i + side]];
-        let triangles = (0..side * (side - 1)).filter(|i| i % side < side - 1).flat_map(square).collect();
-        Plate { corners, triangles: if surface { triangles } else { Vec::new() } }
+    fn plate(surface: bool) -> Sheet {
+        sheet(surface, 5, 20, 64, |_, _| 1600)
+    }
+
+    #[test]
+    fn copies_only_what_changed() {
+        let (device, queue) = card();
+        let (mut shelf, mut mesh) = (Shelf::default(), plate(true));
+        let first = shelf.take(&device, &queue, &mesh).unwrap();
+        assert_eq!(first.parts.len(), 25);
+        // One changes and one goes away; the latest are listed last.
+        let mut changed = mesh.patches.remove(3);
+        changed.stamp = 30;
+        let mut gone = mesh.patches.remove(7);
+        (gone.stamp, gone.corners) = (31, Vec::new());
+        mesh.patches.extend([changed, gone]);
+        let next = shelf.take(&device, &queue, &mesh).unwrap();
+        let kept = next.parts.iter().filter(|p| first.parts.iter().any(|q| Arc::ptr_eq(p, q))).count();
+        assert_eq!((next.parts.len(), kept, shelf.stamp), (24, 23, 31));
+        // Another scan has nothing to do with these parts.
+        mesh.epoch = 2;
+        mesh.patches.truncate(2);
+        assert_eq!(shelf.take(&device, &queue, &mesh).unwrap().parts.len(), 2);
+    }
+
+    #[test]
+    fn draws_a_part_as_fine_as_it_can_be_seen() {
+        let (device, queue) = card();
+        let model = Shelf::default().take(&device, &queue, &plate(true)).unwrap();
+        // Seen from above, from where a step of the grid is so many pixels wide.
+        let detail = |pixels: f64, x: f64| {
+            let mut camera = Camera::framed((0.0, 1.5), [x, 20.0, 50.0], 50.0, 1.0);
+            let size = 500.0 / camera.slope(1.0)[1];
+            camera.distance = size / pixels;
+            model.parts[0].detail(&multiply(&camera.view(1.0), &model.level), size, camera.clip()[0], 1.3)
+        };
+        // The coarser triangles are two and four steps wide.
+        assert_eq!([1.0, 0.5, 0.2].map(|pixels| detail(pixels, 20.0)), [Some(0), Some(1), Some(2)]);
+        assert_eq!(detail(1.0, 5000.0), None, "far beside the picture");
     }
 
     fn card() -> (wgpu::Device, wgpu::Queue) {
+        // Loading the driver twice at the same moment can fail.
+        static OPENING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one_at_a_time = OPENING.lock();
         let mut wanted = wgpu::InstanceDescriptor::new_without_display_handle();
         wanted.backends = wgpu::Backends::VULKAN;
         let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() };
@@ -569,30 +744,55 @@ mod tests {
         let (middle, size) = ([100.0, 100.0, 50.0], [640, 400]);
         let mut camera = Camera::framed((0.3, 0.9), middle, 80.0, 1.6);
         for (what, colours, height) in [(None, Colours::Distance, 60.0), (None, Colours::Camera, 60.0), (Some(true), Colours::Quality, 50.0), (Some(false), Colours::Camera, 50.0), (Some(false), Colours::Plain, 50.0)] {
-            scene.model = what.map(|surface| Arc::new(Model::load(&device, &queue, &plate(surface)).unwrap()));
+            scene.model = what.map(|surface| Arc::new(Shelf::default().take(&device, &queue, &plate(surface)).unwrap()));
             scene.show(Some(&seen));
             let marking = what.is_some();
-            scene.draw(&Look { camera: &camera, colours, size, live: Some(&place), marking, grid: true, used: [100.0, 1000.0], scanner: Some((&place, false)) });
+            scene.draw(&Look { camera: &camera, colours, size, live: Some(&place), marking, grid: true, used: [100.0, 1000.0], scanner: Some((&place, false)), enough: 1.3 });
             let found = scene.pick([320.0, 200.0], &camera).expect("something in the middle");
             assert!((found[2] - height).abs() < 0.5, "{what:?} {found:?}");
             assert!(scene.pick([1.0, 1.0], &camera).is_none());
         }
         // Close up the points are far apart; the nearest one still counts.
         camera = Camera::framed((0.3, 0.9), middle, 40.0, 1.6);
-        scene.draw(&Look { camera: &camera, colours: Colours::Plain, size, live: None, marking: false, grid: false, used: [0.0, 1000.0], scanner: None });
+        scene.draw(&Look { camera: &camera, colours: Colours::Plain, size, live: None, marking: false, grid: false, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
         let found = scene.pick([321.0, 201.0], &camera).expect("a point close by");
         assert!(length(crate::camera::add(found, middle, -1.0)) < 2.0, "{found:?}");
         scene.show(None);
         scene.model = None;
-        scene.draw(&Look { camera: &camera, colours: Colours::Quality, size: [300, 200], live: None, marking: false, grid: true, used: [0.0, 1000.0], scanner: None });
+        scene.draw(&Look { camera: &camera, colours: Colours::Quality, size: [300, 200], live: None, marking: false, grid: true, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
         assert!(scene.pick([150.0, 100.0], &camera).is_none());
+    }
+
+    #[test]
+    fn marks_behind_the_model_are_hidden() {
+        let (device, queue) = card();
+        let mut scene = Scene::new(&device, &queue);
+        // The plate is 50 mm up. A sticker and a tag lie on it, and the same 30 mm below.
+        let mut model = Shelf::default().take(&device, &queue, &plate(true)).unwrap();
+        let sticker = |z: f64| Spot { at: vec![[100.0, 100.0, z]], facing: [0.0, 0.0, 1.0], radius: 5.0, id: None, known: true };
+        let tag = |z: f64| Spot { at: vec![[90.0, 90.0, z], [110.0, 90.0, z], [110.0, 110.0, z], [90.0, 110.0, z]], facing: [0.0, 0.0, 1.0], radius: 0.0, id: Some(1), known: true };
+        model.spots = vec![sticker(50.0), sticker(20.0), tag(50.0), tag(20.0)];
+        scene.model = Some(Arc::new(model));
+        let mut look = |pitch: f64| {
+            let camera = Camera::framed((0.3, pitch), [100.0, 100.0, 50.0], 80.0, 1.6);
+            scene.draw(&Look { camera: &camera, colours: Colours::Plain, size: [640, 400], live: None, marking: false, grid: false, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
+            let started = std::time::Instant::now();
+            while scene.look_at_marks() {
+                assert!(started.elapsed().as_secs() < 5, "no answer");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            [0, 1, 2, 3].map(|k| scene.hidden.is(k))
+        };
+        assert_eq!(look(0.9), [false, true, false, true], "from above");
+        assert_eq!(look(-0.9), [false; 4], "from below");
+        assert_eq!(look(0.9), [false, true, false, true], "from above again");
     }
 
     #[test]
     fn measures_from_press_to_press() {
         let (device, queue) = card();
         let mut scene = Scene::new(&device, &queue);
-        let model = Arc::new(Model::load(&device, &queue, &plate(true)).unwrap());
+        let model = Arc::new(Shelf::default().take(&device, &queue, &plate(true)).unwrap());
         scene.model = Some(model.clone());
         let mut view = crate::view::View::new();
         view.join(true);
@@ -631,21 +831,18 @@ mod tests {
     fn how_fast_a_big_model_is_drawn() {
         let (device, queue) = card();
         let mut scene = Scene::new(&device, &queue);
-        let side = 2650u32;
-        let wave = |x: u32, y: u32| 4000 + (((x as f32 / 90.0).sin() + (y as f32 / 70.0).cos()) * 900.0) as u32;
-        let corners: Vec<[u32; 4]> = (0..side * side).map(|i| (i % side, i / side)).map(|(x, y)| [(x * 24) | (y * 24) << 16, wave(x, y) | 0x8080 << 16, 0x80a0c0, 40]).collect();
-        let square = |i: u32| [[i, i + 1, i + side], [i + 1, i + side + 1, i + side]];
-        let triangles: Vec<_> = (0..side * (side - 1)).filter(|i| i % side < side - 1).flat_map(square).collect();
+        let wave = |x: u32, y: u32| 4000 + (((x as f32 / 2160.0).sin() + (y as f32 / 1680.0).cos()) * 900.0) as u32;
         for surface in [true, false] {
-            let big = Plate { corners: corners.clone(), triangles: if surface { triangles.clone() } else { Vec::new() } };
+            let big = sheet(surface, 41, 64, 24, wave);
             let before = std::time::Instant::now();
-            scene.model = Some(Arc::new(Model::load(&device, &queue, &big).unwrap()));
-            println!("{} corners, {} triangles, loaded in {:.0?}", big.corners.len(), big.triangles.len(), before.elapsed());
+            scene.model = Some(Arc::new(Shelf::default().take(&device, &queue, &big).unwrap()));
+            let count = |f: fn(&Patch) -> usize| big.patches.iter().map(f).sum::<usize>();
+            println!("{} corners, {} triangles, loaded in {:.0?}", count(|p| p.corners.len()), count(|p| p.triangles[0].len()), before.elapsed());
             let mut times: Vec<_> = (0..100)
                 .map(|k| {
                     let camera = Camera::framed((f64::from(k) * 0.06, 0.7), [1000.0, 1000.0, 125.0], 900.0, 1.6);
                     let start = std::time::Instant::now();
-                    scene.draw(&Look { camera: &camera, colours: Colours::Quality, size: [2880, 1800], live: None, marking: false, grid: true, used: [0.0, 1000.0], scanner: None });
+                    scene.draw(&Look { camera: &camera, colours: Colours::Quality, size: [2880, 1800], live: None, marking: false, grid: true, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
                     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                     start.elapsed()
                 })
@@ -656,12 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn a_few_far_bits_do_not_count() {
-        let mut p = plate(false);
-        p.corners.push([0xffff_ffff, 0xffff, 0, 0]);
-        let [low, high] = bounds(&p.corners, 1.0, &SAME).unwrap();
-        assert!(low[0] < 10.0 && (190.0..=200.0).contains(&high[0]) && high[2] == 50.0, "{low:?} {high:?}");
-        assert!(bounds(&[], 1.0, &SAME).is_none());
+    fn the_grid_grows_with_the_distance() {
         assert_eq!([30.0, 300.0, 26000.0].map(grid_step), [1.0, 10.0, 1000.0]);
     }
 }

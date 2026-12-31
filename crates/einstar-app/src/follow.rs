@@ -6,8 +6,9 @@ use std::sync::Arc;
 use egui::ColorImage;
 
 use crate::calibrate::Desk;
-use crate::pictures::{Depth, Mark, Pictures};
-use crate::scene::Model;
+use crate::camera::M4;
+use crate::pictures::{spots, Depth, Geometry, Mark, Pictures, Spot};
+use crate::scene::{Model, Shelf};
 use crate::status::{Status, COLOR, DEPTH};
 use crate::Host;
 
@@ -18,6 +19,9 @@ pub struct News {
     pub depth: Option<Seen>,
     /// The stickers and tags of the latest depth picture, if there is a new one.
     pub marks: Option<Vec<Mark>>,
+    /// The same in the scanner's space, and where the scanner was in the model's.
+    pub spots: Vec<Spot>,
+    pub place: Option<M4>,
     pub desk: Desk,
 }
 
@@ -35,11 +39,11 @@ pub fn follow(host: Arc<dyn Host>, ctx: egui::Context) -> Receiver<News> {
     let (out, news) = sync_channel(1);
     std::thread::spawn(move || {
         let mut pictures = Pictures::default();
-        let (mut after, mut phase) = (0, String::new());
+        let (mut after, mut phase, mut seen) = (0, String::new(), None);
         loop {
             let next = host.next(after);
             after = next.seq;
-            let status = Status::read(&next.state);
+            let mut status = Status::read(&next.state);
             if status.phase == "starting" && phase != "starting" {
                 pictures.restart();
             }
@@ -58,12 +62,19 @@ pub fn follow(host: Arc<dyn Host>, ctx: egui::Context) -> Receiver<News> {
             if let Some(raw) = next.pictures.iter().find(|p| p.view == DEPTH) {
                 if let Some((marks, picture)) = pictures.marks(raw) {
                     now.marks = Some(marks);
+                    now.spots = spots(&raw.geometry["marks"]);
+                    now.place = Geometry::read(&raw.geometry).and_then(|g| g.place);
                     now.images[COLOR] = picture.or(now.images[COLOR].take());
                 }
                 let seen = pictures.depth(raw, status.scan.range);
                 now.images[DEPTH] = Some(Arc::new(seen.image));
                 now.depth = Some(Seen { depth: seen.depth, found: seen.found, middle: seen.middle });
             }
+            // Not every depth picture has a colour picture to look at.
+            if status.seen.is_none() && status.color && pictures.marked() {
+                status.seen = seen;
+            }
+            seen = status.seen;
             now.status = status;
             now.desk = Desk::read(&host.calibration());
             if out.send(now).is_err() {
@@ -77,12 +88,17 @@ pub fn follow(host: Arc<dyn Host>, ctx: egui::Context) -> Receiver<News> {
 
 /// Copies the program's model to the graphics card whenever it is asked to.
 /// Without a model there is nothing to say; otherwise says which one could not be shown, and why.
-pub fn loader(host: Arc<dyn Host>, ctx: egui::Context, device: wgpu::Device, queue: wgpu::Queue) -> (Sender<()>, Receiver<Option<Result<Model, (u64, String)>>>) {
+pub fn loader(host: Arc<dyn Host>, ctx: egui::Context, device: wgpu::Device, queue: wgpu::Queue) -> (Sender<()>, Receiver<Option<Result<Model, String>>>) {
     let (ask, asked) = channel();
     let (out, loaded) = channel();
     std::thread::spawn(move || {
+        let mut shelf = Shelf::default();
         while asked.recv().is_ok() {
-            let model = host.model().map(|mesh| Model::load(&device, &queue, &*mesh).map_err(|why| (mesh.version(), why)));
+            let mesh = host.model();
+            if mesh.is_none() {
+                shelf = Shelf::default();
+            }
+            let model = mesh.map(|mesh| shelf.take(&device, &queue, &*mesh));
             if out.send(model).is_err() {
                 return;
             }

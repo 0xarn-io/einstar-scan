@@ -19,7 +19,7 @@ use crate::stickers::{self, Board, Sticker, PATTERN};
 use crate::texture::Texture;
 use crate::track::{align, dot, rough, Fit, Look, Pose, Probe, Surface};
 use crate::upright;
-use crate::volume::{Corner, Picture, Sight, Volume, RAY_STEP};
+use crate::volume::{Corner, Picture, Sight, Tiles, Volume, RAY_STEP};
 
 /// Distances from the scanner that are used unless chosen otherwise, in mm.
 pub const RANGE: [f64; 2] = [0.0, 1000.0];
@@ -53,6 +53,9 @@ const EARLY: usize = 10;
 /// How far apart surfaces may be at first, in mm: near the predicted place, and anywhere.
 const CLOSE: f64 = 8.0;
 const WIDE: f64 = 25.0;
+
+/// Pixels that make it worth adding an image whose place is known.
+pub const LITTLE: usize = 50;
 
 /// What became of one depth image.
 #[derive(Clone, Debug)]
@@ -194,13 +197,34 @@ impl Scan {
         upright::better(corners, self.spacing(), above, &self.first, &self.level, self.table)
     }
 
-    /// There was no room for all of the model.
+    /// There was no room for all of the model with the detail that was wanted.
     pub fn full(&self) -> bool {
-        self.volume.full
+        self.volume.coarser > 0
+    }
+
+    /// What someone should know about the room there is for the model.
+    pub fn room(&self) -> Option<String> {
+        let (now, times) = (self.spacing(), f64::from(1 << self.volume.coarser));
+        // Getting coarser makes the grid longer, but only away from its corner.
+        let left_out = self.volume.outside.then(|| format!("What is more than {:.0} m from where the scan began is left out.", self.volume.side() / times / 2000.0));
+        let detail = if self.full() {
+            Some(format!("This scan got too big for {} mm detail. The whole model is now at {now} mm, and scanning goes on.", now / times))
+        } else if self.volume.nearly_full() {
+            Some(format!("This scan is getting too big for {now} mm detail. Once it is, it goes on at {} mm.", now * 2.0))
+        } else {
+            None
+        };
+        let said: Vec<String> = detail.into_iter().chain(left_out).collect();
+        (!said.is_empty()).then(|| said.join(" "))
     }
 
     pub fn spacing(&self) -> f64 {
         self.volume.spacing
+    }
+
+    /// Length of a side of the grid in mm.
+    pub fn side(&self) -> f64 {
+        self.volume.side()
     }
 
     /// Moves a place so that the middle of what is seen from it is in the middle of the grid.
@@ -267,7 +291,7 @@ impl Scan {
 
     /// Adds a depth image taken from a known place.
     pub fn place(&mut self, surface: &Surface, pose: Pose, color: Option<&[u8]>) -> Result<(), String> {
-        let Some(middle) = surface.middle() else { return Ok(()) };
+        let Some(middle) = surface.middle_of(LITTLE) else { return Ok(()) };
         self.pose = pose;
         self.blend(surface, middle, color)?;
         let seen = color.map_or(Vec::new(), |rgb| stickers::find(rgb, PICTURE, &self.camera, surface, &self.markers));
@@ -663,13 +687,24 @@ impl Scan {
     pub fn corners(&mut self) -> Result<Vec<Corner>, String> {
         self.volume.corners(1.0)
     }
+
+    /// The same, tile by tile; only what changed since the last time takes effort. New surface
+    /// is always there, and with `all` everything that got more exact too.
+    pub fn tiles(&mut self, all: bool) -> Result<Tiles, String> {
+        self.volume.tiles(1.0, all)
+    }
+
+    /// Whether `tiles` left something for the next time.
+    pub fn behind(&self) -> bool {
+        self.volume.behind
+    }
 }
 
 const LOST: &str = "Lost: go back to a part that is already scanned";
 const STILL: &str = "Probably found the place: move the scanner a little";
 
 /// The camera for pictures of half the size.
-fn half_size(camera: &Camera) -> Camera {
+pub fn half_size(camera: &Camera) -> Camera {
     // The middle of a half-size pixel lies between two full-size ones.
     let (cx, cy) = ((camera.cx - 0.5) / 2.0, (camera.cy - 0.5) / 2.0);
     Camera { fx: camera.fx / 2.0, fy: camera.fy / 2.0, cx, cy, ..camera.clone() }
@@ -748,7 +783,7 @@ fn likely(fit: &Fit) -> bool {
 
 /// Offline: joins the frames of a capture directory and writes `model.ply` there.
 /// With `points`, the file is a point cloud: the same points without triangles.
-pub fn run(calib: &Calibration, dir: &Path, spacing: f64, points: bool) -> Result<Value, String> {
+pub fn run(calib: &Calibration, dir: &Path, spacing: f64, points: bool, asc: bool) -> Result<Value, String> {
     let stems = depth::list(dir)?;
     let mut live = Live::new(calib.clone())?;
     // The camera shift is found from the first few frames; those are used again below.
@@ -783,7 +818,11 @@ pub fn run(calib: &Calibration, dir: &Path, spacing: f64, points: bool) -> Resul
     let mesh = if points { Mesh { corners, triangles: Vec::new() } } else { Mesh::new(corners) };
     let took = started.elapsed().as_secs_f64() * 1000.0;
     let file = dir.join("model.ply");
-    std::fs::write(&file, mesh.ply(spacing, &scan.level)).map_err(|e| format!("{}: {e}", file.display()))?;
+    std::fs::write(&file, mesh.ply(scan.spacing(), &scan.level)).map_err(|e| format!("{}: {e}", file.display()))?;
+    if asc {
+        let file = dir.join("model.asc");
+        std::fs::write(&file, mesh.asc(scan.spacing(), &scan.level)).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
     Ok(json!({
         "joined": scan.frames, "of": stems.len(), "corners": mesh.corners.len(), "triangles": mesh.triangles.len(), "full": scan.full(),
         "mesh_ms": took.round(), "file": file, "frames": frames,
@@ -873,6 +912,11 @@ pub mod tests {
             }
         });
         depth
+    }
+
+    /// As when there is no room for more.
+    pub fn coarsen(scan: &mut Scan) {
+        scan.volume.coarsen().unwrap();
     }
 
     /// Without a separate graphics card there is nothing to test.

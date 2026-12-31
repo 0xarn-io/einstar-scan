@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 
 use crate::calibration::Camera;
 use crate::markers::Ticked;
+use crate::refine::{spread, STOPPED};
 use crate::track::Pose;
 
 const MAGIC: &[u8; 8] = b"EINFRM01";
@@ -317,6 +318,10 @@ impl Recording {
         self.entries.last().is_some_and(|l| l.head["run"] == self.entries[i].head["run"]) && !notes.dropped.contains(&i)
     }
 
+    pub fn has_color(&self, i: usize) -> bool {
+        self.entries[i].head["color_bytes"].is_u64()
+    }
+
     pub fn read(&self, i: usize) -> Result<Frame, String> {
         let e = &self.entries[i];
         let path = self.dir.join(FRAMES);
@@ -370,14 +375,7 @@ pub struct Recorder {
 impl Recorder {
     /// A new folder in `scans`, named after the time.
     pub fn create(scans: &Path) -> Result<Self, String> {
-        let name = time_name();
-        let dir = (1..100)
-            .map(|n| scans.join(if n == 1 { name.clone() } else { format!("{name} ({n})") }))
-            .find(|d| !d.exists())
-            .ok_or("no free folder name")?;
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = dir.join(FRAMES);
-        let file = alone(OpenOptions::new().write(true).create_new(true)).open(&path).and_then(|mut f| f.write_all(MAGIC).map(|()| f)).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (dir, file) = fresh(scans, &time_name(), FRAMES)?;
         Ok(Self::on(dir, file, 8))
     }
 
@@ -452,6 +450,69 @@ impl Drop for Recorder {
             writer.join().ok();
         }
     }
+}
+
+/// A new folder in `scans` with a `file` for frames that has none yet.
+fn fresh(scans: &Path, name: &str, file: &str) -> Result<(PathBuf, File), String> {
+    let dir = (1..100)
+        .map(|n| scans.join(if n == 1 { name.to_string() } else { format!("{name} ({n})") }))
+        .find(|d| !d.exists())
+        .ok_or("no free folder name")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(file);
+    let file = alone(OpenOptions::new().write(true).create_new(true)).open(&path).and_then(|mut f| f.write_all(MAGIC).map(|()| f)).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((dir, file))
+}
+
+/// Only called like a scan once it is one, in case the program is ended meanwhile.
+const UNFINISHED: &str = "frames.part";
+
+/// Writes a whole scan into a new folder called `name`, from `n` frames that are made on
+/// all cores; `make` may leave some out. `notes` says how they belong together. Unless
+/// all goes well, nothing stays behind.
+pub fn write(
+    scans: &Path,
+    name: &str,
+    n: usize,
+    make: impl Fn(usize) -> Result<Option<Frame>, String> + Sync,
+    notes: impl FnOnce(&Recording) -> Result<Notes, String>,
+    progress: &mut dyn FnMut(f64) -> bool,
+) -> Result<PathBuf, String> {
+    const PART: usize = 64;
+    let (dir, mut file) = fresh(scans, name, UNFINISHED)?;
+    let mut fill = || {
+        for from in (0..n).step_by(PART) {
+            if !progress(from as f64 / n as f64) {
+                return Err(STOPPED.to_string());
+            }
+            for block in spread(PART.min(n - from), |k| Ok::<_, String>(make(from + k)?.map(|f| block(&f)))) {
+                if let Some(block) = block? {
+                    file.write_all(&block).map_err(|e| format!("{}: {e}", dir.display()))?;
+                }
+            }
+        }
+        file.sync_all().map_err(|e| format!("{}: {e}", dir.display()))
+    };
+    let filled = fill();
+    drop(file);
+    let done = filled.and_then(|()| {
+        std::fs::rename(dir.join(UNFINISHED), dir.join(FRAMES)).map_err(|e| format!("{}: {e}", dir.display()))?;
+        notes(&Recording::open(&dir)?)?.save(&dir)
+    });
+    if let Err(e) = done {
+        discard(&dir);
+        return Err(e);
+    }
+    Ok(dir)
+}
+
+/// Takes a scan that `write` has just made away again.
+pub fn discard(dir: &Path) {
+    // Only what was made here: something else may have been put there meanwhile.
+    for file in [UNFINISHED, FRAMES, NOTES, "scan.json.new"] {
+        _ = std::fs::remove_file(dir.join(file));
+    }
+    _ = std::fs::remove_dir(dir);
 }
 
 /// No other program may write to the file at the same time, or the two would destroy it.

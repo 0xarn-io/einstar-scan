@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::commands::{self, Env, Kind, Refusal};
-use crate::live::{Model, Shared, State, DEPTH, VIEWS};
+use crate::live::{Shared, State, DEPTH, VIEWS};
+use crate::parts::{Model, Part};
 use crate::refine::between;
 
 /// Longest text sent along with a request: an outline of `Cut::MOST_POINTS` points.
@@ -53,7 +54,7 @@ pub fn state_json(s: &State) -> Value {
                 "together_before": round(r.before.1), "together": round(r.after.1),
             })),
             "start": j.start,
-            "model": j.model.as_ref().map(|m| json!({ "version": m.version, "corners": m.mesh.corners.len(), "triangles": m.mesh.triangles.len() })),
+            "model": j.model.as_ref().map(|m| json!({ "version": m.version, "corners": m.corners, "triangles": m.triangles })),
         },
         "fps": s.views.each_ref().map(|v| (v.fps() * 10.0).round() / 10.0),
     })
@@ -108,38 +109,64 @@ fn next(shared: &Shared, after: u64) -> Vec<u8> {
     body
 }
 
-/// The model for the page: a 4-byte little-endian length, that many bytes of JSON, then
-/// the corners, 16 bytes each, and the triangles, 12 bytes each. The JSON is padded so
-/// that they line up.
-fn pack_model(m: &Model) -> Vec<u8> {
-    // Where most of it is; a few far bits should not decide what the page shows.
-    let every = m.mesh.corners.len() / 20_000 + 1;
-    let some: Vec<_> = m.mesh.corners.iter().step_by(every).map(|c| m.level.apply(crate::mesh::position(c, m.spacing))).collect();
-    let (low, high): (Vec<f64>, Vec<f64>) = (0..3)
-        .map(|k| {
-            let mut v: Vec<f64> = some.iter().map(|p| p[k]).collect();
-            v.sort_unstable_by(f64::total_cmp);
-            let at = |share: f64| v.get((v.len() as f64 * share) as usize).copied().unwrap_or(0.0);
-            (at(0.02), at(0.98))
-        })
-        .unzip();
-    let mut head = json!({
-        "version": m.version,
-        "spacing": m.spacing,
-        "level": m.level.columns(),
-        "corners": m.mesh.corners.len(),
-        "triangles": m.mesh.triangles.len(),
-        "bounds": if some.is_empty() { Value::Null } else { json!([low, high]) },
-    })
-    .to_string();
+/// Most corners and triangles, in bytes, that one answer about the parts holds, unless a
+/// single part is bigger.
+const HELPING: usize = 16 << 20;
+
+/// The JSON, then data: a 4-byte little-endian length, that many bytes of JSON, padded so
+/// that what follows lines up, then the data.
+fn pack(head: &Value, room: usize, data: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut head = head.to_string();
     while head.len() % 4 != 0 {
         head.push(' ');
     }
-    let mut body = Vec::with_capacity(4 + head.len() + 16 * m.mesh.corners.len() + 12 * m.mesh.triangles.len());
+    let mut body = Vec::with_capacity(4 + head.len() + room);
     body.extend((head.len() as u32).to_le_bytes());
     body.extend(head.as_bytes());
-    m.mesh.corners.iter().flatten().chain(m.mesh.triangles.iter().flatten()).for_each(|v| body.extend(v.to_le_bytes()));
+    data(&mut body);
     body
+}
+
+/// The whole model at once: corners, 16 bytes each, and triangles, 12 bytes each.
+fn pack_model(m: &Model) -> Vec<u8> {
+    let mesh = m.mesh();
+    let head = json!({
+        "version": m.version, "spacing": m.spacing, "level": m.level.columns(),
+        "corners": mesh.corners.len(), "triangles": mesh.triangles.len(), "bounds": m.bounds,
+    });
+    pack(&head, 16 * mesh.corners.len() + 12 * mesh.triangles.len(), |body| {
+        mesh.corners.iter().flatten().chain(mesh.triangles.iter().flatten()).for_each(|v| body.extend(v.to_le_bytes()));
+    })
+}
+
+/// The parts that changed after `stamp`, oldest first and only so many at once: `more` tells
+/// whether to ask again. All of them when the asker has parts of another `epoch`. After the
+/// JSON, for each part in `parts`, come its corners, 16 bytes each, and its triangles, 6
+/// bytes each, padded to 4: first all of them, then a coarser and an even coarser choice.
+/// A part without corners is gone.
+fn pack_parts(m: &Model, epoch: u64, stamp: u64) -> Vec<u8> {
+    let new = m.since(if epoch == m.epoch { stamp } else { 0 });
+    let all = |p: &Part| p.triangles.len() + p.coarser[0].len() + p.coarser[1].len();
+    let size = |p: &Part| 16 * p.corners.len() + (6 * all(p)).next_multiple_of(4);
+    let (mut room, mut n) = (0, 0);
+    while n < new.len() && (n == 0 || room + size(&new[n]) <= HELPING) {
+        room += size(&new[n]);
+        n += 1;
+    }
+    let now = &new[..n];
+    let head = json!({
+        "version": m.version, "epoch": m.epoch, "spacing": m.spacing, "level": m.level.columns(), "bounds": m.bounds,
+        "corners": m.corners, "triangles": m.triangles,
+        "stamp": now.last().or(m.parts.last()).map_or(0, |p| p.stamp), "more": n < new.len(),
+        "parts": now.iter().map(|p| json!({ "key": p.key, "corners": p.corners.len(), "triangles": p.triangles.len(), "coarser": p.coarser.each_ref().map(Vec::len), "fewer": p.fewer, "span": p.span })).collect::<Vec<_>>(),
+    });
+    pack(&head, room, |body| {
+        for p in now {
+            p.corners.iter().flatten().for_each(|v| body.extend(v.to_le_bytes()));
+            p.triangles.iter().chain(p.coarser.iter().flatten()).flatten().for_each(|v| body.extend(v.to_le_bytes()));
+            body.resize(body.len().next_multiple_of(4), 0);
+        }
+    })
 }
 
 struct Request {
@@ -250,25 +277,29 @@ impl Answer {
 }
 
 /// The model as a file, or for the page.
-fn model(shared: &Shared, path: &str) -> Answer {
-    let (model, name) = {
-        let s = shared.lock();
-        (s.joining.model.clone(), s.joining.saved.as_ref().map_or("scan".to_string(), |s| s.0.clone()))
-    };
+fn model(shared: &Shared, path: &str, query: &str) -> Answer {
+    // Files get everything; the page takes what there is.
+    let model = if path.contains('.') { shared.model() } else { shared.lock().joining.model.clone() };
+    let name = shared.lock().joining.saved.as_ref().map_or("scan".to_string(), |s| s.0.clone());
     let Some(m) = model else { return Answer::no("404 Not Found", "no model yet") };
     let body = match path {
+        "/model/parts" => {
+            let asked = |name: &str| query.split('&').find_map(|q| q.strip_prefix(name)?.strip_prefix('=')?.parse().ok()).unwrap_or(0);
+            return Answer::ok("application/octet-stream", pack_parts(&m, asked("epoch"), asked("after")));
+        }
         "/model" => return Answer::ok("application/octet-stream", pack_model(&m)),
-        "/model.stl" if m.mesh.triangles.is_empty() => return Answer::no("409 Conflict", "a point cloud has no triangles for STL; use /model.ply"),
-        "/model.stl" => m.mesh.stl(m.spacing, &m.level),
-        "/model.obj" => m.mesh.obj(m.spacing, &m.level),
-        _ => m.mesh.ply(m.spacing, &m.level),
+        "/model.stl" if m.triangles == 0 => return Answer::no("409 Conflict", "a point cloud has no triangles for STL; use /model.ply"),
+        "/model.stl" => m.mesh().stl(m.spacing, &m.level),
+        "/model.obj" => m.mesh().obj(m.spacing, &m.level),
+        "/model.asc" => m.mesh().asc(m.spacing, &m.level),
+        _ => m.mesh().ply(m.spacing, &m.level),
     };
     Answer { file: Some(format!("{name}{}", &path["/model".len()..])), ..Answer::ok("application/octet-stream", body) }
 }
 
-/// The model as a file of one kind: ply, stl or obj.
+/// The model as a file of one kind: ply, stl, obj or asc.
 pub fn file(shared: &Shared, kind: &str) -> Result<Vec<u8>, String> {
-    model(shared, &format!("/model.{kind}")).result()
+    model(shared, &format!("/model.{kind}"), "").result()
 }
 
 /// Does what the page asks for with the same words.
@@ -290,6 +321,8 @@ fn refused(e: &Refusal) -> Answer {
 /// button there is sure about it.
 fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -> Option<Answer> {
     let number = |text: &str| json!(text.parse::<f64>().ok());
+    // Windows copies paths with quotes around them.
+    let given = |query: &str| decoded(query).unwrap_or_default().trim().trim_matches('"').to_string();
     // A page that is just being opened has not asked for images yet.
     let watched = || shared.update(|s| s.viewer_seen = Some(Instant::now()));
     let (id, params) = match path {
@@ -328,6 +361,10 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
         }
         "/uncut" => ("model.uncut", json!({ "all": query == "all" })),
         "/open" => ("scan.open", json!({ "name": decoded(query).unwrap_or_default(), "discard_unsaved": true })),
+        // The path of a project of EXStar: its frames as a new scan, or the model made there.
+        "/exstar/open" => ("exstar.open", json!({ "path": given(query), "discard_unsaved": true })),
+        "/exstar/show" => ("exstar.show", json!({ "path": given(query), "discard_unsaved": true })),
+        "/exstar/save" => ("exstar.save", json!({ "path": given(query) })),
         "/refine" => ("scan.refine", json!({})),
         "/back" => ("scan.back", json!({ "frames": query.parse::<u64>().ok() })),
         "/cancel" => ("scan.cancel", json!({})),
@@ -394,7 +431,7 @@ fn answer(shared: &Shared, scans: &Path, port: u16, request: &Request) -> Answer
         ("GET", "/state") => Some(Answer::ok("application/json", state_json(&shared.lock()).to_string().into())),
         ("GET", "/scans") => commands::run(&Env { shared, scans }, "scan.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
         ("GET", "/markers") => commands::run(&Env { shared, scans }, "markers.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
-        ("GET", "/model" | "/model.ply" | "/model.stl" | "/model.obj") => Some(model(shared, path)),
+        ("GET", "/model" | "/model/parts" | "/model.ply" | "/model.stl" | "/model.obj" | "/model.asc") => Some(model(shared, path, query)),
         ("GET", "/commands") => command(shared, scans, path, &[]),
         ("POST", "/mcp") => {
             let sent: Value = serde_json::from_slice(&request.body).unwrap_or_default();

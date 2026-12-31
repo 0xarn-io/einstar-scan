@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*"]
 # Code from others, each with its own workspace.
-exclude = ["vendor"]
+exclude = ["exstar-files", "vendor"]
 
 # SolidCraft builds on these with small fixes of its own; see vendor/solidcraft/vendor/README.md.
 [patch.crates-io]

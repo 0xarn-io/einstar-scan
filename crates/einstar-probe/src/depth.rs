@@ -111,6 +111,30 @@ impl Rectification {
     }
 }
 
+/// How far apart the infrared cameras are, in mm, and how much further right the middle of
+/// the right view is in EXStar, in pixels of the full size. There the corners of a view are
+/// centred, as OpenCV does it, not its middle as above.
+pub fn views(calib: &Calibration) -> Result<[f64; 2], String> {
+    let (l, r) = (&calib.ir_left, &calib.ir_right);
+    let rect = Rectification::new(l, r, [0.0; 3])?;
+    let f = (l.fy + r.fy) / 2.0;
+    let middle = |c: &Camera, m: &Mat3| {
+        let corners = [[0.0, 0.0], [WIDTH as f64, 0.0], [0.0, HEIGHT as f64], [WIDTH as f64, HEIGHT as f64]];
+        let seen = corners.map(|[u, v]| {
+            let (mut x, mut y) = ((u - c.cx) / c.fx, (v - c.cy) / c.fy);
+            // Takes the distortion out step by step.
+            for _ in 0..20 {
+                let (a, b) = c.project([x, y, 1.0]);
+                (x, y) = (x + (u - a) / c.fx, y + (v - b) / c.fy);
+            }
+            let way = mul(m, [x, y, 1.0]);
+            f * way[0] / way[2]
+        });
+        seen.iter().sum::<f64>() / 4.0
+    };
+    Ok([rect.baseline, middle(l, &rect.left) - middle(r, &rect.right)])
+}
+
 /// A bilinear sample: the top left pixel and the position within its cell.
 #[derive(Clone, Copy)]
 struct Tap {

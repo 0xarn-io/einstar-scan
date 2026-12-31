@@ -56,25 +56,28 @@ fn rating(seen: f32) -> vec3f {
     return mix(fair, vec3f(0.31, 0.69, 0.43), t - 1);
 }
 fn unpacked(corner: vec4u) -> Corner {
-    let p = vec3f(vec3u(corner.x & 0xffff, corner.x >> 16, corner.y & 0xffff)) * scene.size.w / 32;
+    let low = vec3u(corner.x & 0xffff, corner.x >> 16, corner.y & 0xffff);
+    let high = vec3u(corner.w >> 8, corner.w >> 16, corner.w >> 24) & vec3u(0xff);
+    let p = vec3f(low | high << vec3u(16)) * scene.size.w / 32;
     let o = vec2f(vec2u(corner.y >> 16 & 0xff, corner.y >> 24)) / 255 * 2 - 1;
     var n = vec3f(o, 1 - abs(o.x) - abs(o.y));
     if (n.z < 0) { n = vec3f((1 - abs(n.yx)) * select(vec2f(1), vec2f(-1), n.xy < vec2f(0)), n.z); }
     var out: Corner;
     out.normal = turned(scene.level, n);
     let mode = i32(scene.back.w);
-    if (mode == 4) { out.color = rating(f32(corner.w) / 4); }
+    if (mode == 4) { out.color = rating(f32(corner.w & 0xff) / 4); }
     else if (mode == 1) { out.color = lifted(vec3f(vec3u(corner.z, corner.z >> 8, corner.z >> 16) & vec3u(0xff)) / 255); }
     else { out.color = PLAIN; }
     out.at = scene.view * scene.level * vec4f(p, 1);
     return out;
 }
 @vertex fn mesh(@location(0) corner: vec4u) -> Corner { return unpacked(corner); }
-// A cloud's points are small squares.
+// A cloud's points are small squares: three times as big from the fifth vertex on and six times from
+// the ninth on, for when only some of the points are drawn, which lie unevenly.
 @vertex fn dot_(@location(0) corner: vec4u, @builtin(vertex_index) i: u32) -> Corner {
     var out = unpacked(corner);
-    let pixels = clamp(scene.size.z / out.at.w, 1.5, 16.0);
-    out.at += vec4f((vec2f(vec2u(i & 1, i >> 1)) * 2 - 1) * pixels / scene.size.xy * out.at.w, 0, 0);
+    let pixels = clamp(scene.size.z * select(1.0, 1.5 * f32(1u << (i >> 2)), i > 3) / out.at.w, 1.5, 16.0);
+    out.at += vec4f((vec2f(vec2u(i & 1, i >> 1 & 1)) * 2 - 1) * pixels / scene.size.xy * out.at.w, 0, 0);
     return out;
 }
 @fragment fn mesh_color(in: Corner) -> @location(0) vec4f { return lit(in.color, normalize(in.normal)); }

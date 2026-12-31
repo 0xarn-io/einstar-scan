@@ -30,7 +30,8 @@ more, and call it again when the time is up.
   places; `together` the share that lies together. Around 0.4 mm and 0.94 is what the two scans measured so far gave.
   Compare with `apart_before_mm` and `together_before`: little change means that it was already well joined.
   A much larger `apart_mm` that refining does not bring down means that something moved: scan again.
-- `message`: what went wrong last. "No room" means that the detail is too fine for the size.
+- `message`: what went wrong last. "This scan got too big for ..." means that the whole
+  model is now at coarser detail and scanning goes on; "is getting too big" comes before that.
 
 ## Pictures
 

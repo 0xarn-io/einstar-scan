@@ -60,6 +60,7 @@ impl Card {
             required_limits: wgpu::Limits {
                 max_buffer_size: most.max_buffer_size,
                 max_storage_buffer_binding_size: most.max_storage_buffer_binding_size,
+                max_storage_buffers_per_shader_stage: most.max_storage_buffers_per_shader_stage.min(16),
                 ..Default::default()
             },
             ..Default::default()
@@ -91,15 +92,31 @@ impl Card {
         self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size as u64, usage, mapped_at_creation: false })
     }
 
-    /// Two buffers for shaders, if the card can have such big ones and has room for them.
-    pub fn try_buffers(&self, size: usize, usage: wgpu::BufferUsages) -> Option<[wgpu::Buffer; 2]> {
+    /// A buffer for shaders, if the card can have such a big one and has room for it.
+    pub fn try_buffer(&self, size: usize, usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
         let limits = self.device.limits();
         if size as u64 > limits.max_buffer_size.min(limits.max_storage_buffer_binding_size) {
             return None;
         }
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let buffers = [(); 2].map(|()| self.buffer(size, usage));
-        pollster::block_on(scope.pop()).is_none().then_some(buffers)
+        let buffer = self.buffer(size, usage);
+        pollster::block_on(scope.pop()).is_none().then_some(buffer)
+    }
+
+    /// Bytes of the card's own memory this program can still take without other programs
+    /// losing theirs, if the driver tells.
+    pub fn free(&self) -> Option<u64> {
+        use ash::vk;
+        // SAFETY: only asks about the card, while the device keeps the driver loaded.
+        unsafe {
+            let device = self.device.as_hal::<wgpu::hal::api::Vulkan>()?;
+            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut memory = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+            device.shared_instance().raw_instance().get_physical_device_memory_properties2(device.raw_physical_device(), &mut memory);
+            let heaps = memory.memory_properties;
+            let own = (0..heaps.memory_heap_count as usize).filter(|&i| heaps.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
+            own.max_by_key(|&i| heaps.memory_heaps[i].size).map(|i| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
+        }
     }
 
     /// Compiles a shader. Binding 0 is one slot of `params`, the others are `buffers` in
@@ -145,12 +162,17 @@ impl Card {
                 cache: None,
             })
         });
+        (self.bind(&layout, (params, slot), buffers), pipelines)
+    }
+
+    /// Hands buffers to shaders, in the order `kernels` got them.
+    pub fn bind(&self, layout: &wgpu::BindGroupLayout, (params, slot): (&wgpu::Buffer, u64), buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
         let one_slot = wgpu::BufferBinding { buffer: params, offset: 0, size: wgpu::BufferSize::new(slot) };
         let mut bound = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(one_slot) }];
         for (binding, buffer) in (1..).zip(buffers) {
             bound.push(wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() });
         }
-        (device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &bound }), pipelines)
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &bound })
     }
 
     /// Waits until everything submitted so far is done. Reading results gives up after a
@@ -169,13 +191,23 @@ impl Card {
     }
 
     /// Runs the commands and reads the first `size` bytes of a buffer.
-    pub fn fetch<R>(&self, mut commands: wgpu::CommandEncoder, buffer: &wgpu::Buffer, size: usize, read: impl FnOnce(&[u8]) -> R) -> Result<R, String> {
+    pub fn fetch<R>(&self, commands: wgpu::CommandEncoder, buffer: &wgpu::Buffer, size: usize, read: impl FnOnce(&[u8]) -> R) -> Result<R, String> {
+        self.fetch_both(commands, [(buffer, size), (buffer, 0)], read)
+    }
+
+    /// The same for two buffers, one after the other.
+    pub fn fetch_both<R>(&self, mut commands: wgpu::CommandEncoder, buffers: [(&wgpu::Buffer, usize); 2], read: impl FnOnce(&[u8]) -> R) -> Result<R, String> {
+        let size = buffers[0].1 + buffers[1].1;
         let mut staging = self.staging.lock().unwrap();
         if staging.as_ref().is_none_or(|s| s.size() < size as u64) {
-            *staging = Some(self.buffer(size, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST));
+            // Not a new one every time it is a little more.
+            *staging = Some(self.buffer(size.next_power_of_two(), wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST));
         }
         let staging = staging.as_ref().unwrap();
-        commands.copy_buffer_to_buffer(buffer, 0, staging, 0, size as u64);
+        commands.copy_buffer_to_buffer(buffers[0].0, 0, staging, 0, buffers[0].1 as u64);
+        if buffers[1].1 > 0 {
+            commands.copy_buffer_to_buffer(buffers[1].0, 0, staging, buffers[0].1 as u64, buffers[1].1 as u64);
+        }
         self.queue.submit([commands.finish()]);
         let (done, mapped) = std::sync::mpsc::channel();
         staging.map_async(wgpu::MapMode::Read, ..size as u64, move |result| {

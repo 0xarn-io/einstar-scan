@@ -4,11 +4,12 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use rayon::prelude::*;
 use serde_json::{json, Value};
 
 use crate::calibration::Vec3;
 use crate::depth::cores;
-use crate::mesh::{direction, Mesh};
+use crate::mesh::{direction, position, Mesh};
 use crate::planes::cross;
 use crate::track::Pose;
 use crate::volume::Corner;
@@ -70,6 +71,15 @@ impl Holes {
         HOLES.iter().find(|h| h.0 == name).map(|h| h.1)
     }
 
+    /// How far around the largest hole is that is filled, in mm; none if none are.
+    pub fn most(self) -> Option<f64> {
+        match self {
+            Holes::Keep => None,
+            Holes::Small => Some(SMALL),
+            Holes::All => Some(f64::INFINITY),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         HOLES.iter().find(|h| h.1 == self).map_or("", |h| h.0)
     }
@@ -105,18 +115,23 @@ impl Finish {
         }
     }
 
-    /// Turns the corners found by the graphics card into the model. `level` takes grid
-    /// space to the levelled space; `table` tells whether there is one, at height 0.
-    pub fn build(&self, mut corners: Vec<Corner>, spacing: f64, level: &Pose, table: bool) -> Mesh {
+    /// Tells which corners stay, if some may have to go. `level` takes grid space to the
+    /// levelled space; `table` tells whether there is one, at height 0.
+    pub fn keeps<'a>(&'a self, spacing: f64, level: &'a Pose, table: bool) -> Option<impl Fn(&Corner) -> bool + Sync + 'a> {
         let floor = (self.no_table && table).then_some((1.5 * spacing).max(1.0));
-        if floor.is_some() || !self.cuts.is_empty() {
-            let keep = |c: &Corner| {
-                let p = level.apply(crate::mesh::position(c, spacing));
-                floor.is_none_or(|f| p[2] > f) && !self.cuts.iter().any(|cut| cut.hides(p))
-            };
+        (floor.is_some() || !self.cuts.is_empty()).then_some(move |c: &Corner| {
+            let p = level.apply(position(c, spacing));
+            floor.is_none_or(|f| p[2] > f) && !self.cuts.iter().any(|cut| cut.hides(p))
+        })
+    }
+
+    /// Turns the corners found by the graphics card, sorted by `cube_id`, into the model.
+    /// `parts` does the same step by step; both have to give the same.
+    pub fn build(&self, mut corners: Vec<Corner>, spacing: f64, level: &Pose, table: bool) -> Mesh {
+        if let Some(keep) = self.keeps(spacing, level, table) {
             let size = corners.len().div_ceil(cores()).max(1);
             corners = std::thread::scope(|scope| {
-                let parts: Vec<_> = corners.chunks(size).map(|part| scope.spawn(|| part.iter().copied().filter(keep).collect::<Vec<_>>())).collect();
+                let parts: Vec<_> = corners.chunks(size).map(|part| scope.spawn(|| part.iter().copied().filter(&keep).collect::<Vec<_>>())).collect();
                 parts.into_iter().flat_map(|t| t.join().unwrap()).collect()
             });
         }
@@ -124,10 +139,8 @@ impl Finish {
             return Mesh { corners, triangles: Vec::new() };
         }
         let mut mesh = Mesh::new(corners);
-        match self.holes {
-            Holes::Keep => {}
-            Holes::Small => fill(&mut mesh, spacing, SMALL),
-            Holes::All => fill(&mut mesh, spacing, f64::INFINITY),
+        if let Some(most) = self.holes.most() {
+            fill(&mut mesh, spacing, most);
         }
         mesh
     }
@@ -145,8 +158,8 @@ pub fn length(a: Vec3) -> f64 {
     dot(a, a).sqrt()
 }
 
-/// The rims of all holes, each in the direction the triangles filling it have to go.
-pub fn rims(mesh: &Mesh) -> Vec<Vec<u32>> {
+/// Edges that only one triangle has, turned round and sorted.
+pub fn open_edges(mesh: &Mesh) -> Vec<(u32, u32)> {
     // Every edge as low corner, high corner, and which way it is used.
     let mut edges: Vec<(u32, u32, bool)> = mesh
         .triangles
@@ -155,10 +168,14 @@ pub fn rims(mesh: &Mesh) -> Vec<Vec<u32>> {
         .map(|(a, b)| if a < b { (a, b, false) } else { (b, a, true) })
         .collect();
     edges.sort_unstable();
-    // Edges of one triangle only, turned round.
     let mut open: Vec<(u32, u32)> =
         edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).filter(|same| same.len() == 1).map(|same| if same[0].2 { (same[0].0, same[0].1) } else { (same[0].1, same[0].0) }).collect();
     open.sort_unstable();
+    open
+}
+
+/// The rims of all holes, each in the direction the triangles filling it have to go.
+pub fn rims(open: &[(u32, u32)]) -> Vec<Vec<u32>> {
     let mut used = vec![false; open.len()];
     let mut rims = Vec::new();
     for first in 0..open.len() {
@@ -189,21 +206,31 @@ pub fn rims(mesh: &Mesh) -> Vec<Vec<u32>> {
 
 /// Closes holes that are up to `most` mm around.
 fn fill(mesh: &mut Mesh, spacing: f64, most: f64) {
-    let points = mesh.positions(spacing);
-    let mut new = Vec::new();
-    for rim in rims(mesh) {
-        let around: f64 = (0..rim.len()).map(|i| length(minus(points[rim[i] as usize], points[rim[(i + 1) % rim.len()] as usize]))).sum();
-        if around <= most {
-            close(&rim, &points, mesh, around, &mut new);
-        }
-    }
+    let new = patches(&open_edges(mesh), &mesh.corners, spacing, most);
     mesh.triangles.extend(new);
 }
 
+/// The triangles that close holes up to `most` mm around. `open` are the edges that only one
+/// triangle has, turned round and sorted, between these corners.
+pub fn patches(open: &[(u32, u32)], corners: &[Corner], spacing: f64, most: f64) -> Vec<[u32; 3]> {
+    let point = |i: u32| position(&corners[i as usize], spacing);
+    let around = |rim: &[u32]| -> f64 { (0..rim.len()).map(|i| length(minus(point(rim[i]), point(rim[(i + 1) % rim.len()])))).sum() };
+    let filled = |rim: Vec<u32>| {
+        let around = around(&rim);
+        let mut new = Vec::new();
+        if around <= most {
+            close(&rim, corners, spacing, around, &mut new);
+        }
+        new
+    };
+    rims(open).into_par_iter().flat_map_iter(filled).collect()
+}
+
 /// Fills one rim by cutting off its sharpest corner again and again.
-fn close(rim: &[u32], points: &[Vec3], mesh: &Mesh, around: f64, out: &mut Vec<[u32; 3]>) {
+fn close(rim: &[u32], corners: &[Corner], spacing: f64, around: f64, out: &mut Vec<[u32; 3]>) {
     let n = rim.len();
-    let p = |i: usize| points[rim[i] as usize];
+    let points: Vec<Vec3> = rim.iter().map(|&i| position(&corners[i as usize], spacing)).collect();
+    let p = |i: usize| points[i];
     // The way the filling faces: the rim's own plane if it has one, else the surface.
     let area = (1..n - 1).fold([0.0; 3], |sum: Vec3, i| {
         let c = cross(minus(p(i), p(0)), minus(p(i + 1), p(0)));
@@ -211,7 +238,7 @@ fn close(rim: &[u32], points: &[Vec3], mesh: &Mesh, around: f64, out: &mut Vec<[
     });
     let flat = length(area) * 4.0 * std::f64::consts::PI / (around * around).max(1e-9);
     let facing = |i: usize| {
-        let v = if flat > 0.05 { area } else { direction(&mesh.corners[rim[i] as usize]).map(f64::from) };
+        let v = if flat > 0.05 { area } else { direction(&corners[rim[i] as usize]).map(f64::from) };
         v.map(|x| x / length(v).max(1e-9))
     };
     let mut before: Vec<usize> = (0..n).map(|i| (i + n - 1) % n).collect();
@@ -325,7 +352,7 @@ mod tests {
         let mut mesh = ball(|_| false);
         let gone = [mesh.triangles[200], *mesh.triangles.iter().rev().find(|t| t.contains(&mesh.triangles[200][0]) && t.iter().filter(|c| mesh.triangles[200].contains(c)).count() == 1).unwrap()];
         mesh.triangles.retain(|t| !gone.contains(t));
-        assert_eq!(rims(&mesh).iter().map(Vec::len).collect::<Vec<_>>(), [3, 3]);
+        assert_eq!(rims(&open_edges(&mesh)).iter().map(Vec::len).collect::<Vec<_>>(), [3, 3]);
         fill(&mut mesh, 1.0, 1000.0);
         assert_eq!(check(&mesh).1, 0);
     }

@@ -435,7 +435,7 @@ impl Pin {
 }
 
 /// Two directions at right angles to `n` and to each other.
-fn across(n: Vec3) -> (Vec3, Vec3) {
+pub fn across(n: Vec3) -> (Vec3, Vec3) {
     let side = normalize(cross(n, if n[0].abs() < 0.7 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }));
     (side, cross(n, side))
 }

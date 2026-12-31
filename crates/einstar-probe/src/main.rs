@@ -14,13 +14,14 @@
 //!                            a dumped file or a folder with EXStar's *CCF.txt files.
 //!                            Camera shift since calibration is estimated from the images
 //!                            and undone, unless --raw-calibration is given
-//!   einstar-probe --join DIR --calibration PATH [--spacing MM] [--points]
+//!   einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]
 //!                            offline: joins the frames in DIR, taken while the scanner
 //!                            moved, into one model and saves it as DIR/model.ply.
 //!                            Needs a graphics card. Spacing is the detail kept, 1 mm
-//!                            unless given; the model fits a cube of 2047 times that.
-//!                            --points saves a point cloud instead of a surface
-//!   einstar-probe --refine SCAN [--spacing MM] [--points]
+//!                            unless given; what does not fit makes it coarser.
+//!                            --points saves a point cloud instead of a surface; --asc also
+//!                            saves the points as plain text, DIR/model.asc
+//!   einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]
 //!                            offline: finds better places for all frames of a scan that
 //!                            --live saved, and saves the new model as SCAN/model.ply.
 //!                            Spacing is the scan's own unless given
@@ -28,6 +29,13 @@
 //!                            offline: follows the frames of a saved scan again, one after
 //!                            the other, and prints where each was placed or why not.
 //!                            Changes nothing
+//!   einstar-probe --exstar PROJECT [--whole] [--scans DIR]
+//!                            offline: makes a scan of a project of EXStar, given its file
+//!                            (.sln_E10_ir) or folder, in a new folder in DIR. What was cut
+//!                            away in EXStar stays out unless --whole is given
+//!   einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER
+//!                            offline: saves a scan as a project of EXStar in a new folder.
+//!                            Needs the calibration of the scanner, and a graphics card
 //!   einstar-probe --match SCAN OTHER
 //!                            Offline: where one saved scan lies in another one of the same
 //!                            object, by the numbered tags that both saw
@@ -88,6 +96,7 @@ mod capture;
 mod client;
 mod commands;
 mod depth;
+mod exstar;
 mod finish;
 mod frames;
 mod gpu;
@@ -99,6 +108,7 @@ mod markers;
 mod marks;
 mod mcp;
 mod mesh;
+mod parts;
 mod picture;
 mod planes;
 mod refine;
@@ -511,6 +521,10 @@ struct Options {
     join: Option<PathBuf>,
     refine: Option<PathBuf>,
     track: Option<PathBuf>,
+    exstar: Option<PathBuf>,
+    whole: bool,
+    to_exstar: Option<PathBuf>,
+    out: Option<PathBuf>,
     same: Option<(PathBuf, PathBuf)>,
     tag_sheet: Option<PathBuf>,
     tag_size: Option<f64>,
@@ -518,6 +532,7 @@ struct Options {
     check_calibration: Option<PathBuf>,
     spacing: Option<f64>,
     points: bool,
+    asc: bool,
     calibration: Option<PathBuf>,
     raw_calibration: bool,
     live: bool,
@@ -545,6 +560,10 @@ fn parse_args() -> Result<Options, String> {
         join: None,
         refine: None,
         track: None,
+        exstar: None,
+        whole: false,
+        to_exstar: None,
+        out: None,
         same: None,
         tag_sheet: None,
         tag_size: None,
@@ -552,6 +571,7 @@ fn parse_args() -> Result<Options, String> {
         check_calibration: None,
         spacing: None,
         points: false,
+        asc: false,
         calibration: None,
         raw_calibration: false,
         live: false,
@@ -581,6 +601,9 @@ fn parse_args() -> Result<Options, String> {
             "--join" => o.join = Some(args.next().ok_or("--join needs a directory")?.into()),
             "--refine" => o.refine = Some(args.next().ok_or("--refine needs the folder of a scan")?.into()),
             "--track" => o.track = Some(args.next().ok_or("--track needs the folder of a scan")?.into()),
+            "--exstar" => o.exstar = Some(args.next().ok_or("--exstar needs a project of EXStar")?.into()),
+            "--whole" => o.whole = true,
+            "--to-exstar" => o.to_exstar = Some(args.next().ok_or("--to-exstar needs the folder of a scan")?.into()),
             "--match" => {
                 let (a, b) = args.next().zip(args.next()).ok_or("--match needs the folders of two scans")?;
                 o.same = Some((a.into(), b.into()));
@@ -597,6 +620,7 @@ fn parse_args() -> Result<Options, String> {
                 port_given = true;
             }
             "--points" => o.points = true,
+            "--asc" => o.asc = true,
             "--spacing" => {
                 let n = args.next().and_then(|n| n.parse().ok()).filter(|n| (0.2..=3.0).contains(n));
                 o.spacing = Some(n.ok_or("--spacing needs millimetres from 0.2 to 3")?);
@@ -618,17 +642,17 @@ fn parse_args() -> Result<Options, String> {
             }
             "--with" => with.push(args.next().ok_or("--with needs name=value or JSON")?),
             "--confirm" => confirm = true,
-            "--out" => out = Some(args.next().ok_or("--out needs a file")?),
+            "--out" => out = Some(args.next().ok_or("--out needs a file, or a new folder")?),
             "--headless" => o.headless = true,
             "--commands" => o.commands = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    let extra = !with.is_empty() || confirm || out.is_some();
+    let extra = !with.is_empty() || confirm || out.is_some() && o.to_exstar.is_none();
     match &mut o.job {
         Some(client::Job::Call { with: w, confirm: c, out: f, .. }) => (*w, *c, *f) = (with, confirm, out),
         _ if extra => return Err("--with, --confirm and --out go with --call".into()),
-        _ => {}
+        _ => o.out = out.map(PathBuf::from),
     }
     if o.headless && o.live {
         return Err("--headless is for saved scans. For the scanner run --live, which turns the lights off when what uses it is gone".into());
@@ -643,6 +667,9 @@ fn parse_args() -> Result<Options, String> {
     if (o.points || o.spacing.is_some()) && o.join.is_none() && o.refine.is_none() && o.track.is_none() {
         return Err("--points and --spacing go with --join, --refine or --track".into());
     }
+    if o.asc && o.join.is_none() && o.refine.is_none() {
+        return Err("--asc goes with --join or --refine".into());
+    }
     if o.points && o.track.is_some() {
         return Err("--points does not go with --track".into());
     }
@@ -652,19 +679,25 @@ fn parse_args() -> Result<Options, String> {
     if o.replay.is_some() && !((o.live || o.headless) && o.calibration.is_some()) {
         return Err("--replay goes with --live and --calibration".into());
     }
+    if o.whole && o.exstar.is_none() {
+        return Err("--whole goes with --exstar".into());
+    }
+    if o.to_exstar.is_some() != o.out.is_some() || o.to_exstar.is_some() && o.calibration.is_none() {
+        return Err("--to-exstar needs --calibration and --out".into());
+    }
     let offline = o.depth.is_some() || o.join.is_some() || o.check_calibration.is_some();
     if offline && o.calibration.is_none() {
         return Err("--depth, --join and --check-calibration need --calibration".into());
     }
-    if o.calibration.is_some() && !offline && !o.live && !o.headless {
-        return Err("--calibration goes with --depth, --join, --check-calibration or --live".into());
+    if o.calibration.is_some() && !offline && !o.live && !o.headless && o.to_exstar.is_none() {
+        return Err("--calibration goes with --depth, --join, --check-calibration, --to-exstar or --live".into());
     }
     Ok(o)
 }
 
 fn main() {
     let mut opts = parse_args().unwrap_or_else(|e| {
-        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points]\n       einstar-probe --refine SCAN [--spacing MM] [--points]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands");
+        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --match SCAN OTHER\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands");
         std::process::exit(2);
     });
     if opts.commands {
@@ -736,8 +769,14 @@ fn work(opts: &Options) {
     if let Some(dir) = &opts.track {
         return finish(scan::track(dir, opts.spacing));
     }
+    if let Some(file) = &opts.exstar {
+        return finish(exstar::run(file, &opts.scans, opts.whole));
+    }
+    if let (Some(dir), Some(calib), Some(out)) = (&opts.to_exstar, &opts.calibration, &opts.out) {
+        return finish(exstar::save(dir, calib, out));
+    }
     if let Some(dir) = &opts.refine {
-        return finish(refine::run(dir, opts.spacing, opts.points));
+        return finish(refine::run(dir, opts.spacing, opts.points, opts.asc));
     }
     if let Some(dir) = &opts.replay {
         let calib = opts.calibration.as_deref().ok_or("no calibration".to_string()).and_then(calibration::load);
@@ -746,7 +785,7 @@ fn work(opts: &Options) {
     }
     if let (Some(dir), Some(file)) = (opts.depth.as_ref().or(opts.join.as_ref()), &opts.calibration) {
         let result = calibration::load(file).and_then(|calib| match opts.join {
-            Some(_) => Ok(json!({ "model": scan::run(&calib, dir, opts.spacing.unwrap_or(1.0), opts.points)? })),
+            Some(_) => Ok(json!({ "model": scan::run(&calib, dir, opts.spacing.unwrap_or(1.0), opts.points, opts.asc)? })),
             None => Ok(json!({ "calibration": calibration::summary(&calib), "depth": depth::run(&calib, dir, !opts.raw_calibration)? })),
         });
         return finish(result);

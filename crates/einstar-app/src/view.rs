@@ -61,6 +61,9 @@ pub struct View {
     depth: Option<Depth>,
     /// The camera of the picture on the screen.
     drawn: Option<Camera>,
+    /// When the camera last moved, and how coarse the picture on the screen is.
+    moved: f64,
+    enough: f64,
     model: Option<Arc<Model>>,
     pub dirty: bool,
     rect: Rect,
@@ -87,6 +90,8 @@ impl View {
             anchor: None,
             depth: None,
             drawn: None,
+            moved: f64::NEG_INFINITY,
+            enough: 0.0,
             model: None,
             dirty: true,
             rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
@@ -423,6 +428,16 @@ impl View {
             let sight = Sight { at: &at, joining: self.joining, f: g.f, cx: g.cx, cy: g.cy, size: d.size.map(|v| v as f64), distance: self.middle.map_or(300.0, |m| m[2]) };
             more |= self.camera.follow(&sight);
         }
+        // Drawn finer once nothing has moved for a moment. While scanning it stays coarser, as
+        // the scanning needs the graphics card too.
+        if self.drawn.is_some_and(|d| d != self.camera) {
+            self.moved = now;
+        }
+        // Measuring needs the exact points.
+        let measuring = self.tool == Some(Tool::Measure);
+        let coarse = !measuring && (scan.0 || now - self.moved < 0.2);
+        let enough = if measuring { 0.0 } else if coarse { 2.6 } else { 1.3 };
+        self.dirty |= enough < self.enough;
         let resized = scene.picture().is_none_or(|(_, now)| now != size);
         if self.dirty || resized {
             let marking = self.joining && self.model.is_some();
@@ -436,11 +451,14 @@ impl View {
                 grid: self.joining,
                 used: scan.1,
                 scanner: self.place.as_ref().filter(|_| self.joining && scan.0).map(|p| (p, !self.following)),
+                enough,
             });
+            self.enough = enough;
             self.drawn = Some(self.camera);
             self.dirty = more;
         }
-        more
+        // Without a model there is nothing to draw finer.
+        more || coarse && !scan.0 && self.model.is_some()
     }
 
     pub fn distance_between(&self) -> Option<V3> {

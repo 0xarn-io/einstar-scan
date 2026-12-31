@@ -78,9 +78,11 @@ pub enum Do {
     Cut,
     Uncut,
     Measure,
+    Result,
     Table,
     Holes,
     Open,
+    ToExstar,
     Save,
     SaveStl,
 }
@@ -147,7 +149,10 @@ impl Status {
         let count = |n: u64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
         match self.seen {
             _ if self.phase != "on" => String::new(),
-            Some([stickers, tags]) => format!("{}, {} in view", count(stickers, "sticker"), count(tags, "tag")),
+            Some([0, 0]) => "No stickers or tags in view".into(),
+            Some([stickers, 0]) => format!("{} in view", count(stickers, "sticker")),
+            Some([0, tags]) => format!("{} in view", count(tags, "tag")),
+            Some([stickers, tags]) => format!("{}, {} in view", count(tags, "tag"), count(stickers, "sticker")),
             None if !self.color => "Colour light is off: stickers and tags are not seen".into(),
             None if self.scan.markers.is_empty() => "No stickers or tags are ticked".into(),
             None => String::new(),
@@ -157,6 +162,11 @@ impl Status {
     /// There is a scan, begun or opened.
     pub fn some(&self) -> bool {
         self.scan.frames > 0 || self.scan.model.is_some()
+    }
+
+    /// The model is one that EXStar made. There are no frames to it, so it stays as it is.
+    pub fn shown(&self) -> bool {
+        self.scan.model.is_some() && self.scan.frames == 0 && !self.scan.on
     }
 
     pub fn can(&self, what: Do) -> bool {
@@ -170,11 +180,14 @@ impl Status {
             Do::New => self.some() || busy,
             Do::Back => !busy && saved && s.frames > TAKE_BACK,
             Do::Refine => !busy && saved && s.frames >= 3,
-            Do::Cut | Do::Measure | Do::Save => model.is_some(),
+            Do::Cut => model.is_some() && !self.shown(),
+            Do::Measure | Do::Save => model.is_some(),
             Do::Uncut => s.cuts > 0,
-            Do::Table => s.table || s.no_table,
-            Do::Holes => !s.points,
+            Do::Result => !self.shown(),
+            Do::Table => (s.table || s.no_table) && !self.shown(),
+            Do::Holes => !s.points && !self.shown(),
             Do::Open => !busy && !s.on,
+            Do::ToExstar => !busy && !s.on && saved && s.frames > 0,
             Do::SaveStl => model.is_some_and(|m| m.triangles > 0),
         }
     }
@@ -195,7 +208,7 @@ impl Status {
     pub fn at_stake(&self, shared: bool) -> Vec<String> {
         let s = &self.scan;
         let mut all = Vec::new();
-        if self.some() && s.saved.is_none() {
+        if self.some() && s.saved.is_none() && !self.shown() {
             all.push("This scan is not saved. It will be lost.".into());
         } else if s.on && s.frames == 0 {
             all.push("A scan is about to begin. It stops.".into());
@@ -217,7 +230,7 @@ impl Status {
     pub fn scan_label(&self) -> &'static str {
         if self.scan.on {
             "Pause"
-        } else if self.some() {
+        } else if self.some() && !self.shown() {
             "Continue"
         } else {
             "Scan"
@@ -237,6 +250,9 @@ impl Status {
         }
         if s.job.is_some() {
             return String::new();
+        }
+        if self.shown() {
+            return "The finished model of an EXStar project".into();
         }
         let later = if self.some() && s.next_spacing != s.spacing { " · new detail with the next scan, or Refine" } else { "" };
         let saved = s.saved.as_ref().map(|(_, bytes)| format!(" · {} saved", size(*bytes))).unwrap_or_default();
@@ -359,7 +375,9 @@ mod tests {
             s.scan.markers = markers.iter().map(|m| m.to_string()).collect();
             s
         };
-        assert_eq!(on(true, Some([7, 1]), &["dots-6"]).in_view(), "7 stickers, 1 tag in view");
+        assert_eq!(on(true, Some([7, 1]), &["dots-6"]).in_view(), "1 tag, 7 stickers in view");
+        assert_eq!(on(true, Some([1, 0]), &["dots-6"]).in_view(), "1 sticker in view");
+        assert_eq!(on(true, Some([0, 0]), &["dots-6"]).in_view(), "No stickers or tags in view");
         assert_eq!(on(true, None, &["dots-6"]).in_view(), "");
         assert_eq!(on(true, None, &[]).in_view(), "No stickers or tags are ticked");
         assert!(on(false, None, &["dots-6"]).in_view().starts_with("Colour light is off"));
@@ -387,6 +405,16 @@ mod tests {
         assert!(without(json!({})).can(Do::Connect) && !without(json!({})).can(Do::Start));
         assert!(!state(json!({})).can(Do::Connect));
         assert!(!without(json!({ "job": { "what": "x", "share": 0 } })).can(Do::Connect));
+    }
+
+    #[test]
+    fn a_model_of_exstar_stays_as_it_is() {
+        let s = state(json!({ "table": true, "model": { "version": 1, "corners": 9, "triangles": 3 } }));
+        assert_eq!((s.scan_label(), s.progress().as_str(), s.at_stake(false).len()), ("Scan", "The finished model of an EXStar project", 0));
+        assert!([Do::Cut, Do::Result, Do::Table, Do::Holes, Do::Refine, Do::ToExstar].iter().all(|d| !s.can(*d)));
+        assert!([Do::Scan, Do::New, Do::Measure, Do::Save, Do::SaveStl, Do::Open].iter().all(|d| s.can(*d)));
+        let saved = |on| state(json!({ "on": on, "frames": 9, "saved": { "name": "a", "bytes": 5 } }));
+        assert!(saved(false).can(Do::ToExstar) && !saved(true).can(Do::ToExstar));
     }
 
     #[test]

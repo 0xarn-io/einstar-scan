@@ -94,6 +94,8 @@
   #kinds label { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
   dialog p { margin: 0 0 12px; color: var(--dim); overflow-wrap: anywhere; }
   #scans { display: grid; gap: 6px; margin-bottom: 14px; }
+  #exstar { display: flex; gap: 6px; margin-bottom: 14px; }
+  #exstar input { flex: 1; min-width: 0; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: inherit; font: inherit; }
   #scans .tool { display: flex; justify-content: space-between; gap: 12px; text-align: left; font-variant-numeric: tabular-nums; }
   @media (max-width: 720px) {
     dl { margin-left: 0; }
@@ -136,10 +138,10 @@
   <i></i>
   <button class="tool" id="open">Open scan</button>
   <a class="tool" href="/calibrate" title="Check how well the cameras are calibrated, and correct it">Calibration</a>
-  <div class="group">Save <a class="tool" id="ply" href="/model.ply" download aria-disabled="true">PLY</a><a class="tool" id="stl" href="/model.stl" download aria-disabled="true">STL</a><a class="tool" id="obj" href="/model.obj" download aria-disabled="true">OBJ</a></div>
+  <div class="group">Save <a class="tool" id="ply" href="/model.ply" download aria-disabled="true">PLY</a><a class="tool" id="stl" href="/model.stl" download aria-disabled="true">STL</a><a class="tool" id="obj" href="/model.obj" download aria-disabled="true">OBJ</a><a class="tool" id="asc" href="/model.asc" title="The points as plain text: x y z, colour and direction" download aria-disabled="true">ASC</a><button class="tool" id="toExstar" title="Saves the scan as a new project of EXStar, with all its frames" disabled>EXStar</button></div>
 </div>
 <dialog id="library" aria-labelledby="libraryTitle"><h2 id="libraryTitle">Stickers and tags to look for</h2><p>Tick only what is really there. Other things that look alike are then left alone. With nothing ticked, the program looks for none. If you untick a kind, the scan forgets where it saw them until you refine it.</p><div id="kinds"></div><button class="tool" id="closeLibrary">Close</button></dialog>
-<dialog id="chooser" aria-labelledby="chooserTitle"><h2 id="chooserTitle">Open a saved scan</h2><p id="folder"></p><div id="scans"></div><button class="tool" id="closeChooser">Close</button></dialog>
+<dialog id="chooser" aria-labelledby="chooserTitle"><h2 id="chooserTitle">Open a saved scan</h2><p id="folder"></p><div id="scans"></div><p><label for="project">Or a project of EXStar: its folder, or its file that ends in .sln_E10_ir</label></p><div id="exstar"><input id="project" placeholder="D:\EXStar\..." spellcheck="false"><button class="tool" id="exstarScan" title="Makes a scan of its frames, which can be refined and continued. The project stays as it is">Open its frames</button><button class="tool" id="exstarModel" title="Shows the finished model EXStar made, to look at, measure and save">Show its model</button></div><button class="tool" id="closeChooser">Close</button></dialog>
 <div id="message" role="alert"></div>
 <main>
   <button class="view main" data-view="solid"><canvas></canvas><span>3D <i></i></span><div id="hint"><span id="grid"></span><span id="how"></span></div></button>
@@ -339,13 +341,14 @@ function setUpSolid(view) {
       return t < 1.0 ? mix(vec3(0.91, 0.32, 0.29), vec3(0.95, 0.76, 0.31), t) : mix(vec3(0.95, 0.76, 0.31), vec3(0.31, 0.69, 0.43), t - 1.0);
     }
     void main() {
-      vec3 p = vec3(corner.x & 0xffffu, corner.x >> 16, corner.y & 0xffffu) * spacing / 32.0;
+      uvec3 high = uvec3(corner.w >> 8, corner.w >> 16, corner.w >> 24) & 0xffu;
+      vec3 p = vec3(uvec3(corner.x & 0xffffu, corner.x >> 16, corner.y & 0xffffu) | high << 16) * spacing / 32.0;
       vec2 o = vec2(corner.y >> 16 & 0xffu, corner.y >> 24) / 255.0 * 2.0 - 1.0;
       vec3 n = vec3(o, 1.0 - abs(o.x) - abs(o.y));
       if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * vec2(n.x < 0.0 ? -1.0 : 1.0, n.y < 0.0 ? -1.0 : 1.0);
       normal = mat3(level) * n;
       color = vec3(corner.z & 0xffu, corner.z >> 8 & 0xffu, corner.z >> 16 & 0xffu) / 255.0;
-      if (rated) color = rating(float(corner.w) / 4.0);
+      if (rated) color = rating(float(corner.w & 0xffu) / 4.0);
       gl_Position = view * level * vec4(p, 1.0);
       gl_PointSize = clamp(dot1 / gl_Position.w, 1.5, 16.0);
     }`, `
@@ -571,19 +574,58 @@ function setUpSolid(view) {
   }
 
   const nothing = gl.createVertexArray();
-  const meshArray = gl.createVertexArray(), cornerBuffer = gl.createBuffer(), triangleBuffer = gl.createBuffer();
-  gl.bindVertexArray(meshArray);
-  gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuffer);
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribIPointer(0, 4, gl.UNSIGNED_INT, 16, 0);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triangleBuffer);
+  // The model comes in parts, each with buffers of its own, by its key.
+  function putPart(parts, { key, corners, triangles, coarser, fewer, span }, cornerData, triangleData) {
+    let part = parts.get(key);
+    if (!corners) {
+      if (part) dropPart(part);
+      parts.delete(key);
+      return;
+    }
+    if (!part) {
+      part = { array: gl.createVertexArray(), corners: gl.createBuffer(), triangles: gl.createBuffer() };
+      gl.bindVertexArray(part.array);
+      gl.bindBuffer(gl.ARRAY_BUFFER, part.corners);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribIPointer(0, 4, gl.UNSIGNED_INT, 16, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, part.triangles);
+      parts.set(key, part);
+    }
+    gl.bindVertexArray(part.array);
+    gl.bindBuffer(gl.ARRAY_BUFFER, part.corners);
+    gl.bufferData(gl.ARRAY_BUFFER, cornerData, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, triangleData, gl.DYNAMIC_DRAW);
+    // How many to draw in full detail and in the two coarser ones, and from where on.
+    Object.assign(part, { points: [corners, ...fewer], counts: [triangles, ...coarser], starts: [0, triangles, triangles + coarser[0]], span });
+  }
+  function dropPart(part) {
+    gl.deleteVertexArray(part.array);
+    gl.deleteBuffer(part.corners);
+    gl.deleteBuffer(part.triangles);
+  }
+  // Whether some of a box, in grid space, may be in the picture.
+  function inView(m, [low, high]) {
+    const out = [0, 0, 0, 0, 0];
+    for (let k = 0; k < 8; k++) {
+      const x = (k & 1 ? high : low)[0], y = (k & 2 ? high : low)[1], z = (k & 4 ? high : low)[2];
+      const at = i => m[i] * x + m[4 + i] * y + m[8 + i] * z + m[12 + i], w = at(3);
+      if (at(0) < -w) out[0]++;
+      if (at(0) > w) out[1]++;
+      if (at(1) < -w) out[2]++;
+      if (at(1) > w) out[3]++;
+      if (at(2) < -w) out[4]++;
+    }
+    return !out.includes(8);
+  }
   const lineArray = gl.createVertexArray(), lineBuffer = gl.createBuffer();
   gl.bindVertexArray(lineArray);
   gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffer);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
 
-  let model = null;       // { version, spacing, level, triangles, bounds }
+  let model = null;       // { version, epoch, spacing, level, triangles, bounds }
+  let parts = new Map();  // of the model shown
+  let coming = null;      // and of one that takes its place once it is complete
   let shown = null;       // latest depth image, with its geometry
   let colored = false;    // there is a colour picture for it
   let place = null;       // where the scanner is in the model, if known
@@ -700,11 +742,22 @@ function setUpSolid(view) {
     gl.uniform1i(meshShader.at("picking"), picking);
     gl.uniform1i(meshShader.at("colored"), $("surface").value === "1");
     gl.uniform1i(meshShader.at("rated"), $("surface").value === "4");
-    gl.bindVertexArray(meshArray);
     // Without triangles it is a point cloud; the points leave a little room between them.
-    gl.uniform1f(meshShader.at("dot1"), picking ? 0 : model.spacing * 0.7 * height / 2 / slope()[1]);
-    if (model.triangles) gl.drawElements(gl.TRIANGLES, model.triangles * 3, gl.UNSIGNED_INT, 0);
-    else gl.drawArrays(gl.POINTS, 0, model.corners);
+    const k = model.spacing, whole = multiply(multiply(view, model.level), [k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, 0, 0, 0, 1]);
+    // What is finer than the picture is drawn coarser, and a little more so while things
+    // move: the scanner needs the graphics card too.
+    const enough = picking ? 0 : busy() ? 2.6 : 1.3, size = k * height / 2 / slope()[1], ahead = [whole[3], whole[7], whole[11]];
+    for (const part of parts.values()) {
+      if (!inView(whole, part.span)) continue;
+      const [low, high] = part.span, near = Math.max(1, whole[15] + ahead.reduce((s, a, i) => s + a * (a > 0 ? low : high)[i], 0));
+      const pixels = size / near, level = pixels * 4 < enough ? 2 : pixels * 2 < enough ? 1 : 0;
+      gl.bindVertexArray(part.array);
+      if (part.counts[0]) gl.drawElements(gl.TRIANGLES, part.counts[level] * 3, gl.UNSIGNED_SHORT, part.starts[level] * 6);
+      else {
+        gl.uniform1f(meshShader.at("dot1"), picking ? 0 : size * 0.7 * 2 ** level);
+        gl.drawArrays(gl.POINTS, 0, part.points[level]);
+      }
+    }
   }
   function drawLive(view, picking) {
     if (!shown || !range || joining && !(place && following)) return;
@@ -759,6 +812,8 @@ function setUpSolid(view) {
 
   function render() {
     queued = false;
+    drawnAt = performance.now();
+    if (move) moved = drawnAt;
     const ratio = window.devicePixelRatio || 1;
     const w = Math.max(1, Math.round(canvas.clientWidth * ratio)), h = Math.max(1, Math.round(canvas.clientHeight * ratio));
     if (w !== width || h !== height) resize(w, h);
@@ -811,6 +866,16 @@ function setUpSolid(view) {
     $("grid").textContent = joining ? (step < 1 ? step.toFixed(1) : step) + " mm grid" : "";
   }
   const redraw = () => { if (!queued) { queued = true; requestAnimationFrame(render); } };
+  // For news from the scanner: a few times a second is enough, and leaves time for it.
+  let later = null;
+  const redrawSoon = () => { later ??= setTimeout(() => { later = null; redraw(); }, Math.max(0, 80 - (performance.now() - drawnAt))); };
+  // Someone turns the view, or the scanner is on. Once that ends, all detail comes back.
+  let drawnAt = 0, moved = 0, calm = null;
+  function busy() {
+    const now = performance.now(), turning = now - moved < 250;
+    if (turning) { clearTimeout(calm); calm = setTimeout(redraw, 300); }
+    return turning || phase === "on";
+  }
 
   // The axes in the corner; pressing one looks along it.
   const compass = $("compass"), pen = compass.getContext("2d");
@@ -951,6 +1016,7 @@ function setUpSolid(view) {
       const now = axes(camera);
       camera.target = V.add(V.add(V.add(grip.point, now.right, -keep[0]), now.up, -keep[1]), now.back, -keep[2]);
     }
+    moved = performance.now();
     redraw();
   });
   for (const end of ["pointerup", "pointercancel"]) canvas.addEventListener(end, e => {
@@ -977,6 +1043,7 @@ function setUpSolid(view) {
     e.preventDefault();
     taken();
     const lines = e.deltaMode === 1 ? e.deltaY / 3 : e.deltaY / 100, factor = 1.12 ** Math.max(-5, Math.min(5, lines));
+    moved = performance.now();
     anchor ??= pick(e.offsetX, e.offsetY) || along(e.offsetX, e.offsetY, camera.distance);
     camera.target = anchor.map((a, k) => a + (camera.target[k] - a) * factor);
     camera.distance *= factor;
@@ -999,7 +1066,12 @@ function setUpSolid(view) {
   new ResizeObserver(redraw).observe(canvas);
 
   // Keeps everything in view while the user leaves the camera alone.
-  const settle = () => { if (auto && !move && !pov) go(start(), 500); };
+  const settle = () => {
+    if (!auto || move || pov) return;
+    // Small steps would keep it moving all the time.
+    const to = start(), far = Math.hypot(...V.add(to.target, camera.target, -1));
+    if (far > 0.03 * camera.distance || Math.abs(to.distance / camera.distance - 1) > 0.04 || Math.abs(to.yaw - camera.yaw) + Math.abs(to.pitch - camera.pitch) > 0.01) go(to, 500);
+  };
 
   return {
     redraw,
@@ -1016,18 +1088,36 @@ function setUpSolid(view) {
       if (!pov) camera = start();
       redraw();
     },
-    setModel(head, corners, triangles) {
-      // What was drawn on a model that stood another way fits no more.
-      if (head && model && head.level.some((v, i) => Math.abs(v - model.level[i]) > 1e-6)) ends = outline = [];
-      model = head;
-      if (head) {
-        gl.bindVertexArray(meshArray);
-        gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuffer);
-        gl.bufferData(gl.ARRAY_BUFFER, corners, gl.DYNAMIC_DRAW);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, triangles, gl.DYNAMIC_DRAW);
-        settle();
+    // Takes over the parts that changed; `body` holds their data from `at` on. Parts of
+    // another model are kept aside until all of them are there. Without a head, the model is
+    // gone.
+    setModel(head, body, at) {
+      if (!head) {
+        for (const part of [...parts.values(), ...(coming ? coming.parts.values() : [])]) dropPart(part);
+        [model, parts, coming] = [null, new Map(), null];
+        redraw();
+        return;
       }
-      redraw();
+      const other = !model || head.epoch !== model.epoch;
+      if (other && coming && coming.epoch !== head.epoch) { for (const part of coming.parts.values()) dropPart(part); coming = null; }
+      if (other) coming ??= { epoch: head.epoch, parts: new Map() };
+      for (const part of head.parts) {
+        const corners = new Uint32Array(body, at, part.corners * 4);
+        at += part.corners * 16;
+        const triangles = part.triangles + part.coarser[0] + part.coarser[1];
+        putPart(other ? coming.parts : parts, part, corners, new Uint16Array(body, at, triangles * 3));
+        at += Math.ceil(triangles * 1.5) * 4;
+      }
+      if (other && head.more) return;
+      if (other) {
+        for (const part of parts.values()) dropPart(part);
+        [parts, coming] = [coming.parts, null];
+      }
+      // What was drawn on a model that stood another way fits no more.
+      if (model && head.level.some((v, i) => Math.abs(v - model.level[i]) > 1e-6)) ends = outline = [];
+      model = head;
+      settle();
+      redrawSoon();
     },
     show(image, geometry, frame) {
       shown = { ...image, geometry };
@@ -1060,7 +1150,7 @@ function setUpSolid(view) {
           else if (!grip) camera.target = V.add(camera.target, V.add(place3(UPRIGHT, middle), place3(UPRIGHT, before), -1));
         }
       }
-      redraw();
+      redrawSoon();
     },
   };
 }
@@ -1069,22 +1159,25 @@ solid = setUpSolid(views.solid);
 // ---- The model grows in the scanner program; fetch it when there is a newer one.
 let scanning = false; // frames are being joined
 let wantedModel = null, loadedModel = null, loading = false;
+let held = { epoch: 0, stamp: 0 }; // up to where its parts are here
 async function followModel(scan) {
   wantedModel = scan.model ? scan.model.version : null;
   if (!solid) return;
   solid.join(scan.frames > 0 || Boolean(scan.model));
-  if (wantedModel === null && loadedModel !== null) { loadedModel = null; solid.setModel(null); }
-  if (loading || wantedModel === null || wantedModel === loadedModel) return;
+  if (wantedModel === null && loadedModel !== null) { loadedModel = null; held = { epoch: 0, stamp: 0 }; solid.setModel(null); }
+  if (loading) return;
   loading = true;
   try {
-    const reply = await fetch("/model");
-    if (reply.ok) {
+    while (wantedModel !== null && wantedModel !== loadedModel) {
+      const asked = held;
+      const reply = await fetch("/model/parts?epoch=" + held.epoch + "&after=" + held.stamp);
+      if (!reply.ok) break;
       const body = await reply.arrayBuffer(), length = new DataView(body).getUint32(0, true);
-      const head = JSON.parse(new TextDecoder().decode(new Uint8Array(body, 4, length))), at = 4 + length;
-      if (wantedModel !== null) {
-        solid.setModel(head, new Uint32Array(body, at, head.corners * 4), new Uint32Array(body, at + head.corners * 16, head.triangles * 3));
-        loadedModel = head.version;
-      }
+      const head = JSON.parse(new TextDecoder().decode(new Uint8Array(body, 4, length)));
+      if (held !== asked) continue; // another model has begun meanwhile
+      solid.setModel(head, body, 4 + length);
+      held = { epoch: head.epoch, stamp: head.stamp };
+      if (!head.more) { loadedModel = head.version; break; }
     }
   } catch { /* the loop below reports a lost connection */ }
   loading = false;
@@ -1097,6 +1190,7 @@ let phase = null;
 
 function showState(s) {
   if (s.phase === "starting" && phase !== "starting") { range = null; colors.length = 0; if (solid) solid.restart(); }
+  if (phase === "on" && s.phase !== "on" && solid) solid.redraw();
   phase = s.phase;
   scanner = s.scanner;
   $("lights").textContent = scanner || phase !== "off" ? LIGHTS[phase] : "No scanner";
@@ -1134,19 +1228,24 @@ function showScan(scan) {
   scanning = scan.on;
   const some = scan.frames > 0 || Boolean(scan.model), busy = Boolean(scan.job), model = scan.model && scan.model.corners;
   if (scan.start !== scanStart) { if (scanStart !== null && solid) solid.forget(); scanStart = scan.start; }
-  $("scan").textContent = scan.on ? "Pause" : some ? "Continue" : "Scan";
+  // A model of EXStar has no frames here.
+  const shown = some && !scan.frames && !scan.on;
+  $("scan").textContent = scan.on ? "Pause" : some && !shown ? "Continue" : "Scan";
   $("scan").classList.toggle("on", scan.on);
   $("scan").disabled = Boolean(scan.unavailable) || phase === "stopping" || !solid || !scanner || busy;
   $("scan").title = scan.unavailable ? "Scanning needs a graphics card: " + scan.unavailable : "Also the middle button on the scanner: once to look, again to scan, again to pause; hold it to turn everything off";
   $("fresh").disabled = !some && !busy;
+  $("toExstar").disabled = busy || scan.on || !scan.saved || !scan.frames;
   $("back").disabled = busy || !scan.saved || scan.frames <= TAKE_BACK;
   $("refine").disabled = busy || !scan.saved || scan.frames < 3;
-  $("cut").disabled = $("measure").disabled = !model;
+  $("cut").disabled = !model || shown;
+  $("measure").disabled = !model;
   $("uncut").disabled = !scan.cuts;
   $("uncut").textContent = scan.cuts > 1 ? "Undo cut (" + scan.cuts + ")" : "Undo cut";
   $("table").disabled = !scan.table && !scan.no_table;
   $("open").disabled = busy || scan.on;
-  $("holes").disabled = scan.result === "points";
+  $("result").disabled = shown;
+  $("holes").disabled = shown || scan.result === "points";
   follow1("table", scan.no_table, "checked");
   follow1("holes", scan.holes);
   follow1("result", scan.result);
@@ -1154,6 +1253,7 @@ function showScan(scan) {
   if (String(used) !== String(scan.range_mm)) { used = scan.range_mm; [$("nearest").value, $("farthest").value] = used; }
   $("ply").setAttribute("aria-disabled", String(!model));
   $("obj").setAttribute("aria-disabled", String(!model));
+  $("asc").setAttribute("aria-disabled", String(!model));
   $("stl").setAttribute("aria-disabled", String(!(scan.model && scan.model.triangles)));
   $("stl").title = scan.result === "points" ? "STL holds triangles; choose Surface for it" : "";
   $("job").hidden = !busy;
@@ -1168,6 +1268,7 @@ function showScan(scan) {
     : busy ? ""
     : scan.on && !some ? "Point the scanner at the object"
     : scan.on ? "Scanning · " + scan.frames + " frames joined" + saved + later
+    : shown ? "The finished model of an EXStar project"
     : some ? (refined || "Paused · " + scan.frames + " frames joined" + saved) + later : "";
   followModel(scan);
 }
@@ -1202,6 +1303,15 @@ $("cancel").addEventListener("click", () => send("/cancel"));
 $("uncut").addEventListener("click", () => send("/uncut"));
 $("table").addEventListener("change", e => send("/table?" + (e.target.checked ? "remove" : "keep")));
 $("holes").addEventListener("change", e => send("/holes?" + e.target.value));
+for (const [id, what] of [["exstarScan", "/exstar/open?"], ["exstarModel", "/exstar/show?"]]) $(id).addEventListener("click", async () => {
+  if (!$("project").value.trim()) return $("project").focus();
+  $("chooser").close();
+  send(what + encodeURIComponent($("project").value));
+});
+$("toExstar").addEventListener("click", () => {
+  const folder = prompt("Save as a project of EXStar in this new folder:");
+  if (folder && folder.trim()) send("/exstar/save?" + encodeURIComponent(folder));
+});
 $("closeLibrary").addEventListener("click", () => $("library").close());
 $("markers").addEventListener("click", async () => {
   try {
@@ -1255,7 +1365,7 @@ $("open").addEventListener("click", async () => {
     } catch (e) {
       console.error(e);
       after = 0;
-      $("toggle").disabled = $("color").disabled = $("scan").disabled = $("fresh").disabled = $("back").disabled = $("refine").disabled = $("open").disabled = true;
+      $("toggle").disabled = $("color").disabled = $("scan").disabled = $("fresh").disabled = $("back").disabled = $("refine").disabled = $("open").disabled = $("toExstar").disabled = true;
       $("lights").textContent = "Not connected";
       $("lights").className = "";
       $("message").textContent = "The probe is not running. Start it again with --live and this page will reconnect.";

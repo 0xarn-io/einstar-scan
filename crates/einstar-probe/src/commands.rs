@@ -16,12 +16,13 @@ use crate::calibration::Vec3;
 use crate::finish::{self, Cut, Holes};
 use crate::joiner::Task;
 use crate::calibrate;
-use crate::live::{Joining, Model, Shared, State, BRIGHTNESS, VIEWS};
+use crate::live::{Joining, Shared, State, BRIGHTNESS, VIEWS};
+use crate::parts::Model;
 use crate::mesh::{position, Mesh};
 use crate::picture::{self, Camera, Show};
 use crate::track::Pose;
 use crate::tags::Sheet;
-use crate::{frames, markers, marks, same, server};
+use crate::{exstar, frames, markers, marks, same, server};
 
 /// What a command works on.
 #[derive(Clone, Copy)]
@@ -193,7 +194,7 @@ const BUILDING: Duration = Duration::from_secs(120);
 
 type Format = (&'static str, fn(&Mesh, f64, &Pose) -> Vec<u8>);
 /// The files a model can be saved as.
-pub const FORMATS: [Format; 3] = [("ply", Mesh::ply), ("stl", Mesh::stl), ("obj", Mesh::obj)];
+pub const FORMATS: [Format; 4] = [("ply", Mesh::ply), ("stl", Mesh::stl), ("obj", Mesh::obj), ("asc", Mesh::asc)];
 
 const SIDES: [(&str, [f64; 2]); 7] =
     [("front", [0.0, 0.0]), ("right", [90.0, 0.0]), ("back", [180.0, 0.0]), ("left", [270.0, 0.0]), ("top", [0.0, 90.0]), ("bottom", [0.0, -90.0]), ("corner", [30.0, 35.0])];
@@ -212,6 +213,14 @@ fn queued() -> Value {
 
 fn discard() -> Value {
     typed("boolean", "Also when the scan there is could not be saved and would be lost")
+}
+
+fn exstar_project() -> Value {
+    object(json!({ "path": typed("string", "Full path on a drive of this computer: the folder of the project, or its file that ends in .sln_E10_ir"), "discard_unsaved": discard() }), &["path"])
+}
+
+fn path_of(p: &Value) -> PathBuf {
+    p["path"].as_str().unwrap_or_default().into()
 }
 
 pub const COMMANDS: &[Command] = &[
@@ -331,11 +340,9 @@ pub const COMMANDS: &[Command] = &[
         gives: || at_least(json!({ "left": { "type": ["string", "null"], "description": "Name of the scan that was left" } })),
         run: Run::Quick(|s, _, p| {
             let left = leave(s, p)?;
-            s.joining.forget();
-            s.joining.finish.cuts.clear();
-            s.joining.spacing = s.joining.next_spacing;
-            s.joining.markers = s.markers.clone();
-            s.message.take_if(|m| m == crate::joiner::NO_ROOM);
+            s.begin();
+            // About its size; see `Scan::room`.
+            s.message.take_if(|m| m.starts_with("This scan ") || m.starts_with("What is more than "));
             Ok(json!({ "left": left }))
         }),
     },
@@ -459,6 +466,45 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(match_scans),
     },
     Command {
+        id: "exstar.open",
+        label: "Open an EXStar project",
+        doc: "Makes a new scan from the frames of an EXStar project and opens it, to refine it or go on with it. What was cut away in EXStar stays out, and the project stays as it is. The scan there is stays saved. Switches the lights off. Then state.wait for ready.",
+        mark: Mark::Files,
+        takes: exstar_project,
+        gives: queued,
+        // `Command::accept` has made sure that there is such a project.
+        run: Run::Quick(|s, _, p| {
+            leave(s, p)?;
+            queue(s, Task::Import(path_of(p)), "opening", false)
+        }),
+    },
+    Command {
+        id: "exstar.show",
+        label: "Show EXStar's model",
+        doc: "Shows the finished model EXStar made of a project, to look at, measure and save. There are no frames to it, so it cannot be refined, cut or scanned on. The scan there is stays saved. Switches the lights off. Then state.wait for ready.",
+        mark: Mark::Changes,
+        takes: exstar_project,
+        gives: queued,
+        run: Run::Quick(|s, _, p| {
+            leave(s, p)?;
+            queue(s, Task::Show(path_of(p)), "opening", false)
+        }),
+    },
+    Command {
+        id: "exstar.save",
+        label: "Save for EXStar",
+        doc: "Saves the scan with all its frames as a new EXStar project, which EXStar can open and make its own model of. Never replaces anything. Cuts are not taken along. Switches the lights off. Then state.wait for ready; the message in the state names the file, or says what went wrong.",
+        mark: Mark::Files,
+        takes: || object(json!({ "path": typed("string", "Full path of a new folder on a drive of this computer; the folder it goes into must exist, and must not be one of EXStar's") }), &["path"]),
+        gives: queued,
+        run: Run::Quick(|s, _, p| {
+            if s.desk.store.is_none() {
+                return no(Kind::Conflict, exstar::NO_CALIBRATION, "A replay with --calibration has one, too");
+            }
+            queue(s, Task::Export(path_of(p)), "saving for EXStar", false)
+        }),
+    },
+    Command {
         id: "scan.back",
         label: "Take back",
         doc: "Takes the last joined frames out of the scan for good, for example after a bump. About ten frames are a second.",
@@ -484,7 +530,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.cancel",
         label: "Cancel",
-        doc: "Stops opening, refining or taking back. What is saved stays as it was before; after opening was stopped, no scan is open.",
+        doc: "Stops opening, refining, taking back or saving for EXStar. What is saved stays as it was before; after opening was stopped, no scan is open.",
         mark: Mark::Changes,
         takes: nothing,
         gives: || at_least(json!({ "cancelling": typed("boolean", "There was something to stop") })),
@@ -501,7 +547,7 @@ pub const COMMANDS: &[Command] = &[
         takes: || object(json!({ "as": choice(&["surface", "points"], "What to make") }), &["as"]),
         gives: || at_least(json!({ "as": { "type": "string" } })),
         run: Run::Quick(|s, _, p| {
-            settled(s)?;
+            changeable(s)?;
             s.joining.finish.points = p["as"] == "points";
             Ok(json!({ "as": p["as"] }))
         }),
@@ -514,7 +560,7 @@ pub const COMMANDS: &[Command] = &[
         takes: || object(json!({ "hide": { "type": "boolean" } }), &["hide"]),
         gives: || at_least(json!({ "hide": { "type": "boolean" }, "table_found": typed("boolean", "Without a table, hiding does nothing") })),
         run: Run::Quick(|s, _, p| {
-            settled(s)?;
+            changeable(s)?;
             s.joining.finish.no_table = p["hide"] == true;
             Ok(json!({ "hide": s.joining.finish.no_table, "table_found": s.joining.table }))
         }),
@@ -527,7 +573,7 @@ pub const COMMANDS: &[Command] = &[
         takes: || object(json!({ "fill": choice(&["keep", "small", "all"], "Which") }), &["fill"]),
         gives: || at_least(json!({ "fill": { "type": "string" } })),
         run: Run::Quick(|s, _, p| {
-            settled(s)?;
+            changeable(s)?;
             s.joining.finish.holes = p["fill"].as_str().and_then(Holes::named).unwrap_or_default();
             Ok(json!({ "fill": s.joining.finish.holes.name() }))
         }),
@@ -576,7 +622,10 @@ pub const COMMANDS: &[Command] = &[
                 "version": { "type": "integer" }, "ready": typed("boolean", "The model shows all that was scanned and chosen"),
                 "points": { "type": "integer" }, "triangles": { "type": "integer" }, "spacing_mm": { "type": "number" },
                 "low_mm": numbers(3, "Corner of the box around it; the table is at height 0"), "size_mm": numbers(3, "Along x, y and up"),
-                "seen": at_least(json!({ "middle": typed("number", "How often half of the points were seen at least, counted as frames taken squarely from 300 mm"), "little_share": typed("number", "Share seen less than 3 times, which is rough") })),
+                "seen": {
+                    "type": ["object", "null"], "description": "Null for a finished model of EXStar, which does not tell", "required": ["middle", "little_share"],
+                    "properties": { "middle": typed("number", "How often half of the points were seen at least, counted as frames taken squarely from 300 mm"), "little_share": typed("number", "Share seen less than 3 times, which is rough") },
+                },
                 "open_edges": at_least(json!({ "count": typed("integer", "Holes and outer edges; 0 for a closed surface and for points"), "longest_mm": typed("array", "Length around the five longest") })),
             }))
         },
@@ -608,7 +657,7 @@ pub const COMMANDS: &[Command] = &[
         takes: nothing,
         gives: || {
             at_least(json!({
-                "stickers": { "type": "array", "items": at_least(json!({ "at": numbers(3, "x, y, z in mm"), "facing": numbers(3, "Direction it looks to"), "radius_mm": typed("number", "Of the white dot") })) },
+                "stickers": { "type": "array", "items": at_least(json!({ "at": numbers(3, "x, y, z in mm"), "facing": numbers(3, "Direction it looks to"), "radius_mm": typed("number", "Of the white dot"), "edge_mm": typed("number", "From the middle to the edge of the black ring") })) },
                 "tags": { "type": "array", "items": at_least(json!({ "id": typed("integer", "Its number"), "corners": list(numbers(3, "x, y, z in mm"), 4, 4, "Around, from the top left as printed") })) },
                 "ready": typed("boolean", "The model shows all that was scanned and chosen"),
             }))
@@ -664,7 +713,7 @@ pub const COMMANDS: &[Command] = &[
         takes: || {
             object(
                 json!({
-                    "format": choice(&FORMATS.map(|f| f.0), "PLY has colours and normals, OBJ colours, STL only the shape"),
+                    "format": choice(&FORMATS.map(|f| f.0), "PLY has colours and normals, OBJ colours, STL only the shape, ASC only the points as text"),
                     "path": typed("string", "Full path on a drive of this computer, ending in the format; the folder must exist"),
                     "overwrite": typed("boolean", "Replace the file if there is one"),
                 }),
@@ -847,6 +896,15 @@ fn settled(s: &State) -> Result<(), Refusal> {
     if s.joining.opening { no(Kind::Conflict, "A scan is being opened and brings its own settings. Try again when it is open", WAIT) } else { Ok(()) }
 }
 
+/// Whether the model can be made another way.
+fn changeable(s: &State) -> Result<(), Refusal> {
+    settled(s)?;
+    if s.joining.shown() {
+        return no(Kind::Conflict, "This is the finished model of an EXStar project, which stays as it is. Open the frames of the project to work on them", "exstar.open");
+    }
+    Ok(())
+}
+
 /// Whether the scan there is may be left. Returns its name.
 fn leave(s: &State, p: &Value) -> Result<Option<String>, Refusal> {
     let j = &s.joining;
@@ -862,7 +920,7 @@ fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
     if j.busy() {
         return no(Kind::Conflict, BUSY, WAIT);
     }
-    let opening = matches!(task, Task::Open(_));
+    let opening = task.opens();
     if !opening && j.saved.is_none() {
         return no(Kind::Conflict, "There is no saved scan to work on. Scan something or open a saved scan", "");
     }
@@ -899,6 +957,7 @@ fn cut(s: &mut State, _: &Path, p: &Value) -> Answer {
     if version.is_some_and(|v| !s.joining.stands(v)) {
         return no(Kind::Conflict, STALE, "It was put upright or is of another scan now; draw the cut on a new picture");
     }
+    changeable(s)?;
     let Some(cut) = Cut::new(&view, &outline.concat()) else { return no(Kind::Bad, "This is not an outline. Draw around what is to go", "") };
     s.joining.finish.cuts.push(cut);
     Ok(json!({ "cuts": s.joining.finish.cuts.len() }))
@@ -951,10 +1010,12 @@ fn wait(env: &Env, p: &Value) -> Answer {
 
 /// The model there is, the name of its scan, and whether it is up to date.
 fn the_model(env: &Env) -> Result<(std::sync::Arc<Model>, Option<String>, bool), Refusal> {
+    let model = env.shared.model();
     let s = env.shared.lock();
     let j = &s.joining;
-    match &j.model {
-        Some(m) => Ok((m.clone(), name_of(j).cloned(), j.ready())),
+    match model.filter(|_| j.model.is_some()) {
+        // While scanning, a newer one can be there by now.
+        Some(m) => Ok((m.clone(), name_of(j).cloned(), j.ready() && j.model.as_ref().is_some_and(|now| now.version == m.version))),
         None if j.busy() || j.frames > 0 => no(Kind::Conflict, BUILDS, WAIT),
         None => no(Kind::Conflict, "There is no model yet. Scan something or open a saved scan", ""),
     }
@@ -984,7 +1045,7 @@ fn round(v: f64) -> f64 {
 
 fn check_model(env: &Env, _: &Value) -> Answer {
     let (m, _, ready) = the_model(env)?;
-    let corners = &m.mesh.corners;
+    let corners = &m.mesh().corners;
     if corners.is_empty() {
         return no(Kind::Conflict, EMPTY, EMPTY_HINT);
     }
@@ -993,21 +1054,22 @@ fn check_model(env: &Env, _: &Value) -> Answer {
         .map(|c| m.level.apply(position(c, m.spacing)))
         .fold(|| ([f64::MAX; 3], [f64::MIN; 3]), |(low, high), p| (std::array::from_fn(|k| f64::min(low[k], p[k])), std::array::from_fn(|k| f64::max(high[k], p[k]))))
         .reduce(|| ([f64::MAX; 3], [f64::MIN; 3]), |a, b| (std::array::from_fn(|k| f64::min(a.0[k], b.0[k])), std::array::from_fn(|k| f64::max(a.1[k], b.1[k]))));
-    let mut seen: Vec<u32> = corners.iter().map(|c| c[3]).collect();
+    let mut seen: Vec<u32> = corners.iter().map(|c| c[3] & 0xff).collect();
     let little = seen.iter().filter(|&&v| v < 3 * 4).count() as f64 / seen.len() as f64;
     let half = seen.len() / 2;
     let middle = f64::from(*seen.select_nth_unstable(half).1) / 4.0;
     let place = |i: u32| position(&corners[i as usize], m.spacing);
-    let mut around: Vec<f64> = finish::rims(&m.mesh)
+    let mut around: Vec<f64> = finish::rims(&finish::open_edges(m.mesh()))
         .par_iter()
         .map(|rim| (0..rim.len()).map(|i| finish::length(finish::minus(place(rim[i]), place(rim[(i + 1) % rim.len()])))).sum())
         .collect();
     around.sort_unstable_by(|a, b| b.total_cmp(a));
     let longest: Vec<f64> = around.iter().take(5).map(|v| v.round()).collect();
     Ok(json!({
-        "version": m.version, "ready": ready, "points": corners.len(), "triangles": m.mesh.triangles.len(), "spacing_mm": m.spacing,
+        "version": m.version, "ready": ready, "points": corners.len(), "triangles": m.mesh().triangles.len(), "spacing_mm": m.spacing,
         "low_mm": low.map(round), "size_mm": std::array::from_fn::<f64, 3, _>(|k| round(high[k] - low[k])),
-        "seen": { "middle": middle, "little_share": round(little) },
+        // EXStar does not keep this with its models.
+        "seen": (m.frames > 0).then(|| json!({ "middle": middle, "little_share": round(little) })),
         "open_edges": { "count": around.len(), "longest_mm": longest },
     }))
 }
@@ -1029,7 +1091,7 @@ fn measure(env: &Env, p: &Value) -> Answer {
     let square = |a: Vec3, b: Vec3| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>();
     let mut nearest = Vec::new();
     for &at in &asked {
-        let found = m.mesh.corners.par_iter().map(|c| m.level.apply(position(c, m.spacing))).map(|q| (square(q, at), q)).min_by(|a, b| a.0.total_cmp(&b.0));
+        let found = m.mesh().corners.par_iter().map(|c| m.level.apply(position(c, m.spacing))).map(|q| (square(q, at), q)).min_by(|a, b| a.0.total_cmp(&b.0));
         let Some((away, q)) = found else { return no(Kind::Conflict, EMPTY, EMPTY_HINT) };
         nearest.push((away.sqrt(), q));
     }
@@ -1107,18 +1169,34 @@ fn device(name: &str) -> bool {
     matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
 }
 
-/// A file may go anywhere on this computer's drives, but only as a model: nothing with
-/// another ending can be made or replaced.
-pub fn target(path: &str, format: &str) -> Result<PathBuf, Refusal> {
-    let file = PathBuf::from(path);
+/// Whether it is a full path on a drive of this computer.
+fn on_drive(file: &Path) -> Result<(), Refusal> {
     let local = match file.components().next() {
         Some(Component::Prefix(prefix)) => matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
         _ => cfg!(not(windows)),
     };
-    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    if !file.is_absolute() || !local {
-        return no(Kind::Bad, "Choose a folder on a drive of this computer", "path must be a full path");
+    if file.is_absolute() && local { Ok(()) } else { no(Kind::Bad, "Choose a folder on a drive of this computer", "path must be a full path") }
+}
+
+/// Whether a project of EXStar can be saved to this folder.
+fn new_project(folder: &Path) -> Result<(), Refusal> {
+    on_drive(folder)?;
+    let name = folder.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if name.is_empty() || name.contains(':') || device(name) {
+        return no(Kind::Bad, "This folder name cannot be used. Choose another", "");
     }
+    if !folder.parent().is_some_and(Path::is_dir) {
+        return no(Kind::Missing, "The folder it is to go into does not exist", "");
+    }
+    exstar::free(folder).or_else(|e| no(Kind::Conflict, e, folder.display().to_string()))
+}
+
+/// A file may go anywhere on this computer's drives, but only as a model: nothing with
+/// another ending can be made or replaced.
+pub fn target(path: &str, format: &str) -> Result<PathBuf, Refusal> {
+    let file = PathBuf::from(path);
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    on_drive(&file)?;
     if name.contains(':') || device(name) {
         return no(Kind::Bad, "This file name cannot be used. Choose another", "");
     }
@@ -1226,15 +1304,15 @@ fn export(env: &Env, p: &Value) -> Answer {
     let given = asked_file(p, format)?;
     catch_up(env)?;
     let (m, name, ready) = the_model(env)?;
-    if m.mesh.corners.is_empty() {
+    if m.mesh().corners.is_empty() {
         return no(Kind::Conflict, EMPTY, EMPTY_HINT);
     }
-    if format == "stl" && m.mesh.triangles.is_empty() {
+    if format == "stl" && m.mesh().triangles.is_empty() {
         return no(Kind::Conflict, "STL needs a surface, and this model is only points. Choose surface, or save it as PLY", "model.result as surface");
     }
-    let data = write(&m.mesh, m.spacing, &m.level);
+    let data = write(m.mesh(), m.spacing, &m.level);
     let file = store(env, given, name.as_deref().unwrap_or("scan"), format, &data, p["overwrite"] == true)?;
-    Ok(json!({ "file": file, "bytes": data.len(), "points": m.mesh.corners.len(), "triangles": m.mesh.triangles.len(), "ready": ready }))
+    Ok(json!({ "file": file, "bytes": data.len(), "points": m.mesh().corners.len(), "triangles": m.mesh().triangles.len(), "ready": ready }))
 }
 
 fn copy(env: &Env, p: &Value) -> Answer {
@@ -1336,7 +1414,7 @@ impl Command {
             (_, "model.export" | "tags.sheet") => Some("when overwrite is true"),
             (_, "model.uncut") => Some("when all is true"),
             (_, "calibration.use") => Some("unless which is factory"),
-            (_, "scan.new" | "scan.open") => Some("when discard_unsaved is true"),
+            (_, "scan.new" | "scan.open" | "exstar.open" | "exstar.show") => Some("when discard_unsaved is true"),
             _ => None,
         }
     }
@@ -1379,7 +1457,15 @@ impl Command {
         if self.id == "scan.open" && p["name"].as_str().and_then(|name| frames::find(scans, name)).is_none() {
             return no(Kind::Missing, NO_SCAN, NO_SCAN_HINT);
         }
-        Ok(())
+        match self.id {
+            "exstar.open" | "exstar.show" => {
+                let path = path_of(p);
+                on_drive(&path)?;
+                exstar::locate(&path).map(|_| ()).or_else(|e| no(Kind::Missing, e, path.display().to_string()))
+            }
+            "exstar.save" => new_project(&path_of(p)),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1522,7 +1608,9 @@ mod tests {
 
     /// Good parameters for every command, in an order in which all of them work, and bad
     /// ones. A command that is not here fails the test.
-    fn examples() -> Vec<(&'static str, Value, Vec<Value>)> {
+    /// `folder` holds a project of EXStar and has room for a new one.
+    fn examples(folder: &Path) -> Vec<(&'static str, Value, Vec<Value>)> {
+        let theirs = folder.join("theirs");
         let square = json!([[10, 10], [20, 10], [20, 20]]);
         vec![
             ("state.read", json!({}), vec![json!({ "x": 1 })]),
@@ -1555,6 +1643,9 @@ mod tests {
             ("scan.refine", json!({}), vec![json!({ "x": 1 })]),
             ("scan.cancel", json!({}), vec![json!({ "x": 1 })]),
             ("scan.back", json!({ "frames": 1 }), vec![json!({}), json!({ "frames": 0 }), json!({ "frames": -1 })]),
+            ("exstar.save", json!({ "path": folder.join("new") }), vec![json!({}), json!({ "path": "new" }), json!({ "path": "//server/share/new" }), json!({ "path": folder.join("nul") })]),
+            ("exstar.show", json!({ "path": theirs }), vec![json!({}), json!({ "path": "theirs" })]),
+            ("exstar.open", json!({ "path": theirs.join("a.sln_E10_ir") }), vec![json!({}), json!({ "path": "//server/share/a.sln_E10_ir" })]),
             ("scan.open", json!({ "name": "one" }), vec![json!({}), json!({ "name": 3 })]),
             ("scan.new", json!({}), vec![json!({ "discard_unsaved": 1 })]),
             ("calibration.read", json!({ "wait_s": 0 }), vec![json!({ "wait_s": -1 })]),
@@ -1584,7 +1675,9 @@ mod tests {
             std::fs::rename(dir, rig.folder.join("scans").join(name)).unwrap();
         }
         let mut tried = Vec::new();
-        for (id, good, bad) in examples() {
+        std::fs::create_dir_all(rig.folder.join("theirs")).unwrap();
+        std::fs::write(rig.folder.join("theirs/a.sln_E10_ir"), "").unwrap();
+        for (id, good, bad) in examples(&rig.folder) {
             let c = find(id).unwrap();
             assert!(!c.label.is_empty() && c.doc.ends_with('.') && !c.doc.contains('\n'), "{id}");
             let (takes, gives) = ((c.takes)(), (c.gives)());
@@ -1596,12 +1689,12 @@ mod tests {
                 assert_eq!(rig.run(id, bad.clone(), true).unwrap_err().kind, Kind::Bad, "{id} {bad}");
                 assert_eq!(rig.seen(), before, "{id} {bad}");
             }
-            if matches!(id, "scan.refine" | "scan.back") {
+            if matches!(id, "scan.refine" | "scan.back" | "exstar.save") {
                 let mut s = rig.shared.lock();
                 s.joining.tasks.clear();
                 s.joining.frames = 50;
             }
-            if id == "scan.open" {
+            if matches!(id, "scan.open" | "exstar.open" | "exstar.show") {
                 rig.shared.lock().joining.tasks.clear();
             }
             if id == "calibration.finish" {
@@ -1626,7 +1719,7 @@ mod tests {
         let of = |mark: Mark| COMMANDS.iter().filter(|c| c.mark == mark).map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(of(Mark::Lights), ["scanner.start", "scanner.color_light", "scan.start", "calibration.check", "calibration.guide"]);
         assert_eq!(of(Mark::Overwrites), ["scan.back", "scan.refine"]);
-        assert_eq!(of(Mark::Files), ["scan.copy", "model.export", "tags.sheet"]);
+        assert_eq!(of(Mark::Files), ["scan.copy", "exstar.open", "exstar.save", "model.export", "tags.sheet"]);
         let rig = Rig::new("marks");
         rig.shared.lock().joining.frames = 50;
         let file = rig.folder.join("a.ply");
@@ -1646,6 +1739,8 @@ mod tests {
             ("calibration.use", json!({ "which": "new" })),
             ("scan.new", json!({ "discard_unsaved": true })),
             ("scan.open", json!({ "name": "one", "discard_unsaved": true })),
+            ("exstar.open", json!({ "path": rig.folder, "discard_unsaved": true })),
+            ("exstar.show", json!({ "path": rig.folder, "discard_unsaved": true })),
             ("model.export", json!({ "format": "ply", "path": file, "overwrite": true })),
             ("tags.sheet", json!({ "path": sheet, "overwrite": true })),
         ] {
@@ -1773,6 +1868,50 @@ mod tests {
             assert_eq!(rig.run("scan.copy", json!({ "name": "one", "to": to }), true).unwrap_err().kind, Kind::Bad, "{to}");
         }
         assert_eq!(rig.run("scan.copy", json!({ "name": "one", "to": "one" }), true).unwrap_err().kind, Kind::Conflict);
+    }
+
+    #[test]
+    fn projects_of_exstar_are_only_read_and_never_replaced() {
+        let rig = Rig::new("exstar");
+        let theirs = rig.folder.join("EXStar/Mine");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let ask = |id: &str, path: &Path| rig.run(id, json!({ "path": path }), true).unwrap_err();
+        assert_eq!(ask("exstar.open", &rig.folder.join("nothing")).kind, Kind::Missing);
+        assert!(ask("exstar.show", &theirs).why.contains("no EXStar project"));
+        assert!(ask("exstar.open", &rig.folder.join("scans/one/frames.bin")).why.contains("not an EXStar project"));
+        assert_eq!(ask("exstar.save", &rig.folder.join("scans")).kind, Kind::Conflict);
+        assert!(ask("exstar.save", &theirs.join("new")).why.contains("keeps its own projects"));
+        assert_eq!(ask("exstar.save", &rig.folder.join("no/new")).kind, Kind::Missing);
+        let new = rig.folder.join("new");
+        let store = rig.shared.lock().desk.store.take();
+        assert_eq!(ask("exstar.save", &new).why, exstar::NO_CALIBRATION);
+        rig.shared.lock().desk.store = store;
+        assert!(!rig.shared.lock().joining.busy() && !new.exists());
+        // It cannot be lost by opening one either.
+        std::fs::write(theirs.join("a.sln_E10_ir"), "").unwrap();
+        rig.shared.lock().joining.saved = None;
+        assert!(ask("exstar.show", &theirs).why.contains("would be lost"));
+        // A finished model of theirs stays as it is, and new settings would do nothing.
+        let mut model = crate::picture::tests::plate();
+        model.frames = 0;
+        (rig.shared.lock().joining.frames, rig.shared.lock().joining.model) = (0, Some(Arc::new(model)));
+        for (id, params) in [("model.holes", json!({ "fill": "all" })), ("model.table", json!({ "hide": true })), ("model.result", json!({ "as": "points" })), ("model.cut", json!({ "outline": [[0, 0], [1, 0], [1, 1]], "view": vec![1.0; 16] }))] {
+            assert_eq!(rig.run(id, params, true).unwrap_err().hint, "exstar.open", "{id}");
+        }
+        let judged = rig.run("model.check", json!({}), true).unwrap();
+        check(&(find("model.check").unwrap().gives)(), &judged, "").unwrap();
+        assert!(judged["seen"].is_null());
+        rig.run("model.export", json!({ "format": "ply" }), true).unwrap();
+        // Scanning begins a new scan, and nothing drawn on that model gets into it.
+        let picture = rig.run("model.picture", json!({ "from": "top" }), true).unwrap()["picture"].clone();
+        rig.run("scan.start", json!({}), true).unwrap();
+        let mut model = crate::picture::tests::plate();
+        model.version = 8;
+        {
+            let mut s = rig.shared.lock();
+            (s.joining.frames, s.joining.model) = (1, Some(Arc::new(model)));
+        }
+        assert!(rig.run("model.cut", json!({ "picture": picture, "outline": [[10, 10], [20, 10], [20, 20]] }), true).unwrap_err().hint.contains("another scan"));
     }
 
     #[test]

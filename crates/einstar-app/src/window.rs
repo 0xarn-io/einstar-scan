@@ -18,9 +18,9 @@ use solidcraft_ui_kit::{self as ui_kit, toast, BackingTooltipExt as _, Container
 use solidcraft_window_gpu::runner::{self, App, Created, Frame, RunOptions};
 
 use crate::calibrate::{self, Desk, Press, Room, Step};
-use crate::camera::{dot, V3};
+use crate::camera::{dot, M4, UPRIGHT};
 use crate::follow::{follow, loader, News};
-use crate::pictures::{advice, Mark};
+use crate::pictures::{advice, Mark, Spot};
 use crate::scene::{grid_step, Colours, Model, Scene};
 use crate::status::{day, size, Do, Status, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
 use crate::view::{Tool, View};
@@ -86,10 +86,12 @@ struct Window {
     host: Arc<dyn Host>,
     news: Receiver<News>,
     ask_model: Option<Sender<()>>,
-    loaded: Receiver<Option<Result<Model, (u64, String)>>>,
+    loaded: Receiver<Option<Result<Model, String>>>,
     loading: bool,
-    /// The model that could not be shown; asking again would not help.
-    failed: Option<u64>,
+    /// The last model could not be shown; when to try again.
+    failed: Option<f64>,
+    /// Whether the loader still keeps a model in the card's memory.
+    held: bool,
     drawing: Option<Drawing>,
     status: Status,
     /// Counts new scans; None until the program first said something.
@@ -118,6 +120,8 @@ struct Window {
     chooser: Option<(PathBuf, Vec<(String, u64)>)>,
     /// The stickers and tags on the colour picture.
     marks: Vec<Mark>,
+    /// The same in the scanner's space, and where the scanner was in the model's.
+    spots: (Vec<Spot>, Option<M4>),
     /// All kinds of stickers and tags there are.
     markers: Vec<Marker>,
     /// The list of them is open.
@@ -164,6 +168,7 @@ impl Window {
             loaded,
             loading: false,
             failed: None,
+            held: false,
             drawing,
             status: Status::default(),
             start: None,
@@ -181,6 +186,7 @@ impl Window {
             ranging: false,
             chooser: None,
             marks: Vec::new(),
+            spots: (Vec::new(), None),
             ticking: false,
             sheet: None,
             first_tag: 0,
@@ -253,9 +259,11 @@ impl Window {
             }
             if let Some(marks) = news.marks {
                 self.marks = marks;
+                self.spots = (news.spots, news.place);
             }
             if !status.shows(COLOR) {
                 self.marks.clear();
+                self.spots.0.clear();
             }
             if let Some(seen) = news.depth.filter(|_| status.shows(DEPTH)) {
                 self.found = Some((seen.found, seen.middle));
@@ -277,10 +285,18 @@ impl Window {
         // The model grows in the program; fetch it when there is a newer one.
         while let Ok(result) = self.loaded.try_recv() {
             self.loading = false;
+            self.held = result.as_ref().is_some_and(|r| !r.as_ref().is_ok_and(Model::is_empty));
             match result {
-                Some(Ok(model)) if self.status.scan.model.is_some() => self.set_model(Some(Arc::new(model)), now),
-                Some(Err((version, why))) => {
-                    self.failed = Some(version);
+                Some(Ok(model)) if self.status.scan.model.is_some() => {
+                    self.failed = None;
+                    self.set_model(Some(Arc::new(model)), now);
+                }
+                Some(Err(why)) => {
+                    // The second time in a row, the old one makes room and is no longer taken for the new one.
+                    if self.failed.is_some() {
+                        self.set_model(None, now);
+                    }
+                    self.failed = Some(now + 10.0);
                     self.notice = Some((why, now + 10.0, true));
                 }
                 _ => {}
@@ -289,7 +305,11 @@ impl Window {
         let have = self.shown_version();
         match self.status.scan.model.filter(|m| m.corners > 0) {
             None if have.is_some() => self.set_model(None, now),
-            Some(m) if ![have, self.failed].contains(&Some(m.version)) && !self.loading => {
+            // The loader finds that there is none and lets go of the last one.
+            None if self.held && !self.loading => {
+                self.loading = self.ask_model.as_ref().is_some_and(|ask| ask.send(()).is_ok());
+            }
+            Some(m) if have != Some(m.version) && self.failed.is_none_or(|again| now >= again) && !self.loading => {
                 self.loading = self.ask_model.as_ref().is_some_and(|ask| ask.send(()).is_ok());
             }
             _ => {}
@@ -370,6 +390,25 @@ impl Window {
         });
     }
 
+    /// Asks which project of EXStar, or where a new one is to go, then has the program do it.
+    fn exstar(&mut self, ctx: &egui::Context, what: &'static str) {
+        self.saving = true;
+        self.chooser = None;
+        let name = self.status.scan.saved.as_ref().map_or("scan", |s| &s.0).to_string();
+        let (host, out, ctx) = (self.host.clone(), self.files.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let ask = rfd::FileDialog::new();
+            // The project becomes a new folder of the name that is typed.
+            let path = match what {
+                "/exstar/save" => ask.set_title("Save as a new EXStar project").set_file_name(name).save_file(),
+                _ => ask.set_title("Choose the file of an EXStar project").add_filter("EXStar project", &["sln_E10_ir"]).pick_file(),
+            };
+            let result = path.map_or(Ok(()), |path| host.send(what, &escaped_path(&path), &[]));
+            let _unused = out.send(result.map(|()| None));
+            ctx.request_repaint();
+        });
+    }
+
     fn act(&mut self, ctx: &egui::Context, what: &str) {
         let now = ctx.input(|i| i.time);
         match what {
@@ -406,6 +445,10 @@ impl Window {
             "ply" => self.save(ctx, "ply"),
             "stl" => self.save(ctx, "stl"),
             "obj" => self.save(ctx, "obj"),
+            "asc" => self.save(ctx, "asc"),
+            "from exstar" => self.exstar(ctx, "/exstar/open"),
+            "show exstar" => self.exstar(ctx, "/exstar/show"),
+            "to exstar" => self.exstar(ctx, "/exstar/save"),
             _ => {}
         }
     }
@@ -416,7 +459,7 @@ impl Window {
         match id {
             "start" if !self.status.scanner => (can(Do::Connect) && !self.saving, "Looks for the scanner again; the program starts anew for that"),
             "start" if self.desk.step == Step::Work => (false, "The calibration is being worked out"),
-            "scan" | "new" | "refine" | "open" if self.desk.busy() => (false, "Finish or stop the calibration first"),
+            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" if self.desk.busy() => (false, "Finish or stop the calibration first"),
             "start" => (can(Do::Start), "Turns the scanner's lights and cameras on or off"),
             "scan" => (can(Do::Scan), "Space, or the middle button on the scanner: once to look, again to scan, again to pause; hold it to turn everything off"),
             "new" => (can(Do::New), "Starts a new scan; the last one stays saved"),
@@ -426,8 +469,13 @@ impl Window {
             "uncut" => (can(Do::Uncut), "Brings back what the last cut took away (Ctrl+Z)"),
             "measure" => (can(Do::Measure), "Distance between two points of the model"),
             "open" => (can(Do::Open), "Opens a saved scan (Ctrl+O)"),
+            "from exstar" => (can(Do::Open) && !self.saving, "Makes a new scan from the frames of an EXStar project, to refine it or go on with it. The project stays as it is"),
+            "show exstar" => (can(Do::Open) && !self.saving, "Shows the finished model EXStar made, to look at, measure and save"),
+            "to exstar" if !self.desk.scanner => (false, "Needs the scanner's calibration: connect the scanner and start the program again"),
+            "to exstar" => (can(Do::ToExstar) && !self.saving, "Saves the scan with all its frames as a new EXStar project"),
             "calibrate" => (true, "Checks how exactly the scanner measures, and helps to calibrate it"),
             "ply" | "obj" => (can(Do::Save) && !self.saving, "Saves the model as a file, with its colours"),
+            "asc" => (can(Do::Save) && !self.saving, "Saves the points as plain text, one in each line"),
             "stl" if self.status.scan.points => (false, "STL holds triangles; choose Surface for it"),
             "stl" => (can(Do::SaveStl) && !self.saving, "Saves the model as a file for 3D printing"),
             _ => (true, ""),
@@ -454,10 +502,14 @@ impl Window {
             let items = [
                 entry("new", "New scan", "fresh"),
                 entry("open", "Open a saved scan…", "folder").key("Ctrl+O"),
+                entry("from exstar", "Open an EXStar project…", "folder"),
+                entry("show exstar", "Show EXStar's model…", "folder"),
                 Item::sep(),
                 entry("ply", "Save as PLY…", "save").key("Ctrl+S"),
                 entry("stl", "Save as STL…", "save"),
                 entry("obj", "Save as OBJ…", "save"),
+                entry("asc", "Save as ASC…", "save"),
+                entry("to exstar", "Save for EXStar…", "save"),
             ];
             chosen = Menu::button_items(&file, &items).map(|i| i.id);
             for (id, icon, tip) in [("open", "folder", "Open a saved scan"), ("ply", "save", "Save the model as PLY"), ("uncut", "undo", "Undo the last cut")] {
@@ -530,7 +582,7 @@ impl Window {
                         button("measure", "Measure", "measure", self.view.tool == Some(Tool::Measure)),
                     ],
                 ),
-                group("Save", "export", vec![button("ply", "PLY", "export", false), button("stl", "STL", "export", false), button("obj", "OBJ", "export", false)]),
+                group("Save", "export", vec![button("ply", "PLY", "export", false), button("stl", "STL", "export", false), button("obj", "OBJ", "export", false), button("asc", "ASC", "export", false), button("to exstar", "EXStar", "export", false)]),
             ],
             labels: true,
             small_icons: false,
@@ -617,10 +669,6 @@ impl Window {
                 if ui_kit::row(ui, "Look for", |ui| stickers::chosen(ui, &self.markers, &s.scan.markers)).clicked() {
                     self.ticking = !self.ticking;
                 }
-                let seen = s.in_view();
-                if !seen.is_empty() {
-                    ui_kit::status_line(ui, &seen, if s.seen.is_some() { StatusTone::Dim } else { StatusTone::Warning });
-                }
             }
             section(ui, "Light");
             let mut color = s.color;
@@ -633,9 +681,11 @@ impl Window {
                 sent.push(("/brightness", brightness.to_string()));
             }
             section(ui, "Model");
-            if let Some(k) = segments(ui, "Result", Some(usize::from(s.scan.points)), &["Surface", "Points"], "A closed surface, or the points alone") {
-                sent.push(("/result", ["surface", "points"][k].into()));
-            }
+            ui.add_enabled_ui(s.can(Do::Result), |ui| {
+                if let Some(k) = segments(ui, "Result", Some(usize::from(s.scan.points)), &["Surface", "Points"], "A closed surface, or the points alone") {
+                    sent.push(("/result", ["surface", "points"][k].into()));
+                }
+            });
             ui.add_enabled_ui(s.can(Do::Holes), |ui| {
                 if let Some(k) = segments(ui, "Holes", HOLES.iter().position(|h| *h == s.scan.holes), &["Keep", "Small", "All"], "Which holes of the surface are filled") {
                     sent.push(("/holes", HOLES[k].into()));
@@ -770,14 +820,10 @@ impl Window {
     fn seen(&self, p: &egui::Painter, rect: Rect) {
         let on = |a: [f64; 2]| rect.min + vec2(a[0] as f32, a[1] as f32) * rect.size();
         for mark in &self.marks {
-            let color = match mark.known {
-                true if mark.at.len() == 1 => KNOWN_STICKER,
-                true => KNOWN,
-                false => Color32::from_white_alpha(190),
-            };
+            let color = mark_color(mark.known, mark.at.len() == 1);
             let at: Vec<Pos2> = mark.at.iter().map(|a| on(*a)).collect();
             match (at[..].len(), mark.id) {
-                (1, _) => sticker(p, at[0], (mark.radius as f32 * rect.width() * 1.6).max(4.0), color),
+                (1, _) => sticker(p, at[0], mark.edge.iter().map(|a| on(*a)).collect(), color),
                 (_, id) => tag(p, &at, id, color),
             }
         }
@@ -803,6 +849,7 @@ impl Window {
         let x = room.center().x + ((2.0 * COMPASS + 2.0 * SHELL_GAP) / 2.0).min((room.width() - width) / 2.0).max(0.0);
         let rect = Rect::from_center_size(pos2(x, room.top() + 24.0), vec2(width, 48.0));
         let p = ui.painter();
+        let mut below = rect.bottom() + 8.0;
         if self.status.lost() || !self.status.some() && !self.calibrating {
             // Seen from where one stands with the scanner.
             let color = if self.status.lost() { t.error } else { t.text };
@@ -811,6 +858,16 @@ impl Window {
             let card = Rect::from_min_size(pos2(rect.center().x - laid.size().x / 2.0 - 14.0, rect.bottom() + 8.0), laid.size() + vec2(28.0, 14.0));
             p.rect(card, t.radius_lg, t.overlay, Stroke::new(1.0, color.gamma_multiply(0.6)), StrokeKind::Inside);
             p.galley(card.min + vec2(14.0, 7.0), laid, color);
+            below = card.bottom() + 8.0;
+        }
+        // Programs without a list do not look for any.
+        let seen = if self.markers.is_empty() || self.calibrating { String::new() } else { self.status.in_view() };
+        if !seen.is_empty() {
+            let color = if self.status.seen.is_some() { t.text } else { t.warning };
+            let laid = p.layout_no_wrap(seen, FontId::proportional(t.font_label), color);
+            let card = Rect::from_center_size(pos2(rect.center().x, below + 13.0), vec2(laid.size().x + 24.0, 26.0));
+            p.rect(card, t.radius_lg, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
+            p.galley(card.center() - laid.size() / 2.0, laid, color);
         }
         p.rect(rect, t.radius_lg, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
         let text = middle.map_or("Nothing in range".to_string(), |mm| format!("{mm} mm · {}", advice(mm)));
@@ -1012,7 +1069,10 @@ impl Window {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.05)));
                 (text.clone(), *bad)
             }
-            (None, Some(message)) => (message, true),
+            (None, Some(message)) => {
+                let bad = !message.starts_with("Saved for EXStar");
+                (message, bad)
+            }
             (None, None) => return,
         };
         let extras = toast::Extras { close: Some("message"), ..Default::default() };
@@ -1098,30 +1158,36 @@ impl Window {
     /// The card with the saved scans.
     fn chooser(&mut self, ui: &mut Ui, bounds: Rect) {
         let Some((folder, scans)) = &self.chooser else { return };
-        let (mut chosen, mut back) = (None, false);
+        let (mut chosen, mut back, mut exstar) = (None, false, None);
+        let projects = [("from exstar", "Open its frames as a scan…"), ("show exstar", "Show its finished model…")].map(|(id, label)| (id, label, self.command(id)));
         left_card(ui, bounds, ["chooser", "Open a saved scan", "folder"], (&mut self.settings_width, &mut self.settings_height), |ui| {
-            let t = Tokens::get();
             back = back_button(ui);
             let kept = if scans.is_empty() { "No scans yet. Every scan will be kept in" } else { "Every scan is kept in" };
             ui_kit::status_line(ui, &format!("{kept} {}", folder.display()), StatusTone::Dim);
+            // Above the scans, which can be many.
+            section(ui, "Project of EXStar");
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (id, label, (can, tip)) in projects {
+                    if ui.add_enabled_ui(can, |ui| list_row(ui, label, "")).inner.on_hover_text(tip).clicked() {
+                        exstar = Some(id);
+                    }
+                }
+            });
+            section(ui, "Saved scans");
             ui.spacing_mut().item_spacing.y = 2.0;
             for (name, bytes) in scans {
-                let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-                if row.hovered() || row.has_focus() {
-                    ui.painter().rect_filled(rect, t.radius_sm, t.hover);
-                }
-                ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, day(name), FontId::proportional(t.font_label), t.text);
-                ui.painter().text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, size(*bytes as f64), FontId::proportional(t.font_label), t.text_dim);
-                row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-                if row.clicked() {
+                if list_row(ui, &day(name), &size(*bytes as f64)).on_hover_text(name).clicked() {
                     chosen = Some(name.clone());
                 }
             }
         });
+        if let Some(id) = exstar {
+            self.act(&ui.ctx().clone(), id);
+        }
         if let Some(name) = &chosen {
-            // Names are dates; only the space in them needs writing another way.
             let now = ui.input(|i| i.time);
-            self.send(now, "/open", &name.replace('%', "%25").replace(' ', "%20"));
+            self.send(now, "/open", &escaped_path(Path::new(name)));
         }
         if back || chosen.is_some() {
             self.chooser = None;
@@ -1132,19 +1198,20 @@ impl Window {
     fn marks(&self, ui: &Ui) {
         let (p, blue) = (ui.painter(), Color32::from_rgb(110, 172, 235));
         let axes = self.view.camera.axes();
-        for spot in self.drawing.iter().filter_map(|d| d.scene.model.as_ref()).flat_map(|m| &m.spots) {
-            // Only those that face the eye; the others are on the far side.
-            if dot(spot.facing, axes.back) <= 0.0 {
+        let Some(scene) = self.drawing.as_ref().map(|d| &d.scene) else { return };
+        for (k, spot) in scene.model.iter().flat_map(|m| &m.spots).enumerate() {
+            // Only those that face the eye, with nothing in front.
+            if dot(spot.facing, axes.back) <= 0.0 || scene.hidden.is(k) {
                 continue;
             }
-            let at: Vec<Pos2> = spot.at.iter().filter_map(|a| self.view.on_screen(*a)).collect();
-            match at[..] {
-                [middle] => {
-                    let edge: V3 = std::array::from_fn(|k| spot.at[0][k] + axes.right[k] * spot.radius * 1.6);
-                    sticker(p, middle, self.view.on_screen(edge).map_or(3.0, |e| e.distance(middle)).max(3.0), KNOWN_STICKER);
-                }
-                _ if at.len() == spot.at.len() => tag(p, &at, spot.id, KNOWN),
-                _ => {}
+            self.spot(p, spot);
+        }
+        // What the scanner sees now lies on what is shown of that. On a model, those it knows are
+        // drawn already.
+        let joining = self.view.joining;
+        if let Some(to) = if joining { self.spots.1 } else { Some(UPRIGHT) } {
+            for spot in self.spots.0.iter().filter(|s| !joining || !s.known).map(|s| s.moved(&to)).filter(|s| dot(s.facing, axes.back) > 0.0) {
+                self.spot(p, &spot);
             }
         }
         if self.view.outline.len() > 1 {
@@ -1164,6 +1231,16 @@ impl Window {
         }
         for a in at {
             p.circle(a, 5.0, blue, Stroke::new(1.5, Color32::WHITE));
+        }
+    }
+
+    fn spot(&self, p: &egui::Painter, spot: &Spot) {
+        let at: Vec<Pos2> = spot.at.iter().filter_map(|a| self.view.on_screen(*a)).collect();
+        let color = mark_color(spot.known, spot.at.len() == 1);
+        match at[..] {
+            [middle] => sticker(p, middle, spot.around(48, 1.0).filter_map(|a| self.view.on_screen(a)).collect(), color),
+            _ if at.len() == spot.at.len() => tag(p, &at, spot.id, color),
+            _ => {}
         }
     }
 
@@ -1188,7 +1265,7 @@ impl Window {
             // Drawn without a pause, to see how fast it is.
             self.view.dirty = true;
         }
-        if self.view.draw(&mut d.scene, size, now, self.status.phase == "on", scan) || self.times.is_some() {
+        if self.view.draw(&mut d.scene, size, now, self.status.phase == "on", scan) | d.scene.look_at_marks() || self.times.is_some() {
             ui.ctx().request_repaint();
         }
         if let Some((view, now)) = d.scene.picture() {
@@ -1230,6 +1307,29 @@ impl Window {
     }
 }
 
+/// A row of a list to press, with something at its end. What does not fit is left out.
+fn list_row(ui: &mut Ui, label: &str, end: &str) -> egui::Response {
+    let t = Tokens::get();
+    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    if row.hovered() || row.has_focus() {
+        ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+    }
+    let (p, font) = (ui.painter(), FontId::proportional(t.font_label));
+    let end = p.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, end, font.clone(), t.text_dim);
+    let mut job = egui::text::LayoutJob::simple_singleline(label.into(), font, if ui.is_enabled() { t.text } else { t.text_dim });
+    job.wrap = egui::text::TextWrapping::truncate_at_width(end.left() - rect.left() - 16.0);
+    let laid = p.layout_job(job);
+    p.galley(pos2(rect.left() + 8.0, rect.center().y - laid.size().y / 2.0), laid, t.text);
+    row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    row
+}
+
+/// A path as it goes into an address.
+fn escaped_path(path: &Path) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.:\\/".contains(&b);
+    path.to_string_lossy().bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 /// Esc closes a list.
 fn escaped(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.key_pressed(egui::Key::Escape))
@@ -1258,14 +1358,28 @@ fn soft_line(p: &egui::Painter, points: Vec<Pos2>, color: Color32, shade: f32) {
     p.add(Shape::closed_line(points, Stroke::new(1.25, color)));
 }
 
-/// A sticker that was found: a ring, and closer the same quiet ground and dot as a tag.
-fn sticker(p: &egui::Painter, middle: Pos2, radius: f32, color: Color32) {
-    let near = ((radius - 7.0) / 9.0).clamp(0.0, 1.0);
-    p.circle_filled(middle, radius, Color32::from_rgb(34, 28, 50).gamma_multiply(0.5 * near));
-    p.circle_stroke(middle, radius, Stroke::new(3.0, Color32::from_black_alpha((50.0 * near) as u8)));
-    p.circle_stroke(middle, radius, Stroke::new(1.25, color.gamma_multiply(0.75 + 0.2 * near)));
+/// Those the scan knows are bright.
+fn mark_color(known: bool, sticker: bool) -> Color32 {
+    match known {
+        true if sticker => KNOWN_STICKER,
+        true => KNOWN,
+        false => Color32::from_white_alpha(190),
+    }
+}
+
+/// A sticker that was found: its outer edge, and closer the same quiet ground and dot as a tag.
+fn sticker(p: &egui::Painter, middle: Pos2, edge: Vec<Pos2>, color: Color32) {
+    let radius = edge.iter().map(|e| e.distance(middle)).fold(0.0, f32::max);
+    if radius < 2.5 {
+        // Too far away for its shape.
+        p.circle_filled(middle, 2.0, color.gamma_multiply(0.75));
+        return;
+    }
+    let near = ((radius - 8.0) / 10.0).clamp(0.0, 1.0);
+    p.add(Shape::convex_polygon(edge.clone(), Color32::from_rgb(34, 28, 50).gamma_multiply(0.4 * near), Stroke::NONE));
+    soft_line(p, edge, color.gamma_multiply(0.8 + 0.15 * near), near);
     if near > 0.0 {
-        p.circle_filled(middle, (radius * 0.1).clamp(1.5, 3.0), color.gamma_multiply(near));
+        p.circle_filled(middle, (radius * 0.07).clamp(1.5, 3.0), color.gamma_multiply(near));
     }
 }
 
@@ -1479,6 +1593,11 @@ mod tests {
         let seen = [(-1.0, 0.0), (1.0, 0.0), (3.0, 4.0), (-3.0, 4.0)].map(|(x, y)| pos2(x, y));
         assert!((crossing(&seen).unwrap() - pos2(0.0, 1.0)).length() < 1e-5);
         assert_eq!((crossing(&[Pos2::ZERO; 4]), crossing(&seen[..3])), (None, None));
+    }
+
+    #[test]
+    fn paths_go_whole_into_an_address() {
+        assert_eq!(escaped_path(Path::new("D:\\Mis cosas\\taza 50%+ñ&#")), "D:\\Mis%20cosas\\taza%2050%25%2B%C3%B1%26%23");
     }
 
     #[test]

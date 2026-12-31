@@ -1,14 +1,18 @@
 [package]
 name = "einstar-probe"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+ash = { version = "0.38", default-features = false }
 einstar-app = { path = "../einstar-app" }
+exstar-files = { path = "../../exstar-files" }
 flate2 = "1.2.0"
+jpeg-encoder = "0.7"
 nusb = "0.2.11"
 png = "0.18.1"
 pollster = "1.0.1"
 rayon = "1.12.0"
 serde_json = "1.0.158"
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
+zune-jpeg = "0.5"

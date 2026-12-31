@@ -25,10 +25,8 @@ use crate::gpu::Card;
 use crate::joiner::{self, Task};
 use crate::markers::Ticked;
 use crate::marks::Count;
-use crate::mesh::Mesh;
+use crate::parts::Model;
 use crate::refine::Report;
-use crate::stickers::Sticker;
-use crate::track::Pose;
 use crate::{depth, scan, server, Link};
 
 /// Without a request for images for this long, the lights go off.
@@ -74,22 +72,6 @@ impl View {
     }
 }
 
-/// The joined model as last built.
-pub struct Model {
-    pub version: u64,
-    pub spacing: f64,
-    /// From grid space to the levelled space files and pages use.
-    pub level: Pose,
-    pub mesh: Mesh,
-    /// Those the scan knows, in the levelled space. The corners of a tag are four of them.
-    pub stickers: Vec<Sticker>,
-    /// What it was built from, to tell whether it is up to date; see `Joining::ready`.
-    pub frames: usize,
-    pub asked: u64,
-    pub markers: Ticked,
-    pub finish: Finish,
-}
-
 /// Work on a saved scan that takes a while.
 #[derive(Clone)]
 pub struct Job {
@@ -124,6 +106,8 @@ pub struct Joining {
     /// Counts new starts, so that nothing of an old model comes back after one.
     pub start: u64,
     pub model: Option<Arc<Model>>,
+    /// Someone waits for a model with nothing left for later.
+    pub complete: bool,
     /// Name and size of the scan on disk.
     pub saved: Option<(String, u64)>,
     pub tasks: VecDeque<Task>,
@@ -139,6 +123,12 @@ pub struct Joining {
 }
 
 impl Joining {
+    /// The model is one that EXStar made. There are no frames to it, so it cannot be built
+    /// another way.
+    pub fn shown(&self) -> bool {
+        self.frames == 0 && self.model.as_ref().is_some_and(|m| m.frames == 0)
+    }
+
     /// Leaves the scan there was, for a new one or another one. Its frames stay on disk.
     pub fn forget(&mut self) {
         self.start += 1;
@@ -171,7 +161,7 @@ impl Joining {
 
     /// Nothing is being worked on, and the model shows all that was scanned and chosen.
     pub fn ready(&self) -> bool {
-        let current = |m: &Arc<Model>| m.frames == self.frames && m.asked == self.asked && m.markers == self.markers && m.finish == self.finish;
+        let current = |m: &Arc<Model>| !m.behind && !m.unchecked && m.frames == self.frames && m.asked == self.asked && m.markers == self.markers && m.finish == self.finish;
         !self.busy() && (self.frames == 0 || self.model.as_ref().is_some_and(current))
     }
 }
@@ -221,9 +211,21 @@ impl State {
     /// Starts joining frames, if that is possible, with the scanner if it is off.
     pub fn scan(&mut self) {
         if self.joining.unavailable.is_none() && self.scanner && !self.desk.looking() {
+            // There is no going on with a model of EXStar.
+            if self.joining.shown() {
+                self.begin();
+            }
             self.joining.on = true;
             self.wanted = true;
         }
+    }
+
+    /// Leaves the scan there is for an empty one.
+    pub fn begin(&mut self) {
+        self.joining.forget();
+        self.joining.finish.cuts.clear();
+        self.joining.spacing = self.joining.next_spacing;
+        self.joining.markers = self.markers.clone();
     }
 
     pub fn pause(&mut self) {
@@ -315,6 +317,7 @@ impl Shared {
                 finish: Finish::default(),
                 start: 0,
                 model: None,
+                complete: false,
                 saved: None,
                 tasks: VecDeque::new(),
                 job: None,
@@ -337,6 +340,20 @@ impl Shared {
     /// Waits until something changes, or for the given time.
     pub fn wait<'a>(&self, state: MutexGuard<'a, State>, time: Duration) -> MutexGuard<'a, State> {
         self.changed.wait_timeout(state, time).unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// The model with everything seen so far, for files and measuring. The one that is drawn
+    /// while scanning can be some frames behind in places, and does not close there.
+    pub fn model(&self) -> Option<Arc<Model>> {
+        const LONGEST: Duration = Duration::from_secs(5);
+        let until = Instant::now() + LONGEST;
+        let mut state = self.lock();
+        // While a saved scan is worked on no newer one comes.
+        while state.joining.model.as_ref().is_some_and(|m| m.behind) && !state.joining.busy() && !state.quit && Instant::now() < until {
+            state.joining.complete = true;
+            state = self.wait(state, Duration::from_millis(100));
+        }
+        state.joining.model.clone()
     }
 
     /// Changes the state and tells every waiting thread and page.
@@ -521,8 +538,16 @@ pub fn catch_exit() {
     unsafe extern "system" {
         fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
     }
-    extern "system" fn handler(_: u32) -> i32 {
+    extern "system" fn handler(event: u32) -> i32 {
         QUIT.store(true, Ordering::SeqCst);
+        let what = match event {
+            0 | 1 => "Ctrl+C or Ctrl+Break",
+            2 => "the console it was started from was closed",
+            _ => "Windows signs out or shuts down",
+        };
+        use std::io::Write;
+        // The console may be gone already.
+        writeln!(std::io::stderr(), "the program ends: {what}").ok();
         // Windows ends the process when this returns after a closed window.
         let started = Instant::now();
         while !FINISHED.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(5) {
@@ -530,7 +555,7 @@ pub fn catch_exit() {
         }
         1
     }
-    // SAFETY: the handler only touches atomics and lives as long as the process.
+    // SAFETY: the handler runs on a thread of its own and lives as long as the process.
     unsafe {
         // A program that ignores Ctrl+C passes that on to what it starts; undo it.
         SetConsoleCtrlHandler(None, 0);

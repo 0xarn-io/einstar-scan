@@ -41,11 +41,13 @@ pub fn put<const N: usize>(d: &mut [u8], at: usize, value: [u8; N]) {
 pub const STICKERS: usize = 0x90;
 pub const PLACE: usize = 0x200;
 pub const PICTURE: usize = 0x270;
+/// Where the depth begins.
 const IMAGES: usize = 0x340;
+const MASK: usize = IMAGES + 640 * 512 * 4 + 16;
 
 /// A frame with two stickers, a picture and two known depths.
 pub fn frame(own_lens: bool) -> Vec<u8> {
-    let mut d = vec![0; IMAGES + 640 * 512 * 5];
+    let mut d = vec![0; MASK + 640 * 512];
     d[..6].copy_from_slice(b"BLOCK\x04");
     let length = d.len() as u64;
     put(&mut d, 8, length.to_le_bytes());
@@ -67,17 +69,20 @@ pub fn frame(own_lens: bool) -> Vec<u8> {
     for (k, v) in [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 10.0, 20.0, 30.0f64].iter().enumerate() {
         put(&mut d, PLACE + 4 + 8 * k, v.to_le_bytes());
     }
+    put(&mut d, PICTURE + 4, 4u32.to_le_bytes());
     put(&mut d, PICTURE + 8, [0xff, 0xd8, 0xff, 7]);
     put(&mut d, 0x2b4, 5u32.to_le_bytes());
     if own_lens {
         for (k, v) in [500.0, 500.0, 100.0, 50.0f64].iter().enumerate() {
-            put(&mut d, IMAGES - 56 + 8 * k, v.to_le_bytes());
+            put(&mut d, IMAGES - 40 + 8 * k, v.to_le_bytes());
         }
     }
     put(&mut d, IMAGES, 4.6e-40f32.to_le_bytes());
     put(&mut d, IMAGES + 4 * (50 * 640 + 100), 2.0f32.to_le_bytes());
     put(&mut d, IMAGES + 4 * (50 * 640 + 150), 200.0f32.to_le_bytes());
-    d[IMAGES + 640 * 512 * 4 + 7] = 1;
+    put(&mut d, IMAGES - 8, (640 * 512u64).to_le_bytes());
+    put(&mut d, MASK - 8, (640 * 512u64).to_le_bytes());
+    d[MASK + 7] = 1;
     d
 }
 

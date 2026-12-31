@@ -94,7 +94,7 @@ stuck to the object itself show in both, `scan.match` tells how the two lie to e
    the open bottom; what is filled was not measured, so say so.
 4. Check: `model.check`, and a measure the person knows: `model.measure` with two pixels of a picture.
 5. Save: `model.export {"format": "stl"}`. Without `path` the file goes into `exports`. PLY keeps colours
-   and normals, STL is for printing, OBJ for most other programs. Tell the person the full file name.
+   and normals, STL is for printing, OBJ for most other programs, ASC is the points alone as plain text. Tell the person the full file name.
 
 ## What these tools cannot do
 

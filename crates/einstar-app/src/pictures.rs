@@ -6,7 +6,7 @@ use std::sync::Arc;
 use egui::{Color32, ColorImage};
 use serde_json::Value;
 
-use crate::camera::{M4, V3};
+use crate::camera::{add, cross, length, place, turn, unit, M4, V3};
 
 /// One picture as the scanner program gives it. Depth is in 0.1 mm, 2 bytes per pixel, the
 /// infrared ones have 1 and the colour one 3.
@@ -101,8 +101,8 @@ impl Depth {
 pub struct Mark {
     /// The middle of a sticker, or the corners of a tag.
     pub at: Vec<[f64; 2]>,
-    /// Of a sticker, in parts of the width.
-    pub radius: f64,
+    /// Of a sticker: its outer edge, as it lies in the picture.
+    pub edge: Vec<[f64; 2]>,
     /// The number of a tag.
     pub id: Option<u64>,
     /// The scan knows it.
@@ -113,10 +113,10 @@ pub struct Mark {
 pub fn marks(v: &Value) -> Vec<Mark> {
     let all = |kind: &str| v[kind].as_array().cloned().unwrap_or_default();
     let known = |m: &Value| m["known"] == true;
-    let dots = all("stickers").into_iter().filter_map(|m| Some(Mark { at: vec![numbers(&m["picture"])?], radius: m["picture_radius"].as_f64()?, id: None, known: known(&m) }));
+    let dots = all("stickers").into_iter().filter_map(|m| Some(Mark { at: vec![numbers(&m["picture"])?], edge: m["outline"].as_array()?.iter().map(numbers).collect::<Option<_>>()?, id: None, known: known(&m) }));
     let tags = all("tags").into_iter().filter_map(|m| {
         let at = m["picture"].as_array()?.iter().map(numbers).collect::<Option<_>>()?;
-        Some(Mark { at, radius: 0.0, id: m["id"].as_u64(), known: known(&m) })
+        Some(Mark { at, edge: Vec::new(), id: m["id"].as_u64(), known: known(&m) })
     });
     dots.chain(tags).collect()
 }
@@ -127,21 +127,45 @@ pub struct Spot {
     /// The middle of a sticker, or the corners of a tag.
     pub at: Vec<V3>,
     pub facing: V3,
+    /// Of a sticker: from the middle to its outer edge.
     pub radius: f64,
     /// The number of a tag.
     pub id: Option<u64>,
+    /// The scan knows it.
+    pub known: bool,
+}
+
+impl Spot {
+    /// The same in the space that `to` leads to.
+    pub fn moved(&self, to: &M4) -> Self {
+        Spot { at: self.at.iter().map(|a| place(to, *a)).collect(), facing: turn(to, self.facing), ..self.clone() }
+    }
+
+    /// So many points around the middle of a sticker, flat on its surface, at a part of the way
+    /// to its edge.
+    pub fn around(&self, points: u32, part: f64) -> impl Iterator<Item = V3> {
+        let (middle, n, radius) = (self.at[0], self.facing, self.radius * part);
+        let u = unit(cross(n, if n[0].abs() < 0.7 * length(n) { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }));
+        let v = unit(cross(n, u));
+        (0..points).map(move |k| {
+            let (up, side) = (f64::from(k) / f64::from(points) * std::f64::consts::TAU).sin_cos();
+            add(add(middle, u, radius * side), v, radius * up)
+        })
+    }
 }
 
 pub fn spots(v: &Value) -> Vec<Spot> {
     let all = |kind: &str| v[kind].as_array().cloned().unwrap_or_default();
-    let dots = all("stickers").into_iter().filter_map(|m| Some(Spot { at: vec![numbers(&m["at"])?], facing: numbers(&m["facing"])?, radius: m["radius_mm"].as_f64()?, id: None }));
+    // Those of a model are all known, and nothing is said about it.
+    let known = |m: &Value| m["known"] != false;
+    let dots = all("stickers").into_iter().filter_map(|m| Some(Spot { at: vec![numbers(&m["at"])?], facing: numbers(&m["facing"])?, radius: m["edge_mm"].as_f64()?, id: None, known: known(&m) }));
     let tags = all("tags").into_iter().filter_map(|m| {
         let at: Vec<V3> = m["corners"].as_array()?.iter().map(numbers).collect::<Option<_>>()?;
         let [a, b, .., d] = at[..] else { return None };
         // The corners go round as one looks at the tag, with y down the picture.
         let (u, v): (V3, V3) = (std::array::from_fn(|k| b[k] - a[k]), std::array::from_fn(|k| d[k] - a[k]));
         let facing = [v[1] * u[2] - v[2] * u[1], v[2] * u[0] - v[0] * u[2], v[0] * u[1] - v[1] * u[0]];
-        Some(Spot { at, facing, radius: 0.0, id: m["id"].as_u64() })
+        Some(Spot { at, facing, radius: 0.0, id: m["id"].as_u64(), known: known(&m) })
     });
     dots.chain(tags).collect()
 }
@@ -319,15 +343,19 @@ mod tests {
         assert!(marks(&Value::Null).is_empty() && spots(&Value::Null).is_empty());
         let corners = [[0.1, 0.1], [0.2, 0.1], [0.2, 0.2], [0.1, 0.2]];
         let seen = marks(&json!({
-            "stickers": [{ "picture": [0.5, 0.25], "picture_radius": 0.01, "known": true }, { "picture": [0.5] }],
+            "stickers": [{ "picture": [0.5, 0.25], "outline": corners, "known": true }, { "picture": [0.5] }],
             "tags": [{ "id": 17, "picture": corners, "known": false }],
         }));
-        assert_eq!(seen, [Mark { at: vec![[0.5, 0.25]], radius: 0.01, id: None, known: true }, Mark { at: corners.to_vec(), radius: 0.0, id: Some(17), known: false }]);
+        assert_eq!(seen, [Mark { at: vec![[0.5, 0.25]], edge: corners.to_vec(), id: None, known: true }, Mark { at: corners.to_vec(), edge: Vec::new(), id: Some(17), known: false }]);
         // As the scanner sees a tag, with y down and z away from it: it faces the scanner.
         let square = [[0.0, 0.0, 400.0], [20.0, 0.0, 400.0], [20.0, 20.0, 400.0], [0.0, 20.0, 400.0]];
-        let known = spots(&json!({ "stickers": [{ "at": [1, 2, 3], "facing": [0, 0, 1], "radius_mm": 3 }], "tags": [{ "id": 17, "corners": square }] }));
-        assert_eq!(known[0], Spot { at: vec![[1.0, 2.0, 3.0]], facing: [0.0, 0.0, 1.0], radius: 3.0, id: None });
+        let known = spots(&json!({ "stickers": [{ "at": [1, 2, 3], "facing": [0, 0, 1], "radius_mm": 2, "edge_mm": 3 }], "tags": [{ "id": 17, "corners": square }] }));
+        assert_eq!(known[0], Spot { at: vec![[1.0, 2.0, 3.0]], facing: [0.0, 0.0, 1.0], radius: 3.0, id: None, known: true });
         assert!(known.len() == 2 && known[1].id == Some(17) && known[1].facing[2] < 0.0);
+        // Seen by the scanner, which looks along y in the space shown.
+        let live = spots(&json!({ "stickers": [{ "at": [10, 20, 400], "facing": [0, 0, -1], "edge_mm": 5, "known": false }] }));
+        let shown = live[0].moved(&crate::camera::UPRIGHT);
+        assert_eq!((shown.at[0], shown.facing.map(|v| v + 0.0), shown.known), ([10.0, 400.0, -20.0], [0.0, -1.0, 0.0], false));
     }
 
     #[test]
@@ -337,7 +365,7 @@ mod tests {
         p.color(&Raw { frame: 8, ..raw(2, [1, 1], vec![9, 9, 9]) });
         let depth = |frame, marks: Value| Raw { frame, geometry: json!({ "marks": marks }), ..raw(3, [1, 1], vec![0, 0]) };
         assert!(p.marks(&depth(6, Value::Null)).is_none() && !p.marked());
-        let (found, picture) = p.marks(&depth(7, json!({ "stickers": [{ "picture": [0.5, 0.5], "picture_radius": 0.1 }], "tags": [] }))).unwrap();
+        let (found, picture) = p.marks(&depth(7, json!({ "stickers": [{ "picture": [0.5, 0.5], "outline": [] }], "tags": [] }))).unwrap();
         assert!(found.len() == 1 && Arc::ptr_eq(&picture.unwrap(), &color) && p.marked());
         // One picture without; then none any more, as when the last kind was unticked.
         assert!(p.marks(&depth(9, Value::Null)).is_none() && p.marked());

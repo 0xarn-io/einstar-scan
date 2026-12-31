@@ -7,7 +7,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use exstar_files::{is_part_of_scan, Group, Pose, Project};
+use exstar_files::write::away_from_scans;
+use exstar_files::{Group, Pose, Project};
 use serde_json::{json, Value};
 
 const USAGE: &str = "exstar-files info <file>
@@ -200,19 +201,6 @@ impl Drop for Unfinished {
             let _ = std::fs::remove_file(path);
         }
     }
-}
-
-/// Refuses a folder that holds a scan or lies inside one that does.
-fn away_from_scans(folder: &Path) -> Result<(), String> {
-    let full = std::path::absolute(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    for place in full.ancestors() {
-        // Folders that do not exist yet hold nothing, and some system folders cannot be listed.
-        let Ok(entries) = std::fs::read_dir(place) else { continue };
-        if entries.flatten().any(|e| is_part_of_scan(&e.path())) {
-            return Err(format!("{}: holds an EXStar scan, choose another folder", place.display()));
-        }
-    }
-    Ok(())
 }
 
 /// Never replaces a file, and never writes next to a scan.

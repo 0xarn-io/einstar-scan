@@ -1,4 +1,5 @@
-//! Reads scans saved by EXStar 1.2.2 for the Einstar. Files are only ever read.
+//! Reads scans saved by EXStar 1.2.2 for the Einstar, and writes new ones (`write`).
+//! What is there is only ever read.
 //!
 //! The layouts were worked out from saved scans; `README.md` describes them.
 //! Lengths are in mm. A pose maps a column vector: `r * p + t`.
@@ -7,6 +8,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+pub mod write;
+
 pub type Vec3 = [f64; 3];
 pub type Mat3 = [[f64; 3]; 3];
 
@@ -14,8 +17,9 @@ pub type Mat3 = [[f64; 3]; 3];
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 512;
 const PIXELS: usize = WIDTH * HEIGHT;
-/// Depth and mask, at the end of every frame.
-const IMAGES: usize = PIXELS * 5;
+/// At the end of every frame: the depth, two counts (another list, always empty, and the
+/// mask's), the mask.
+const IMAGES: usize = PIXELS * 4 + 16 + PIXELS;
 /// Where the first frame starts.
 const FIRST_FRAME: u64 = 0xA0_0000;
 /// Section offsets in a frame count from here.
@@ -23,7 +27,7 @@ const SECTIONS_FROM: usize = 0x28;
 const MARKER: usize = 118;
 /// The largest frame seen has 3.4 MB; a damaged length must not fill the memory.
 const LONGEST: u64 = 64 << 20;
-/// "No depth" is stored as zero or as a tiny number.
+/// "No depth" is stored as zero; nothing real is this close.
 const NEAREST: f32 = 1.0;
 
 /// Endings of the files that belong to a scan.
@@ -76,6 +80,10 @@ pub struct Lens {
 pub struct Marker {
     pub at: Vec3,
     pub normal: Vec3,
+    /// Across, in mm: what it should be, and as measured.
+    pub size: [f64; 2],
+    /// Its number in the scan, -1 while it has none.
+    pub id: i32,
     /// Its place in the left and right infrared pictures, in full-size pixels.
     pub pixels: [[f64; 2]; 2],
 }
@@ -149,6 +157,20 @@ impl Project {
         Model::open(&self.file("data_tb"))
     }
 
+    /// What the scanner's cameras are like.
+    pub fn calibration(&self) -> Result<Calibration, String> {
+        let path = self.file("data_cm");
+        let data = std::fs::read(&path).map_err(|e| at(&path, &e))?;
+        Calibration::from_bytes(&data).ok_or_else(|| at(&path, &"the calibration is damaged"))
+    }
+
+    /// The coarse point cloud shown while scanning.
+    pub fn cloud(&self) -> Result<Cloud, String> {
+        let path = self.file("data_fusion");
+        let data = std::fs::read(&path).map_err(|e| at(&path, &e))?;
+        Cloud::from_bytes(&data).ok_or_else(|| at(&path, &"the point cloud is damaged"))
+    }
+
     /// Some frames have no lens of their own. The calibration file has it for the
     /// full-size pictures, twice as large.
     fn lens(&self) -> Result<Lens, String> {
@@ -157,6 +179,114 @@ impl Project {
         File::open(&path).and_then(|mut f| f.read_exact(&mut head)).map_err(|e| at(&path, &e))?;
         let [cx, cy, fx, fy] = std::array::from_fn(|k| f64_at(&head, 8 * k).unwrap_or(0.0) / 2.0);
         usable(Lens { fx, fy, cx, cy }).ok_or_else(|| at(&path, &"has no usable lens"))
+    }
+}
+
+/// A camera as calibrated, for full-size pictures. A point maps to it as `r * p + t`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    /// fx, fy, cx, cy
+    pub lens: [f64; 4],
+    /// k1 k2 p1 p2 k3 as OpenCV has them.
+    pub distortion: [f64; 5],
+    pub place: Pose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Calibration {
+    /// Of the depth image, for the full-size picture: twice that of the frames.
+    pub lens: Lens,
+    pub color: Camera,
+    pub left: Camera,
+    pub right: Camera,
+    /// The colour camera, seen from the depth image. Only scans with colour have it.
+    pub color_place: Option<Pose>,
+}
+
+/// Where the cameras start in the calibration file, in numbers of 8 bytes.
+const CAMERAS: [usize; 3] = [4, 38, 60];
+
+impl Calibration {
+    pub fn from_bytes(d: &[u8]) -> Option<Self> {
+        let number = |k: usize| f64_at(d, 8 * k).filter(|v| v.is_finite());
+        let list = |from: usize| -> Option<[f64; 22]> {
+            let found: Vec<f64> = (from..from + 22).map(number).collect::<Option<_>>()?;
+            found.try_into().ok()
+        };
+        let [color, left, right] = CAMERAS.map(|from| {
+            let n = list(from)?;
+            let r = std::array::from_fn(|i| std::array::from_fn(|j| n[10 + 3 * i + j]));
+            // The tenth value is small, and what it means is not known.
+            Some(Camera { lens: [n[0], n[1], n[2], n[3]], distortion: [n[4], n[5], n[6], n[7], n[8]], place: Pose { r, t: [n[19], n[20], n[21]] } })
+        });
+        let lens = usable(Lens { cx: number(0)?, cy: number(1)?, fx: number(2)?, fy: number(3)? })?;
+        let place: Vec<f64> = (26..38).map(number).collect::<Option<_>>()?;
+        // Stored for row vectors.
+        let place = Pose { r: std::array::from_fn(|i| std::array::from_fn(|j| place[3 * j + i])), t: [place[9], place[10], place[11]] };
+        let color_place = Some(place).filter(|p| *p != Pose::default());
+        Some(Calibration { lens, color: color?, left: left?, right: right?, color_place })
+    }
+
+    /// The colour camera, seen from the depth image. Without `color_place` it follows from
+    /// how the infrared cameras stand: x of the depth image leads from the left one to the
+    /// right one, and z along the middle of the two directions they look in. That gives
+    /// what the 44 scans with colour have, to 0.0003 in the rotation and 0.0001 mm.
+    pub fn color_from_depth(&self) -> Option<Pose> {
+        if self.color_place.is_some() {
+            return self.color_place;
+        }
+        let from_left = |c: &Camera| {
+            // c * left^-1
+            let r: Mat3 = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| c.place.r[i][k] * self.left.place.r[j][k]).sum()));
+            let shift = Pose { r, t: [0.0; 3] }.turn(self.left.place.t);
+            Pose { r, t: std::array::from_fn(|k| c.place.t[k] - shift[k]) }
+        };
+        let right = from_left(&self.right);
+        let unit = |v: Vec3| {
+            let l = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            (l > 1e-9).then(|| v.map(|x| x / l))
+        };
+        let cross = |a: Vec3, b: Vec3| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let x = unit(std::array::from_fn(|k| -(0..3).map(|i| right.r[i][k] * right.t[i]).sum::<f64>()))?;
+        let y = unit(cross([right.r[2][0], right.r[2][1], right.r[2][2] + 1.0], x))?;
+        let axes = [x, y, cross(x, y)];
+        let color = from_left(&self.color);
+        let r = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| color.r[i][k] * axes[j][k]).sum()));
+        Some(Pose { r, t: color.t })
+    }
+}
+
+/// A point of the coarse cloud.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub at: [f32; 3],
+    pub normal: [f32; 3],
+    /// Red, green and blue from 0 to 255.
+    pub color: [f32; 3],
+    /// Grows with the number of frames that saw it.
+    pub weight: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cloud {
+    /// How many frames went into it.
+    pub frames: u32,
+    pub points: Vec<Point>,
+}
+
+impl Cloud {
+    pub fn from_bytes(d: &[u8]) -> Option<Self> {
+        let n = u32_at(d, 4)? as usize;
+        // Checked first: a damaged count must not fill the memory.
+        (d.len() == n.checked_mul(40)?.checked_add(37)?).then_some(())?;
+        let starts = [16, 25 + 4 * n, 29 + 16 * n, 33 + 28 * n];
+        starts.iter().all(|&s| u32_at(d, s) == Some(n as u32)).then_some(())?;
+        let three = |list: usize, k: usize| -> [f32; 3] {
+            std::array::from_fn(|i| bytes_at(d, starts[list] + 4 + 12 * k + 4 * i).map_or(0.0, f32::from_le_bytes))
+        };
+        let weight = |k: usize| bytes_at(d, 20 + 4 * k).map_or(0.0, f32::from_le_bytes);
+        let points = (0..n).map(|k| Point { at: three(1, k), normal: three(2, k), color: three(3, k), weight: weight(k) }).collect();
+        Some(Cloud { frames: u32_at(d, 0)?, points })
     }
 }
 
@@ -208,7 +338,6 @@ impl Group {
 /// The depth images of a scan, read one at a time.
 pub struct Frames {
     path: PathBuf,
-    file: File,
     /// For frames without their own, or why there is none.
     lens: Result<Lens, String>,
     /// Offset and size of each.
@@ -239,7 +368,7 @@ impl Frames {
             blocks.push((here, length as usize));
             here += length;
         }
-        Ok(Frames { path: path.to_owned(), file, lens, blocks, problem })
+        Ok(Frames { path: path.to_owned(), lens, blocks, problem })
     }
 
     pub fn len(&self) -> usize {
@@ -250,13 +379,16 @@ impl Frames {
         self.blocks.is_empty()
     }
 
-    pub fn read(&mut self, index: usize) -> Result<Frame, String> {
+    pub fn read(&self, index: usize) -> Result<Frame, String> {
         let &(start, length) = self
             .blocks
             .get(index)
             .ok_or_else(|| at(&self.path, &format!("there is no frame {index}, only {}", self.blocks.len())))?;
         let mut data = vec![0; length];
-        self.file.seek(SeekFrom::Start(start)).and_then(|_| self.file.read_exact(&mut data)).map_err(|e| at(&self.path, &e))?;
+        // Opened anew, so that several threads can read at the same time.
+        File::open(&self.path)
+            .and_then(|mut f| f.seek(SeekFrom::Start(start)).and_then(|_| f.read_exact(&mut data)))
+            .map_err(|e| at(&self.path, &e))?;
         let (mut frame, own) = frame(&data).ok_or_else(|| at(&self.path, &format!("frame {index} is damaged")))?;
         frame.lens = own.map_or_else(|| self.lens.clone(), Ok)?;
         Ok(frame)
@@ -284,6 +416,8 @@ fn frame(d: &[u8]) -> Option<(Frame, Option<Lens>)> {
         markers.push(Marker {
             at: [numbers(m, 0)?, numbers(m, 1)?, numbers(m, 2)?],
             normal: [numbers(m, 3)?, numbers(m, 4)?, numbers(m, 5)?],
+            size: [numbers(m, 7)?, numbers(m, 8)?],
+            id: u32_at(d, m + 72)?.cast_signed(),
             pixels: [[numbers(m + 86, 0)?, numbers(m + 86, 1)?], [numbers(m + 86, 2)?, numbers(m + 86, 3)?]],
         });
     }
@@ -303,12 +437,19 @@ fn frame(d: &[u8]) -> Option<(Frame, Option<Lens>)> {
     let picture = section(3)?;
     let there = u32_at(d, picture)? == 1;
     let picture = d.get(picture..section(4)?).filter(|_| there).unwrap_or_default();
-    let jpeg = picture.windows(3).position(|w| w == [0xff, 0xd8, 0xff]).map(|start| picture[start..].to_vec());
+    let jpeg = picture.windows(3).position(|w| w == [0xff, 0xd8, 0xff]).map(|start| {
+        // Its length stands right before it; without that, all there is.
+        let length = start.checked_sub(4).and_then(|at| u32_at(picture, at)).map_or(usize::MAX, |n| n as usize);
+        picture.get(start..start.saturating_add(length)).unwrap_or(&picture[start..]).to_vec()
+    });
 
     let images = d.len().checked_sub(IMAGES)?;
-    let l = images.checked_sub(56)?;
+    let l = images.checked_sub(40)?;
+    // Right before the depth, and right before the mask.
+    let counts = [images - 8, d.len() - PIXELS - 16, d.len() - PIXELS - 8].map(|at| u64_at(d, at));
+    (counts == [Some(PIXELS as u64), Some(0), Some(PIXELS as u64)]).then_some(())?;
     let own = usable(Lens { fx: f64_at(d, l)?, fy: f64_at(d, l + 8)?, cx: f64_at(d, l + 16)?, cy: f64_at(d, l + 24)? });
-    let (depth, mask) = d[images..].split_at(PIXELS * 4);
+    let (depth, mask) = (&d[images..images + PIXELS * 4], &d[d.len() - PIXELS..]);
     let frame = Frame {
         id: u32_at(d, section(6)?.checked_add(4)?)?,
         pose,

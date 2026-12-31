@@ -2,10 +2,10 @@
 
 use crate::calibration::{mul, Vec3};
 use crate::track::Pose;
-use crate::volume::{Corner, GRID, PARTS};
+use crate::volume::{steps, Corner, GRID, PARTS};
 
 /// Loose pieces with fewer triangles than this are noise.
-const SMALLEST_PIECE: u32 = 400;
+pub const SMALLEST_PIECE: u32 = 400;
 
 /// The corners alone, without triangles, are the point cloud.
 #[derive(Default)]
@@ -16,7 +16,16 @@ pub struct Mesh {
 
 /// Grid cube a corner lies in.
 fn cube(c: &Corner) -> [usize; 3] {
-    [(c[0] & 0xffff) as usize / PARTS, (c[0] >> 16) as usize / PARTS, (c[1] & 0xffff) as usize / PARTS]
+    steps(c).map(|v| v as usize / PARTS)
+}
+
+/// The one that stands for all that are joined with `i`.
+pub fn root(parent: &mut [u32], mut i: u32) -> u32 {
+    while parent[i as usize] != i {
+        parent[i as usize] = parent[parent[i as usize] as usize];
+        i = parent[i as usize];
+    }
+    i
 }
 
 impl Mesh {
@@ -39,20 +48,30 @@ impl Mesh {
             *slot += 1;
         }
         let mut triangles = Vec::with_capacity(corners.len() * 2);
-        // Corner number by cube, for this layer and the one before.
-        let mut here = vec![NONE; GRID * GRID];
+        // Corner number by cube, for this layer and the one before, where there are any, with
+        // room for the neighbours before the first.
+        let mut span = [[usize::MAX, 0]; 2];
+        for c in &corners {
+            for (s, v) in span.iter_mut().zip(cube(c)) {
+                *s = [s[0].min(v), s[1].max(v + 1)];
+            }
+        }
+        let first = span.map(|s| s[0].saturating_sub(1));
+        let [width, height] = [0, 1].map(|k| span[k][1].saturating_sub(first[k]));
+        let place = |x: usize, y: usize| (y - first[1]) * width + x - first[0];
+        let mut here = vec![NONE; width * height];
         let mut before = here.clone();
         for z in 0..GRID {
             std::mem::swap(&mut here, &mut before);
             // Take out the layer before the last one, which was in this table.
             for &i in &order[start[z.saturating_sub(2)]..start[z.saturating_sub(1)]] {
                 let [x, y, _] = cube(&corners[i as usize]);
-                here[y * GRID + x] = NONE;
+                here[place(x, y)] = NONE;
             }
             let layer = &order[start[z]..start[z + 1]];
             for &i in layer {
                 let [x, y, _] = cube(&corners[i as usize]);
-                here[y * GRID + x] = i;
+                here[place(x, y)] = i;
             }
             for &i in layer {
                 let c = &corners[i as usize];
@@ -60,7 +79,7 @@ impl Mesh {
                 if x == 0 || y == 0 {
                     continue;
                 }
-                let at = |table: &[u32], x: usize, y: usize| table[y * GRID + x];
+                let at = |table: &[u32], x: usize, y: usize| table[place(x, y)];
                 let rings = [
                     [at(&before, x, y - 1), at(&before, x, y), at(&here, x, y), at(&here, x, y - 1)],
                     [at(&before, x - 1, y), at(&here, x - 1, y), at(&here, x, y), at(&before, x, y)],
@@ -82,13 +101,6 @@ impl Mesh {
     }
 
     fn drop_small_pieces(&mut self) {
-        fn root(parent: &mut [u32], mut i: u32) -> u32 {
-            while parent[i as usize] != i {
-                parent[i as usize] = parent[parent[i as usize] as usize];
-                i = parent[i as usize];
-            }
-            i
-        }
         let mut parent: Vec<u32> = (0..self.corners.len() as u32).collect();
         for t in &self.triangles {
             let a = root(&mut parent, t[0]);
@@ -102,18 +114,22 @@ impl Mesh {
             size[root(&mut parent, t[0]) as usize] += 1;
         }
         self.triangles.retain(|t| size[root(&mut parent, t[0]) as usize] >= SMALLEST_PIECE);
-        // Leave out corners nothing uses any more.
-        let mut number = vec![u32::MAX; self.corners.len()];
-        let mut kept = Vec::with_capacity(self.corners.len());
-        for corner in self.triangles.iter_mut().flatten() {
-            let n = &mut number[*corner as usize];
-            if *n == u32::MAX {
-                *n = kept.len() as u32;
-                kept.push(self.corners[*corner as usize]);
+        // Leave out corners nothing uses any more. The others stay in order: how holes are
+        // filled depends on it.
+        let mut number = vec![0u32; self.corners.len()];
+        self.triangles.iter().flatten().for_each(|&c| number[c as usize] = 1);
+        let mut kept = 0;
+        for n in &mut number {
+            if *n == 0 {
+                *n = u32::MAX;
+            } else {
+                *n = kept;
+                kept += 1;
             }
-            *corner = *n;
         }
-        self.corners = kept;
+        self.triangles.iter_mut().flatten().for_each(|c| *c = number[*c as usize]);
+        let mut used = number.iter().map(|&n| n != u32::MAX);
+        self.corners.retain(|_| used.next().unwrap());
     }
 
     /// Corner positions in grid space, in millimetres.
@@ -143,7 +159,7 @@ impl Mesh {
                 out.extend((v as f32).to_le_bytes());
             }
             out.extend(&c[2].to_le_bytes()[..3]);
-            out.extend((c[3] as f32 / 4.0).to_le_bytes());
+            out.extend(((c[3] & 0xff) as f32 / 4.0).to_le_bytes());
         }
         for t in &self.triangles {
             out.push(3);
@@ -169,6 +185,26 @@ impl Mesh {
         out
     }
 
+    /// The corners as plain text, a line each: x y z in millimetres, red green blue from 0 to
+    /// 255 if the scan has colours, and the normal. In CloudCompare's order and, as not every
+    /// program skips comments, without any.
+    pub fn asc(&self, spacing: f64, level: &Pose) -> Vec<u8> {
+        use std::io::Write;
+        let colored = self.corners.iter().any(|c| c[2] & 0xff_ffff != 0);
+        let mut out = Vec::with_capacity(self.corners.len() * 56);
+        for (p, c) in self.positions(spacing).into_iter().zip(&self.corners) {
+            let [x, y, z] = level.apply(p);
+            write!(out, "{x:.3} {y:.3} {z:.3}").expect("writing to memory");
+            if colored {
+                let [r, g, b, _] = c[2].to_le_bytes();
+                write!(out, " {r} {g} {b}").expect("writing to memory");
+            }
+            let [i, j, k] = mul(&level.r, direction(c).map(f64::from));
+            writeln!(out, " {i:.4} {j:.4} {k:.4}").expect("writing to memory");
+        }
+        out
+    }
+
     /// Binary STL, in millimetres.
     pub fn stl(&self, spacing: f64, level: &Pose) -> Vec<u8> {
         let mut out = vec![0u8; 80];
@@ -187,7 +223,16 @@ impl Mesh {
 /// Where a corner is in grid space, in millimetres.
 pub fn position(c: &Corner, spacing: f64) -> Vec3 {
     let k = spacing / PARTS as f64;
-    [f64::from(c[0] & 0xffff) * k, f64::from(c[0] >> 16) * k, f64::from(c[1] & 0xffff) * k]
+    steps(c).map(|v| f64::from(v) * k)
+}
+
+/// Folds a direction the way `find_corners` in the shader does, for the upper half of `Corner[1]`.
+pub fn folded([x, y, z]: [f32; 3]) -> u32 {
+    let sum = (x.abs() + y.abs() + z.abs()).max(1e-9);
+    let (x, y) = (x / sum, y / sum);
+    let (x, y) = if z < 0.0 { ((1.0 - y.abs()).copysign(x), (1.0 - x.abs()).copysign(y)) } else { (x, y) };
+    let [x, y] = [x, y].map(|v| ((v * 0.5 + 0.5) * 255.0).round() as u32);
+    x | y << 8
 }
 
 /// Unfolds the direction the surface faces, in grid space.
@@ -215,6 +260,13 @@ mod tests {
         assert!(head.contains("element vertex 2\n") && !head.contains("face"));
         // Six numbers, a colour and the quality per point; the first is x: 32 / 32 * 0.5 mm.
         assert_eq!((data.len(), &data[..4], &data[24..27], &data[27..31]), (62, &0.5f32.to_le_bytes()[..], &[0x0c, 0x0b, 0x0a][..], &1.5f32.to_le_bytes()[..]));
+        let text = String::from_utf8(cloud.asc(0.5, &Pose::default())).unwrap();
+        let lines: Vec<Vec<f64>> = text.lines().map(|l| l.split(' ').map(|v| v.parse().unwrap()).collect()).collect();
+        assert_eq!((lines.len(), &lines[0][..6], &lines[1][..3]), (2, &[0.5, 1.0, 1.5, 12.0, 11.0, 10.0][..], &[1.0, 1.0, 1.5][..]));
+        assert!(lines.iter().all(|l| l.len() == 9 && (l[6..].iter().map(|v| v * v).sum::<f64>() - 1.0).abs() < 1e-3), "{text}");
+        // Without colours there are none, instead of black.
+        let grey = Mesh { corners: cloud.corners.iter().map(|c| [c[0], c[1], c[2] & 0xff00_0000, c[3]]).collect(), triangles: Vec::new() };
+        assert!(String::from_utf8(grey.asc(0.5, &Pose::default())).unwrap().lines().all(|l| l.split(' ').count() == 6));
         let surface = Mesh { triangles: vec![[0, 1, 0]], ..cloud };
         let (head, data) = split(surface.ply(0.5, &Pose::default()));
         assert!(head.contains("element face 1\n"));

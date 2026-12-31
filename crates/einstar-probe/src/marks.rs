@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::calibration::{mul, Camera, Vec3};
 use crate::capture::{HEIGHT, WIDTH};
-use crate::stickers::{Sticker, TAG};
+use crate::stickers::{across, Sticker, TAG};
 
 /// How many are in view.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,6 +19,25 @@ pub struct Count {
 enum Mark<'a> {
     Dot(&'a Sticker, bool),
     Tag(u16, [&'a Sticker; TAG], bool),
+}
+
+/// How wide the white dot and the black ring around it are on stickers as sold, in mm.
+const SOLD: [[f64; 2]; 7] = [[3.0, 6.0], [5.0, 10.0], [6.0, 10.0], [8.0, 14.0], [10.0, 16.0], [12.0, 20.0], [25.0, 40.0]];
+
+/// How far the black ring reaches from the middle of a sticker. Only its dot is measured, and that
+/// a little large as it is so bright; the ring is as wide as it is sold.
+fn edge(dot: f64) -> f64 {
+    let off = |size: &[f64; 2]| (size[0] - 2.0 * dot).abs();
+    SOLD.iter().min_by(|a, b| off(a).total_cmp(&off(b))).expect("there are some")[1] / 2.0
+}
+
+/// Points along the outer edge of a sticker's ring.
+fn outline(s: &Sticker) -> [Vec3; 24] {
+    let (u, v) = across(s.facing);
+    std::array::from_fn(|n| {
+        let (up, side) = (n as f64 / 24.0 * std::f64::consts::TAU).sin_cos();
+        std::array::from_fn(|k| s.at[k] + edge(s.radius) * (u[k] * side + v[k] * up))
+    })
 }
 
 /// Puts the corners of the tags together. The second entry says whether the scan knows it.
@@ -57,6 +76,7 @@ pub fn in_view(all: &[(Sticker, bool)], camera: &Camera) -> Value {
         Mark::Dot(s, known) => {
             v["picture"] = json!(picture(s.at));
             v["picture_radius"] = json!(part(s.radius * camera.fx / seen(s.at)[2] / WIDTH as f64));
+            v["outline"] = json!(outline(s).map(picture));
             v["known"] = json!(known);
         }
         Mark::Tag(_, corners, known) => {
@@ -75,7 +95,7 @@ fn list(all: &[(Sticker, bool)], more: impl Fn(&Mark, &mut Value)) -> Value {
     let (mut stickers, mut tags) = (Vec::new(), Vec::new());
     for mark in marks(all) {
         let mut v = match &mark {
-            Mark::Dot(s, _) => json!({ "at": short(s.at), "facing": short(s.facing), "radius_mm": (s.radius * 100.0).round() / 100.0 }),
+            Mark::Dot(s, _) => json!({ "at": short(s.at), "facing": short(s.facing), "radius_mm": (s.radius * 100.0).round() / 100.0, "edge_mm": (edge(s.radius) * 100.0).round() / 100.0 }),
             Mark::Tag(id, corners, _) => json!({ "id": id, "corners": corners.map(|c| short(c.at)) }),
         };
         more(&mark, &mut v);
@@ -102,9 +122,15 @@ mod tests {
         assert_eq!(count(&all), Count { stickers: 2, tags: 2, known: 2 });
         let camera = Camera { fx: 1000.0, fy: 1000.0, cx: 639.5, cy: 511.5, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
         let v = in_view(&all, &camera);
-        assert_eq!(v["stickers"][0], json!({ "at": [0.0, 0.0, 400.0], "facing": [0.0, 0.0, -1.0], "radius_mm": 3.0, "picture": [0.5, 0.5], "picture_radius": 0.00586, "known": true }));
+        let first = &v["stickers"][0];
+        assert_eq!((&first["picture"], &first["picture_radius"], &first["known"]), (&json!([0.5, 0.5]), &json!(0.00586), &json!(true)));
+        // The ring is 10 mm wide where the dot is 6 mm, and 400 mm away that is 25 pixels.
+        for p in first["outline"].as_array().unwrap() {
+            let (x, y) = ((p[0].as_f64().unwrap() - 0.5) * WIDTH as f64, (p[1].as_f64().unwrap() - 0.5) * HEIGHT as f64);
+            assert!((x.hypot(y) - 12.5).abs() < 0.05, "{x} {y}");
+        }
         assert_eq!((&v["tags"][0]["id"], &v["tags"][0]["known"], &v["tags"][1]["known"]), (&json!(17), &json!(true), &json!(false)));
         assert_eq!(v["tags"][0]["picture"][2], json!([0.53906, 0.54883]));
-        assert_eq!(known(&[all[0].0])["stickers"][0], json!({ "at": [0.0, 0.0, 400.0], "facing": [0.0, 0.0, -1.0], "radius_mm": 3.0 }));
+        assert_eq!(known(&[all[0].0])["stickers"][0], json!({ "at": [0.0, 0.0, 400.0], "facing": [0.0, 0.0, -1.0], "radius_mm": 3.0, "edge_mm": 5.0 }));
     }
 }

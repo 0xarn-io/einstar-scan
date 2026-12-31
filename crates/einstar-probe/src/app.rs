@@ -1,18 +1,20 @@
 //! The program's own window: `--app`. It shows and does the same as the web page, which stays
 //! there too. The window needs the program's first thread, so the rest runs on another one.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use einstar_app::{complain, Gpu, Host, Marker, Mesh, Next, Raw};
+use einstar_app::{complain, Gpu, Host, Marker, Mesh, Next, Piece, Raw};
 use serde_json::{json, Value};
 
 use crate::commands::{self, Env};
 use crate::gpu::Card;
-use crate::live::{self, Model, Shared};
+use crate::live::{self, Shared};
+use crate::parts::Model;
 use crate::{frames, server, sheet};
 
 /// Where the live view goes when a window is waiting for it.
@@ -50,12 +52,29 @@ impl Mesh for Model {
         self.level.columns().map(f64::from)
     }
 
-    fn corners(&self) -> &[[u32; 4]] {
-        &self.mesh.corners
+    fn epoch(&self) -> u64 {
+        self.epoch
     }
 
-    fn triangles(&self) -> &[[u32; 3]] {
-        &self.mesh.triangles
+    fn bounds(&self) -> Option<[[f64; 3]; 2]> {
+        self.bounds
+    }
+
+    fn cloud(&self) -> bool {
+        self.triangles == 0
+    }
+
+    fn since(&self, stamp: u64) -> Vec<Piece<'_>> {
+        let new = self.since(stamp).iter();
+        new.map(|p| Piece {
+            key: p.key,
+            stamp: p.stamp,
+            span: p.span,
+            corners: &p.corners,
+            triangles: [&p.triangles, &p.coarser[0], &p.coarser[1]],
+            points: [p.corners.len(), p.fewer[0], p.fewer[1]],
+        })
+        .collect()
     }
 }
 
@@ -116,6 +135,8 @@ impl Host for Program {
     fn closing(&self) {
         AGAIN.store(false, Ordering::SeqCst);
         live::quit();
+        // Whoever started the program may no longer listen.
+        writeln!(std::io::stderr(), "the program ends: its window was closed").ok();
     }
 
     fn shared(&self) -> bool {
@@ -204,9 +225,9 @@ pub fn run(work: impl FnOnce() + Send + 'static) {
         if let Some(card) = &program.card {
             // Nothing can be drawn any more: nobody would see that the lights are still on.
             card.device.set_device_lost_callback(|why, what| {
-                eprintln!("the graphics card stopped working: {why:?} {what}");
                 LOST.store(true, Ordering::SeqCst);
                 live::quit();
+                writeln!(std::io::stderr(), "the graphics card stopped working: {why:?} {what}").ok();
             });
         }
         let gpu = program.card.as_ref().map(|c| Gpu { instance: c.instance.clone(), adapter: c.adapter.clone(), device: c.device.clone(), queue: c.queue.clone() });

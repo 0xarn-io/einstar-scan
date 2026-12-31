@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use rayon::prelude::*;
 
 use crate::calibration::{mul, Vec3};
-use crate::live::Model;
+use crate::parts::Model;
 use crate::mesh::{direction, position};
 use crate::planes::{cross, normalize};
 use crate::track::dot;
@@ -145,11 +145,11 @@ fn rating(seen: f64) -> Vec3 {
 
 /// Draws the model. Without a centre or width, all of it fits in.
 pub fn model(m: &Model, mut camera: Camera, centre: Option<Vec3>, width_mm: Option<f64>, show: Show) -> Result<Drawn, String> {
-    if m.mesh.corners.is_empty() {
+    if m.mesh().corners.is_empty() {
         return Err("the model is empty".into());
     }
-    let points: Vec<Vec3> = m.mesh.corners.par_iter().map(|c| m.level.apply(position(c, m.spacing))).collect();
-    let cloud = m.mesh.triangles.is_empty();
+    let points: Vec<Vec3> = m.mesh().corners.par_iter().map(|c| m.level.apply(position(c, m.spacing))).collect();
+    let cloud = m.mesh().triangles.is_empty();
     camera.fit(&points, if cloud { 0.002 } else { 0.0 });
     camera.centre = centre.unwrap_or(camera.centre);
     camera.width_mm = width_mm.unwrap_or(camera.width_mm);
@@ -182,7 +182,7 @@ pub fn model(m: &Model, mut camera: Camera, centre: Option<Vec3>, width_mm: Opti
             }
         });
     } else {
-        m.mesh.triangles.par_iter().enumerate().for_each(|(i, t)| {
+        m.mesh().triangles.par_iter().enumerate().for_each(|(i, t)| {
             let [a, b, c] = t.map(|k| placed[k as usize]);
             let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
             let ends = |k: usize| (a[k].min(b[k]).min(c[k]), a[k].max(b[k]).max(c[k]));
@@ -209,9 +209,9 @@ pub fn model(m: &Model, mut camera: Camera, centre: Option<Vec3>, width_mm: Opti
     let shade = |number: usize| -> Vec3 {
         let mut corners = [number as u32; 3];
         if !cloud {
-            corners = m.mesh.triangles[number];
+            corners = m.mesh().triangles[number];
         }
-        let of = corners.map(|k| &m.mesh.corners[k as usize]);
+        let of = corners.map(|k| &m.mesh().corners[k as usize]);
         let sum: Vec3 = of.iter().fold([0.0; 3], |s, c| {
             let n = direction(c);
             std::array::from_fn(|k| s[k] + f64::from(n[k]))
@@ -225,7 +225,7 @@ pub fn model(m: &Model, mut camera: Camera, centre: Option<Vec3>, width_mm: Opti
         let base: Vec3 = match show {
             Show::Shape => [0.36, 0.38, 0.41],
             Show::Color => std::array::from_fn(|k| (mean(&|c| f64::from(c[2].to_le_bytes()[k]) / 255.0).powi(2) * 2.2).min(1.0)),
-            Show::Seen => rating(mean(&|c| f64::from(c[3]) / 4.0)).map(|v| v * v),
+            Show::Seen => rating(mean(&|c| f64::from(c[3] & 0xff) / 4.0)).map(|v| v * v),
         };
         let light = 0.25 + 0.75 * dot(n, key).max(0.0) + 0.15 * n[2].max(0.0);
         base.map(|v| (v * light).min(1.0).sqrt() * 255.0)
@@ -334,7 +334,6 @@ pub mod tests {
     use super::*;
     use crate::finish::{Cut, Finish};
     use crate::mesh::Mesh;
-    use crate::track::Pose;
 
     /// A flat square 40 mm wide at height 10, its corners 1 mm apart, facing up.
     pub fn plate() -> Model {
@@ -344,7 +343,9 @@ pub mod tests {
             let a = (i / 40 * 41 + i % 40) as u32;
             [[a, a + 1, a + 42], [a, a + 42, a + 41]]
         });
-        Model { version: 7, spacing: 1.0, level: Pose::default(), mesh: Mesh { corners, triangles: triangles.collect() }, stickers: Vec::new(), frames: 1, asked: 0, markers: Default::default(), finish: Finish::default() }
+        let mut model = Model::of(Mesh { corners, triangles: triangles.collect() }, 1.0);
+        (model.version, model.frames) = (7, 1);
+        model
     }
 
     #[test]
@@ -361,7 +362,7 @@ pub mod tests {
         // An outline drawn around the left half of the picture takes the left half away.
         let (view, around, _) = outline(drawn.number, &[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]).unwrap();
         let cut = Cut::new(&view, &around.concat()).unwrap();
-        let left = Finish { cuts: vec![cut], points: true, ..Finish::default() }.build(m.mesh.corners.clone(), 1.0, &m.level, false);
+        let left = Finish { cuts: vec![cut], points: true, ..Finish::default() }.build(m.mesh().corners.clone(), 1.0, &m.level, false);
         let x: Vec<f64> = left.positions(1.0).iter().map(|p| p[0]).collect();
         assert!(!x.is_empty() && x.iter().all(|&x| x >= 119.9), "{x:?}");
     }

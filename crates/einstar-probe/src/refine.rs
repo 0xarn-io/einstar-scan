@@ -18,7 +18,7 @@ use crate::frames::{Notes, Recorder, Recording};
 use crate::gpu::Card;
 use crate::markers::Ticked;
 use crate::planes::cross;
-use crate::scan::Scan;
+use crate::scan::{Scan, LITTLE};
 use crate::stickers::{distance, Pin, Sticker, PATTERN, TAG};
 use crate::track::{Pose, Surface};
 
@@ -488,14 +488,19 @@ fn build(scan: &mut Scan, recording: &Recording, mut poses: Vec<Option<Pose>>, n
     scan.clear(spacing);
     scan.run = recording.last_run();
     let placed: Vec<usize> = (0..poses.len()).filter(|&i| poses[i].is_some()).collect();
-    // The grid's middle depends on the spacing, so everything moves along with it.
+    // The grid's middle depends on the spacing, so everything moves along with it. A scan from
+    // when the grid was smaller, or that got coarser on the way, is not near the middle either.
     let settled = notes.level.is_some() && notes.spacing == Some(spacing);
-    let mut shift = settled.then(Pose::default);
-    for &i in placed.iter().filter(|_| !settled) {
+    let mut shift = None;
+    for &i in &placed {
         let frame = recording.read(i)?;
-        if let Some(middle) = scan.surface(&frame.depth, frame.size, frame.lens, cores())?.middle() {
+        if let Some(middle) = scan.surface(&frame.depth, frame.size, frame.lens, cores())?.middle_of(LITTLE) {
             let pose = poses[i].unwrap();
-            shift = Some(scan.centred(&pose, middle).after(&pose.inverse()));
+            let there = scan.centred(&pose, middle);
+            let near = there.t.iter().zip(pose.t).all(|(a, b)| (a - b).abs() < scan.side() / 8.0);
+            // By whole steps, so that a model stays the same.
+            let steps = std::array::from_fn(|k| ((there.t[k] - pose.t[k]) / spacing).round() * spacing);
+            shift = Some(if settled && near { Pose::default() } else { Pose { t: steps, ..Pose::default() } });
             break;
         }
     }
@@ -526,7 +531,7 @@ fn build(scan: &mut Scan, recording: &Recording, mut poses: Vec<Option<Pose>>, n
     }
     notes.level = Some((scan.level, scan.table));
     notes.poses = poses;
-    notes.spacing = Some(spacing);
+    notes.spacing = Some(scan.spacing());
     notes.range = Some(scan.range);
     notes.markers = Some(scan.markers.clone());
     Ok(())
@@ -589,7 +594,7 @@ pub fn refine(scan: &mut Scan, recording: &Recording, notes: &mut Notes, spacing
 }
 
 /// Offline: refines a saved scan and writes its model as `model.ply` next to the frames.
-pub fn run(dir: &Path, spacing: Option<f64>, points: bool) -> Result<Value, String> {
+pub fn run(dir: &Path, spacing: Option<f64>, points: bool, asc: bool) -> Result<Value, String> {
     let recording = Recording::open(dir)?;
     // Keeps other programs, such as the live view, from changing the scan meanwhile.
     let _held = Recorder::resume(&recording)?;
@@ -615,9 +620,15 @@ pub fn run(dir: &Path, spacing: Option<f64>, points: bool) -> Result<Value, Stri
         notes.level = Some(better);
     }
     notes.save(dir)?;
+    // It may have had to be coarser.
+    let spacing = scan.spacing();
     let mesh = finish.build(corners, spacing, &scan.level, scan.table);
     let file = dir.join("model.ply");
     std::fs::write(&file, mesh.ply(spacing, &scan.level)).map_err(|e| format!("{}: {e}", file.display()))?;
+    if asc {
+        let file = dir.join("model.asc");
+        std::fs::write(&file, mesh.asc(spacing, &scan.level)).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
     Ok(json!({
         "frames": recording.len(), "used": report.frames, "found_again": report.found,
         "apart_mm": { "before": between(report.before), "after": between(report.after) },
