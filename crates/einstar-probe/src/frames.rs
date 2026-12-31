@@ -1,0 +1,612 @@
+//! Keeps every depth image of a scan on disk, so that the scan can be opened again,
+//! taken back a few seconds, or refined afterwards.
+//!
+//! A scan is a folder with two files. `frames.bin` only ever grows: the 8 bytes `MAGIC`,
+//! then one block per frame: `FRAM`, a 4-byte little-endian length, that many bytes of
+//! JSON, then the parts the JSON lists. A program that stops in the middle of a block
+//! loses that block only. `scan.json` holds what was decided afterwards: better places,
+//! frames taken back, and what to leave out of the model.
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
+use serde_json::{json, Value};
+
+use crate::calibration::Camera;
+use crate::markers::Ticked;
+use crate::track::Pose;
+
+const MAGIC: &[u8; 8] = b"EINFRM01";
+const BLOCK: &[u8; 4] = b"FRAM";
+const FRAMES: &str = "frames.bin";
+const NOTES: &str = "scan.json";
+/// Frames that may wait for the disk.
+const WAITING: usize = 32;
+/// Parts longer than this are not ours; a damaged length must not fill the memory.
+const LONGEST: u64 = 64 << 20;
+
+/// One depth image and what was known about it when it was taken.
+#[derive(Clone)]
+pub struct Frame {
+    pub id: u32,
+    /// Counts how often the scan started over by itself; only the last run counts.
+    pub run: u32,
+    /// Where the scanner was, if the image could be joined.
+    pub pose: Option<Pose>,
+    pub lens: [f64; 3],
+    /// Colour camera at its full size, relative to the depth image's view.
+    pub camera: Camera,
+    pub size: (usize, usize),
+    /// Tenths of a millimetre, 0 where unknown.
+    pub depth: Vec<u16>,
+    /// Three bytes per pixel.
+    pub color: Option<Vec<u8>>,
+}
+
+fn pose_json(p: &Pose) -> Value {
+    json!(p.r.iter().flatten().chain(&p.t).collect::<Vec<_>>())
+}
+
+fn numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
+    let list: Vec<f64> = v.as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?;
+    list.try_into().ok()
+}
+
+fn pose_from(v: &Value) -> Option<Pose> {
+    let n = numbers::<12>(v)?;
+    Some(Pose { r: std::array::from_fn(|i| std::array::from_fn(|j| n[i * 3 + j])), t: [n[9], n[10], n[11]] })
+}
+
+fn camera_json(c: &Camera) -> Value {
+    json!({ "lens": [c.fx, c.fy, c.cx, c.cy], "distortion": c.dist, "place": pose_json(&Pose { r: c.r, t: c.t }) })
+}
+
+fn camera_from(v: &Value) -> Option<Camera> {
+    let [fx, fy, cx, cy] = numbers(&v["lens"])?;
+    let place = pose_from(&v["place"])?;
+    Some(Camera { fx, fy, cx, cy, dist: numbers(&v["distortion"])?, r: place.r, t: place.t })
+}
+
+fn squeeze(data: &[u8]) -> Vec<u8> {
+    let mut out = DeflateEncoder::new(Vec::with_capacity(data.len() / 2), Compression::fast());
+    out.write_all(data).and_then(|()| out.finish()).expect("writing to memory")
+}
+
+fn unsqueeze(data: &[u8], length: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(length);
+    DeflateDecoder::new(data).take(length as u64 + 1).read_to_end(&mut out).map_err(|e| format!("damaged frame: {e}"))?;
+    if out.len() != length {
+        return Err("damaged frame: wrong size".into());
+    }
+    Ok(out)
+}
+
+/// Neighbouring depths are alike, so differences pack much smaller than the depths.
+fn pack_depth(depth: &[u16]) -> Vec<u8> {
+    let mut before = 0;
+    let steps: Vec<u16> = depth.iter().map(|&z| z.wrapping_sub(std::mem::replace(&mut before, z))).collect();
+    let halves = steps.iter().map(|s| s.to_le_bytes()[0]).chain(steps.iter().map(|s| s.to_le_bytes()[1]));
+    squeeze(&halves.collect::<Vec<u8>>())
+}
+
+fn unpack_depth(data: &[u8], pixels: usize) -> Result<Vec<u16>, String> {
+    let bytes = unsqueeze(data, pixels * 2)?;
+    let (low, high) = bytes.split_at(pixels);
+    let mut z = 0u16;
+    Ok(low.iter().zip(high).map(|(&a, &b)| {
+        z = z.wrapping_add(u16::from_le_bytes([a, b]));
+        z
+    }).collect())
+}
+
+fn pack_color(rgb: &[u8]) -> Vec<u8> {
+    squeeze(&(0..rgb.len()).map(|i| rgb[i].wrapping_sub(if i < 3 { 0 } else { rgb[i - 3] })).collect::<Vec<u8>>())
+}
+
+fn unpack_color(data: &[u8], length: usize) -> Result<Vec<u8>, String> {
+    let mut rgb = unsqueeze(data, length)?;
+    (3..rgb.len()).for_each(|i| rgb[i] = rgb[i].wrapping_add(rgb[i - 3]));
+    Ok(rgb)
+}
+
+fn block(f: &Frame) -> Vec<u8> {
+    let depth = pack_depth(&f.depth);
+    let color = f.color.as_deref().map(pack_color).unwrap_or_default();
+    let head = json!({
+        "id": f.id, "run": f.run, "pose": f.pose.as_ref().map(pose_json), "lens": f.lens, "camera": camera_json(&f.camera),
+        "size": [f.size.0, f.size.1], "color_bytes": f.color.as_ref().map(Vec::len), "parts": [depth.len(), color.len()],
+    })
+    .to_string();
+    let mut out = Vec::with_capacity(8 + head.len() + depth.len() + color.len());
+    out.extend(BLOCK);
+    out.extend((head.len() as u32).to_le_bytes());
+    out.extend(head.as_bytes());
+    out.extend(depth);
+    out.extend(color);
+    out
+}
+
+/// What was decided about a scan after its frames were taken.
+#[derive(Clone, Default)]
+pub struct Notes {
+    /// Grid spacing in mm the model was last built with.
+    pub spacing: Option<f64>,
+    /// Distances from the scanner that are used, in mm.
+    pub range: Option<[f64; 2]>,
+    /// The kinds of stickers and tags that were looked for.
+    pub markers: Option<Ticked>,
+    /// From the space the places are in to the levelled space, and whether there is a
+    /// table at height 0 there.
+    pub level: Option<(Pose, bool)>,
+    /// Better places than the ones in the frames, by frame, for as many as there were then.
+    pub poses: Vec<Option<Pose>>,
+    /// Frames taken back.
+    pub dropped: Vec<usize>,
+    /// What the page wants left out or filled in, as `Finish` in `mesh` writes it.
+    pub finish: Value,
+}
+
+impl Notes {
+    /// Without a file there are none yet. A file that cannot be read is an error: taking it
+    /// for empty would lose what it says with the next save.
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        let path = dir.join(NOTES);
+        let text = match std::fs::read(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Notes::default()),
+            other => other.map_err(|e| format!("{}: {e}", path.display()))?,
+        };
+        let read = || -> Option<Notes> {
+            let v: Value = serde_json::from_slice(&text).ok()?;
+            Some(Notes {
+                spacing: v["spacing_mm"].as_f64().filter(|s| (0.1..=10.0).contains(s)),
+                range: numbers(&v["range_mm"]),
+                markers: Ticked::from_json(&v["markers"]),
+                level: pose_from(&v["level"]).map(|l| (l, v["table"] == true)),
+                poses: v["poses"].as_array()?.iter().map(pose_from).collect(),
+                dropped: v["dropped"].as_array()?.iter().filter_map(|i| i.as_u64().map(|i| i as usize)).collect(),
+                finish: v["finish"].clone(),
+            })
+        };
+        read().ok_or_else(|| format!("{} is damaged; without that file the scan opens as it was first scanned", path.display()))
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        let v = json!({
+            "spacing_mm": self.spacing, "range_mm": self.range, "level": self.level.map(|l| pose_json(&l.0)),
+            "table": self.level.is_some_and(|l| l.1), "poses": self.poses.iter().map(|p| p.as_ref().map(pose_json)).collect::<Vec<_>>(),
+            "dropped": self.dropped, "finish": self.finish, "markers": self.markers.as_ref().map(Ticked::json),
+        });
+        // The old file stays whole until the new one is.
+        let (file, new) = (dir.join(NOTES), dir.join("scan.json.new"));
+        let write = || {
+            let mut out = File::create(&new)?;
+            out.write_all(v.to_string().as_bytes())?;
+            // Else a power cut can leave the new name with nothing in it.
+            out.sync_all()?;
+            drop(out);
+            std::fs::rename(&new, &file)
+        };
+        write().map_err(|e: std::io::Error| format!("{}: {e}", file.display()))
+    }
+}
+
+struct Entry {
+    at: u64,
+    /// Null where the file is damaged; that frame belongs to no run and is never used.
+    head: Value,
+    parts: [u64; 2],
+}
+
+/// The frames of a scan on disk.
+pub struct Recording {
+    pub dir: PathBuf,
+    entries: Vec<Entry>,
+    /// Where the last whole block ends.
+    end: u64,
+}
+
+impl Recording {
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let path = dir.join(FRAMES);
+        let err = |e: std::io::Error| format!("{}: {e}", path.display());
+        let file = File::open(&path).map_err(err)?;
+        let length = file.metadata().map_err(err)?.len();
+        let mut file = BufReader::new(file);
+        let mut magic = [0; 8];
+        file.read_exact(&mut magic).map_err(err)?;
+        if &magic != MAGIC {
+            return Err(format!("{}: not a file with scan frames", path.display()));
+        }
+        let mut entries = Vec::new();
+        let mut end = 8;
+        loop {
+            file.seek(SeekFrom::Start(end)).map_err(err)?;
+            let found = match Self::entry(&mut file, end, length).map_err(err)? {
+                Some(found) => found,
+                // Damaged here, or the last block was cut short.
+                None => match Self::after_damage(&mut file, end + 1, length).map_err(err)? {
+                    Some(found) => {
+                        // Keeps the count, so that the notes still belong to the right frames.
+                        entries.push(Entry { at: end, head: Value::Null, parts: [0; 2] });
+                        found
+                    }
+                    None => break,
+                },
+            };
+            entries.push(found.0);
+            end = found.1;
+        }
+        Ok(Recording { dir: dir.into(), entries, end })
+    }
+
+    /// The next whole block from `at` on.
+    fn after_damage(file: &mut BufReader<File>, mut at: u64, length: u64) -> std::io::Result<Option<(Entry, u64)>> {
+        let mut part = Vec::new();
+        while at < length {
+            file.seek(SeekFrom::Start(at))?;
+            part.clear();
+            file.by_ref().take(1 << 20).read_to_end(&mut part)?;
+            for k in (0..part.len().saturating_sub(3)).filter(|&k| &part[k..k + 4] == BLOCK) {
+                file.seek(SeekFrom::Start(at + k as u64))?;
+                if let Some(found) = Self::entry(file, at + k as u64, length)? {
+                    return Ok(Some(found));
+                }
+            }
+            // The mark can lie across two parts.
+            at += part.len().saturating_sub(3).max(1) as u64;
+        }
+        Ok(None)
+    }
+
+    /// The block at `at`; none if there is no whole one.
+    fn entry(file: &mut impl Read, at: u64, length: u64) -> std::io::Result<Option<(Entry, u64)>> {
+        let mut read = |size: usize| {
+            let mut data = vec![0; size];
+            match file.read_exact(&mut data) {
+                Ok(()) => Ok(Some(data)),
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        let Some(start) = read(8)? else { return Ok(None) };
+        let size = u64::from(u32::from_le_bytes(start[4..].try_into().unwrap()));
+        if &start[..4] != BLOCK || size > 1 << 20 {
+            return Ok(None);
+        }
+        let Some(head) = read(size as usize)? else { return Ok(None) };
+        let Ok(head) = serde_json::from_slice::<Value>(&head) else { return Ok(None) };
+        let [Some(a), Some(b)] = [0, 1].map(|k| head["parts"][k].as_u64().filter(|&p| p <= LONGEST)) else { return Ok(None) };
+        let data = at + 8 + size;
+        let next = data + a + b;
+        Ok((next <= length).then_some((Entry { at: data, head, parts: [a, b] }, next)))
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Where each frame was taken from, as far as known. Frames of earlier runs do not
+    /// belong to the model, and neither do those taken back.
+    pub fn poses(&self, notes: &Notes) -> Vec<Option<Pose>> {
+        let run = |e: &Entry| e.head["run"].as_u64();
+        let last = self.entries.last().and_then(run);
+        let mut poses: Vec<_> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| if run(e) != last { None } else { notes.poses.get(i).copied().unwrap_or_else(|| pose_from(&e.head["pose"])) })
+            .collect();
+        for &i in &notes.dropped {
+            if let Some(p) = poses.get_mut(i) {
+                *p = None;
+            }
+        }
+        poses
+    }
+
+    /// Whether a frame may be used at all.
+    pub fn usable(&self, i: usize, notes: &Notes) -> bool {
+        self.entries.last().is_some_and(|l| l.head["run"] == self.entries[i].head["run"]) && !notes.dropped.contains(&i)
+    }
+
+    pub fn read(&self, i: usize) -> Result<Frame, String> {
+        let e = &self.entries[i];
+        let path = self.dir.join(FRAMES);
+        let mut data = vec![0; (e.parts[0] + e.parts[1]) as usize];
+        File::open(&path)
+            .and_then(|mut f| f.seek(SeekFrom::Start(e.at)).and_then(|_| f.read_exact(&mut data)))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let bad = || format!("{}: frame {i} is damaged", path.display());
+        let h = &e.head;
+        let [w, height] = numbers::<2>(&h["size"]).ok_or_else(bad)?.map(|v| v as usize);
+        if w == 0 || height == 0 || w * height > 1 << 24 {
+            return Err(bad());
+        }
+        let (depth, color) = data.split_at(e.parts[0] as usize);
+        let color = match h["color_bytes"].as_u64().filter(|&n| n <= LONGEST) {
+            Some(n) => Some(unpack_color(color, n as usize)?),
+            None => None,
+        };
+        Ok(Frame {
+            id: h["id"].as_u64().ok_or_else(bad)? as u32,
+            run: h["run"].as_u64().ok_or_else(bad)? as u32,
+            pose: pose_from(&h["pose"]),
+            lens: numbers(&h["lens"]).ok_or_else(bad)?,
+            camera: camera_from(&h["camera"]).ok_or_else(bad)?,
+            size: (w, height),
+            depth: unpack_depth(depth, w * height)?,
+            color,
+        })
+    }
+
+    pub fn last_run(&self) -> u32 {
+        self.entries.last().and_then(|e| e.head["run"].as_u64()).unwrap_or(0) as u32
+    }
+}
+
+enum Order {
+    Keep(Box<Frame>),
+    /// Answer once everything before is on disk.
+    Settle(SyncSender<()>),
+}
+
+/// Writes frames on a thread of its own, so that tracking does not wait for the disk.
+pub struct Recorder {
+    pub dir: PathBuf,
+    orders: Option<SyncSender<Order>>,
+    writer: Option<JoinHandle<()>>,
+    problem: Arc<Mutex<Option<String>>>,
+    written: Arc<AtomicU64>,
+}
+
+impl Recorder {
+    /// A new folder in `scans`, named after the time.
+    pub fn create(scans: &Path) -> Result<Self, String> {
+        let name = time_name();
+        let dir = (1..100)
+            .map(|n| scans.join(if n == 1 { name.clone() } else { format!("{name} ({n})") }))
+            .find(|d| !d.exists())
+            .ok_or("no free folder name")?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = dir.join(FRAMES);
+        let file = alone(OpenOptions::new().write(true).create_new(true)).open(&path).and_then(|mut f| f.write_all(MAGIC).map(|()| f)).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self::on(dir, file, 8))
+    }
+
+    /// Goes on with a scan that was opened.
+    pub fn resume(recording: &Recording) -> Result<Self, String> {
+        let path = recording.dir.join(FRAMES);
+        let file = alone(OpenOptions::new().write(true)).open(&path).map_err(|e| format!("{}: {e} (is it open in another program?)", path.display()))?;
+        Ok(Self::on(recording.dir.clone(), file, recording.end))
+    }
+
+    fn on(dir: PathBuf, mut file: File, size: u64) -> Self {
+        let (orders, inbox) = sync_channel(WAITING);
+        let problem = Arc::new(Mutex::new(None));
+        let written = Arc::new(AtomicU64::new(size));
+        let (trouble, count) = (problem.clone(), written.clone());
+        let writer = std::thread::spawn(move || {
+            // Only when there is something new, a block that was cut short makes way for it.
+            let mut ready = false;
+            for order in inbox {
+                match order {
+                    Order::Keep(frame) => {
+                        // After a failed write the file ends with half a block; stop there.
+                        if trouble.lock().unwrap().is_some() {
+                            continue;
+                        }
+                        let block = block(&frame);
+                        if !ready {
+                            if let Err(e) = file.set_len(size).and_then(|()| file.seek(SeekFrom::End(0))) {
+                                *trouble.lock().unwrap() = Some(e.to_string());
+                                continue;
+                            }
+                            ready = true;
+                        }
+                        match file.write_all(&block) {
+                            Ok(()) => _ = count.fetch_add(block.len() as u64, Ordering::Relaxed),
+                            Err(e) => *trouble.lock().unwrap() = Some(e.to_string()),
+                        }
+                    }
+                    Order::Settle(done) => _ = done.send(()),
+                }
+            }
+        });
+        Recorder { dir, orders: Some(orders), writer: Some(writer), problem, written }
+    }
+
+    /// Fails when an earlier frame could not be written.
+    pub fn keep(&self, frame: Frame) -> Result<(), String> {
+        if let Some(e) = self.problem.lock().unwrap().as_ref() {
+            return Err(e.clone());
+        }
+        let orders = self.orders.as_ref().expect("only taken when dropped");
+        orders.send(Order::Keep(Box::new(frame))).map_err(|_| "the writer stopped".into())
+    }
+
+    /// Waits until everything is on disk.
+    pub fn settle(&self) {
+        let (done, wait) = sync_channel(1);
+        if self.orders.as_ref().is_some_and(|o| o.send(Order::Settle(done)).is_ok()) {
+            wait.recv().ok();
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.orders = None;
+        if let Some(writer) = self.writer.take() {
+            writer.join().ok();
+        }
+    }
+}
+
+/// No other program may write to the file at the same time, or the two would destroy it.
+fn alone(options: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const READ: u32 = 1;
+        options.share_mode(READ);
+    }
+    options
+}
+
+/// The scans in a folder, newest first: name and size.
+pub fn list(scans: &Path) -> Vec<(String, u64)> {
+    let mut found: Vec<_> = std::fs::read_dir(scans)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path().join(FRAMES).metadata().ok()?.len())))
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found
+}
+
+/// The folder of a scan called `name`. Names come from the page, so nothing but a scan
+/// that is really there is accepted.
+pub fn find(scans: &Path, name: &str) -> Option<PathBuf> {
+    list(scans).into_iter().any(|(n, _)| n == name).then(|| scans.join(name))
+}
+
+/// Copies the frames and notes of a scan into an empty folder. It counts as a scan only
+/// when it is whole. Returns the bytes copied.
+pub fn copy(from: &Path, to: &Path) -> std::io::Result<u64> {
+    if from.join(NOTES).exists() {
+        std::fs::copy(from.join(NOTES), to.join(NOTES))?;
+    }
+    let part = to.join("frames.bin.part");
+    let bytes = std::fs::copy(from.join(FRAMES), &part)?;
+    std::fs::rename(&part, to.join(FRAMES)).map(|()| bytes)
+}
+
+/// The local time as a folder name.
+#[cfg(windows)]
+pub fn time_name() -> String {
+    unsafe extern "system" {
+        fn GetLocalTime(time: *mut [u16; 8]);
+    }
+    let mut t = [0u16; 8];
+    // SAFETY: SYSTEMTIME is eight 16-bit numbers.
+    unsafe { GetLocalTime(&mut t) };
+    let [year, month, _, day, hour, minute, second, _] = t;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}")
+}
+
+#[cfg(not(windows))]
+pub fn time_name() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("scan {}", now.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(id: u32, run: u32, pose: Option<Pose>) -> Frame {
+        let size = (40, 30);
+        Frame {
+            id,
+            run,
+            pose,
+            lens: [500.5, 20.25, 15.125],
+            camera: Camera { fx: 1.0, fy: 2.0, cx: 3.0, cy: 4.0, dist: [0.1, 0.2, 0.3, 0.4, 0.5], r: Pose::default().r, t: [7.0, 8.0, 9.0] },
+            size,
+            depth: (0..size.0 * size.1).map(|i| if i % 7 == 0 { 0 } else { 3000 + (i as u16 * 31) % 900 }).collect(),
+            color: (id % 2 == 0).then(|| (0..300u32).map(|i| (i * i % 251) as u8).collect()),
+        }
+    }
+
+    #[test]
+    fn damage_costs_only_the_damaged_frame() {
+        let scans = std::env::temp_dir().join(format!("einstar-damage-{}", std::process::id()));
+        let recorder = Recorder::create(&scans).unwrap();
+        let dir = recorder.dir.clone();
+        let place = Some(Pose::default());
+        (0..20).for_each(|i| recorder.keep(frame(i, 0, place)).unwrap());
+        recorder.settle();
+        // While it is being written, others may look but not write.
+        let seen = Recording::open(&dir).unwrap();
+        assert!(seen.len() == 20 && Recorder::resume(&seen).is_err());
+        drop(recorder);
+
+        let path = dir.join(FRAMES);
+        let mut data = std::fs::read(&path).unwrap();
+        data[seen.entries[5].at as usize - 3] = b'#';
+        std::fs::write(&path, &data).unwrap();
+        let r = Recording::open(&dir).unwrap();
+        let known: Vec<bool> = r.poses(&Notes::default()).iter().map(Option::is_some).collect();
+        assert_eq!((r.len(), known.iter().filter(|k| !**k).count(), known[5]), (20, 1, false));
+        assert!(r.read(5).is_err() && r.read(6).unwrap().id == 6 && !r.usable(5, &Notes::default()));
+        // Just opening changes nothing on disk.
+        drop(Recorder::resume(&r).unwrap());
+        assert!(std::fs::read(&path).unwrap() == data);
+
+        std::fs::write(dir.join(NOTES), "").unwrap();
+        assert!(Notes::load(&dir).is_err());
+        std::fs::remove_dir_all(&scans).unwrap();
+    }
+
+    #[test]
+    fn frames_come_back_as_they_were() {
+        let scans = std::env::temp_dir().join(format!("einstar-frames-{}", std::process::id()));
+        let place = Pose { t: [1.5, -2.0, 0.1], ..Pose::default() };
+        let recorder = Recorder::create(&scans).unwrap();
+        let dir = recorder.dir.clone();
+        recorder.keep(frame(1, 0, Some(place))).unwrap();
+        recorder.keep(frame(2, 1, Some(place))).unwrap();
+        recorder.keep(frame(3, 1, None)).unwrap();
+        recorder.settle();
+        assert_eq!(recorder.bytes(), dir.join(FRAMES).metadata().unwrap().len());
+        drop(recorder);
+
+        let r = Recording::open(&dir).unwrap();
+        assert_eq!((r.len(), r.last_run()), (3, 1));
+        for (i, id) in [(0, 1), (1, 2), (2, 3)] {
+            let (a, b) = (r.read(i).unwrap(), frame(id, 0, None));
+            assert!(a.id == id && a.depth == b.depth && a.color == b.color && a.lens == b.lens && a.camera.dist == b.camera.dist && a.camera.t == b.camera.t);
+        }
+        // Only the last run counts, and what was taken back does not.
+        let known = |notes: &Notes| r.poses(notes).iter().map(Option::is_some).collect::<Vec<_>>();
+        assert_eq!(known(&Notes::default()), [false, true, false]);
+        let notes = Notes { spacing: Some(0.5), range: Some([200.0, 400.0]), level: Some((place, true)), poses: vec![None, Some(place), Some(place)], dropped: vec![1], finish: json!({ "a": 1 }), markers: Some(Ticked::all()) };
+        notes.save(&dir).unwrap();
+        assert!(Notes::load(&dir).is_ok() && Notes::load(&scans).unwrap().poses.is_empty());
+        let notes = Notes::load(&dir).unwrap();
+        assert_eq!((known(&notes), notes.spacing, &notes.finish), (vec![false, false, true], Some(0.5), &json!({ "a": 1 })));
+        assert_eq!(notes.markers, Some(Ticked::all()));
+        assert_eq!((notes.range, notes.level.map(|l| (l.0.t, l.1))), (Some([200.0, 400.0]), Some((place.t, true))));
+        assert!(!r.usable(0, &notes) && !r.usable(1, &notes) && r.usable(2, &notes));
+
+        // A torn last block is left out, and writing goes on in its place.
+        let path = dir.join(FRAMES);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 5]).unwrap();
+        let r = Recording::open(&dir).unwrap();
+        assert_eq!(r.len(), 2);
+        let recorder = Recorder::resume(&r).unwrap();
+        recorder.keep(frame(4, 1, None)).unwrap();
+        drop(recorder);
+        let r = Recording::open(&dir).unwrap();
+        assert_eq!((r.len(), r.read(2).unwrap().id), (3, 4));
+
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        assert_eq!(find(&scans, name), Some(dir.clone()));
+        assert!(find(&scans, "..").is_none() && find(&scans, "").is_none() && find(&scans, "C:\\").is_none());
+        std::fs::remove_dir_all(&scans).unwrap();
+    }
+}

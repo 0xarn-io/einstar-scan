@@ -1,0 +1,1499 @@
+//! The window: what is where, what can be pressed and what it says.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+
+use egui::{pos2, vec2, Align2, Color32, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureId, Ui, ViewportCommand};
+use egui_wgpu::{RenderState, WgpuConfiguration, WgpuSetup, WgpuSetupExisting};
+use serde_json::json;
+use solidcraft_theme::{AccentRamp, TabAccent, Tokens};
+use solidcraft_ui_kit::app_bar::{self, Control};
+use solidcraft_ui_kit::frame::Side;
+use solidcraft_ui_kit::ribbon::{self, ButtonSize};
+use solidcraft_ui_kit::view_compass::{self, Compass, Drag, ViewAction, ViewAxes};
+use solidcraft_ui_kit::window_chrome::{self, TitleBar};
+use solidcraft_ui_kit::{self as ui_kit, toast, BackingTooltipExt as _, Container, Item, Menu, Panel, Segments, Slider, StatusTone, Surface, WorkspaceOptions, SHELL_GAP};
+use solidcraft_window_gpu::runner::{self, App, Created, Frame, RunOptions};
+
+use crate::calibrate::{self, Desk, Press, Room, Step};
+use crate::camera::{dot, V3};
+use crate::follow::{follow, loader, News};
+use crate::pictures::{advice, Mark};
+use crate::scene::{grid_step, Colours, Model, Scene};
+use crate::status::{day, size, Do, Status, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
+use crate::view::{Tool, View};
+use crate::{look, stickers, Gpu, Host, Marker};
+
+pub const NAME: &str = "Einstar Scan";
+
+/// Around tags the scan knows, and around stickers it knows.
+const KNOWN: Color32 = Color32::from_rgb(120, 214, 150);
+const KNOWN_STICKER: Color32 = Color32::from_rgb(196, 168, 255);
+
+const BAR: f32 = app_bar::HEIGHT;
+const RIBBON: f32 = ribbon::GROUP_HEIGHT + 2.0 * ribbon::CARD_INSET;
+const STRIP: f32 = 34.0;
+/// The compass's circle, and the room it takes.
+const COMPASS: f32 = 49.5;
+const PICTURES: [(usize, &str); 4] = [(DEPTH, "Depth"), (COLOR, "Colour"), (LEFT, "Left infrared"), (RIGHT, "Right infrared")];
+/// What surfaces can be coloured by.
+const COLOURS: [(Colours, &str, &str); 4] =
+    [(Colours::Plain, "Plain", "plain"), (Colours::Camera, "Camera colour", "camera"), (Colours::Quality, "Scan quality", "quality"), (Colours::Distance, "Distance (live)", "distance")];
+const DETAILS: [f64; 3] = [0.5, 1.0, 2.0];
+const HOLES: [&str; 3] = ["keep", "small", "all"];
+
+/// Held while a file is being written.
+pub static WRITING: Mutex<()> = Mutex::new(());
+
+pub fn run(host: Arc<dyn Host>, gpu: Option<Gpu>) -> Result<(), String> {
+    look::install();
+    solidcraft_theme::set_dark(true);
+    let mut wgpu = WgpuConfiguration::default();
+    if let Some(Gpu { instance, adapter, device, queue }) = gpu {
+        wgpu.wgpu_setup = WgpuSetup::Existing(WgpuSetupExisting { instance, adapter, device, queue });
+    }
+    let options = RunOptions {
+        viewport: window_chrome::viewport(NAME, "einstar-scan", true).with_icon(look::icon()),
+        event_loop_builder: None,
+        wgpu,
+        renderer: Default::default(),
+        transparent: false,
+        window_settings: None,
+        surface_host: None,
+        memory: None,
+    };
+    runner::run(options, move |created| Box::new(Window::new(host, created))).map_err(|e| e.to_string())
+}
+
+/// The drawing of the 3D view as the window's own renderer knows it.
+struct Drawing {
+    render: RenderState,
+    scene: Scene,
+    shown: Option<(TextureId, [u32; 2])>,
+}
+
+/// Why the program is to end.
+#[derive(Clone, Copy, PartialEq)]
+enum Leave {
+    Close,
+    /// To look for the scanner again.
+    Again,
+}
+
+struct Window {
+    host: Arc<dyn Host>,
+    news: Receiver<News>,
+    ask_model: Option<Sender<()>>,
+    loaded: Receiver<Option<Result<Model, (u64, String)>>>,
+    loading: bool,
+    /// The model that could not be shown; asking again would not help.
+    failed: Option<u64>,
+    drawing: Option<Drawing>,
+    status: Status,
+    /// Counts new scans; None until the program first said something.
+    start: Option<u64>,
+    view: View,
+    images: [Option<TextureHandle>; 4],
+    /// A picture shown big in place of the 3D view.
+    big: Option<usize>,
+    /// Share of the depth picture that is known, and the distance to the middle of it.
+    found: Option<(f64, Option<usize>)>,
+    /// Where the pointer is on the depth picture.
+    pointed: Option<[f64; 2]>,
+    /// News of the last press, until when it is shown, and whether it is bad.
+    notice: Option<(String, f64, bool)>,
+    /// The program was to end, and the question whether that is meant is open.
+    asking: Option<Leave>,
+    /// The answer was yes.
+    ending: bool,
+    /// Since when the window is put away with the program running.
+    away: Option<f64>,
+    /// The program's own message that was closed.
+    closed: Option<String>,
+    range: [f64; 2],
+    /// The range is being typed or dragged; it is sent when that is done.
+    ranging: bool,
+    chooser: Option<(PathBuf, Vec<(String, u64)>)>,
+    /// The stickers and tags on the colour picture.
+    marks: Vec<Mark>,
+    /// All kinds of stickers and tags there are.
+    markers: Vec<Marker>,
+    /// The list of them is open.
+    ticking: bool,
+    /// Which kind of tags to print, and the number of the first one on the sheet.
+    sheet: Option<usize>,
+    first_tag: u64,
+    /// What to say about a file that was written; None when that was given up.
+    files: (Sender<Result<Option<String>, String>>, Receiver<Result<Option<String>, String>>),
+    saving: bool,
+    compass: Drag,
+    /// The card for calibrations is open in place of the settings.
+    calibrating: bool,
+    desk: Desk,
+    room: Room,
+    settings_width: f32,
+    pictures_width: f32,
+    /// How high the two cards must be for what is in them.
+    settings_height: f32,
+    pictures_height: f32,
+    /// How long the last drawings took, while they are shown (F12).
+    times: Option<VecDeque<f32>>,
+}
+
+impl Window {
+    fn new(host: Arc<dyn Host>, created: Created) -> Self {
+        let ctx = created.ctx;
+        look::fonts(&ctx);
+        solidcraft_theme::apply(&ctx);
+        host.window_opened();
+        let drawing = created.render_state.map(|render| Drawing { scene: Scene::new(&render.device, &render.queue), render, shown: None });
+        let (ask_model, loaded) = match &drawing {
+            Some(d) => {
+                let (ask, loaded) = loader(host.clone(), ctx.clone(), d.render.device.clone(), d.render.queue.clone());
+                (Some(ask), loaded)
+            }
+            None => (None, channel().1),
+        };
+        Window {
+            news: follow(host.clone(), ctx),
+            markers: host.markers(),
+            host,
+            ask_model,
+            loaded,
+            loading: false,
+            failed: None,
+            drawing,
+            status: Status::default(),
+            start: None,
+            view: View::new(),
+            images: [const { None }; 4],
+            big: None,
+            found: None,
+            pointed: None,
+            notice: None,
+            asking: None,
+            ending: false,
+            away: None,
+            closed: None,
+            range: [0.0, 1000.0],
+            ranging: false,
+            chooser: None,
+            marks: Vec::new(),
+            ticking: false,
+            sheet: None,
+            first_tag: 0,
+            files: channel(),
+            saving: false,
+            compass: Drag::default(),
+            calibrating: false,
+            desk: Desk::default(),
+            room: Room::default(),
+            settings_width: 250.0,
+            pictures_width: 270.0,
+            settings_height: f32::MAX,
+            pictures_height: f32::MAX,
+            times: None,
+        }
+    }
+
+    fn send(&mut self, now: f64, path: &str, query: &str) {
+        self.send_with(now, path, query, &[]);
+    }
+
+    fn send_with(&mut self, now: f64, path: &str, query: &str, body: &[u8]) {
+        // Why the last press did nothing is shown for a while.
+        self.notice = self.host.send(path, query, body).err().map(|why| (why, now + 5.0, true));
+    }
+
+    fn take_news(&mut self, ctx: &egui::Context, now: f64) {
+        loop {
+            let news = match self.news.try_recv() {
+                Ok(news) => news,
+                Err(TryRecvError::Empty) => break,
+                // Better no window than one that shows an old state.
+                Err(TryRecvError::Disconnected) => panic!("no more news"),
+            };
+            let status = news.status;
+            // A new scan starts with an empty view; with the lights off, the last picture is old.
+            if status.phase == "starting" && self.status.phase != "starting" || status.scan.start != self.status.scan.start && !status.some() {
+                self.view.restart();
+                self.found = None;
+                if let Some(d) = &mut self.drawing {
+                    d.scene.show(None);
+                }
+            }
+            // So is what the 3D view showed of it.
+            if self.status.running() && !status.running() {
+                self.view.restart();
+                self.found = None;
+                if let Some(d) = &mut self.drawing {
+                    d.scene.show(None);
+                }
+            }
+            if self.start.is_some_and(|s| s != status.scan.start) {
+                self.view.forget();
+            }
+            self.start = Some(status.scan.start);
+            if status.scan.range != self.status.scan.range && !self.ranging {
+                self.range = status.scan.range;
+            }
+            for (k, image) in news.images.into_iter().enumerate() {
+                // What was seen before the lights went off must not pass for what is there now.
+                if !status.shows(k) {
+                    self.images[k] = None;
+                    continue;
+                }
+                let Some(image) = image else { continue };
+                match &mut self.images[k] {
+                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                    none => *none = Some(ctx.load_texture(format!("picture {k}"), image, egui::TextureOptions::LINEAR)),
+                }
+            }
+            if let Some(marks) = news.marks {
+                self.marks = marks;
+            }
+            if !status.shows(COLOR) {
+                self.marks.clear();
+            }
+            if let Some(seen) = news.depth.filter(|_| status.shows(DEPTH)) {
+                self.found = Some((seen.found, seen.middle));
+                if let Some(depth) = seen.depth {
+                    if let Some(d) = &mut self.drawing {
+                        d.scene.show(Some(&depth));
+                    }
+                    self.view.show(depth);
+                }
+            }
+            self.view.dirty |= status.scan.on != self.status.scan.on || status.phase != self.status.phase || status.scan.range != self.status.scan.range;
+            self.view.join(status.some());
+            self.take_desk(news.desk);
+            self.status = status;
+            if !self.status.running() {
+                self.big = None;
+            }
+        }
+        // The model grows in the program; fetch it when there is a newer one.
+        while let Ok(result) = self.loaded.try_recv() {
+            self.loading = false;
+            match result {
+                Some(Ok(model)) if self.status.scan.model.is_some() => self.set_model(Some(Arc::new(model)), now),
+                Some(Err((version, why))) => {
+                    self.failed = Some(version);
+                    self.notice = Some((why, now + 10.0, true));
+                }
+                _ => {}
+            }
+        }
+        let have = self.shown_version();
+        match self.status.scan.model.filter(|m| m.corners > 0) {
+            None if have.is_some() => self.set_model(None, now),
+            Some(m) if ![have, self.failed].contains(&Some(m.version)) && !self.loading => {
+                self.loading = self.ask_model.as_ref().is_some_and(|ask| ask.send(()).is_ok());
+            }
+            _ => {}
+        }
+        while let Ok(result) = self.files.1.try_recv() {
+            self.saving = false;
+            self.notice = match result {
+                Ok(told) => told.map(|told| (told, now + 6.0, false)),
+                Err(why) => Some((why, now + 10.0, true)),
+            };
+        }
+    }
+
+    fn take_desk(&mut self, desk: Desk) {
+        match (&self.desk.guide, &desk.guide) {
+            (Some(was), Some(is)) if is.taken > was.taken => calibrate::beep(false),
+            // The last picture ends it all at once.
+            (Some(_), None) if desk.step == Step::Work => calibrate::beep(true),
+            (None, Some(_)) => (self.room, self.big) = (Room::default(), None),
+            _ => {}
+        }
+        // An agent or the web page may have begun it.
+        if desk.busy() && !self.desk.busy() {
+            (self.calibrating, self.chooser, self.ticking) = (true, None, false);
+        }
+        self.desk = desk;
+    }
+
+    /// What ends when the program does.
+    fn stake(&self) -> Vec<String> {
+        let mut all = self.status.at_stake(self.host.shared());
+        if self.desk.busy() {
+            all.insert(0, "The calibration is not finished. Its pictures will be lost.".into());
+        }
+        all
+    }
+
+    fn shown_version(&self) -> Option<u64> {
+        self.drawing.as_ref().and_then(|d| d.scene.model.as_ref()).map(|m| m.version)
+    }
+
+    fn set_model(&mut self, model: Option<Arc<Model>>, now: f64) {
+        if let Some(d) = &mut self.drawing {
+            d.scene.model = model.clone();
+        }
+        self.view.set_model(model, now);
+    }
+
+    /// Asks where to, then writes the model there. On a thread, as a big model takes seconds.
+    fn save(&mut self, ctx: &egui::Context, kind: &'static str) {
+        let host = self.host.clone();
+        let name = self.status.scan.saved.as_ref().map_or("scan", |s| &s.0).to_string();
+        self.store(ctx, name, kind, "", move |path| host.file(kind).and_then(|data| write(path, &data).map_err(|e| format!("Could not save {}: {e}", path.display()))));
+    }
+
+    /// Saves a sheet of tags for printing.
+    fn save_tags(&mut self, ctx: &egui::Context, id: &str, size: f64) {
+        let (host, first) = (self.host.clone(), self.first_tag);
+        let more = if self.status.scan.markers.iter().any(|m| m == id) { ". Print it at 100 %" } else { ". Print it at 100 %, and tick this kind here so that it is looked for" };
+        self.store(ctx, format!("tags {size} mm from {first}"), "pdf", more, move |path| host.tag_sheet(size, first, path));
+    }
+
+    /// Asks where to, then has the file written there. `more` is said when that is done.
+    fn store(&mut self, ctx: &egui::Context, name: String, kind: &'static str, more: &'static str, work: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
+        self.saving = true;
+        let (out, ctx) = (self.files.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let ask = rfd::FileDialog::new().set_file_name(format!("{name}.{kind}")).add_filter(kind.to_uppercase(), &[kind]);
+            let result = match ask.save_file() {
+                Some(path) => {
+                    let _writing = WRITING.lock();
+                    work(&path).map(|()| Some(format!("Saved {}{more}", path.display())))
+                }
+                None => Ok(None),
+            };
+            let _unused = out.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn act(&mut self, ctx: &egui::Context, what: &str) {
+        let now = ctx.input(|i| i.time);
+        match what {
+            "start" if !self.status.scanner => match self.stake().is_empty() {
+                true => self.host.again(),
+                false => self.asking = Some(Leave::Again),
+            },
+            "start" => self.send(now, if self.status.running() { "/stop" } else { "/start" }, ""),
+            "scan" => {
+                self.calibrating &= self.desk.busy();
+                (self.chooser, self.ticking) = (None, false);
+                self.send(now, "/scan", if self.status.scan.on { "off" } else { "on" });
+            }
+            "new" => self.send(now, "/scan", "new"),
+            "back" => self.send(now, "/back", &TAKE_BACK.to_string()),
+            "refine" => self.send(now, "/refine", ""),
+            "uncut" => self.send(now, "/uncut", ""),
+            "open" => {
+                self.chooser = if self.chooser.is_some() { None } else { Some(self.host.scans()) };
+                (self.ticking, self.calibrating) = (false, false);
+            }
+            "calibrate" => {
+                self.calibrating = !self.calibrating;
+                (self.big, self.chooser, self.ticking) = (None, None, false);
+                if !self.calibrating && self.desk.busy() {
+                    self.send(now, "/calibrate/stop", "");
+                }
+            }
+            "cut" | "measure" => {
+                let tool = if what == "cut" { Tool::Cut } else { Tool::Measure };
+                self.big = None;
+                self.view.pick_up(if self.view.tool == Some(tool) { None } else { Some(tool) });
+            }
+            "ply" => self.save(ctx, "ply"),
+            "stl" => self.save(ctx, "stl"),
+            "obj" => self.save(ctx, "obj"),
+            _ => {}
+        }
+    }
+
+    /// Whether a command can be used now, and why it is there.
+    fn command(&self, id: &str) -> (bool, &'static str) {
+        let can = |what| self.status.can(what);
+        match id {
+            "start" if !self.status.scanner => (can(Do::Connect) && !self.saving, "Looks for the scanner again; the program starts anew for that"),
+            "start" if self.desk.step == Step::Work => (false, "The calibration is being worked out"),
+            "scan" | "new" | "refine" | "open" if self.desk.busy() => (false, "Finish or stop the calibration first"),
+            "start" => (can(Do::Start), "Turns the scanner's lights and cameras on or off"),
+            "scan" => (can(Do::Scan), "Space, or the middle button on the scanner: once to look, again to scan, again to pause; hold it to turn everything off"),
+            "new" => (can(Do::New), "Starts a new scan; the last one stays saved"),
+            "back" => (can(Do::Back), "Forgets the last 3 seconds of the scan"),
+            "refine" => (can(Do::Refine), "Finds better places for all frames of this scan together, then builds the model again with the detail chosen"),
+            "cut" => (can(Do::Cut), "Draw around what should go"),
+            "uncut" => (can(Do::Uncut), "Brings back what the last cut took away (Ctrl+Z)"),
+            "measure" => (can(Do::Measure), "Distance between two points of the model"),
+            "open" => (can(Do::Open), "Opens a saved scan (Ctrl+O)"),
+            "calibrate" => (true, "Checks how exactly the scanner measures, and helps to calibrate it"),
+            "ply" | "obj" => (can(Do::Save) && !self.saving, "Saves the model as a file, with its colours"),
+            "stl" if self.status.scan.points => (false, "STL holds triangles; choose Surface for it"),
+            "stl" => (can(Do::SaveStl) && !self.saving, "Saves the model as a file for 3D printing"),
+            _ => (true, ""),
+        }
+    }
+
+    fn title_bar(&mut self, ui: &mut Ui, bar: Rect) {
+        let t = Tokens::get();
+        ui.painter().rect_filled(bar, 0.0, t.app_bar);
+        let mut chosen = None;
+        let action = TitleBar { caption_buttons: true, ..Default::default() }.show(ui, bar, |ui, content| {
+            let mut x = app_bar::paint_brand(ui.painter(), content, &|p, at| look::mark(p, at, 17.0, t.form_primary), Some(NAME)) + t.space_12;
+            let item = |ui: &mut Ui, x: &mut f32, id: &str, control: Control, tip: &str| {
+                let size = app_bar::control_size(ui.ctx(), control);
+                let rect = Rect::from_min_size(pos2(*x, bar.center().y - size.y / 2.0), size);
+                *x = rect.right() + t.space_4;
+                let response = ui.interact(rect, Id::unique(("bar", id)), Sense::click());
+                app_bar::paint_item(ui, rect, control, &response, 1.0, id);
+                if tip.is_empty() { response } else { response.backing_on_hover_text(tip) }
+            };
+            item(ui, &mut x, "line", Control::Separator, "");
+            let file = item(ui, &mut x, "file", Control::File { label: "File", enabled: true, open: false }, "");
+            let entry = |id: &str, label: &str, icon: &str| Item::action(id, label, icon).on_if(self.command(id).0);
+            let items = [
+                entry("new", "New scan", "fresh"),
+                entry("open", "Open a saved scan…", "folder").key("Ctrl+O"),
+                Item::sep(),
+                entry("ply", "Save as PLY…", "save").key("Ctrl+S"),
+                entry("stl", "Save as STL…", "save"),
+                entry("obj", "Save as OBJ…", "save"),
+            ];
+            chosen = Menu::button_items(&file, &items).map(|i| i.id);
+            for (id, icon, tip) in [("open", "folder", "Open a saved scan"), ("ply", "save", "Save the model as PLY"), ("uncut", "undo", "Undo the last cut")] {
+                let enabled = self.command(id).0;
+                if item(ui, &mut x, &format!("{id} icon"), Control::Icon { icon, size: 16.0, enabled }, tip).clicked() && enabled {
+                    chosen = Some(id.to_string());
+                }
+            }
+            // The scan's name in the middle, and the lights at the end.
+            let font = FontId::proportional(t.font_body);
+            if let Some((name, _)) = &self.status.scan.saved {
+                ui.painter().text(content.center(), Align2::CENTER_CENTER, day(name), font.clone(), t.app_bar_text);
+            }
+            let color = match self.status.phase.as_str() {
+                "on" => t.agent_ok,
+                "starting" | "stopping" | "unknown" => t.warning,
+                _ => t.icon.gamma_multiply(0.6),
+            };
+            let at = ui.painter().text(content.right_center() - vec2(t.space_16, 0.0), Align2::RIGHT_CENTER, self.status.lights(), font, t.app_bar_text);
+            ui.painter().circle_filled(at.left_center() - vec2(t.space_10, 0.0), 4.0, color);
+        });
+        if let Some(action) = action {
+            action.send(ui.ctx());
+        }
+        if let Some(id) = chosen {
+            self.act(&ui.ctx().clone(), &id);
+        }
+    }
+
+    fn ribbon(&mut self, ui: &mut Ui, rect: Rect) {
+        let t = Tokens::get();
+        let s = &self.status;
+        let running = s.running();
+        let uncut = if s.scan.cuts > 1 { format!("Undo Cut ({})", s.scan.cuts) } else { "Undo Cut".to_string() };
+        let button = |id, label, icon, pressed| ribbon::Button {
+            id,
+            run: id,
+            label,
+            name: label,
+            icon,
+            size: ButtonSize { width: ribbon::BUTTON_MAX_WIDTH, min_width: ribbon::BUTTON_MIN_WIDTH },
+            enabled: self.command(id).0,
+            planned: false,
+            pressed,
+            exit: false,
+            split: None,
+            app_paints: false,
+            covers: &[],
+        };
+        let row = ribbon::Row {
+            groups: vec![
+                group("Scanner", "lamp", vec![button("start", if !s.scanner { "Connect" } else if running { "Stop" } else { "Start" }, if running { "stop" } else { "lamp" }, false), button("calibrate", "Calibrate", "target", self.calibrating)]),
+                group(
+                    "Scan",
+                    "scan",
+                    vec![
+                        button("scan", s.scan_label(), if s.scan.on { "pause" } else { "scan" }, s.scan.on),
+                        button("back", "Take Back", "back", false),
+                        button("refine", "Refine", "refine", false),
+                        button("new", "New Scan", "fresh", false),
+                        button("open", "Open Scan", "open", self.chooser.is_some()),
+                    ],
+                ),
+                group(
+                    "Model",
+                    "cut",
+                    vec![
+                        button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)),
+                        button("uncut", &uncut, "undo", false),
+                        button("measure", "Measure", "measure", self.view.tool == Some(Tool::Measure)),
+                    ],
+                ),
+                group("Save", "export", vec![button("ply", "PLY", "export", false), button("stl", "STL", "export", false), button("obj", "OBJ", "export", false)]),
+            ],
+            labels: true,
+            small_icons: false,
+            accent: TabAccent::for_ramp(&t, AccentRamp::Main),
+            exit: false,
+            reveal: None,
+            more_tip: "More",
+            handles: ribbon::Handles {
+                button: &[],
+                button_rect: "r:rect:",
+                split: "r:split:",
+                cell: &[],
+                collapsed: "r:collapsed:",
+                section: "r:section:",
+                section_target: "r:target:",
+                group: "r:group:",
+                running: "r:running:",
+                reveal: "r:reveal",
+                more: "r:more",
+                more_row: "r:more:",
+                collapsed_count: "r:collapsed",
+                more_count: "r:count",
+                trimmed_count: "r:trimmed",
+                drag: "r:drag",
+                drag_remove: "r:remove",
+            },
+        };
+        let out = card(ui, "ribbon", rect, Surface::Chrome, |ui| ribbon::show(ui, &row, rect.shrink(ribbon::CARD_INSET), &mut |_| None));
+        for drawn in out.buttons {
+            if let Some(id) = row.groups.get(drawn.group).and_then(|g| g.buttons.get(drawn.index)).map(|b| b.id) {
+                let tip = match (id, &self.status.scan.unavailable) {
+                    ("scan", Some(why)) => format!("Scanning needs a graphics card: {why}"),
+                    _ => self.command(id).1.to_string(),
+                };
+                drawn.response.backing_on_hover_text(tip.clone()).backing_on_disabled_hover_text(tip);
+            }
+        }
+        drop(row);
+        for action in out.actions {
+            if let ribbon::Action::Run { id, .. } = action {
+                self.act(&ui.ctx().clone(), &id);
+            }
+        }
+        if let Some(item) = out.menu_picked.first() {
+            self.act(&ui.ctx().clone(), &item.id);
+        }
+    }
+
+    fn settings(&mut self, ui: &mut Ui, bounds: Rect) {
+        let now = ui.input(|i| i.time);
+        let mut width = self.settings_width;
+        let mut height = self.settings_height;
+        let options = WorkspaceOptions { id: "settings", title: "Scan settings", icon: "sliders", bounds: snug(bounds, height), fill_height: false, compact: false, editor: false, enabled: true, header_actions: None, move_command: "" };
+        let mut sent: Vec<(&str, String)> = Vec::new();
+        Panel::workspace(ui, options, &mut "left".to_string(), &mut width, |ui| fitted(ui, bounds, &mut height, |ui| {
+            let s = self.status.clone();
+            let segments = |ui: &mut Ui, label: &str, now: Option<usize>, names: &[&str], tip: &str| {
+                let mut at = now.unwrap_or(usize::MAX);
+                ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, label, |ui| ui_kit::segmented(ui, &mut at, names, Segments::default())));
+                (Some(at) != now && at < names.len()).then_some(at)
+            };
+            ui_kit::section_heading(ui, "Scan");
+            if let Some(k) = segments(ui, "Detail, mm", DETAILS.iter().position(|d| *d == s.scan.next_spacing), &["0.5", "1", "2"], "Finer detail fills up sooner. Used by the next new scan, and by Refine") {
+                sent.push(("/detail", DETAILS[k].to_string()));
+            }
+            let (mut ranging, mut changed) = (false, false);
+            for (k, label, tip) in [(0, "Nearest", "What is closer to the scanner than this is not used"), (1, "Farthest", "What is farther from the scanner than this is not used")] {
+                let field = ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, label, |ui| ui_kit::number_field(ui, &mut self.range[k], 0.0..=1000.0, 5.0, " mm")));
+                ranging |= field.has_focus() || field.dragged();
+                changed |= field.changed();
+            }
+            // Half a number is not what is meant, so only once it is finished.
+            changed |= std::mem::replace(&mut self.ranging, ranging);
+            if changed && !ranging && self.range != s.scan.range {
+                sent.push(("/range", format!("{}-{}", self.range[0], self.range[1])));
+                if self.range[0] >= self.range[1] {
+                    // This is refused, and the program says why.
+                    self.range = s.scan.range;
+                }
+            }
+            // Programs without a list have nothing to choose here.
+            if !self.markers.is_empty() {
+                section(ui, "Stickers and tags");
+                if ui_kit::row(ui, "Look for", |ui| stickers::chosen(ui, &self.markers, &s.scan.markers)).clicked() {
+                    self.ticking = !self.ticking;
+                }
+                let seen = s.in_view();
+                if !seen.is_empty() {
+                    ui_kit::status_line(ui, &seen, if s.seen.is_some() { StatusTone::Dim } else { StatusTone::Warning });
+                }
+            }
+            section(ui, "Light");
+            let mut color = s.color;
+            if ui_kit::checkbox(ui, "Colour light", &mut color).backing_on_hover_text("White light and the colour camera").changed() {
+                sent.push(("/color", if color { "on" } else { "off" }.into()));
+            }
+            let mut brightness = s.brightness;
+            ui_kit::row(ui, "Brightness", |ui| ui_kit::slider(ui, &mut brightness, -3..=3, Slider { step: Some(1.0), format: |v| format!("{v:+.0}"), integer: true, ..Default::default() }));
+            if brightness != s.brightness {
+                sent.push(("/brightness", brightness.to_string()));
+            }
+            section(ui, "Model");
+            if let Some(k) = segments(ui, "Result", Some(usize::from(s.scan.points)), &["Surface", "Points"], "A closed surface, or the points alone") {
+                sent.push(("/result", ["surface", "points"][k].into()));
+            }
+            ui.add_enabled_ui(s.can(Do::Holes), |ui| {
+                if let Some(k) = segments(ui, "Holes", HOLES.iter().position(|h| *h == s.scan.holes), &["Keep", "Small", "All"], "Which holes of the surface are filled") {
+                    sent.push(("/holes", HOLES[k].into()));
+                }
+            });
+            ui.add_enabled_ui(s.can(Do::Table), |ui| {
+                let mut hidden = s.scan.no_table;
+                if ui_kit::checkbox(ui, "Hide table", &mut hidden).backing_on_hover_text("Leaves out the flat surface the object stands on").changed() {
+                    sent.push(("/table", if hidden { "remove" } else { "keep" }.into()));
+                }
+            });
+            // With the lights off there is nothing to tell of now.
+            if s.running() {
+                section(ui, "Now");
+                let distance = self.view.depth().and_then(|d| d.distance(self.pointed.unwrap_or([0.5, 0.5]))).map_or("–".into(), |mm| format!("{mm:.1} mm"));
+                let found = format!("Share of the picture whose distance is known. Worked out on {}", s.engine_short());
+                for (label, value, tip) in [
+                    ("Distance", distance, "To the middle of the depth picture, or to the place under the pointer on it"),
+                    ("Depth found", self.found.map_or("–".into(), |f| format!("{:.0} %", f.0 * 100.0)), &found),
+                    ("Exposure", s.exposure(), "Of the infrared pictures"),
+                ] {
+                    ui_kit::value_row(ui, label, &value).backing_on_hover_text(tip);
+                }
+            }
+        }));
+        (self.settings_width, self.settings_height) = (width, height);
+        for (path, query) in sent {
+            self.send(now, path, &query);
+        }
+    }
+
+    /// The card for calibrations, where the settings are otherwise.
+    fn calibration(&mut self, ui: &mut Ui, bounds: Rect) {
+        let now = ui.input(|i| i.time);
+        let mut press = None;
+        left_card(ui, bounds, ["calibration", "Calibration", "target"], (&mut self.settings_width, &mut self.settings_height), |ui| press = calibrate::panel(ui, &self.desk, self.saving));
+        match press {
+            Some(Press::Send(what, query)) => self.send(now, &format!("/calibrate/{what}"), query),
+            Some(Press::Use(n)) => self.send(now, "/calibrate/use", &n.to_string()),
+            Some(Press::Sheet) => {
+                let host = self.host.clone();
+                let failed = |path: &Path, e| format!("Could not save {}: {e}", path.display());
+                self.store(ui.ctx(), "calibration sheet".into(), "pdf", ". Print it at 100 % and lay it flat", move |path| write(path, &host.board_sheet()).map_err(|e| failed(path, e)));
+            }
+            Some(Press::Leave) => self.calibrating = false,
+            None => {}
+        }
+    }
+
+    fn pictures(&mut self, ui: &mut Ui, bounds: Rect) {
+        let mut width = self.pictures_width;
+        let mut height = self.pictures_height;
+        let options = WorkspaceOptions { id: "pictures", title: "Live pictures", icon: "camera", bounds: snug(bounds, height), fill_height: false, compact: false, editor: false, enabled: true, header_actions: None, move_command: "" };
+        let mut pointed = None;
+        Panel::workspace(ui, options, &mut "right".to_string(), &mut width, |ui| {
+            fitted(ui, bounds, &mut height, |ui| {
+                if !self.status.running() {
+                    ui_kit::status_line(ui, "What the scanner sees shows here while its lights are on.", StatusTone::Dim);
+                    return;
+                }
+                let (whole, gap) = (ui.available_width(), Tokens::get().space_8);
+                for pair in [&PICTURES[..1], &PICTURES[1..2], &PICTURES[2..]] {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let wide = ((whole + gap) / pair.len() as f32 - gap).floor();
+                        for &(k, label) in pair {
+                            let response = self.picture(ui, k, label, wide);
+                            if k == DEPTH && self.status.shows(k) && let Some([near, far]) = self.view.depth().map(|d| d.colours) {
+                                self.scale(ui, response.rect, near, far);
+                            }
+                            if k == DEPTH && let Some(p) = response.hover_pos() {
+                                let at = (p - response.rect.min) / response.rect.size();
+                                pointed = Some([f64::from(at.x), f64::from(at.y)]);
+                            }
+                            if response.clicked() {
+                                self.big = if self.big == Some(k) { None } else { Some(k) };
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        self.pointed = pointed;
+        (self.pictures_width, self.pictures_height) = (width, height);
+    }
+
+    fn picture(&self, ui: &mut Ui, k: usize, label: &str, width: f32) -> egui::Response {
+        let t = Tokens::get();
+        let (rect, response) = ui.allocate_exact_size(vec2(width, (width * 0.8).round()), Sense::click());
+        let p = ui.painter();
+        p.rect_filled(rect, t.radius_sm, Color32::BLACK);
+        let on = self.status.shows(k);
+        match &self.images[k] {
+            Some(image) => {
+                egui::Image::new(image).corner_radius(t.radius_sm).paint_at(ui, rect);
+                if k == COLOR {
+                    self.seen(&p.with_clip_rect(rect), rect);
+                }
+                // Where the calibration board was found.
+                for [x, y] in self.desk.guide.iter().filter(|_| k == LEFT).flat_map(|g| &g.dots) {
+                    p.circle_stroke(rect.min + vec2(*x, *y) * rect.size(), (rect.width() * 0.014).max(1.5), Stroke::new(1.0, KNOWN));
+                }
+            }
+            None => {
+                let why = match self.status.running() {
+                    false => self.status.lights(),
+                    true if !on => "Colour light off",
+                    true => "No picture yet",
+                };
+                p.text(rect.center(), Align2::CENTER_CENTER, why, FontId::proportional(t.font_small), t.text_dim);
+            }
+        }
+        let rate = match (on, self.status.fps[k]) {
+            (true, fps) if fps > 0.0 && self.status.phase == "on" => format!("{fps:.1} fps"),
+            _ => String::new(),
+        };
+        let small = FontId::proportional(t.font_small);
+        for (at, align, text) in [(rect.left_top() + vec2(6.0, 5.0), Align2::LEFT_TOP, label), (rect.right_top() + vec2(-6.0, 5.0), Align2::RIGHT_TOP, &rate)] {
+            let laid = p.layout_no_wrap(text.to_string(), small.clone(), Color32::WHITE);
+            let place = align.anchor_size(at, laid.size());
+            if !text.is_empty() && (align == Align2::LEFT_TOP || width > 150.0) {
+                p.rect_filled(place.expand2(vec2(4.0, 1.0)), 3.0, Color32::from_black_alpha(140));
+                p.galley(place.min, laid, Color32::WHITE);
+            }
+        }
+        let edge = if self.big == Some(k) || response.hovered() { t.form_primary } else { t.border };
+        p.rect_stroke(rect, t.radius_sm, Stroke::new(1.0, edge), StrokeKind::Inside);
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    /// Rings the stickers and tags on the colour picture; brighter those the scan knows.
+    fn seen(&self, p: &egui::Painter, rect: Rect) {
+        let on = |a: [f64; 2]| rect.min + vec2(a[0] as f32, a[1] as f32) * rect.size();
+        for mark in &self.marks {
+            let color = match mark.known {
+                true if mark.at.len() == 1 => KNOWN_STICKER,
+                true => KNOWN,
+                false => Color32::from_white_alpha(190),
+            };
+            let at: Vec<Pos2> = mark.at.iter().map(|a| on(*a)).collect();
+            match (at[..].len(), mark.id) {
+                (1, _) => sticker(p, at[0], (mark.radius as f32 * rect.width() * 1.6).max(4.0), color),
+                (_, id) => tag(p, &at, id, color),
+            }
+        }
+    }
+
+    /// What the colours of the depth picture mean.
+    fn scale(&self, ui: &Ui, picture: Rect, near: f64, far: f64) {
+        let (p, font) = (ui.painter(), FontId::proportional(Tokens::get().font_small));
+        let line = Rect::from_min_max(picture.left_bottom() + vec2(1.0, -19.0), picture.right_bottom() - vec2(1.0, 1.0));
+        p.rect_filled(line, 0.0, Color32::from_black_alpha(140));
+        let left = p.text(line.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, format!("{near:.0}"), font.clone(), Color32::WHITE);
+        let right = p.text(line.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, format!("{far:.0} mm"), font, Color32::WHITE);
+        let colors = [Color32::RED, Color32::YELLOW, Color32::GREEN, Color32::from_rgb(0, 255, 255), Color32::BLUE];
+        gradient(p, Rect::from_min_max(pos2(left.right() + 8.0, line.center().y - 3.0), pos2(right.left() - 8.0, line.center().y + 3.0)), &colors);
+    }
+
+    /// How far to hold the scanner.
+    fn gauge(&self, ui: &Ui, room: Rect) {
+        let Some((_, middle)) = self.found.filter(|_| self.status.phase == "on") else { return };
+        let t = Tokens::get();
+        let width = room.width().clamp(120.0, 360.0);
+        // In the middle, but beside the compass when it gets narrow.
+        let x = room.center().x + ((2.0 * COMPASS + 2.0 * SHELL_GAP) / 2.0).min((room.width() - width) / 2.0).max(0.0);
+        let rect = Rect::from_center_size(pos2(x, room.top() + 24.0), vec2(width, 48.0));
+        let p = ui.painter();
+        if self.status.lost() || !self.status.some() && !self.calibrating {
+            // Seen from where one stands with the scanner.
+            let color = if self.status.lost() { t.error } else { t.text };
+            let next = if self.status.scan.on { self.status.progress() } else { "Press Scan, or the middle button on the scanner".into() };
+            let laid = p.layout(next, ui_kit::type_face::semibold(t.font_title), color, 520.0_f32.min(ui.max_rect().width() - self.settings_width - self.pictures_width - 80.0).max(160.0));
+            let card = Rect::from_min_size(pos2(rect.center().x - laid.size().x / 2.0 - 14.0, rect.bottom() + 8.0), laid.size() + vec2(28.0, 14.0));
+            p.rect(card, t.radius_lg, t.overlay, Stroke::new(1.0, color.gamma_multiply(0.6)), StrokeKind::Inside);
+            p.galley(card.min + vec2(14.0, 7.0), laid, color);
+        }
+        p.rect(rect, t.radius_lg, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
+        let text = middle.map_or("Nothing in range".to_string(), |mm| format!("{mm} mm · {}", advice(mm)));
+        p.text(rect.center_top() + vec2(0.0, 15.0), Align2::CENTER_CENTER, text, ui_kit::type_face::semibold(t.font_heading), t.text);
+        let track = Rect::from_min_size(rect.left_bottom() + vec2(16.0, -18.0), vec2(rect.width() - 32.0, 7.0));
+        let x = |mm: f32| track.left() + ((mm - 180.0) / 820.0).clamp(0.0, 1.0) * track.width();
+        let (bad, fair, good) = (Color32::from_rgb(214, 92, 84), Color32::from_rgb(226, 178, 80), Color32::from_rgb(86, 178, 112));
+        for (from, to, color) in [(180.0, 230.0, bad), (230.0, 280.0, fair), (280.0, 550.0, good), (550.0, 700.0, fair), (700.0, 1000.0, bad)] {
+            p.rect_filled(Rect::from_x_y_ranges(x(from)..=x(to) - 1.0, track.y_range()), 2.0, color.gamma_multiply(0.85));
+        }
+        if let Some(mm) = middle {
+            let mark = Rect::from_center_size(pos2(x(mm as f32), track.center().y), vec2(5.0, 17.0));
+            p.rect(mark, 2.5, Color32::WHITE, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
+        }
+    }
+
+    fn compass(&mut self, ui: &mut Ui, centre: Pos2, now: f64) {
+        let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| p.distance(centre) <= COMPASS + 24.0 && !Menu::any_open(ui.ctx()));
+        let free = hover.is_some() && ui.ctx().layer_id_at(hover.unwrap_or_default()).is_none_or(|l| l == ui.layer_id());
+        let turned = view_compass::orbit(ui, &mut self.compass, free, |p| p.distance(centre) <= COMPASS);
+        if let Some(step) = turned.step {
+            self.view.turn(step.dx, step.dy, now);
+        }
+        let a = self.view.camera.axes();
+        let shown = Compass {
+            clip: ui.clip_rect(),
+            centre,
+            axes: ViewAxes { right: a.right, up: a.up, back: a.back },
+            hover: hover.filter(|_| free),
+            orbiting: turned.orbiting,
+            snap_hint: false,
+            home_label: "Home view".into(),
+            turn_around_label: None,
+        };
+        match view_compass::show(ui, &shown) {
+            Some(ViewAction::Snap { direction, .. }) => self.view.snap(direction, now),
+            Some(ViewAction::Home) => self.view.home(now),
+            _ => {}
+        }
+    }
+
+    fn navigation(&mut self, ui: &mut Ui, bottom: Pos2, now: f64) {
+        let colours = COLOURS.iter().find(|c| c.0 == self.view.colours).unwrap_or(&COLOURS[0]);
+        let metrics = ui_kit::NavigationMetrics::for_size(ui_kit::NavigationSize::Regular);
+        let buttons = [("home", "Home view", "home", false, false), ("fit", "Show everything", "fit", false, false), ("held", "From the scanner", "handheld", self.view.held, false), ("colours", colours.1, "colours", false, true)];
+        let font = FontId::proportional(Tokens::get().font_label);
+        let label = ui.painter().layout_no_wrap(colours.1.to_string(), font.clone(), Color32::WHITE).size().x;
+        let wide = |menu: bool| if menu { metrics.button + label + 26.0 } else { metrics.button };
+        let inset = ui_kit::NAV_BORDER + ui_kit::NAV_PADDING;
+        let total = buttons.iter().map(|b| wide(b.4) + ui_kit::NAV_GAP).sum::<f32>() - ui_kit::NAV_GAP + 2.0 * inset;
+        let rect = Rect::from_min_size(bottom - vec2((total / 2.0).round(), metrics.height()), vec2(total, metrics.height()));
+        egui::Area::new(Id::unique("navigation")).order(egui::Order::Middle).movable(false).fixed_pos(rect.min).show(ui.ctx(), |ui| {
+            ui.allocate_rect(rect, Sense::click());
+            ui_kit::navigation_surface(ui, rect, ui_kit::NavigationSize::Regular, false);
+            let mut x = rect.left() + inset;
+            for (id, name, icon, selected, menu) in buttons {
+                let place = Rect::from_min_size(pos2(x, rect.top() + inset), vec2(wide(menu), metrics.button));
+                x = place.right() + ui_kit::NAV_GAP;
+                let kind = if menu { ui_kit::NavigationKind::Menu } else if id == "held" { ui_kit::NavigationKind::Toggle } else { ui_kit::NavigationKind::Action };
+                let response = ui_kit::navigation_button(ui, place, ui_kit::NavigationButton { id, label: name, icon, selected, kind, labels: menu, menu });
+                if menu {
+                    let items: Vec<_> = COLOURS.iter().map(|(c, name, id)| Item::action(id, name, "").checked(*c == self.view.colours)).collect();
+                    if let Some(c) = Menu::button_items(&response, &items).and_then(|i| COLOURS.iter().find(|c| c.2 == i.id)) {
+                        self.view.colours = c.0;
+                        self.view.dirty = true;
+                    }
+                } else if response.clicked() {
+                    self.big = None;
+                    match id {
+                        "home" => self.view.home(now),
+                        "fit" => self.view.fit(now),
+                        _ if self.view.held => self.view.home(now),
+                        _ => self.view.hold(true),
+                    }
+                }
+            }
+        });
+        if self.big.is_none() && self.view.colours == Colours::Quality && self.view.joining && self.status.scan.model.is_some() {
+            self.legend(ui, rect.center_top() - vec2(0.0, 22.0));
+        }
+    }
+
+    fn legend(&self, ui: &Ui, at: Pos2) {
+        let t = Tokens::get();
+        let rect = Rect::from_center_size(at, vec2(300.0, 26.0));
+        let (p, font) = (ui.painter(), FontId::proportional(t.font_small));
+        p.rect(rect, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
+        let left = p.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "Seen little", font.clone(), t.text);
+        let right = p.text(rect.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, "well", font, t.text);
+        let track = Rect::from_min_max(pos2(left.right() + 10.0, at.y - 3.5), pos2(right.left() - 10.0, at.y + 3.5));
+        gradient(p, track, &[Color32::from_rgb(232, 82, 74), Color32::from_rgb(242, 194, 79), Color32::from_rgb(79, 176, 110)]);
+    }
+
+    fn strip(&mut self, ui: &mut Ui, bounds: Rect) {
+        let t = Tokens::get();
+        let now = ui.input(|i| i.time);
+        let job = self.status.scan.job.clone();
+        let mut cancel = false;
+        Panel::bottom_strip(ui, "strip", bounds, STRIP, |ui| {
+            let rect = ui.max_rect().shrink2(vec2(t.space_8, 0.0));
+            let font = FontId::proportional(t.font_label);
+            let hint = match self.view.tool {
+                _ if self.calibrating && self.desk.guide.is_some() => "Drag to turn the drawing",
+                Some(Tool::Cut) => "Draw around what should go; it is cut right through. Right-drag turns, Esc ends",
+                Some(Tool::Measure) => "Press two points of the model. Drag still turns, Esc ends",
+                None => "Drag to turn, wheel to zoom, middle-drag to move",
+            };
+            let mut right = hint.to_string();
+            if self.view.joining {
+                right = format!("{right}   ·   {} mm grid", grid_step(self.view.camera.distance));
+            }
+            if let Some(times) = &self.times {
+                let mean = times.iter().sum::<f32>() / times.len().max(1) as f32;
+                right = format!("{:.1} ms, slowest {:.1}   ·   {right}", mean * 1000.0, times.iter().copied().fold(0.0, f32::max) * 1000.0);
+            }
+            let end = ui.painter().text(rect.right_center(), Align2::RIGHT_CENTER, right, font.clone(), t.text_dim);
+            let room = Rect::from_min_max(rect.min, pos2(end.left() - t.space_16, rect.bottom()));
+            if let Some((what, share)) = job {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                    cancel = ui_kit::progress_action(ui, "job", &what, &format!("{:.0} %", share * 100.0), share as f32, "Cancel").clicked();
+                });
+                return;
+            }
+            let lost = self.status.lost();
+            let (text, color) = match self.status.progress() {
+                text if text.is_empty() => (if self.desk.busy() { "Calibrating" } else { "Ready" }.to_string(), t.text_dim),
+                text => (text, if lost { t.error } else { t.text }),
+            };
+            let dot = if lost { t.error } else if self.status.scan.on { t.agent_ok } else { t.icon.gamma_multiply(0.5) };
+            ui.painter().circle_filled(room.left_center() + vec2(5.0, 0.0), 4.0, dot);
+            ui.painter().with_clip_rect(room).text(room.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, text, ui_kit::type_face::medium(t.font_label), color);
+        });
+        if cancel {
+            self.send(now, "/cancel", "");
+        }
+    }
+
+    /// What to do first, while there is nothing else to see.
+    fn welcome(&mut self, ui: &Ui, free: Rect) {
+        let s = &self.status;
+        if s.phase != "off" || s.some() || s.scan.job.is_some() || self.calibrating || self.chooser.is_some() {
+            return;
+        }
+        let (title, text, first) = match s.scanner {
+            true => ("Ready to scan", "Press Start, hold the scanner 30 to 50 cm from the object, then press Scan and move slowly around it.", "Start"),
+            false => ("No scanner found", "Plug the scanner in, wait a few seconds, then press Connect. Saved scans open without it.", "Connect"),
+        };
+        let t = Tokens::get();
+        let inner = 336.0_f32.min(free.width() - 40.0);
+        let laid = ui.painter().layout(text.to_string(), FontId::proportional(t.font_label), t.text_dim, inner);
+        let rect = Rect::from_center_size(free.center(), vec2(inner + 40.0, laid.size().y + 124.0));
+        let mut chosen = None;
+        card(ui, "welcome", rect, Surface::Chrome, |ui| {
+            let at = rect.min + vec2(20.0, 18.0);
+            ui.painter().text(at, Align2::LEFT_TOP, title, ui_kit::type_face::semibold(t.font_title), t.text);
+            let below = at.y + 32.0 + laid.size().y + 16.0;
+            ui.painter().galley(at + vec2(0.0, 32.0), laid, t.text_dim);
+            let place = |x: f32, width: f32| Rect::from_min_size(pos2(at.x + x, below), vec2(width, 32.0));
+            ui.add_enabled_ui(self.command("start").0, |ui| {
+                if ui_kit::button_at(ui, "first", place(0.0, 110.0), first, ui_kit::Button::Primary).clicked() {
+                    chosen = Some("start");
+                }
+            });
+            if ui_kit::button_at(ui, "open", place(118.0, 150.0), "Open a saved scan…", ui_kit::Button::Normal).clicked() {
+                chosen = Some("open");
+            }
+        });
+        if let Some(id) = chosen {
+            self.act(&ui.ctx().clone(), id);
+        }
+    }
+
+    /// Keys for what is done most often, unless something is being typed or asked.
+    fn keys(&mut self, ctx: &egui::Context) {
+        use egui::{Event, Key, Modifiers};
+        if self.asking.is_some() || self.desk.busy() || ui_kit::Menu::any_open(ctx) || ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        // Exactly these, and once: holding Space must not scan and pause in turn, and Alt+Space is
+        // the menu of the window.
+        let pressed = |with: Modifiers, wanted: Key| {
+            ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, repeat: false, modifiers, .. } if *key == wanted && modifiers.matches_exact(with))))
+        };
+        let all = [(Modifiers::NONE, Key::Space, "scan"), (Modifiers::COMMAND, Key::O, "open"), (Modifiers::COMMAND, Key::S, "ply"), (Modifiers::COMMAND, Key::Z, "uncut")];
+        if let Some(id) = all.into_iter().find(|k| pressed(k.0, k.1)).map(|k| k.2).filter(|id| self.command(id).0) {
+            self.act(ctx, id);
+        }
+    }
+
+    /// The program's message, or why the last press did nothing.
+    fn messages(&mut self, ui: &Ui, free: Rect, now: f64) {
+        self.notice.take_if(|n| now >= n.1);
+        let own = self.status.message.clone();
+        if own.is_none() {
+            self.closed = None;
+        }
+        let (text, bad) = match (&self.notice, own.filter(|m| self.closed.as_ref() != Some(m))) {
+            (Some((text, until, bad)), _) => {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.05)));
+                (text.clone(), *bad)
+            }
+            (None, Some(message)) => (message, true),
+            (None, None) => return,
+        };
+        let extras = toast::Extras { close: Some("message"), ..Default::default() };
+        if toast::show(ui, free, toast::Place::Corner, text, toast::Lead::Dot(bad), &[], extras).is_some_and(|s| s.closed) && self.notice.take().is_none() {
+            self.closed.clone_from(&self.status.message);
+        }
+    }
+
+    /// The card with the stickers and tags to look for.
+    fn ticks(&mut self, ui: &mut Ui, bounds: Rect) {
+        let now = ui.input(|i| i.time);
+        let (mut asked, mut back) = (stickers::Asked::default(), false);
+        left_card(ui, bounds, ["markers", "Stickers and tags", "scan"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+            back = back_button(ui);
+            asked = stickers::list(ui, &self.markers, &self.status.scan.markers, &mut self.sheet, &mut self.first_tag, self.saving);
+        });
+        if let Some((id, on)) = asked.tick {
+            self.send(now, "/marker", &format!("{id}={}", if on { "on" } else { "off" }));
+        }
+        if let Some((id, size)) = asked.print {
+            self.save_tags(ui.ctx(), &id, size);
+        }
+        self.ticking = !back;
+    }
+
+    /// Asks before the window closes, if something ends with it.
+    fn leaving(&mut self, ctx: &egui::Context, now: f64) {
+        let (wanted, down) = ctx.input(|i| (i.viewport().close_requested(), i.viewport().minimized == Some(true)));
+        if wanted && !self.ending && !self.stake().is_empty() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            // The question must be seen.
+            if down {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            }
+            self.asking = Some(Leave::Close);
+        }
+        // Going down takes a moment.
+        self.away.take_if(|since| now > *since + 1.0);
+        // Nobody sees the pictures then, so the lights go off by themselves.
+        self.host.away(down || self.away.is_some());
+        let Some(leave) = self.asking else { return };
+        let stake = self.stake();
+        let ask = ui_kit::Confirm::new(Id::unique("leaving"), "stop", if leave == Leave::Close { "End the program?" } else { "Start the program again?" })
+            .tone(ui_kit::Tone::Warning)
+            .secondary_left();
+        let ask = match leave {
+            Leave::Close => ask.actions("End", "Cancel", Some("Keep Running")).selected(ui_kit::Action::Apply),
+            Leave::Again => ask.actions("Start Again", "Cancel", None).selected(ui_kit::Action::Cancel),
+        };
+        let (closed, action) = ask.show(ctx, true, |ui| {
+            let t = Tokens::get();
+            let text = |ui: &mut Ui, text: &str, color| _ = ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_label).color(color)).wrap());
+            for one in &stake {
+                text(ui, one, t.form_ink);
+            }
+            let what = if leave == Leave::Close { "Keep Running turns the lights off and puts the window down to the taskbar." } else { "The program looks for the scanner when it starts." };
+            text(ui, what, t.text_dim);
+        });
+        match action {
+            ui_kit::Action::Ok if leave == Leave::Again => {
+                self.asking = None;
+                self.host.again();
+            }
+            ui_kit::Action::Ok => {
+                (self.asking, self.ending) = (None, true);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            ui_kit::Action::Apply => {
+                if self.desk.busy() {
+                    self.send(now, "/calibrate/stop", "");
+                }
+                self.send(now, "/stop", "");
+                self.host.away(true);
+                (self.away, self.asking) = (Some(now), None);
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+            ui_kit::Action::Cancel => self.asking = None,
+            ui_kit::Action::None if closed => self.asking = None,
+            ui_kit::Action::None => {}
+        }
+    }
+
+    /// The card with the saved scans.
+    fn chooser(&mut self, ui: &mut Ui, bounds: Rect) {
+        let Some((folder, scans)) = &self.chooser else { return };
+        let (mut chosen, mut back) = (None, false);
+        left_card(ui, bounds, ["chooser", "Open a saved scan", "folder"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+            let t = Tokens::get();
+            back = back_button(ui);
+            let kept = if scans.is_empty() { "No scans yet. Every scan will be kept in" } else { "Every scan is kept in" };
+            ui_kit::status_line(ui, &format!("{kept} {}", folder.display()), StatusTone::Dim);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (name, bytes) in scans {
+                let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                if row.hovered() || row.has_focus() {
+                    ui.painter().rect_filled(rect, t.radius_sm, t.hover);
+                }
+                ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, day(name), FontId::proportional(t.font_label), t.text);
+                ui.painter().text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, size(*bytes as f64), FontId::proportional(t.font_label), t.text_dim);
+                row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+                if row.clicked() {
+                    chosen = Some(name.clone());
+                }
+            }
+        });
+        if let Some(name) = &chosen {
+            // Names are dates; only the space in them needs writing another way.
+            let now = ui.input(|i| i.time);
+            self.send(now, "/open", &name.replace('%', "%25").replace(' ', "%20"));
+        }
+        if back || chosen.is_some() {
+            self.chooser = None;
+        }
+    }
+
+    /// What is drawn around and measured, over the picture.
+    fn marks(&self, ui: &Ui) {
+        let (p, blue) = (ui.painter(), Color32::from_rgb(110, 172, 235));
+        let axes = self.view.camera.axes();
+        for spot in self.drawing.iter().filter_map(|d| d.scene.model.as_ref()).flat_map(|m| &m.spots) {
+            // Only those that face the eye; the others are on the far side.
+            if dot(spot.facing, axes.back) <= 0.0 {
+                continue;
+            }
+            let at: Vec<Pos2> = spot.at.iter().filter_map(|a| self.view.on_screen(*a)).collect();
+            match at[..] {
+                [middle] => {
+                    let edge: V3 = std::array::from_fn(|k| spot.at[0][k] + axes.right[k] * spot.radius * 1.6);
+                    sticker(p, middle, self.view.on_screen(edge).map_or(3.0, |e| e.distance(middle)).max(3.0), KNOWN_STICKER);
+                }
+                _ if at.len() == spot.at.len() => tag(p, &at, spot.id, KNOWN),
+                _ => {}
+            }
+        }
+        if self.view.outline.len() > 1 {
+            p.add(Shape::closed_line(self.view.outline.clone(), Stroke::new(2.0, blue)));
+        }
+        let at: Vec<Pos2> = self.view.ends.iter().filter_map(|e| self.view.on_screen(*e)).collect();
+        if let ([a, b], Some(d)) = (&at[..], self.view.distance_between()) {
+            p.line_segment([*a, *b], Stroke::new(2.0, blue));
+            let t = Tokens::get();
+            let far = p.layout_no_wrap(format!("{:.2} mm", crate::camera::length(d)), ui_kit::type_face::semibold(t.font_title), t.text);
+            let parts = p.layout_no_wrap(format!("x {:.1}   y {:.1}   z {:.1}", d[0], d[1], d[2]), FontId::proportional(t.font_small), t.text);
+            let size = vec2(far.size().x.max(parts.size().x), far.size().y + parts.size().y) + vec2(20.0, 12.0);
+            let card = Rect::from_center_size(pos2((a.x + b.x) / 2.0, a.y.min(b.y) - size.y / 2.0 - 14.0), size);
+            p.rect(card, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
+            p.galley(pos2(card.center().x - far.size().x / 2.0, card.top() + 6.0), far.clone(), t.text);
+            p.galley(pos2(card.center().x - parts.size().x / 2.0, card.top() + 6.0 + far.size().y), parts, t.text);
+        }
+        for a in at {
+            p.circle(a, 5.0, blue, Stroke::new(1.5, Color32::WHITE));
+        }
+    }
+
+    /// The 3D view fills everything under the bar; the cards float over it.
+    fn space(&mut self, ui: &mut Ui, rect: Rect, compass: Pos2, now: f64) {
+        let ppp = ui.pixels_per_point();
+        let response = ui.interact(rect, Id::unique("space"), Sense::click_and_drag());
+        let Some(d) = &mut self.drawing else {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "The 3D view needs a graphics card", FontId::proportional(16.0), Tokens::get().text);
+            return;
+        };
+        let on_compass = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| p.distance(compass) <= COMPASS + 24.0);
+        let outline = self.view.handle(&response, rect, &d.scene, on_compass || Menu::any_open(ui.ctx()));
+        if self.view.tool.is_some() {
+            response.on_hover_cursor(egui::CursorIcon::Crosshair);
+        }
+        // Before the window has its size, egui makes up one that no card can draw.
+        let most = d.render.device.limits().max_texture_dimension_2d;
+        let size = [rect.width(), rect.height()].map(|v| ((v * ppp).round() as u32).clamp(1, most));
+        let scan = (self.status.scan.on, self.status.scan.range);
+        if self.times.is_some() {
+            // Drawn without a pause, to see how fast it is.
+            self.view.dirty = true;
+        }
+        if self.view.draw(&mut d.scene, size, now, self.status.phase == "on", scan) || self.times.is_some() {
+            ui.ctx().request_repaint();
+        }
+        if let Some((view, now)) = d.scene.picture() {
+            let mut renderer = d.render.renderer.write();
+            let id = match d.shown {
+                Some((id, before)) if before == now => id,
+                Some((id, _)) => {
+                    renderer.update_egui_texture_from_wgpu_texture(&d.render.device, view, wgpu::FilterMode::Nearest, id);
+                    id
+                }
+                None => renderer.register_native_texture(&d.render.device, view, wgpu::FilterMode::Nearest),
+            };
+            d.shown = Some((id, now));
+            ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        self.marks(ui);
+        if let Some(cut) = outline {
+            // Of the model that the outline was drawn on; there may be a newer one already.
+            let version = self.shown_version();
+            let body = json!({ "view": cut.view, "outline": cut.points, "version": version }).to_string();
+            self.send_with(now, "/cut", "", body.as_bytes());
+        }
+    }
+
+    fn big_picture(&mut self, ui: &mut Ui, k: usize, rect: Rect, free: Rect) {
+        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(24, 27, 33));
+        let width = free.width().min(free.height() / 0.8).max(50.0).floor();
+        let place = Rect::from_center_size(free.center(), vec2(width, width * 0.8));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place));
+        let label = PICTURES.iter().find(|p| p.0 == k).map_or("", |p| p.1);
+        let response = self.picture(&mut child, k, label, width);
+        if k == DEPTH && let Some(p) = response.hover_pos() {
+            let at = (p - response.rect.min) / response.rect.size();
+            self.pointed = Some([f64::from(at.x), f64::from(at.y)]);
+        }
+        if response.backing_on_hover_text("Press to go back to the 3D view").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.big = None;
+        }
+    }
+}
+
+/// Esc closes a list.
+fn escaped(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
+/// A heading with some room above, so that it belongs to what follows.
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(Tokens::get().space_6);
+    ui_kit::section_heading(ui, title);
+}
+
+/// The place of a card that is `height` high, as far as there is room.
+fn snug(bounds: Rect, height: f32) -> Rect {
+    Rect::from_min_max(bounds.min, pos2(bounds.right(), bounds.bottom().min(bounds.top() + height)))
+}
+
+/// A card where the settings are otherwise: its id, title and icon, and its width and height.
+fn left_card(ui: &mut Ui, bounds: Rect, [id, title, icon]: [&'static str; 3], (width, height): (&mut f32, &mut f32), add: impl FnOnce(&mut Ui)) {
+    let options = WorkspaceOptions { id, title, icon, bounds: snug(bounds, *height), fill_height: false, compact: false, editor: false, enabled: true, header_actions: None, move_command: "" };
+    Panel::workspace(ui, options, &mut "left".to_string(), width, |ui| fitted(ui, bounds, height, add));
+}
+
+/// A line that stays soft: a wide faint shade under a thin line, readable on black and white.
+fn soft_line(p: &egui::Painter, points: Vec<Pos2>, color: Color32, shade: f32) {
+    p.add(Shape::closed_line(points.clone(), Stroke::new(3.0, Color32::from_black_alpha((50.0 * shade) as u8))));
+    p.add(Shape::closed_line(points, Stroke::new(1.25, color)));
+}
+
+/// A sticker that was found: a ring, and closer the same quiet ground and dot as a tag.
+fn sticker(p: &egui::Painter, middle: Pos2, radius: f32, color: Color32) {
+    let near = ((radius - 7.0) / 9.0).clamp(0.0, 1.0);
+    p.circle_filled(middle, radius, Color32::from_rgb(34, 28, 50).gamma_multiply(0.5 * near));
+    p.circle_stroke(middle, radius, Stroke::new(3.0, Color32::from_black_alpha((50.0 * near) as u8)));
+    p.circle_stroke(middle, radius, Stroke::new(1.25, color.gamma_multiply(0.75 + 0.2 * near)));
+    if near > 0.0 {
+        p.circle_filled(middle, (radius * 0.1).clamp(1.5, 3.0), color.gamma_multiply(near));
+    }
+}
+
+/// A tag that was found. From afar it is only outlined; closer, or under the pointer, its number
+/// comes up on a quiet ground, with a dot at its middle.
+fn tag(p: &egui::Painter, corners: &[Pos2], id: Option<u64>, color: Color32) {
+    let Some(middle) = crossing(corners) else { return };
+    let next = |k: usize| corners[(k + 1) % corners.len()];
+    let side = (0..corners.len()).map(|k| corners[k].distance(next(k))).fold(f32::MAX, f32::min);
+    let pointed = p.ctx().pointer_hover_pos().is_some_and(|at| at.distance(middle) < side * 0.5);
+    let near = ((side - 30.0) / 22.0).clamp(0.0, 1.0);
+    let near = near.max(p.ctx().animate_bool_with_time(Id::unique(("tag", p.clip_rect().width() as i32, id)), pointed, 0.12));
+    let mut round = Vec::with_capacity(6 * corners.len());
+    for k in 0..corners.len() {
+        // Each corner is a curve between points a little way along its two edges.
+        let (before, at, after) = (corners[(k + corners.len() - 1) % corners.len()], corners[k], next(k));
+        let (from, to) = (at.lerp(before, 0.16), at.lerp(after, 0.16));
+        round.extend((0..6).map(|n| n as f32 / 5.0).map(|t| from.lerp(at, t).lerp(at.lerp(to, t), t)));
+    }
+    p.add(Shape::convex_polygon(round.clone(), Color32::from_rgb(20, 34, 32).gamma_multiply(0.62 * near), Stroke::NONE));
+    // Small ones would only get dirty from the shade.
+    soft_line(p, round, color.gamma_multiply(0.75 + 0.2 * near), ((side - 18.0) / 12.0).clamp(0.0, 1.0));
+    if side > 12.0 {
+        p.circle_filled(middle, (side * 0.035).clamp(1.5, 3.0), color.gamma_multiply(0.7 + 0.3 * near));
+    }
+    if let Some(id) = id.filter(|_| near > 0.0) {
+        // Small tags under the pointer have their number beside them, where it can be read.
+        let (font, at, anchor) = match side > 30.0 {
+            true => ((side * 0.23).clamp(10.0, 17.0), middle + vec2(0.0, side * 0.09 + 2.0), Align2::CENTER_TOP),
+            false => (13.0, middle - vec2(0.0, side * 0.5 + 8.0), Align2::CENTER_BOTTOM),
+        };
+        let white = Color32::from_white_alpha((235.0 * near) as u8);
+        let laid = p.layout_no_wrap(id.to_string(), ui_kit::type_face::medium(font), white);
+        let place = anchor.anchor_size(at, laid.size());
+        if side <= 30.0 {
+            p.rect_filled(place.expand2(vec2(7.0, 3.0)), 7.0, Tokens::get().overlay.gamma_multiply(near));
+        }
+        p.galley(place.min, laid, white);
+    }
+}
+
+/// Where the diagonals of a tag cross: its true middle, however it is tilted.
+fn crossing(corners: &[Pos2]) -> Option<Pos2> {
+    let [a, b, c, d] = *corners else { return None };
+    let (u, v, w) = (c - a, d - b, b - a);
+    let below = u.x * v.y - u.y * v.x;
+    let middle = a + u * ((w.x * v.y - w.y * v.x) / below);
+    middle.is_finite().then_some(middle)
+}
+
+/// The way back to the settings, by a press or Esc.
+fn back_button(ui: &mut Ui) -> bool {
+    ui_kit::text_button(ui, "‹ Back to scanning", true).clicked() || escaped(ui.ctx())
+}
+
+/// Shows what is in a card and notes how high the card must be for it; scrolls if it cannot be.
+fn fitted(ui: &mut Ui, bounds: Rect, height: &mut f32, add: impl FnOnce(&mut Ui)) {
+    let top = ui.cursor().top();
+    let shown = egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, add);
+    // The card keeps a margin inside, and a gap below.
+    let needed = (top - bounds.top() + shown.content_size.y + Tokens::get().space_12 + SHELL_GAP).ceil() + 3.0;
+    if needed != std::mem::replace(height, needed) {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Colours that run into each other from left to right.
+fn gradient(p: &egui::Painter, track: Rect, colors: &[Color32]) {
+    let mut scale = egui::Mesh::default();
+    for (k, color) in colors.iter().enumerate() {
+        let x = track.left() + track.width() * k as f32 / (colors.len() - 1) as f32;
+        scale.colored_vertex(pos2(x, track.top()), *color);
+        scale.colored_vertex(pos2(x, track.bottom()), *color);
+        if k > 0 {
+            let k = 2 * k as u32;
+            scale.add_triangle(k - 2, k - 1, k);
+            scale.add_triangle(k - 1, k, k + 1);
+        }
+    }
+    p.add(Shape::mesh(scale));
+}
+
+/// Commands that belong together in the ribbon.
+fn group<'a>(key: &'static str, icon: &'static str, buttons: Vec<ribbon::Button<'a>>) -> ribbon::Group<'a> {
+    ribbon::Group {
+        key,
+        name: key,
+        label: key,
+        tip: key,
+        more: buttons.iter().map(|b| Item::action(b.id, b.label, b.icon).on_if(b.enabled)).collect(),
+        commands: buttons.iter().map(|b| b.id).collect(),
+        buttons,
+        cells: Vec::new(),
+        icon: Some(icon),
+        enabled: false,
+        open: false,
+        running: None,
+    }
+}
+
+/// A floating card in the kit's look.
+fn card<R>(ui: &Ui, id: &'static str, rect: Rect, surface: Surface, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let container = Container::floating_card(surface);
+    let ctx = ui.ctx();
+    let shown = container.area(Id::unique(id)).fixed_pos(rect.min).movable(false).show(ctx, |ui| {
+        let frame = container.frame(ctx, Tokens::get().toolbar, Side::Left).inner_margin(0.0);
+        container
+            .show_frame(ui, frame, rect, |ui| {
+                ui.set_min_size((rect.size() - frame.total_margin().sum()).max(egui::Vec2::ZERO));
+                add(ui)
+            })
+            .inner
+    });
+    shown.inner
+}
+
+/// Writes a file beside its place first, so that an unfinished one never replaces an old one.
+fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let done = std::fs::write(&part, data).and_then(|()| std::fs::rename(&part, path));
+    if done.is_err() {
+        std::fs::remove_file(&part).ok();
+    }
+    done
+}
+
+impl App for Window {
+    fn on_exit(&mut self) {
+        self.host.closing();
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        window_chrome::release_press_taken_by_os(ctx, raw);
+        window_chrome::release_stale_input(ctx, raw);
+        window_chrome::collapse_pointer_motion(ctx, raw);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &Frame<'_>) {
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        self.take_news(&ctx, now);
+        if ctx.input(|i| i.key_pressed(egui::Key::F12)) {
+            self.times = if self.times.is_some() { None } else { Some(VecDeque::new()) };
+        }
+        if let Some(times) = &mut self.times {
+            times.push_back(ctx.input(|i| i.unstable_dt));
+            if times.len() > 120 {
+                times.pop_front();
+            }
+        }
+        let whole = ctx.content_rect();
+        // On whole pixels, so that the picture is not smeared.
+        let ppp = ctx.pixels_per_point();
+        let top = ((whole.top() + BAR) * ppp).round() / ppp;
+        let space = Rect::from_min_max(pos2(whole.left(), top), whole.max);
+        let ribbon = Rect::from_min_size(space.min + vec2(SHELL_GAP, SHELL_GAP), vec2(space.width() - 2.0 * SHELL_GAP, RIBBON));
+        let cards = Rect::from_min_max(pos2(space.left(), ribbon.bottom() + SHELL_GAP), pos2(space.right(), space.bottom() - STRIP - SHELL_GAP));
+        // What the cards leave free.
+        let free = Rect::from_min_max(cards.min + vec2(self.settings_width + 2.0 * SHELL_GAP, 0.0), cards.max - vec2(self.pictures_width + 2.0 * SHELL_GAP, SHELL_GAP));
+        let compass = pos2(free.right() - COMPASS - SHELL_GAP, free.top() + COMPASS + SHELL_GAP);
+
+        let guided = self.calibrating && self.desk.guide.is_some();
+        self.view.free = free;
+        match self.big {
+            Some(k) => self.big_picture(ui, k, space, free.shrink2(vec2(8.0, 60.0))),
+            // Being led round the board needs the whole view.
+            None if guided => {
+                if let Some(guide) = &self.desk.guide {
+                    self.room.show(ui, space, free, guide, now);
+                }
+            }
+            None => {
+                self.space(ui, space, compass, now);
+                self.compass(ui, compass, now);
+            }
+        }
+        if !guided {
+            self.gauge(ui, Rect::from_min_max(free.min, pos2(compass.x - COMPASS - 2.0 * SHELL_GAP, free.bottom())));
+        }
+        self.title_bar(ui, Rect::from_min_max(whole.min, pos2(whole.right(), top)));
+        self.ribbon(ui, ribbon);
+        match () {
+            () if self.chooser.is_some() => self.chooser(ui, cards),
+            () if self.ticking => self.ticks(ui, cards),
+            () if self.calibrating => self.calibration(ui, cards),
+            () => self.settings(ui, cards),
+        }
+        self.pictures(ui, cards);
+        if !guided {
+            self.navigation(ui, free.center_bottom(), now);
+        }
+        self.strip(ui, space);
+        if self.big.is_none() {
+            self.welcome(ui, free);
+        }
+        self.messages(ui, free.shrink2(vec2(0.0, 44.0)), now);
+        self.keys(&ctx);
+        self.leaving(&ctx, now);
+        window_chrome::resize_zones(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_middle_of_a_tilted_tag() {
+        // The far side looks shorter, so the middle is nearer to it than to the near one.
+        let seen = [(-1.0, 0.0), (1.0, 0.0), (3.0, 4.0), (-3.0, 4.0)].map(|(x, y)| pos2(x, y));
+        assert!((crossing(&seen).unwrap() - pos2(0.0, 1.0)).length() < 1e-5);
+        assert_eq!((crossing(&[Pos2::ZERO; 4]), crossing(&seen[..3])), (None, None));
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_old_file() {
+        let dir = std::env::temp_dir().join(format!("einstar-app-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.ply");
+        write(&file, b"old").unwrap();
+        write(&file, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        // A folder of that name cannot be replaced; nothing is left behind.
+        let folder = dir.join("b.ply");
+        std::fs::create_dir_all(folder.join("full")).unwrap();
+        assert!(write(&folder, b"x").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

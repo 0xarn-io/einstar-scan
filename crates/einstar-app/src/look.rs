@@ -1,0 +1,271 @@
+//! What the interface kit draws with: our own icons and colours for them, the small marks it
+//! draws in code, its typefaces and its English words. SolidCraft's artwork is not used here.
+
+use std::f32::consts::PI;
+use std::sync::Arc;
+
+use egui::{pos2, vec2, Color32, FontDefinitions, FontFamily, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Ui};
+use solidcraft_ui_kit::icons::{self, glyphs, IconData, IconSet};
+use solidcraft_ui_kit::type_face::{sans_families, semibold, BOLD_FAMILY, MEDIUM_FAMILY, SEMIBOLD_FAMILY, SYMBOL_FALLBACK};
+use solidcraft_ui_kit::window_chrome::Caption;
+use solidcraft_ui_text::Catalog;
+
+use crate::compass;
+
+// Icons are drawn on a square of 64. Their colours stand for these roles: `L` for lines, `A`,
+// `B` and `C` for faces from light to dark, `X`, `Y` and `Z` for what the icon is about, `O`
+// for a hole.
+const ROLES: &[&str] = &["line", "ink", "guide", "gap", "passive-1", "passive-2", "passive-3", "active-1", "active-2", "active-3"];
+const ROLE_HEX: &[&str] = &["#010101", "#020202", "#030303", "#ffffff", "#0a0a0a", "#0b0b0b", "#0c0c0c", "#1a1a1a", "#1b1b1b", "#1c1c1c"];
+const LIGHT: &[[u8; 3]] =
+    &[[58, 66, 80], [58, 66, 80], [120, 132, 148], [255, 255, 255], [226, 231, 238], [190, 200, 212], [146, 160, 178], [170, 212, 248], [66, 146, 222], [30, 106, 180]];
+const DARK: &[[u8; 3]] =
+    &[[216, 222, 233], [34, 38, 46], [128, 140, 158], [30, 34, 42], [150, 164, 186], [112, 126, 150], [82, 95, 118], [110, 180, 235], [80, 152, 220], [58, 122, 192]];
+
+const ACCENTS: &[&str] = &["warm", "go", "danger"];
+type Ramp = &'static [(usize, [u8; 3], [u8; 3])];
+const RAMPS: &[Ramp] = &[
+    &[(7, [255, 214, 140], [255, 205, 120]), (8, [240, 160, 40], [245, 170, 70]), (9, [190, 110, 10], [205, 130, 40])],
+    &[(7, [168, 224, 180], [140, 214, 160]), (8, [66, 168, 100], [82, 180, 112]), (9, [36, 124, 68], [52, 140, 84])],
+    &[(7, [250, 180, 170], [250, 160, 150]), (8, [220, 80, 70], [228, 96, 86]), (9, [170, 44, 40], [184, 62, 56])],
+];
+
+/// Drawn for this program. `$` is a line, `%` a heavy one.
+const MASTERS: &[(&str, &str)] = &[
+    ("placeholder", "<path d='M12 12L52 12L52 52L12 52Z' $/>"),
+    // A frame with a line passing over it.
+    ("scan", "<path d='M8 20L8 8L20 8M44 8L56 8L56 20M56 44L56 56L44 56M20 56L8 56L8 44' %/><path d='M32 14L48 23L48 41L32 50L16 41L16 23Z' fill='A'/><path d='M32 32L48 23L48 41L32 50Z' fill='B'/><path d='M4 32L60 32' stroke='Y' stroke-width='5'/>"),
+    ("pause", "<path d='M14 10L27 10L27 54L14 54Z' fill='Y'/><path d='M37 10L50 10L50 54L37 54Z' fill='Y'/>"),
+    ("lamp", "<circle cx='32' cy='32' r='12' fill='Y'/><path d='M32 4L32 12M32 52L32 60M4 32L12 32M52 32L60 32M12 12L18 18M46 46L52 52M52 12L46 18M18 46L12 52' stroke='Y' stroke-width='5'/>"),
+    ("target", "<circle cx='32' cy='32' r='21' $/><circle cx='32' cy='32' r='8' fill='Y'/><path d='M32 3L32 17M32 47L32 61M3 32L17 32M47 32L61 32' %/>"),
+    ("stop", "<path d='M14 14L50 14L50 50L14 50Z' fill='Y'/>"),
+    ("fresh", "<path d='M12 6L38 6L52 20L52 58L12 58Z' fill='A'/><path d='M38 6L52 20L38 20Z' fill='C'/><path d='M32 27L32 49M21 38L43 38' stroke='Z' stroke-width='6'/>"),
+    ("back", "<path d='M14 20A22 22 0 1 1 10 36' %/><path d='M8 6L14 24L30 18Z' fill='L'/><path d='M32 20L32 34L42 40' stroke='Y' stroke-width='5'/>"),
+    ("refine", "<path d='M6 48C16 28 24 60 34 40C42 24 50 44 58 30' stroke='C' stroke-width='5'/><path d='M6 34C20 22 44 22 58 14' stroke='Y' stroke-width='6'/><path d='M48 44L51 51L58 54L51 57L48 64L45 57L38 54L45 51Z' fill='X'/>"),
+    ("cut", "<circle cx='17' cy='48' r='8' $/><circle cx='47' cy='48' r='8' $/><path d='M22 41L44 6M42 41L20 6' stroke='Y' stroke-width='6'/>"),
+    ("undo", "<path d='M12 24L38 24C60 24 60 52 38 52L22 52' %/><path d='M24 8L6 24L24 40Z' fill='L'/>"),
+    ("redo", "<path d='M52 24L26 24C4 24 4 52 26 52L42 52' %/><path d='M40 8L58 24L40 40Z' fill='L'/>"),
+    ("measure", "<path d='M6 24L58 24L58 46L6 46Z' fill='A'/><path d='M14 24L14 34M23 24L23 31M32 24L32 34M41 24L41 31M50 24L50 34' stroke='I' stroke-width='4'/><path d='M10 12L54 12' stroke='Y' stroke-width='4'/><path d='M14 5L4 12L14 19ZM50 5L60 12L50 19Z' fill='Y'/>"),
+    ("folder", "<path d='M6 14L26 14L32 21L58 21L58 52L6 52Z' fill='B'/><path d='M6 28L58 28L58 54L6 54Z' fill='A'/>"),
+    ("open", "<path d='M6 12L26 12L32 19L52 19L52 30L6 30Z' fill='C'/><path d='M14 28L62 28L52 54L4 54Z' fill='X'/>"),
+    ("save", "<path d='M8 8L48 8L56 16L56 56L8 56Z' fill='B'/><path d='M18 8L44 8L44 24L18 24Z' fill='A'/><path d='M16 34L48 34L48 56L16 56Z' fill='A'/><path d='M22 42L42 42M22 49L42 49' stroke='Y' stroke-width='4'/>"),
+    ("export", "<path d='M8 30L8 56L56 56L56 30' %/><path d='M32 44L32 16' stroke='Y' stroke-width='7'/><path d='M18 22L32 4L46 22Z' fill='Y'/>"),
+    ("home", "<path d='M6 32L32 8L58 32' %/><path d='M14 32L32 16L50 32L50 56L38 56L38 40L26 40L26 56L14 56Z' fill='L'/>"),
+    ("fit", "<path d='M8 22L8 8L22 8M42 8L56 8L56 22M56 42L56 56L42 56M22 56L8 56L8 42' %/><path d='M20 20L44 20L44 44L20 44Z' fill='L'/>"),
+    ("eye", "<path d='M4 32C16 10 48 10 60 32C48 54 16 54 4 32Z' %/><circle cx='32' cy='32' r='9' fill='L'/>"),
+    ("handheld", "<path d='M8 14L56 14L56 34L8 34Z' %/><circle cx='19' cy='24' r='5' fill='L'/><circle cx='45' cy='24' r='5' fill='L'/><path d='M32 34L32 58' stroke='L' stroke-width='10'/>"),
+    ("colours", "<path d='M8 10L24 10L24 54L8 54Z' fill='P'/><path d='M24 10L40 10L40 54L24 54Z' fill='Q'/><path d='M40 10L56 10L56 54L40 54Z' fill='R'/>"),
+    ("camera", "<path d='M6 18L20 18L25 10L39 10L44 18L58 18L58 52L6 52Z' fill='B'/><circle cx='32' cy='34' r='12' fill='I'/><circle cx='32' cy='34' r='7' fill='Y'/>"),
+    ("sliders", "<path d='M6 18L58 18M6 46L58 46' $/><circle cx='22' cy='18' r='8' fill='Y'/><circle cx='42' cy='46' r='8' fill='Y'/>"),
+    ("web", "<circle cx='32' cy='32' r='25' $/><path d='M7 32L57 32M32 7C16 20 16 44 32 57M32 7C48 20 48 44 32 57' $/>"),
+    ("settings", "<path d='M6 18L58 18M6 46L58 46' %/><circle cx='22' cy='18' r='8' fill='L'/><circle cx='42' cy='46' r='8' fill='L'/>"),
+    ("help", "<circle cx='32' cy='32' r='26' $/><path d='M23 25C23 13 41 13 41 25C41 33 32 32 32 40' %/><circle cx='32' cy='48' r='3.5' fill='L'/>"),
+    ("close", "<path d='M14 14L50 50M50 14L14 50' %/>"),
+    ("plus", "<path d='M32 10L32 54M10 32L54 32' %/>"),
+    ("dots", "<circle cx='12' cy='32' r='5' fill='L'/><circle cx='32' cy='32' r='5' fill='L'/><circle cx='52' cy='32' r='5' fill='L'/>"),
+    ("chevron", "<path d='M14 24L32 42L50 24' %/>"),
+    ("chevron_right", "<path d='M24 14L42 32L24 50' %/>"),
+    ("zoom", "<circle cx='27' cy='27' r='17' %/><path d='M40 40L57 57' stroke='L' stroke-width='7'/>"),
+    ("turn_around", "<path d='M14 20A22 22 0 1 1 10 36' %/><path d='M8 6L14 24L30 18Z' fill='L'/>"),
+    ("delete", "<path d='M10 16L54 16M24 16L24 8L40 8L40 16' $/><path d='M14 20L50 20L46 58L18 58Z' fill='B'/>"),
+    ("warning", "<path d='M32 6L60 56L4 56Z' fill='Y'/><path d='M32 24L32 40' stroke='I' stroke-width='6'/><circle cx='32' cy='48' r='3.5' fill='I'/>"),
+    ("error", "<circle cx='32' cy='32' r='26' fill='Y'/><path d='M32 16L32 36' stroke='I' stroke-width='6'/><circle cx='32' cy='46' r='3.5' fill='I'/>"),
+];
+const ICON_ACCENTS: &[(&str, &str)] = &[("lamp", "warm"), ("scan", "go"), ("pause", "warm"), ("stop", "danger"), ("warning", "warm"), ("error", "danger")];
+
+/// The masters with their roles written as the colours the kit knows them by.
+fn masters() -> &'static [(&'static str, &'static str, &'static str)] {
+    let role = |name: &str| ROLES.iter().position(|r| *r == name).map_or("", |at| ROLE_HEX[at]);
+    let letters = [
+        ("'L'", role("line")),
+        ("'I'", role("ink")),
+        ("'O'", role("gap")),
+        ("'A'", role("passive-1")),
+        ("'B'", role("passive-2")),
+        ("'C'", role("passive-3")),
+        ("'X'", role("active-1")),
+        ("'Y'", role("active-2")),
+        ("'Z'", role("active-3")),
+        // The three colours of the quality scale stay as they are.
+        ("'P'", "#e85249"),
+        ("'Q'", "#f2c24f"),
+        ("'R'", "#4fb06e"),
+    ];
+    let made: Vec<_> = MASTERS
+        .iter()
+        .map(|(name, drawing)| {
+            let mut svg = format!("<svg>{drawing}</svg>").replace('$', "stroke='L' stroke-width='4'").replace('%', "stroke='L' stroke-width='6'");
+            for (letter, hex) in letters {
+                svg = svg.replace(letter, &format!("'{hex}'"));
+            }
+            (*name, "flat", &*svg.leak())
+        })
+        .collect();
+    made.leak()
+}
+
+/// A mark for the steps of a history, which this program has none of.
+fn no_transport(_: &Painter, _: Pos2, _: &str, _: Color32) {}
+
+fn caption(ui: &Ui, which: Caption, maximized: bool, at: Pos2, s: Stroke) {
+    let (p, r) = (ui.painter(), Rect::from_center_size(at, vec2(10.0, 10.0)));
+    match which {
+        Caption::Minimize => {
+            p.line_segment([r.left_center(), r.right_center()], s);
+        }
+        Caption::Maximize if maximized => {
+            p.rect_stroke(Rect::from_min_max(pos2(r.left(), r.top() + 2.0), pos2(r.right() - 2.0, r.bottom())), 0.0, s, StrokeKind::Middle);
+            p.line(vec![pos2(r.left() + 2.0, r.top()), r.right_top(), pos2(r.right(), r.bottom() - 2.0)], s);
+        }
+        Caption::Maximize => {
+            p.rect_stroke(r, 0.0, s, StrokeKind::Middle);
+        }
+        Caption::Close => cross(p, r, s),
+    }
+}
+
+fn badge(p: &Painter, r: Rect, _: &str, color: Color32) {
+    p.circle_filled(r.center(), r.width() / 3.0, color);
+}
+
+fn pin(p: &Painter, r: Rect, on: bool, color: Color32) {
+    let (c, s) = (r.center(), Stroke::new(1.5, color));
+    if on { p.circle_filled(c - vec2(0.0, 3.0), 3.5, color) } else { p.circle_stroke(c - vec2(0.0, 3.0), 3.5, s) };
+    p.line_segment([c, c + vec2(0.0, 7.0)], s);
+}
+
+fn cross(p: &Painter, r: Rect, s: Stroke) {
+    p.line_segment([r.left_top(), r.right_bottom()], s);
+    p.line_segment([r.right_top(), r.left_bottom()], s);
+}
+
+fn breadcrumb(p: &Painter, c: Pos2, color: Color32) {
+    p.line(vec![c + vec2(-1.5, -3.0), c + vec2(1.5, 0.0), c + vec2(-1.5, 3.0)], Stroke::new(1.0, color));
+}
+
+fn no_pointer(_: &Painter, _: Pos2) {}
+
+/// The program's sign in the title bar: what the scan button shows, in one colour.
+pub fn mark(p: &Painter, c: Pos2, size: f32, color: Color32) {
+    let (h, corner, s) = (size / 2.0, size * 0.28, Stroke::new(size * 0.09, color));
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let at = c + vec2(x, y) * h;
+        p.line(vec![at - vec2(x * corner, 0.0), at, at - vec2(0.0, y * corner)], s);
+    }
+    let round: Vec<_> = (0..6).map(|k| k as f32 * PI / 3.0 + PI / 6.0).map(|a| c + vec2(a.cos(), a.sin()) * size * 0.26).collect();
+    p.add(Shape::closed_line(round, s));
+}
+
+/// The same sign for the taskbar.
+pub fn icon() -> egui::IconData {
+    const SIDE: usize = 64;
+    let color = [80u8, 152, 220];
+    let near = |p: egui::Vec2, a: egui::Vec2, b: egui::Vec2| {
+        let t = ((p - a).dot(b - a) / (b - a).length_sq()).clamp(0.0, 1.0);
+        (p - a - (b - a) * t).length()
+    };
+    let round: Vec<_> = (0..6).map(|k| k as f32 * PI / 3.0 + PI / 6.0).map(|a| vec2(a.cos(), a.sin()) * 16.0).collect();
+    let rgba = (0..SIDE * SIDE)
+        .flat_map(|i| {
+            let p = vec2((i % SIDE) as f32 - 31.5, (i / SIDE) as f32 - 31.5);
+            let corner = p.abs();
+            let frame = near(corner, vec2(27.0, 27.0), vec2(12.0, 27.0)).min(near(corner, vec2(27.0, 27.0), vec2(27.0, 12.0)));
+            let body = (0..6).map(|k| near(p, round[k], round[(k + 1) % 6])).fold(f32::MAX, f32::min);
+            let ink = (3.5 - frame.min(body)).clamp(0.0, 1.0);
+            [color[0], color[1], color[2], (ink * 255.0) as u8]
+        })
+        .collect();
+    egui::IconData { rgba, width: SIDE as u32, height: SIDE as u32 }
+}
+
+static GLYPHS: glyphs::Glyphs = glyphs::Glyphs {
+    transport: no_transport,
+    caption,
+    badge,
+    pin,
+    cross,
+    breadcrumb,
+    axis_tip: compass::axis_tip_scaled,
+    axis_radius: compass::AXIS_RADIUS,
+    pointer: no_pointer,
+    brand_mark: mark,
+};
+
+static WORDS: Catalog = Catalog::new("en", "English", include_str!("messages.json"));
+
+/// Hands the kit all of the above. Later calls change nothing.
+pub fn install() {
+    static ICONS: std::sync::OnceLock<IconSet> = std::sync::OnceLock::new();
+    icons::install(ICONS.get_or_init(|| {
+        IconSet::new(IconData {
+            role_names: names(),
+            role_source_hex: hexes(),
+            palette: [colours(LIGHT), colours(DARK)],
+            accent_names: ACCENTS,
+            accents: RAMPS,
+            accent_variants: &[],
+            masters: masters(),
+            aliases: &[("extrude", "scan", ""), ("status_warning", "warning", "warm")],
+            icon_accents: ICON_ACCENTS,
+            danger_accent: "danger",
+        })
+    }));
+    glyphs::install(&GLYPHS);
+    static ALL: &[&Catalog] = &[&WORDS];
+    solidcraft_ui_text::install(ALL);
+}
+
+// The roles, with three more for the quality scale.
+fn names() -> &'static [&'static str] {
+    [ROLES, &["poor", "fair", "good"]].concat().leak()
+}
+
+fn hexes() -> &'static [&'static str] {
+    [ROLE_HEX, &["#e85249", "#f2c24f", "#4fb06e"]].concat().leak()
+}
+
+fn colours(of: &[[u8; 3]]) -> &'static [[u8; 3]] {
+    [of, &[[232, 82, 73], [242, 194, 79], [79, 176, 110]]].concat().leak()
+}
+
+const SANS: &[u8] = include_bytes!("../fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf");
+const MONO: &[u8] = include_bytes!("../fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf");
+
+/// IBM Plex, as in SolidCraft (adapted from its `crates/look/src/fonts.rs`), before egui's own faces.
+pub fn fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let others = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let weights = [("plex-sans", 400.0), (MEDIUM_FAMILY, 500.0), (SEMIBOLD_FAMILY, 600.0), (BOLD_FAMILY, 700.0)];
+    for ((name, weight), family) in weights.into_iter().zip(sans_families()) {
+        let mut data = egui::FontData::from_static(SANS);
+        data.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", weight)]);
+        fonts.font_data.insert(name.to_owned(), Arc::new(data));
+        // The last one has signs such as arrows that the others lack.
+        let list = [name.to_owned()].into_iter().chain(others.iter().filter(|n| *n != SYMBOL_FALLBACK).cloned()).chain([SYMBOL_FALLBACK.to_owned()]);
+        fonts.families.insert(family, list.collect());
+    }
+    fonts.font_data.insert("plex-mono".to_owned(), Arc::new(egui::FontData::from_static(MONO)));
+    fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "plex-mono".to_owned());
+    ctx.set_fonts(fonts);
+    ctx.global_style_mut(|style| {
+        if let Some(heading) = style.text_styles.get_mut(&egui::TextStyle::Heading) {
+            heading.family = semibold(heading.size).family;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_can_be_drawn() {
+        install();
+        for (name, _, svg) in masters() {
+            solidcraft_ui_kit::icons::installed().parse(svg).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        for (name, accent) in ICON_ACCENTS {
+            assert!(MASTERS.iter().any(|m| m.0 == *name) && ACCENTS.contains(accent), "{name}");
+        }
+    }
+}

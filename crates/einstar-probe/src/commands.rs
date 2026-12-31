@@ -1,0 +1,1844 @@
+//! Everything the program can do, as one list. The page, the other interfaces, scripts and
+//! AI agents all go through it, so each of them can do the same and gets the same checks.
+//!
+//! To add something: write a function and add its row to `COMMANDS`. The row says what it
+//! takes and gives, and `mark` what it can do to the scanner or to files. Nothing here may
+//! write the scanner's flash, calibration or firmware, or restart it.
+
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
+use serde_json::{json, Value};
+
+use crate::calibration::Vec3;
+use crate::finish::{self, Cut, Holes};
+use crate::joiner::Task;
+use crate::calibrate;
+use crate::live::{Joining, Model, Shared, State, BRIGHTNESS, VIEWS};
+use crate::mesh::{position, Mesh};
+use crate::picture::{self, Camera, Show};
+use crate::track::Pose;
+use crate::tags::Sheet;
+use crate::{frames, markers, marks, same, server};
+
+/// What a command works on.
+#[derive(Clone, Copy)]
+pub struct Env<'a> {
+    pub shared: &'a Shared,
+    /// The folder with the saved scans.
+    pub scans: &'a Path,
+}
+
+/// What a command can do to the scanner or to files.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    /// Only looks.
+    Reads,
+    /// Changes how the program goes on; can be set again.
+    Changes,
+    /// Writes new files.
+    Files,
+    /// Switches lights of the scanner on.
+    Lights,
+    /// Replaces what is saved of a scan, without a way back.
+    Overwrites,
+}
+
+impl Mark {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mark::Reads => "reads",
+            Mark::Changes => "changes",
+            Mark::Files => "files",
+            Mark::Lights => "lights",
+            Mark::Overwrites => "overwrites",
+        }
+    }
+}
+
+/// Why a command was not done.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// There is no such command or scan.
+    Missing,
+    /// The parameters are wrong.
+    Bad,
+    /// Not possible as things are now.
+    Conflict,
+    /// Needs a confirmation.
+    Unsure,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Missing => "missing",
+            Kind::Bad => "bad",
+            Kind::Conflict => "conflict",
+            Kind::Unsure => "unconfirmed",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Refusal {
+    pub kind: Kind,
+    /// For the person in front of the window, in plain words. No full stop at the end.
+    pub why: String,
+    /// What scripts and agents need besides: names of commands and parameters.
+    pub hint: String,
+}
+
+impl Refusal {
+    /// All of it, for scripts and agents.
+    pub fn told(&self) -> String {
+        if self.hint.is_empty() { self.why.clone() } else { format!("{}. {}", self.why, self.hint) }
+    }
+
+    pub fn json(&self) -> Value {
+        json!({ "error": self.told(), "kind": self.kind.name() })
+    }
+}
+
+fn no<T>(kind: Kind, why: impl Into<String>, hint: impl Into<String>) -> Result<T, Refusal> {
+    Err(Refusal { kind, why: why.into(), hint: hint.into() })
+}
+
+const WAIT: &str = "state.wait for ready tells when";
+const NO_SCAN: &str = "This scan is not there";
+const NO_SCAN_HINT: &str = "scan.list gives the names";
+
+type Answer = Result<Value, Refusal>;
+
+enum Run {
+    /// Changes the state, all at once: nobody sees it half done, and it can be a step of a
+    /// batch. Must not wait for anything.
+    Quick(fn(&mut State, &Path, &Value) -> Answer),
+    /// May take its time.
+    Slow(fn(&Env, &Value) -> Answer),
+}
+
+pub struct Command {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// One line.
+    pub doc: &'static str,
+    pub mark: Mark,
+    /// Schemas of the parameters and of the result, as far as `check` knows JSON Schema.
+    pub takes: fn() -> Value,
+    pub gives: fn() -> Value,
+    run: Run,
+}
+
+/// An object with these entries and no others.
+fn object(entries: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": entries, "required": required, "additionalProperties": false })
+}
+
+/// An object with at least these entries.
+fn at_least(entries: Value) -> Value {
+    let required: Vec<_> = entries.as_object().into_iter().flatten().map(|e| e.0.clone()).collect();
+    json!({ "type": "object", "properties": entries, "required": required })
+}
+
+fn nothing() -> Value {
+    object(json!({}), &[])
+}
+
+/// With the name a person knows it by, for refusals.
+fn named(title: &str, mut schema: Value) -> Value {
+    schema["title"] = json!(title);
+    schema
+}
+
+fn typed(kind: &str, doc: &str) -> Value {
+    json!({ "type": kind, "description": doc })
+}
+
+fn number(low: f64, high: f64, doc: &str) -> Value {
+    json!({ "type": "number", "minimum": low, "maximum": high, "description": doc })
+}
+
+fn whole(low: i64, high: i64, doc: &str) -> Value {
+    json!({ "type": "integer", "minimum": low, "maximum": high, "description": doc })
+}
+
+fn choice(names: &[&str], doc: &str) -> Value {
+    json!({ "type": "string", "enum": names, "description": doc })
+}
+
+fn list(of: Value, least: usize, most: usize, doc: &str) -> Value {
+    json!({ "type": "array", "items": of, "minItems": least, "maxItems": most, "description": doc })
+}
+
+fn numbers(count: usize, doc: &str) -> Value {
+    list(json!({ "type": "number" }), count, count, doc)
+}
+
+fn image() -> Value {
+    list(at_least(json!({ "mime": { "type": "string" }, "data": { "type": "string" } })), 1, 1, "The picture as base64")
+}
+
+/// Grid spacing to choose from, in mm.
+const SPACINGS: [f64; 2] = [0.2, 3.0];
+const FARTHEST: f64 = 1000.0;
+/// Longest time to wait in one go, in seconds.
+pub const LONGEST_WAIT: f64 = 600.0;
+/// A scan that finds no place for its frames for this long needs help.
+const LOST: Duration = Duration::from_secs(4);
+/// Longest time a big model may take to be built before it is saved.
+const BUILDING: Duration = Duration::from_secs(120);
+
+type Format = (&'static str, fn(&Mesh, f64, &Pose) -> Vec<u8>);
+/// The files a model can be saved as.
+pub const FORMATS: [Format; 3] = [("ply", Mesh::ply), ("stl", Mesh::stl), ("obj", Mesh::obj)];
+
+const SIDES: [(&str, [f64; 2]); 7] =
+    [("front", [0.0, 0.0]), ("right", [90.0, 0.0]), ("back", [180.0, 0.0]), ("left", [270.0, 0.0]), ("top", [0.0, 90.0]), ("bottom", [0.0, -90.0]), ("corner", [30.0, 35.0])];
+
+fn lights() -> Value {
+    at_least(json!({ "phase": typed("string", "off, starting, on, stopping, or unknown when the lights may still be on"), "wanted": typed("boolean", "The scanner is meant to run") }))
+}
+
+fn frames_and_name() -> Value {
+    at_least(json!({ "frames": { "type": "integer" }, "saved": { "type": ["string", "null"] } }))
+}
+
+fn queued() -> Value {
+    at_least(json!({ "queued": typed("string", "What was begun; state.wait for ready tells when it is done") }))
+}
+
+fn discard() -> Value {
+    typed("boolean", "Also when the scan there is could not be saved and would be lost")
+}
+
+pub const COMMANDS: &[Command] = &[
+    Command {
+        id: "state.read",
+        label: "State",
+        doc: "What the scanner and the scan are doing now: lights, frames joined, problems, settings, the saved name and the model.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: state_schema,
+        run: Run::Quick(|s, _, _| Ok(state(s))),
+    },
+    Command {
+        id: "state.wait",
+        label: "Wait",
+        doc: "Waits, without asking again and again, until the scan is ready, has so many joined frames, or the lights are on or off. Tells early when that cannot happen any more or when the scanner got lost.",
+        mark: Mark::Reads,
+        takes: || {
+            object(
+                json!({
+                    "for": choice(&["ready", "frames", "lights_on", "lights_off"], "ready: no work on a saved scan is left and the model shows everything"),
+                    "frames": whole(1, 1_000_000, "With for frames: how many joined frames the scan should have in all"),
+                    "timeout_s": number(0.0, LONGEST_WAIT, "At most this long; 50 unless given"),
+                }),
+                &["for"],
+            )
+        },
+        gives: || at_least(json!({ "done": { "type": "boolean" }, "why": typed("string", "Why it ended"), "waited_s": { "type": "number" }, "state": state_schema() })),
+        run: Run::Slow(wait),
+    },
+    Command {
+        id: "scanner.start",
+        label: "Start",
+        doc: "Switches the scanner's lights and cameras on to look, without scanning. They go off by themselves when nobody watches.",
+        mark: Mark::Lights,
+        takes: nothing,
+        gives: lights,
+        run: Run::Quick(|s, _, _| {
+            light(s)?;
+            s.wanted = true;
+            Ok(running(s))
+        }),
+    },
+    Command {
+        id: "scanner.stop",
+        label: "Stop",
+        doc: "Switches the scanner's lights and cameras off. What was scanned stays.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: lights,
+        run: Run::Quick(|s, _, _| {
+            s.wanted = false;
+            Ok(running(s))
+        }),
+    },
+    Command {
+        id: "scanner.brightness",
+        label: "Brightness",
+        doc: "Makes the infrared images darker or brighter than usual: brighter for dark or shiny-black things, darker for white ones.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "steps": named("Brightness", whole(i64::from(*BRIGHTNESS.start()), i64::from(*BRIGHTNESS.end()), "0 is usual")) }), &["steps"]),
+        gives: || at_least(json!({ "steps": { "type": "integer" } })),
+        run: Run::Quick(|s, _, p| {
+            s.brightness = p["steps"].as_i64().unwrap_or(0) as i32;
+            Ok(json!({ "steps": s.brightness }))
+        }),
+    },
+    Command {
+        id: "scanner.color_light",
+        label: "Colour light",
+        doc: "Switches the white light and the colour camera on or off together. Without them the model has no colours. When the scanner is off, this counts from the next start.",
+        mark: Mark::Lights,
+        takes: || object(json!({ "on": { "type": "boolean" } }), &["on"]),
+        gives: || at_least(json!({ "on": { "type": "boolean" } })),
+        run: Run::Quick(|s, _, p| {
+            s.color = p["on"] == true;
+            Ok(json!({ "on": s.color }))
+        }),
+    },
+    Command {
+        id: "scan.start",
+        label: "Scan",
+        doc: "Joins frames into the model, or goes on after a pause. Switches the lights on if they are off.",
+        mark: Mark::Lights,
+        takes: nothing,
+        gives: lights,
+        run: Run::Quick(|s, _, _| {
+            light(s)?;
+            if let Some(why) = &s.joining.unavailable {
+                return no(Kind::Conflict, format!("Scanning is not possible on this computer: {why}"), "");
+            }
+            if s.joining.busy() {
+                return no(Kind::Conflict, BUSY, WAIT);
+            }
+            s.scan();
+            Ok(running(s))
+        }),
+    },
+    Command {
+        id: "scan.pause",
+        label: "Pause",
+        doc: "Stops joining frames; the lights stay on. scan.start goes on with the same scan.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: frames_and_name,
+        run: Run::Quick(|s, _, _| {
+            s.pause();
+            Ok(scan(&s.joining))
+        }),
+    },
+    Command {
+        id: "scan.new",
+        label: "New scan",
+        doc: "Leaves the scan there is, which stays saved, for an empty one.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "discard_unsaved": discard() }), &[]),
+        gives: || at_least(json!({ "left": { "type": ["string", "null"], "description": "Name of the scan that was left" } })),
+        run: Run::Quick(|s, _, p| {
+            let left = leave(s, p)?;
+            s.joining.forget();
+            s.joining.finish.cuts.clear();
+            s.joining.spacing = s.joining.next_spacing;
+            s.joining.markers = s.markers.clone();
+            s.message.take_if(|m| m == crate::joiner::NO_ROOM);
+            Ok(json!({ "left": left }))
+        }),
+    },
+    Command {
+        id: "scan.detail",
+        label: "Detail",
+        doc: "Sets how fine the next scan, or the next refining, will be: the distance between points of the model in mm. Finer detail leaves room for a smaller object.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "mm": named("Detail", number(SPACINGS[0], SPACINGS[1], "Distance between points")) }), &["mm"]),
+        gives: || at_least(json!({ "next_mm": { "type": "number" }, "now_mm": typed("number", "Of the model there is") })),
+        run: Run::Quick(|s, _, p| {
+            settled(s)?;
+            let j = &mut s.joining;
+            j.next_spacing = p["mm"].as_f64().unwrap_or(j.next_spacing);
+            if j.frames == 0 {
+                j.spacing = j.next_spacing;
+            }
+            Ok(json!({ "next_mm": j.next_spacing, "now_mm": j.spacing }))
+        }),
+    },
+    Command {
+        id: "scan.range",
+        label: "Range",
+        doc: "Uses only what lies between two distances from the scanner, to leave out what is behind the object.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "near_mm": named("Nearest", number(0.0, FARTHEST, "Nearest")), "far_mm": named("Farthest", number(0.0, FARTHEST, "Farthest")) }), &["near_mm", "far_mm"]),
+        gives: || at_least(json!({ "near_mm": { "type": "number" }, "far_mm": { "type": "number" } })),
+        run: Run::Quick(|s, _, p| {
+            settled(s)?;
+            let [near, far] = ["near_mm", "far_mm"].map(|k| p[k].as_f64().unwrap_or(0.0));
+            if near >= far {
+                return no(Kind::Bad, "Nearest must be less than farthest", "near_mm must be less than far_mm");
+            }
+            s.joining.range = [near, far];
+            Ok(json!({ "near_mm": near, "far_mm": far }))
+        }),
+    },
+    Command {
+        id: "markers.list",
+        label: "Stickers and tags to look for",
+        doc: "The library of round stickers and numbered tags the program can look for, and which of them are ticked. It looks only for those; with none ticked it does not look for any.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: || {
+            at_least(json!({ "kinds": { "type": "array", "items": at_least(json!({
+                "id": { "type": "string" }, "name": { "type": "string" }, "about": { "type": "string" }, "on": typed("boolean", "Looked for") })) } }))
+        },
+        run: Run::Quick(|s, _, _| {
+            let on = &s.joining.markers;
+            let kinds: Vec<_> = markers::LIBRARY.iter().map(|k| json!({ "id": k.id, "name": k.name, "about": k.about, "on": on.has(&k.id) })).collect();
+            Ok(json!({ "kinds": kinds }))
+        }),
+    },
+    Command {
+        id: "markers.tick",
+        label: "Look for these",
+        doc: "Ticks or unticks one kind of stickers or tags. Tick only what is really on or around the object: other things that look alike are then left alone. Counts for this scan, for its next refining, and for new scans. Unticking also forgets where the scan has seen them; refining finds them again.",
+        mark: Mark::Changes,
+        takes: || {
+            let ids: Vec<&str> = markers::LIBRARY.iter().map(|k| k.id.as_str()).collect();
+            object(json!({ "kind": choice(&ids, "As markers.list gives it"), "on": { "type": "boolean" } }), &["kind", "on"])
+        },
+        gives: || at_least(json!({ "on": { "type": "array", "items": { "type": "string" }, "description": "All kinds that are looked for now" } })),
+        run: Run::Quick(|s, _, p| {
+            settled(s)?;
+            // The open scan may look for others than new ones do.
+            for ticked in [&mut s.joining.markers, &mut s.markers] {
+                ticked.set(p["kind"].as_str().unwrap_or_default(), p["on"] == true);
+            }
+            Ok(json!({ "on": s.joining.markers.json() }))
+        }),
+    },
+    Command {
+        id: "scan.list",
+        label: "Saved scans",
+        doc: "The saved scans, newest first, with their size on disk.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: || at_least(json!({ "folder": { "type": "string" }, "scans": { "type": "array", "items": at_least(json!({ "name": { "type": "string" }, "bytes": { "type": "integer" } })) } })),
+        run: Run::Slow(|env, _| {
+            let list: Vec<_> = frames::list(env.scans).into_iter().map(|(name, bytes)| json!({ "name": name, "bytes": bytes })).collect();
+            Ok(json!({ "folder": env.scans, "scans": list }))
+        }),
+    },
+    Command {
+        id: "scan.open",
+        label: "Open",
+        doc: "Opens a saved scan with its settings, leaving the one there is, which stays saved. Switches the lights off. Then state.wait for ready.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "name": typed("string", "As scan.list gives it"), "discard_unsaved": discard() }), &["name"]),
+        gives: queued,
+        // `Command::accept` has made sure that there is such a scan.
+        run: Run::Quick(|s, scans, p| {
+            leave(s, p)?;
+            queue(s, Task::Open(scans.join(p["name"].as_str().unwrap_or_default())), "opening", false)
+        }),
+    },
+    Command {
+        id: "scan.copy",
+        label: "Copy a scan",
+        doc: "Copies a saved scan under another name, for example before refining it.",
+        mark: Mark::Files,
+        takes: || object(json!({ "name": typed("string", "As scan.list gives it"), "to": named("The name", typed("string", "Name of the copy; must not exist yet")) }), &["name", "to"]),
+        gives: || at_least(json!({ "name": { "type": "string" }, "bytes": { "type": "integer" } })),
+        run: Run::Slow(copy),
+    },
+    Command {
+        id: "scan.match",
+        label: "Match two scans",
+        doc: "Finds how two saved scans of the same object lie to each other, by the numbered tags that both saw and that were not moved in between.",
+        mark: Mark::Reads,
+        takes: || object(json!({ "name": typed("string", "As scan.list gives it"), "other": typed("string", "The scan it is to be matched with") }), &["name", "other"]),
+        gives: || {
+            at_least(json!({
+                "place_saved": { "type": ["array", "null"], "description": "16 numbers, column by column: moves files saved of the first scan, as it stands now, to where those of the other are. Null for old scans that were never opened here" },
+                "place": numbers(16, "The same between the scans' own spaces, for joining their frames"),
+                "tags_together": typed("integer", "Tags that lie within 2 mm of each other then"), "tags_in_common": { "type": "integer" },
+                "certain": typed("boolean", "More than one tag says so; a single one may have been moved in between"),
+            }))
+        },
+        run: Run::Slow(match_scans),
+    },
+    Command {
+        id: "scan.back",
+        label: "Take back",
+        doc: "Takes the last joined frames out of the scan for good, for example after a bump. About ten frames are a second.",
+        mark: Mark::Overwrites,
+        takes: || object(json!({ "frames": whole(1, 100_000, "How many") }), &["frames"]),
+        gives: queued,
+        run: Run::Quick(|s, _, p| queue(s, Task::Back(p["frames"].as_u64().unwrap_or(1) as usize), "taking back", true)),
+    },
+    Command {
+        id: "scan.refine",
+        label: "Refine",
+        doc: "Finds better places for all frames of the scan together and builds the model again with the detail set by scan.detail. Replaces the places saved before. Switches the lights off. Takes from seconds to minutes; then state.wait for ready.",
+        mark: Mark::Overwrites,
+        takes: nothing,
+        gives: queued,
+        run: Run::Quick(|s, _, _| {
+            if s.joining.saved.is_some() && !s.joining.busy() && s.joining.frames < 3 {
+                return no(Kind::Conflict, "There are too few frames to refine. Scan a little more first", "");
+            }
+            queue(s, Task::Refine(s.joining.next_spacing), "refining", false)
+        }),
+    },
+    Command {
+        id: "scan.cancel",
+        label: "Cancel",
+        doc: "Stops opening, refining or taking back. What is saved stays as it was before; after opening was stopped, no scan is open.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: || at_least(json!({ "cancelling": typed("boolean", "There was something to stop") })),
+        run: Run::Quick(|s, _, _| {
+            s.joining.cancel |= s.joining.busy();
+            Ok(json!({ "cancelling": s.joining.busy() }))
+        }),
+    },
+    Command {
+        id: "model.result",
+        label: "Result",
+        doc: "Makes the model a surface of triangles or only its points.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "as": choice(&["surface", "points"], "What to make") }), &["as"]),
+        gives: || at_least(json!({ "as": { "type": "string" } })),
+        run: Run::Quick(|s, _, p| {
+            settled(s)?;
+            s.joining.finish.points = p["as"] == "points";
+            Ok(json!({ "as": p["as"] }))
+        }),
+    },
+    Command {
+        id: "model.table",
+        label: "Hide table",
+        doc: "Leaves out the table the object stands on, and all below it, or shows it again.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "hide": { "type": "boolean" } }), &["hide"]),
+        gives: || at_least(json!({ "hide": { "type": "boolean" }, "table_found": typed("boolean", "Without a table, hiding does nothing") })),
+        run: Run::Quick(|s, _, p| {
+            settled(s)?;
+            s.joining.finish.no_table = p["hide"] == true;
+            Ok(json!({ "hide": s.joining.finish.no_table, "table_found": s.joining.table }))
+        }),
+    },
+    Command {
+        id: "model.holes",
+        label: "Holes",
+        doc: "Fills holes in the surface: none, those up to 40 mm around, or all. What is filled was not scanned. Points alone have no holes to fill.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "fill": choice(&["keep", "small", "all"], "Which") }), &["fill"]),
+        gives: || at_least(json!({ "fill": { "type": "string" } })),
+        run: Run::Quick(|s, _, p| {
+            settled(s)?;
+            s.joining.finish.holes = p["fill"].as_str().and_then(Holes::named).unwrap_or_default();
+            Ok(json!({ "fill": s.joining.finish.holes.name() }))
+        }),
+    },
+    Command {
+        id: "model.cut",
+        label: "Cut",
+        doc: "Cuts away everything inside an outline, through the whole depth of the model. Give the outline in pixels of a picture from model.picture, or from -1 to 1 with a view matrix. model.uncut takes it back.",
+        mark: Mark::Changes,
+        takes: || {
+            object(
+                json!({
+                    "outline": list(numbers(2, "x, y"), 3, Cut::MOST_POINTS, "Corners of the outline in turn"),
+                    "picture": whole(1, i64::MAX, "Number of the picture the outline is drawn in"),
+                    "view": numbers(16, "Instead of a picture: 4x4 matrix from the levelled model space in mm to the view, column by column"),
+                    "version": whole(0, i64::MAX, "With view: version of the model it was drawn on"),
+                }),
+                &["outline"],
+            )
+        },
+        gives: || at_least(json!({ "cuts": { "type": "integer" } })),
+        run: Run::Quick(cut),
+    },
+    Command {
+        id: "model.uncut",
+        label: "Undo cut",
+        doc: "Takes back the last cut, or all of them. There is no way to redo them but to draw them again.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "all": { "type": "boolean" } }), &[]),
+        gives: || at_least(json!({ "cuts": typed("integer", "How many are left") })),
+        run: Run::Quick(|s, _, p| {
+            settled(s)?;
+            let cuts = &mut s.joining.finish.cuts;
+            cuts.truncate(if p["all"] == true { 0 } else { cuts.len().saturating_sub(1) });
+            Ok(json!({ "cuts": cuts.len() }))
+        }),
+    },
+    Command {
+        id: "model.check",
+        label: "Check the model",
+        doc: "Measures the model to judge the scan: its size, how well it was seen, and its open edges.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: || {
+            at_least(json!({
+                "version": { "type": "integer" }, "ready": typed("boolean", "The model shows all that was scanned and chosen"),
+                "points": { "type": "integer" }, "triangles": { "type": "integer" }, "spacing_mm": { "type": "number" },
+                "low_mm": numbers(3, "Corner of the box around it; the table is at height 0"), "size_mm": numbers(3, "Along x, y and up"),
+                "seen": at_least(json!({ "middle": typed("number", "How often half of the points were seen at least, counted as frames taken squarely from 300 mm"), "little_share": typed("number", "Share seen less than 3 times, which is rough") })),
+                "open_edges": at_least(json!({ "count": typed("integer", "Holes and outer edges; 0 for a closed surface and for points"), "longest_mm": typed("array", "Length around the five longest") })),
+            }))
+        },
+        run: Run::Slow(check_model),
+    },
+    Command {
+        id: "model.measure",
+        label: "Measure",
+        doc: "Distance between two points of the model in mm. Give them as x, y, z, or as pixels of a picture from model.picture. Each is moved to the nearest scanned point.",
+        mark: Mark::Reads,
+        takes: || {
+            object(
+                json!({
+                    "points": list(numbers(3, "x, y, z in mm"), 2, 2, "In the levelled model space"),
+                    "pixels": list(numbers(2, "x, y"), 2, 2, "Instead of points, with picture"),
+                    "picture": whole(1, i64::MAX, "Number of the picture"),
+                }),
+                &[],
+            )
+        },
+        gives: || at_least(json!({ "distance_mm": { "type": "number" }, "along_mm": numbers(3, "Along x, y and up"), "points": list(numbers(3, ""), 2, 2, "The scanned points"), "moved_mm": numbers(2, "How far each was from the point asked for"), "ready": typed("boolean", "The model shows all that was scanned and chosen") })),
+        run: Run::Slow(measure),
+    },
+    Command {
+        id: "model.stickers",
+        label: "Stickers and tags",
+        doc: "The stickers and numbered tags the scan knows, and where they are on the model. What is in view now is under seen in the state.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: || {
+            at_least(json!({
+                "stickers": { "type": "array", "items": at_least(json!({ "at": numbers(3, "x, y, z in mm"), "facing": numbers(3, "Direction it looks to"), "radius_mm": typed("number", "Of the white dot") })) },
+                "tags": { "type": "array", "items": at_least(json!({ "id": typed("integer", "Its number"), "corners": list(numbers(3, "x, y, z in mm"), 4, 4, "Around, from the top left as printed") })) },
+                "ready": typed("boolean", "The model shows all that was scanned and chosen"),
+            }))
+        },
+        run: Run::Slow(|env, _| {
+            let (m, _, ready) = the_model(env)?;
+            let mut v = marks::known(&m.stickers);
+            v["ready"] = json!(ready);
+            Ok(v)
+        }),
+    },
+    Command {
+        id: "model.picture",
+        label: "Picture of the model",
+        doc: "Draws the model from any side, to scale. Its number can be used to cut and measure in it.",
+        mark: Mark::Reads,
+        takes: || {
+            object(
+                json!({
+                    "from": choice(&SIDES.map(|s| s.0), "Side to look from; corner is from the front right and above, and is used unless given"),
+                    "yaw": number(-360.0, 360.0, "Instead of from: degrees around, 0 front, 90 right"),
+                    "pitch": number(-90.0, 90.0, "Instead of from: degrees up"),
+                    "show": choice(&["color", "shape", "seen"], "Camera colours, plain shape (used unless given), or how well each spot was seen: red a little, green well"),
+                    "centre": numbers(3, "Point in the middle of the picture; the whole model fits unless given"),
+                    "width_mm": number(1.0, 100_000.0, "How much fits across; smaller is closer"),
+                    "size": list(whole(64, 1600, "Pixels"), 2, 2, "Width and height; 900 x 700 unless given"),
+                }),
+                &[],
+            )
+        },
+        gives: || {
+            at_least(json!({
+                "picture": typed("integer", "Its number"), "mm_per_pixel": { "type": "number" }, "centre": numbers(3, ""), "width_mm": { "type": "number" }, "size": numbers(2, ""),
+                "version": { "type": "integer" }, "ready": typed("boolean", "The model shows all that was scanned and chosen"), "images": image(),
+            }))
+        },
+        run: Run::Slow(draw),
+    },
+    Command {
+        id: "camera.picture",
+        label: "Picture of a camera",
+        doc: "The latest image of a camera, or the depth image, to see what the scanner sees.",
+        mark: Mark::Reads,
+        takes: || object(json!({ "camera": choice(&VIEWS, "left and right are infrared, red where overexposed; depth is red near and blue far") }), &["camera"]),
+        gives: || at_least(json!({ "camera": { "type": "string" }, "frame": { "type": "integer" }, "live": typed("boolean", "Images are coming in now"), "images": image() })),
+        run: Run::Slow(look),
+    },
+    Command {
+        id: "model.export",
+        label: "Save the model",
+        doc: "Saves the model as a file in mm. STL needs a surface. Without a path it goes into the folder exports beside the scans, under a new name.",
+        mark: Mark::Files,
+        takes: || {
+            object(
+                json!({
+                    "format": choice(&FORMATS.map(|f| f.0), "PLY has colours and normals, OBJ colours, STL only the shape"),
+                    "path": typed("string", "Full path on a drive of this computer, ending in the format; the folder must exist"),
+                    "overwrite": typed("boolean", "Replace the file if there is one"),
+                }),
+                &["format"],
+            )
+        },
+        gives: || at_least(json!({ "file": { "type": "string" }, "bytes": { "type": "integer" }, "points": { "type": "integer" }, "triangles": { "type": "integer" }, "ready": { "type": "boolean" } })),
+        run: Run::Slow(export),
+    },
+    Command {
+        id: "calibration.read",
+        label: "Calibration",
+        doc: "How a check or a calibration with the board goes, what it found, and which calibration is in use. `used` is null for the scanner's own, otherwise a number in `made`.",
+        mark: Mark::Reads,
+        takes: || object(json!({ "wait_s": number(0.0, LONGEST_WAIT, "Waits at most this long until nothing is going on any more; 0 unless given") }), &[]),
+        gives: calibration_schema,
+        run: Run::Slow(calibration),
+    },
+    Command {
+        id: "calibration.check",
+        label: "Check the calibration",
+        doc: "Takes a few pictures of whatever is in view, 30 to 50 cm away and best with edges and patterns, and says how good the calibration is. Then calibration.read with wait_s gives the verdict, and calibration.use takes a correction if there is one.",
+        mark: Mark::Lights,
+        takes: nothing,
+        gives: calibration_schema,
+        run: Run::Slow(|env, _| calibrating(env, "check", "")),
+    },
+    Command {
+        id: "calibration.guide",
+        label: "Calibrate with the board",
+        doc: "Leads the person round the scanner's calibration board, or the printed sheet with the same dots, and takes a picture by itself wherever the scanner is held right. calibration.read tells where to go next; the page /calibrate shows it in 3D.",
+        mark: Mark::Lights,
+        takes: || object(json!({ "with": choice(&["board", "sheet"], "board: the one that came with the scanner; sheet: printed from /calibrate/board.svg") }), &["with"]),
+        gives: calibration_schema,
+        run: Run::Slow(|env, p| calibrating(env, "board", if p["with"] == "sheet" { "printed" } else { "" })),
+    },
+    Command {
+        id: "calibration.finish",
+        label: "Finish with these",
+        doc: "Works out the calibration from the pictures there are, before the guide has all of them.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: calibration_schema,
+        run: Run::Slow(|env, _| calibrating(env, "finish", "")),
+    },
+    Command {
+        id: "calibration.stop",
+        label: "Stop calibrating",
+        doc: "Ends a check or a calibration, and switches the lights off if they are on for it. Forgets what was found.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: calibration_schema,
+        run: Run::Slow(|env, _| calibrating(env, "stop", "")),
+    },
+    Command {
+        id: "calibration.use",
+        label: "Use a calibration",
+        doc: "Chooses the calibration that counts from the next start of the scanner: its own, the one just found, or one made earlier. It is kept on this computer; nothing in the scanner changes.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "which": choice(&["factory", "new", "made"], "factory: the scanner's own"), "number": whole(0, 100_000, "With made: its place in the list, from 0") }), &["which"]),
+        gives: calibration_schema,
+        run: Run::Slow(|env, p| match (p["which"].as_str().unwrap_or_default(), p["number"].as_u64()) {
+            ("made", Some(n)) => calibrating(env, "use", &n.to_string()),
+            ("made", None) | (_, Some(_)) => no(Kind::Bad, "Say which saved calibration by its number", "number goes with which: made, and with nothing else"),
+            (which, None) => calibrating(env, "use", which),
+        }),
+    },
+    Command {
+        id: "tags.sheet",
+        label: "Print tags",
+        doc: "Saves an A4 sheet of numbered tags to print and stick on or around the object, where shape alone does not hold the scan. Print it at 100 %. Without a path it goes into the folder exports beside the scans, under a new name.",
+        mark: Mark::Files,
+        takes: || {
+            object(
+                json!({
+                    "size_mm": named("Size", number(8.0, 150.0, "Side of the black square, one of the sizes in markers.list; 20 unless given")),
+                    "first": named("First number", whole(0, 586, "Number of the first tag, 0 unless given. No number may be used twice around an object")),
+                    "format": choice(&["pdf", "svg"], "pdf unless given"),
+                    "path": typed("string", "Full path on a drive of this computer, ending in the format; the folder must exist"),
+                    "overwrite": typed("boolean", "Replace the file if there is one"),
+                }),
+                &[],
+            )
+        },
+        gives: || at_least(json!({ "file": { "type": "string" }, "tags": numbers(2, "First and last number"), "size_mm": { "type": "number" }, "pitch_mm": typed("number", "From one tag to the next"), "columns": { "type": "integer" }, "rows": { "type": "integer" }, "kind": typed("string", "As markers.list calls it"), "ticked": typed("boolean", "Tags of this size are looked for; if not, use markers.tick") })),
+        run: Run::Slow(tag_sheet),
+    },
+];
+
+fn calibration_schema() -> Value {
+    at_least(json!({
+        "scanner": typed("boolean", "There is a calibration to work on"),
+        "step": typed("string", "idle, look (taking pictures for a check), guide, work, or done"),
+        "share": typed("number", "Of the step"),
+        "problem": { "type": ["string", "null"], "description": "Why it ended without a result" },
+        "found": { "type": ["object", "null"], "description": "Result of a check" },
+        "guide": { "type": ["object", "null"], "description": "Where to hold the scanner next: hint is what to tell the person" },
+        "outcome": { "type": ["object", "null"], "description": "Result of calibrating with the board" },
+        "used": { "type": ["integer", "null"] },
+        "made": { "type": "array" },
+    }))
+}
+
+fn calibration(env: &Env, p: &Value) -> Answer {
+    let deadline = Instant::now() + Duration::from_secs_f64(p["wait_s"].as_f64().unwrap_or(0.0));
+    let mut s = env.shared.lock();
+    loop {
+        let now = s.desk.json();
+        let left = deadline.saturating_duration_since(Instant::now());
+        if s.quit || left.is_zero() || now["step"] == "idle" || now["step"] == "done" {
+            return Ok(now);
+        }
+        s = env.shared.wait(s, left.min(Duration::from_millis(500)));
+    }
+}
+
+fn calibrating(env: &Env, what: &str, with: &str) -> Answer {
+    if matches!(what, "check" | "board") {
+        light(&env.shared.lock())?;
+    }
+    match calibrate::act(env.shared, what, with) {
+        // The page ends its sentences with a full stop; refusals here do not.
+        Some(Err(why)) => no(Kind::Conflict, why.trim_end_matches('.'), ""),
+        _ => Ok(env.shared.lock().desk.json()),
+    }
+}
+
+fn state_schema() -> Value {
+    at_least(json!({
+        "phase": typed("string", "off, starting, on, stopping, or unknown when the lights may still be on"),
+        "scanner": typed("boolean", "There is something to scan with"),
+        "watched": typed("boolean", "Someone watches, without which the lights cannot be on"),
+        "ready": typed("boolean", "No work on a saved scan is left and the model shows all that was scanned and chosen"),
+        "message": { "type": ["string", "null"], "description": "What went wrong last" },
+        "seen": { "type": ["object", "null"], "description": "How many stickers and tags are in view, and how many of them the scan knows. Null when they are not looked for, as without the colour light or with no kind ticked in markers.list. While the scanner is lost, a tag that is half in view may count as stickers" },
+        "scan": at_least(json!({
+            "on": typed("boolean", "Frames are being joined"), "frames": typed("integer", "Joined so far"),
+            "problem": { "type": ["string", "null"], "description": "Why the last frame was not joined" },
+            "job": { "type": ["object", "null"], "description": "Work on the saved scan, and the share done" },
+            "saved": { "type": ["object", "null"], "description": "Name and size on disk" },
+        })),
+    }))
+}
+
+fn state(s: &State) -> Value {
+    let mut v = server::state_json(s);
+    v["watched"] = json!(!s.unwatched());
+    v["ready"] = json!(s.joining.ready());
+    v
+}
+
+fn running(s: &State) -> Value {
+    json!({ "phase": s.phase, "wanted": s.wanted })
+}
+
+fn name_of(j: &Joining) -> Option<&String> {
+    j.saved.as_ref().map(|s| &s.0)
+}
+
+fn scan(j: &Joining) -> Value {
+    json!({ "frames": j.frames, "saved": name_of(j) })
+}
+
+/// Whether the lights may go on now.
+fn light(s: &State) -> Result<(), Refusal> {
+    if !s.scanner {
+        return no(Kind::Conflict, "No scanner is connected", "");
+    }
+    if s.desk.looking() {
+        return no(Kind::Conflict, "The scanner is taking pictures for its calibration. Stop that first", "calibration.stop ends that");
+    }
+    if s.unwatched() {
+        return no(Kind::Conflict, "The lights are only on while someone watches. Open the live view first", "An agent connected with --mcp or --shell counts as watching, too");
+    }
+    Ok(())
+}
+
+/// Settings made while a scan is being opened would be lost to its own.
+fn settled(s: &State) -> Result<(), Refusal> {
+    if s.joining.opening { no(Kind::Conflict, "A scan is being opened and brings its own settings. Try again when it is open", WAIT) } else { Ok(()) }
+}
+
+/// Whether the scan there is may be left. Returns its name.
+fn leave(s: &State, p: &Value) -> Result<Option<String>, Refusal> {
+    let j = &s.joining;
+    if j.frames > 0 && j.saved.is_none() && p["discard_unsaved"] != true {
+        return no(Kind::Conflict, "This scan could not be saved and would be lost. Save its model first", "model.export saves it; discard_unsaved: true leaves it all the same");
+    }
+    Ok(name_of(j).cloned())
+}
+
+/// Work on a saved scan; joining rests meanwhile. `lights` when they may stay on.
+fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
+    let j = &mut s.joining;
+    if j.busy() {
+        return no(Kind::Conflict, BUSY, WAIT);
+    }
+    let opening = matches!(task, Task::Open(_));
+    if !opening && j.saved.is_none() {
+        return no(Kind::Conflict, "There is no saved scan to work on. Scan something or open a saved scan", "");
+    }
+    (j.on, j.problem, j.cancel) = (false, None, false);
+    if opening {
+        j.forget();
+        j.markers = s.markers.clone();
+        j.opening = true;
+    }
+    j.report = None;
+    j.tasks.push_back(task);
+    s.wanted &= lights;
+    s.message = None;
+    Ok(json!({ "queued": what }))
+}
+
+fn point<const N: usize>(v: &Value) -> Option<[f64; N]> {
+    let list: Vec<f64> = v.as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?;
+    list.try_into().ok()
+}
+
+fn points<const N: usize>(v: &Value) -> Vec<[f64; N]> {
+    v.as_array().into_iter().flatten().filter_map(point).collect()
+}
+
+fn cut(s: &mut State, _: &Path, p: &Value) -> Answer {
+    settled(s)?;
+    let outline = points(&p["outline"]);
+    let (view, outline, version) = match (p["picture"].as_u64(), point::<16>(&p["view"])) {
+        (Some(number), None) => picture::outline(number, &outline).map(|(view, outline, version)| (view, outline, Some(version))).or_else(|e| no(Kind::Missing, STALE, e))?,
+        (None, Some(view)) => (view, outline, p["version"].as_u64()),
+        _ => return no(Kind::Bad, "This cut does not say from which side it was drawn", "Give either picture or view"),
+    };
+    if version.is_some_and(|v| !s.joining.stands(v)) {
+        return no(Kind::Conflict, STALE, "It was put upright or is of another scan now; draw the cut on a new picture");
+    }
+    let Some(cut) = Cut::new(&view, &outline.concat()) else { return no(Kind::Bad, "This is not an outline. Draw around what is to go", "") };
+    s.joining.finish.cuts.push(cut);
+    Ok(json!({ "cuts": s.joining.finish.cuts.len() }))
+}
+
+fn wait(env: &Env, p: &Value) -> Answer {
+    let what = p["for"].as_str().unwrap_or_default();
+    let wanted = p["frames"].as_u64().unwrap_or(0) as usize;
+    if (what == "frames") != (wanted > 0) {
+        return no(Kind::Bad, "This does not say how many frames to wait for", "frames goes with for: frames, and only with that");
+    }
+    let begun = Instant::now();
+    let deadline = begun + Duration::from_secs_f64(p["timeout_s"].as_f64().unwrap_or(50.0));
+    let mut s = env.shared.lock();
+    if what == "ready" && s.joining.on {
+        return no(Kind::Conflict, "The model is not finished while scanning goes on. Pause first", "scan.pause");
+    }
+    let first = s.joining.start;
+    let mut was_on = s.joining.on;
+    let mut lost: Option<Instant> = None;
+    let (done, why) = loop {
+        let j = &s.joining;
+        lost = if j.on && j.problem.is_some() { lost.or_else(|| Some(Instant::now())) } else { None };
+        let over = match what {
+            "ready" if j.ready() => Some((true, "ready".to_string())),
+            "lights_on" if s.phase == "on" => Some((true, "the lights are on".into())),
+            "lights_on" if !s.wanted => Some((false, "the scanner is not meant to run; scanner.start switches it on".into())),
+            "lights_off" if s.phase == "off" => Some((true, "the lights are off".into())),
+            "frames" if j.frames >= wanted => Some((true, format!("{} frames are joined", j.frames))),
+            "frames" if j.start != first => Some((false, "another scan was begun".into())),
+            "frames" if was_on && !j.on => Some((false, "scanning stopped".into())),
+            "frames" if lost.is_some_and(|t| t.elapsed() > LOST) => Some((false, format!("the scanner does not find its place: {}", j.problem.as_deref().unwrap_or_default()))),
+            _ => None,
+        };
+        if let Some(over) = over {
+            break over;
+        }
+        if s.quit {
+            break (false, "the program ends".into());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break (false, if what == "frames" && !s.joining.on { "the time is up, and scanning is not on" } else { "the time is up" }.into());
+        }
+        was_on |= j.on;
+        s = env.shared.wait(s, left.min(Duration::from_millis(500)));
+    };
+    Ok(json!({ "done": done, "why": why, "waited_s": (begun.elapsed().as_secs_f64() * 10.0).round() / 10.0, "state": state(&s) }))
+}
+
+/// The model there is, the name of its scan, and whether it is up to date.
+fn the_model(env: &Env) -> Result<(std::sync::Arc<Model>, Option<String>, bool), Refusal> {
+    let s = env.shared.lock();
+    let j = &s.joining;
+    match &j.model {
+        Some(m) => Ok((m.clone(), name_of(j).cloned(), j.ready())),
+        None if j.busy() || j.frames > 0 => no(Kind::Conflict, BUILDS, WAIT),
+        None => no(Kind::Conflict, "There is no model yet. Scan something or open a saved scan", ""),
+    }
+}
+
+/// Waits for the model to catch up with what was chosen last, unless it keeps growing.
+fn catch_up(env: &Env) -> Result<(), Refusal> {
+    let begun = Instant::now();
+    let mut s = env.shared.lock();
+    loop {
+        if s.joining.busy() {
+            return no(Kind::Conflict, BUSY, WAIT);
+        }
+        if s.joining.on || s.joining.ready() {
+            return Ok(());
+        }
+        if begun.elapsed() > BUILDING || s.quit {
+            return no(Kind::Conflict, BUILDS, WAIT);
+        }
+        s = env.shared.wait(s, Duration::from_millis(500));
+    }
+}
+
+fn round(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn check_model(env: &Env, _: &Value) -> Answer {
+    let (m, _, ready) = the_model(env)?;
+    let corners = &m.mesh.corners;
+    if corners.is_empty() {
+        return no(Kind::Conflict, EMPTY, EMPTY_HINT);
+    }
+    let (low, high) = corners
+        .par_iter()
+        .map(|c| m.level.apply(position(c, m.spacing)))
+        .fold(|| ([f64::MAX; 3], [f64::MIN; 3]), |(low, high), p| (std::array::from_fn(|k| f64::min(low[k], p[k])), std::array::from_fn(|k| f64::max(high[k], p[k]))))
+        .reduce(|| ([f64::MAX; 3], [f64::MIN; 3]), |a, b| (std::array::from_fn(|k| f64::min(a.0[k], b.0[k])), std::array::from_fn(|k| f64::max(a.1[k], b.1[k]))));
+    let mut seen: Vec<u32> = corners.iter().map(|c| c[3]).collect();
+    let little = seen.iter().filter(|&&v| v < 3 * 4).count() as f64 / seen.len() as f64;
+    let half = seen.len() / 2;
+    let middle = f64::from(*seen.select_nth_unstable(half).1) / 4.0;
+    let place = |i: u32| position(&corners[i as usize], m.spacing);
+    let mut around: Vec<f64> = finish::rims(&m.mesh)
+        .par_iter()
+        .map(|rim| (0..rim.len()).map(|i| finish::length(finish::minus(place(rim[i]), place(rim[(i + 1) % rim.len()])))).sum())
+        .collect();
+    around.sort_unstable_by(|a, b| b.total_cmp(a));
+    let longest: Vec<f64> = around.iter().take(5).map(|v| v.round()).collect();
+    Ok(json!({
+        "version": m.version, "ready": ready, "points": corners.len(), "triangles": m.mesh.triangles.len(), "spacing_mm": m.spacing,
+        "low_mm": low.map(round), "size_mm": std::array::from_fn::<f64, 3, _>(|k| round(high[k] - low[k])),
+        "seen": { "middle": middle, "little_share": round(little) },
+        "open_edges": { "count": around.len(), "longest_mm": longest },
+    }))
+}
+
+fn measure(env: &Env, p: &Value) -> Answer {
+    let (m, _, ready) = the_model(env)?;
+    let asked: Vec<Vec3> = match (p["points"].is_null(), p["picture"].as_u64(), points::<2>(&p["pixels"])) {
+        (false, None, pixels) if pixels.is_empty() => points(&p["points"]),
+        (true, Some(number), pixels) if !pixels.is_empty() => {
+            let found: Result<Vec<_>, String> = pixels.into_iter().map(|at| picture::point(number, at)).collect();
+            let found = found.or_else(|e| no(Kind::Missing, "There is nothing to measure at this place", e))?;
+            if found.iter().any(|f| !env.shared.lock().joining.stands(f.1)) {
+                return no(Kind::Conflict, STALE, "It was put upright or is of another scan now; take a new picture");
+            }
+            found.into_iter().map(|f| f.0).collect()
+        }
+        _ => return no(Kind::Bad, "Choose two points on the model", "Give either points, or picture and pixels"),
+    };
+    let square = |a: Vec3, b: Vec3| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>();
+    let mut nearest = Vec::new();
+    for &at in &asked {
+        let found = m.mesh.corners.par_iter().map(|c| m.level.apply(position(c, m.spacing))).map(|q| (square(q, at), q)).min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((away, q)) = found else { return no(Kind::Conflict, EMPTY, EMPTY_HINT) };
+        nearest.push((away.sqrt(), q));
+    }
+    let [(first_moved, a), (second_moved, b)] = nearest[..] else { return no(Kind::Bad, "Choose two points on the model", "") };
+    Ok(json!({
+        "distance_mm": round(square(a, b).sqrt()), "along_mm": std::array::from_fn::<f64, 3, _>(|k| round(b[k] - a[k])),
+        "points": [a.map(round), b.map(round)], "moved_mm": [round(first_moved), round(second_moved)], "ready": ready,
+    }))
+}
+
+fn draw(env: &Env, p: &Value) -> Answer {
+    let (m, _, ready) = the_model(env)?;
+    let turned = p["yaw"].is_number() || p["pitch"].is_number();
+    if turned && p["from"].is_string() {
+        return no(Kind::Bad, "This does not say from which side to look", "Give either from, or yaw and pitch");
+    }
+    let side = p["from"].as_str().unwrap_or("corner");
+    let [yaw, pitch] = if turned { ["yaw", "pitch"].map(|k| p[k].as_f64().unwrap_or(0.0)) } else { SIDES.iter().find(|s| s.0 == side).map_or([0.0; 2], |s| s.1) };
+    let size = point::<2>(&p["size"]).map_or([900, 700], |s| s.map(|v| v as usize));
+    let show = match p["show"].as_str() {
+        Some("color") => Show::Color,
+        Some("seen") => Show::Seen,
+        _ => Show::Shape,
+    };
+    let drawn = picture::model(&m, Camera::new(yaw, pitch, size), point(&p["centre"]), p["width_mm"].as_f64(), show).or_else(|e| no(Kind::Conflict, "This picture could not be made", e))?;
+    Ok(json!({
+        "picture": drawn.number, "mm_per_pixel": drawn.mm_per_pixel, "centre": drawn.camera.centre.map(round), "width_mm": round(drawn.camera.width_mm), "size": size,
+        "version": m.version, "ready": ready, "images": [{ "mime": "image/png", "data": picture::base64(&drawn.png) }],
+    }))
+}
+
+fn look(env: &Env, p: &Value) -> Answer {
+    let camera = VIEWS.iter().position(|v| p["camera"] == *v).unwrap_or(0);
+    let (frame, size, data, live) = {
+        let s = env.shared.lock();
+        let v = &s.views[camera];
+        (v.frame, [v.width, v.height], v.data.clone(), s.phase == "on" && v.fps() > 0.0)
+    };
+    if data.is_empty() {
+        return no(Kind::Conflict, "This camera has not sent a picture yet. Start the scanner first", "scanner.start");
+    }
+    let mut answer = json!({ "camera": VIEWS[camera], "frame": frame, "live": live, "size": size });
+    let rgb = match VIEWS[camera] {
+        "color" => {
+            let mut rgb = data.to_vec();
+            crate::capture::balance(&mut rgb);
+            rgb
+        }
+        "depth" => {
+            let z: Vec<u16> = data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            let (rgb, distances, known) = picture::depth(&z);
+            answer["known_share"] = json!(round(known));
+            if let Some([near, middle, far]) = distances {
+                answer["near_mm"] = json!(near);
+                answer["middle_mm"] = json!(middle);
+                answer["far_mm"] = json!(far);
+            }
+            rgb
+        }
+        _ => {
+            let (rgb, over) = picture::infrared(&data);
+            answer["overexposed_share"] = json!(round(over));
+            rgb
+        }
+    };
+    let png = picture::png(size, png::ColorType::Rgb, &rgb).or_else(|e| no(Kind::Conflict, "This picture could not be made", e))?;
+    answer["images"] = json!([{ "mime": "image/png", "data": picture::base64(&png) }]);
+    Ok(answer)
+}
+
+/// Windows keeps these names for devices, whatever follows the first dot.
+fn device(name: &str) -> bool {
+    let name = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let numbered = |port: &str| name.strip_prefix(port).is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']));
+    matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
+}
+
+/// A file may go anywhere on this computer's drives, but only as a model: nothing with
+/// another ending can be made or replaced.
+pub fn target(path: &str, format: &str) -> Result<PathBuf, Refusal> {
+    let file = PathBuf::from(path);
+    let local = match file.components().next() {
+        Some(Component::Prefix(prefix)) => matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+        _ => cfg!(not(windows)),
+    };
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if !file.is_absolute() || !local {
+        return no(Kind::Bad, "Choose a folder on a drive of this computer", "path must be a full path");
+    }
+    if name.contains(':') || device(name) {
+        return no(Kind::Bad, "This file name cannot be used. Choose another", "");
+    }
+    if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case(format)) {
+        return no(Kind::Bad, format!("The file name must end in .{format}"), "");
+    }
+    if !file.parent().is_some_and(Path::is_dir) {
+        return no(Kind::Missing, "This folder does not exist", "");
+    }
+    if file.is_dir() {
+        return no(Kind::Bad, "This is a folder. Give a file name, too", "");
+    }
+    Ok(file)
+}
+
+const TAKEN: &str = "There is a file with this name already";
+const TAKEN_HINT: &str = "overwrite: true replaces it";
+const BUSY: &str = "The program is still working on this scan. Try again when it is done";
+const BUILDS: &str = "The model is still being built. Try again in a moment";
+const STALE: &str = "The model has changed since. Look at it again and choose anew";
+const EMPTY: &str = "Nothing is left of the model. Undo a cut or show the table again";
+const EMPTY_HINT: &str = "model.uncut, or model.table with hide: false";
+const ASKED: &str = "The program was asked in a way it does not understand";
+
+/// The file asked for with `path`, if it may be written.
+fn asked_file(p: &Value, format: &str) -> Result<Option<PathBuf>, Refusal> {
+    let given = p["path"].as_str().map(|path| target(path, format)).transpose()?;
+    if given.as_ref().is_some_and(|f| f.exists()) && p["overwrite"] != true {
+        return no(Kind::Conflict, TAKEN, TAKEN_HINT);
+    }
+    Ok(given)
+}
+
+/// Writes a file: the one given, or a new one with about this name in the folder exports.
+fn store(env: &Env, given: Option<PathBuf>, name: &str, format: &str, data: &[u8], overwrite: bool) -> Result<PathBuf, Refusal> {
+    let failed = |file: &Path, e: std::io::Error| no(Kind::Conflict, format!("The file could not be saved: {e}"), file.display().to_string());
+    // One at a time, so that no two take the same name.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = match given {
+        Some(file) => file,
+        None => {
+            let folder = env.scans.parent().unwrap_or(env.scans).join("exports");
+            if let Err(e) = std::fs::create_dir_all(&folder) {
+                return failed(&folder, e);
+            }
+            let free = (1..1000).map(|n| folder.join(if n == 1 { format!("{name}.{format}") } else { format!("{name} ({n}).{format}") })).find(|f| !f.exists());
+            free.ok_or(Refusal { kind: Kind::Conflict, why: "There are too many files with this name. Choose another".into(), hint: String::new() })?
+        }
+    };
+    // Making what goes into it took a while.
+    if file.exists() && !overwrite {
+        return no(Kind::Conflict, TAKEN, TAKEN_HINT);
+    }
+    // What was there stays whole until the new file is.
+    let part = file.with_extension(format!("{format}.part"));
+    if let Err(e) = std::fs::write(&part, data).and_then(|()| std::fs::rename(&part, &file)) {
+        std::fs::remove_file(&part).ok();
+        return failed(&file, e);
+    }
+    Ok(file)
+}
+
+fn tag_sheet(env: &Env, p: &Value) -> Answer {
+    let format = p["format"].as_str().unwrap_or("pdf");
+    let given = asked_file(p, format)?;
+    let size = p["size_mm"].as_f64().unwrap_or(20.0);
+    let kind = markers::tags_of(size).or_else(|e| no(Kind::Bad, e, ""))?;
+    let sheet = Sheet::new(size, p["first"].as_u64().unwrap_or(0) as usize).or_else(|e| no(Kind::Bad, e, ""))?;
+    let data = if format == "svg" { sheet.svg().into_bytes() } else { sheet.pdf() };
+    let mut told = sheet.told();
+    let name = format!("tags {} mm from {}", sheet.size, sheet.first);
+    told["file"] = json!(store(env, given, &name, format, &data, p["overwrite"] == true)?);
+    told["kind"] = json!(kind.id);
+    told["ticked"] = json!(env.shared.lock().joining.markers.has(&kind.id));
+    Ok(told)
+}
+
+fn match_scans(env: &Env, p: &Value) -> Answer {
+    let [first, other] = ["name", "other"].map(|k| p[k].as_str().unwrap_or_default());
+    let mut folders = Vec::new();
+    for name in [first, other] {
+        let Some(folder) = frames::find(env.scans, name) else { return no(Kind::Missing, NO_SCAN, NO_SCAN_HINT) };
+        resting(env, name)?;
+        folders.push(folder);
+    }
+    if folders[0] == folders[1] {
+        return no(Kind::Bad, "Choose two different scans", "");
+    }
+    same::run(&folders[0], &folders[1]).or_else(|e| no(Kind::Conflict, e, "Only the sizes ticked in each scan count: scan.open, then markers.tick"))
+}
+
+/// What is on disk of a scan is whole only while nobody works on it.
+fn resting(env: &Env, name: &str) -> Result<(), Refusal> {
+    let s = env.shared.lock();
+    if name_of(&s.joining).is_some_and(|n| n == name) && (s.joining.on || s.joining.busy()) {
+        return no(Kind::Conflict, "This scan is being worked on. Pause first, or wait until it is done", "");
+    }
+    Ok(())
+}
+
+fn export(env: &Env, p: &Value) -> Answer {
+    let format = p["format"].as_str().unwrap_or_default();
+    let Some((_, write)) = FORMATS.iter().find(|f| f.0 == format) else { return no(Kind::Bad, "This kind of file is not known", "") };
+    let given = asked_file(p, format)?;
+    catch_up(env)?;
+    let (m, name, ready) = the_model(env)?;
+    if m.mesh.corners.is_empty() {
+        return no(Kind::Conflict, EMPTY, EMPTY_HINT);
+    }
+    if format == "stl" && m.mesh.triangles.is_empty() {
+        return no(Kind::Conflict, "STL needs a surface, and this model is only points. Choose surface, or save it as PLY", "model.result as surface");
+    }
+    let data = write(&m.mesh, m.spacing, &m.level);
+    let file = store(env, given, name.as_deref().unwrap_or("scan"), format, &data, p["overwrite"] == true)?;
+    Ok(json!({ "file": file, "bytes": data.len(), "points": m.mesh.corners.len(), "triangles": m.mesh.triangles.len(), "ready": ready }))
+}
+
+fn copy(env: &Env, p: &Value) -> Answer {
+    let (name, to) = (p["name"].as_str().unwrap_or_default(), p["to"].as_str().unwrap_or_default());
+    let Some(from) = frames::find(env.scans, name) else { return no(Kind::Missing, NO_SCAN, NO_SCAN_HINT) };
+    let plain = !to.is_empty() && to.len() <= 100 && !device(to) && to.trim() == to && !to.starts_with('.') && !to.ends_with('.') && !to.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c));
+    if !plain {
+        return no(Kind::Bad, "This name cannot be used. Take a short one without signs such as : / ? * and without a dot at either end", "");
+    }
+    resting(env, name)?;
+    let target = env.scans.join(to);
+    let failed = |e: std::io::Error| no(Kind::Conflict, format!("The scan could not be copied: {e}"), target.display().to_string());
+    match std::fs::create_dir(&target) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return no(Kind::Conflict, "There is a scan or folder with this name already. Choose another", ""),
+        Err(e) => return failed(e),
+        Ok(()) => {}
+    }
+    match frames::copy(&from, &target) {
+        Ok(bytes) => Ok(json!({ "name": to, "bytes": bytes })),
+        Err(e) => {
+            std::fs::remove_dir_all(&target).ok();
+            failed(e)
+        }
+    }
+}
+
+/// Checks a value against a schema: types, choices, limits, and names nobody knows.
+pub fn check(schema: &Value, value: &Value, at: &str) -> Result<(), String> {
+    let place = if at.is_empty() { "the parameters" } else { at };
+    let fits = |kind: &str| match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "null" => value.is_null(),
+        _ => false,
+    };
+    let kinds: Vec<&str> = match &schema["type"] {
+        Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).collect(),
+        kind => kind.as_str().into_iter().collect(),
+    };
+    if !kinds.is_empty() && !kinds.iter().any(|k| fits(k)) {
+        let shown: String = if value.is_null() { String::new() } else { format!(", not {}", value.to_string().chars().take(60).collect::<String>()) };
+        let kinds: Vec<_> = kinds.iter().map(|k| match *k { "integer" => "a whole number", "number" => "a number", "boolean" => "true or false", "string" => "text", "array" => "a list", "object" => "an object", _ => "null" }).collect();
+        return Err(format!("{place} must be {}{shown}", kinds.join(" or ")));
+    }
+    if let Some(choices) = schema["enum"].as_array().filter(|c| !c.contains(value)) {
+        return Err(format!("{place} must be one of {}", choices.iter().map(|c| c.as_str().unwrap_or_default()).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(v) = value.as_f64() {
+        let [low, high] = ["minimum", "maximum"].map(|k| schema[k].as_f64());
+        if low.is_some_and(|l| v < l) || high.is_some_and(|h| v > h) {
+            return Err(match (low, high) {
+                (Some(l), Some(h)) if h < 1e15 => format!("{place} must be from {l} to {h}"),
+                (Some(l), _) => format!("{place} must be at least {l}"),
+                (None, h) => format!("{place} must be at most {}", h.unwrap_or_default()),
+            });
+        }
+    }
+    if let Some(items) = value.as_array() {
+        let [least, most] = ["minItems", "maxItems"].map(|k| schema[k].as_u64());
+        if least.is_some_and(|l| (items.len() as u64) < l) || most.is_some_and(|m| items.len() as u64 > m) {
+            return Err(format!("{place} must have {} entries, not {}", if least == most { least.unwrap_or(0).to_string() } else { format!("{} to {}", least.unwrap_or(0), most.unwrap_or(u64::MAX)) }, items.len()));
+        }
+        if !schema["items"].is_null() {
+            items.iter().enumerate().try_for_each(|(i, v)| check(&schema["items"], v, &format!("{at}[{i}]")))?;
+        }
+    }
+    if let Some(entries) = value.as_object() {
+        let known = schema["properties"].as_object();
+        let inside = |name: &str| if at.is_empty() { name.to_string() } else { format!("{at}.{name}") };
+        for (name, v) in entries {
+            match known.and_then(|k| k.get(name)) {
+                Some(schema) => check(schema, v, &inside(name))?,
+                None if schema["additionalProperties"] == false => {
+                    let names: Vec<_> = known.into_iter().flatten().map(|k| k.0.as_str()).collect();
+                    return Err(format!("{} is not known here; {}", inside(name), if names.is_empty() { "this takes no parameters".into() } else { format!("it takes {}", names.join(", ")) }));
+                }
+                None => {}
+            }
+        }
+        if let Some(missing) = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).find(|r| !entries.contains_key(*r)) {
+            return Err(format!("{} is missing", inside(missing)));
+        }
+    }
+    Ok(())
+}
+
+impl Command {
+    /// When it has to be confirmed, in words. Whoever presses a button has done so; scripts
+    /// and agents have to say it.
+    pub fn confirm(&self) -> Option<&'static str> {
+        match (self.mark, self.id) {
+            // Switching something off never waits for anybody.
+            (_, "scanner.color_light") => Some("when on is true"),
+            (Mark::Lights | Mark::Overwrites, _) => Some("always"),
+            (_, "model.export" | "tags.sheet") => Some("when overwrite is true"),
+            (_, "model.uncut") => Some("when all is true"),
+            (_, "calibration.use") => Some("unless which is factory"),
+            (_, "scan.new" | "scan.open") => Some("when discard_unsaved is true"),
+            _ => None,
+        }
+    }
+
+    fn unsure(&self, p: &Value) -> bool {
+        match self.id {
+            "scanner.color_light" => p["on"] == true,
+            "model.uncut" => p["all"] == true,
+            "calibration.use" => p["which"] != "factory",
+            _ => matches!(self.mark, Mark::Lights | Mark::Overwrites) || p["overwrite"] == true || p["discard_unsaved"] == true,
+        }
+    }
+
+    pub fn describe(&self) -> Value {
+        json!({
+            "id": self.id, "label": self.label, "doc": self.doc, "mark": self.mark.name(), "confirm": self.confirm(),
+            "batch": matches!(self.run, Run::Quick(_)), "params": (self.takes)(), "result": (self.gives)(),
+        })
+    }
+
+    /// Whether it may run with these parameters.
+    fn accept(&self, scans: &Path, p: &Value, sure: bool) -> Result<(), Refusal> {
+        let takes = (self.takes)();
+        check(&takes, p, "").or_else(|e| {
+            // What a person can get wrong has a title.
+            let (name, rest) = e.split_once(' ').unwrap_or_default();
+            let why = takes["properties"][name]["title"].as_str().map_or("This is not possible with these values".into(), |title| format!("{title} {rest}"));
+            no(Kind::Bad, why, format!("{}: {e}", self.id))
+        })?;
+        if self.unsure(p) && !sure {
+            let what = match self.mark {
+                Mark::Lights => ("This switches lights of the scanner on", "Tell the person at the scanner first"),
+                _ if self.id == "calibration.use" => ("This changes how everything is measured from now on", "The person at the scanner has to choose it"),
+                Mark::Overwrites => ("This replaces what is saved of the scan, and there is no way back", "scan.copy keeps a copy"),
+                _ => ("This replaces or loses something, and there is no way back", "Ask the person first"),
+            };
+            return no(Kind::Unsure, what.0, format!("{}. Then give {} with confirm: true to do it", what.1, self.id));
+        }
+        // Here and not where it runs, as the disk may be asleep.
+        if self.id == "scan.open" && p["name"].as_str().and_then(|name| frames::find(scans, name)).is_none() {
+            return no(Kind::Missing, NO_SCAN, NO_SCAN_HINT);
+        }
+        Ok(())
+    }
+}
+
+pub fn find(id: &str) -> Result<&'static Command, Refusal> {
+    COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| {
+        // Words in common tell better than letters what was meant.
+        let near: Vec<_> = COMMANDS.iter().filter(|c| id.split(['.', '_', ' ']).any(|w| w.len() > 2 && c.id.split(['.', '_']).any(|part| part == w))).map(|c| c.id).take(8).collect();
+        let hint = if near.is_empty() { "the list of commands gives them all".into() } else { format!("near it are {}", near.join(", ")) };
+        Refusal { kind: Kind::Missing, why: "The program does not know how to do this".into(), hint: format!("There is no command {}; {hint}", id.chars().take(60).collect::<String>()) }
+    })
+}
+
+/// Runs one command. `sure` when a person pressed for it, or it was confirmed.
+pub fn run(env: &Env, id: &str, params: &Value, sure: bool) -> Answer {
+    let command = find(id)?;
+    let empty = json!({});
+    let params = if params.is_null() { &empty } else { params };
+    command.accept(env.scans, params, sure)?;
+    match command.run {
+        Run::Quick(work) => {
+            let mut answer = Ok(Value::Null);
+            env.shared.update(|s| answer = work(s, env.scans, params));
+            answer
+        }
+        Run::Slow(work) => work(env, params),
+    }
+}
+
+/// Runs several commands, given as `{"id", "params"}`, all or none: when one is refused,
+/// everything is as if none had run, and nobody has seen anything of it. Fails with the
+/// number of the step, from 0.
+pub fn batch(env: &Env, steps: &[Value], sure: bool) -> Result<Vec<Value>, (usize, Refusal)> {
+    let empty = json!({});
+    let mut ready = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        let step_schema = object(json!({ "id": { "type": "string" }, "params": { "type": "object" } }), &["id"]);
+        let accept = || {
+            check(&step_schema, step, "").or_else(|e| no(Kind::Bad, ASKED, e))?;
+            let command = find(step["id"].as_str().unwrap_or_default())?;
+            let params = step.get("params").unwrap_or(&empty);
+            command.accept(env.scans, params, sure)?;
+            match command.run {
+                Run::Quick(work) => Ok((work, params)),
+                Run::Slow(_) => no(Kind::Bad, "This cannot be done together with other things", format!("{} takes its time and cannot be a step; call it on its own", command.id)),
+            }
+        };
+        ready.push(accept().map_err(|e| (i, e))?);
+    }
+    let mut answer = Ok(Vec::new());
+    env.shared.update(|s| {
+        // Commands change nothing else. The threads that act on it see it only afterwards.
+        let before = (s.wanted, s.color, s.brightness, s.message.clone(), s.joining.clone(), s.markers.clone());
+        let done: Result<Vec<_>, _> = ready.iter().enumerate().map(|(i, (work, params))| work(s, env.scans, params).map_err(|e| (i, e))).collect();
+        if done.is_err() {
+            (s.wanted, s.color, s.brightness, s.message, s.joining, s.markers) = before;
+        }
+        answer = done;
+    });
+    answer
+}
+
+/// Answers what other programs ask: `/commands`, `/command` with `{"id", "params",
+/// "confirm"}` and `/batch` with `{"steps", "confirm"}`. None for anything else.
+pub fn ask(env: &Env, path: &str, body: &Value) -> Option<Answer> {
+    let sure = body["confirm"] == true;
+    let flag = json!({ "type": "boolean" });
+    let fits = |schema: Value| check(&schema, body, "").or_else(|e| no(Kind::Bad, ASKED, e));
+    Some(match path {
+        "/commands" => Ok(COMMANDS.iter().map(Command::describe).collect()),
+        "/command" => fits(object(json!({ "id": { "type": "string" }, "params": { "type": ["object", "null"] }, "confirm": flag }), &["id"]))
+            .and_then(|()| run(env, body["id"].as_str().unwrap_or_default(), &body["params"], sure)),
+        "/batch" => fits(object(json!({ "steps": list(json!({ "type": "object" }), 1, 100, ""), "confirm": flag }), &["steps"])).and_then(|()| {
+            let steps = body["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
+            batch(env, steps, sure).map(|done| json!({ "results": done })).map_err(|(i, e)| {
+                let id = steps[i]["id"].as_str().unwrap_or("?");
+                Refusal { hint: format!("{}{}Step {} was {id}. Nothing of the batch was done", e.hint, if e.hint.is_empty() { "" } else { ". " }, i + 1), ..e }
+            })
+        }),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// A state with someone watching, a model of a plate and a saved scan in a folder.
+    struct Rig {
+        shared: Shared,
+        folder: PathBuf,
+    }
+
+    impl Rig {
+        fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!("einstar-commands-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(folder.join("scans/one")).unwrap();
+            std::fs::write(folder.join("scans/one/frames.bin"), b"EINFRM01").unwrap();
+            let shared = Shared::new();
+            {
+                let mut s = shared.lock();
+                s.viewer_seen = Some(Instant::now() + Duration::from_secs(3600));
+                s.joining.model = Some(Arc::new(crate::picture::tests::plate()));
+                (s.joining.frames, s.joining.saved) = (1, Some(("one".into(), 8)));
+                s.desk.store = Some(calibrate::Store::open(&folder, "T1", calibrate::tests::factory()).0);
+            }
+            for view in 0..VIEWS.len() {
+                shared.show(view, 5, (2, 1), vec![100; [2, 2, 6, 4][view]], Value::Null);
+            }
+            Rig { shared, folder }
+        }
+
+        fn run(&self, id: &str, params: Value, sure: bool) -> Answer {
+            run(&Env { shared: &self.shared, scans: &self.folder.join("scans") }, id, &params, sure).inspect_err(plain)
+        }
+
+        fn batch(&self, steps: Value, sure: bool) -> Result<Value, (usize, Refusal)> {
+            batch(&Env { shared: &self.shared, scans: &self.folder.join("scans") }, steps.as_array().unwrap(), sure).inspect_err(|e| plain(&e.1)).map(Value::from)
+        }
+
+        fn seen(&self) -> Value {
+            let mut v = state(&self.shared.lock());
+            v["seq"] = json!(0);
+            v
+        }
+    }
+
+    /// Whatever these tests make the program refuse has to be said in words for a person.
+    fn plain(e: &Refusal) {
+        let names = COMMANDS.iter().any(|c| e.why.contains(c.id) || (c.takes)()["properties"].as_object().unwrap().keys().any(|k| k.contains('_') && e.why.contains(k)));
+        assert!(!names && e.why.starts_with(char::is_uppercase) && !e.why.ends_with('.') && !e.why.contains(['_', '`', ';']), "{}", e.why);
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.folder).ok();
+        }
+    }
+
+    /// Good parameters for every command, in an order in which all of them work, and bad
+    /// ones. A command that is not here fails the test.
+    fn examples() -> Vec<(&'static str, Value, Vec<Value>)> {
+        let square = json!([[10, 10], [20, 10], [20, 20]]);
+        vec![
+            ("state.read", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.list", json!({}), vec![json!([])]),
+            ("scan.copy", json!({ "name": "one", "to": "two" }), vec![json!({ "name": "one" }), json!({ "name": 1, "to": "x" })]),
+            ("model.check", json!({}), vec![json!({ "x": 1 })]),
+            ("model.measure", json!({ "points": [[100, 100, 10], [130, 140, 10]] }), vec![json!({ "points": [[0, 0, 0]] }), json!({ "points": [[0, 0], [1, 1]] })]),
+            ("model.picture", json!({ "from": "top", "show": "seen", "size": [200, 200] }), vec![json!({ "from": "inside" }), json!({ "size": [1, 1] }), json!({ "width_mm": 0 })]),
+            ("camera.picture", json!({ "camera": "depth" }), vec![json!({}), json!({ "camera": "front" })]),
+            ("model.export", json!({ "format": "stl" }), vec![json!({}), json!({ "format": "exe" })]),
+            ("markers.list", json!({}), vec![json!({ "x": 1 })]),
+            ("markers.tick", json!({ "kind": "tags-30", "on": true }), vec![json!({}), json!({ "kind": "tags-30" }), json!({ "kind": "tags-31", "on": true })]),
+            ("model.stickers", json!({}), vec![json!({ "x": 1 })]),
+            ("tags.sheet", json!({ "size_mm": 30, "first": 40 }), vec![json!({ "size_mm": 5 }), json!({ "size_mm": 21 }), json!({ "first": 587 }), json!({ "first": 580 }), json!({ "format": "png" }), json!({ "path": "a.pdf" })]),
+            ("scan.match", json!({ "name": "tags a", "other": "tags b" }), vec![json!({ "name": "one" }), json!({ "name": "one", "other": "one" })]),
+            ("state.wait", json!({ "for": "ready", "timeout_s": 1 }), vec![json!({}), json!({ "for": "rain" }), json!({ "for": "ready", "timeout_s": 1e9 })]),
+            ("scanner.brightness", json!({ "steps": -2 }), vec![json!({}), json!({ "steps": 4 }), json!({ "steps": 1.5 }), json!({ "steps": "1" })]),
+            ("scanner.color_light", json!({ "on": true }), vec![json!({}), json!({ "on": "yes" })]),
+            ("scan.detail", json!({ "mm": 0.5 }), vec![json!({}), json!({ "mm": 0.1 }), json!({ "mm": null })]),
+            ("scan.range", json!({ "near_mm": 200, "far_mm": 600 }), vec![json!({ "near_mm": 200 }), json!({ "near_mm": 0, "far_mm": 5000 }), json!({ "near_mm": 600, "far_mm": 200 })]),
+            ("model.result", json!({ "as": "points" }), vec![json!({}), json!({ "as": "solid" })]),
+            ("model.table", json!({ "hide": true }), vec![json!({}), json!({ "hide": 1 })]),
+            ("model.holes", json!({ "fill": "small" }), vec![json!({}), json!({ "fill": "some" })]),
+            ("model.cut", json!({ "outline": square, "view": vec![1.0; 16] }), vec![json!({ "outline": square }), json!({ "outline": [[0, 0], [1, 1]], "view": vec![1.0; 16] }), json!({ "outline": square, "view": [1] })]),
+            ("model.uncut", json!({ "all": true }), vec![json!({ "all": "x" })]),
+            ("scanner.start", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.start", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.pause", json!({}), vec![json!({ "x": 1 })]),
+            ("scanner.stop", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.refine", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.cancel", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.back", json!({ "frames": 1 }), vec![json!({}), json!({ "frames": 0 }), json!({ "frames": -1 })]),
+            ("scan.open", json!({ "name": "one" }), vec![json!({}), json!({ "name": 3 })]),
+            ("scan.new", json!({}), vec![json!({ "discard_unsaved": 1 })]),
+            ("calibration.read", json!({ "wait_s": 0 }), vec![json!({ "wait_s": -1 })]),
+            ("calibration.use", json!({ "which": "factory" }), vec![json!({}), json!({ "which": "best" }), json!({ "which": "made" }), json!({ "which": "new", "number": 1 })]),
+            ("calibration.check", json!({}), vec![json!({ "x": 1 })]),
+            ("calibration.stop", json!({}), vec![json!({ "x": 1 })]),
+            ("calibration.guide", json!({ "with": "sheet" }), vec![json!({}), json!({ "with": "tags" })]),
+            ("calibration.finish", json!({}), vec![json!({ "x": 1 })]),
+        ]
+    }
+
+    #[test]
+    fn every_command_takes_and_gives_what_it_says() {
+        // A word `check` does not know would promise what nobody checks.
+        fn known(schema: &Value, at: &str) {
+            for (word, v) in schema.as_object().unwrap_or_else(|| panic!("{at}: {schema}")) {
+                match word.as_str() {
+                    "title" | "type" | "enum" | "minimum" | "maximum" | "minItems" | "maxItems" | "required" | "additionalProperties" | "description" => {}
+                    "items" => known(v, at),
+                    "properties" => v.as_object().unwrap().values().for_each(|v| known(v, at)),
+                    _ => panic!("{at}: {word}"),
+                }
+            }
+        }
+        let rig = Rig::new("all");
+        for (dir, name) in crate::same::tests::two_scans(&rig.folder.join("scans")).iter().zip(["tags a", "tags b"]) {
+            std::fs::rename(dir, rig.folder.join("scans").join(name)).unwrap();
+        }
+        let mut tried = Vec::new();
+        for (id, good, bad) in examples() {
+            let c = find(id).unwrap();
+            assert!(!c.label.is_empty() && c.doc.ends_with('.') && !c.doc.contains('\n'), "{id}");
+            let (takes, gives) = ((c.takes)(), (c.gives)());
+            known(&takes, id);
+            known(&gives, id);
+            assert!(takes["type"] == "object" && takes["additionalProperties"] == false, "{id}");
+            for bad in bad {
+                let before = rig.seen();
+                assert_eq!(rig.run(id, bad.clone(), true).unwrap_err().kind, Kind::Bad, "{id} {bad}");
+                assert_eq!(rig.seen(), before, "{id} {bad}");
+            }
+            if matches!(id, "scan.refine" | "scan.back") {
+                let mut s = rig.shared.lock();
+                s.joining.tasks.clear();
+                s.joining.frames = 50;
+            }
+            if id == "scan.open" {
+                rig.shared.lock().joining.tasks.clear();
+            }
+            if id == "calibration.finish" {
+                calibrate::tests::enough(&mut rig.shared.lock());
+            }
+            let result = rig.run(id, good, true).unwrap_or_else(|e| panic!("{id}: {}", e.why));
+            check(&gives, &result, id).unwrap();
+            tried.push(id);
+        }
+        let mut all: Vec<_> = COMMANDS.iter().map(|c| c.id).collect();
+        all.sort_unstable();
+        tried.sort_unstable();
+        assert_eq!(tried, all);
+        assert!(rig.folder.join("scans/two/frames.bin").is_file() && rig.folder.join("exports/one.stl").is_file());
+        assert!(std::fs::read(rig.folder.join("exports/tags 30 mm from 40.pdf")).unwrap().starts_with(b"%PDF"));
+    }
+
+    /// Whoever adds a command that switches lights on or replaces something has to add it
+    /// here, too.
+    #[test]
+    fn marked_commands_need_a_confirmation() {
+        let of = |mark: Mark| COMMANDS.iter().filter(|c| c.mark == mark).map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(of(Mark::Lights), ["scanner.start", "scanner.color_light", "scan.start", "calibration.check", "calibration.guide"]);
+        assert_eq!(of(Mark::Overwrites), ["scan.back", "scan.refine"]);
+        assert_eq!(of(Mark::Files), ["scan.copy", "model.export", "tags.sheet"]);
+        let rig = Rig::new("marks");
+        rig.shared.lock().joining.frames = 50;
+        let file = rig.folder.join("a.ply");
+        let sheet = rig.folder.join("a.pdf");
+        for f in [&file, &sheet] {
+            std::fs::write(f, "old").unwrap();
+        }
+        for (id, params) in [
+            ("scanner.start", json!({})),
+            ("scan.start", json!({})),
+            ("scanner.color_light", json!({ "on": true })),
+            ("scan.refine", json!({})),
+            ("scan.back", json!({ "frames": 1 })),
+            ("model.uncut", json!({ "all": true })),
+            ("calibration.check", json!({})),
+            ("calibration.guide", json!({ "with": "board" })),
+            ("calibration.use", json!({ "which": "new" })),
+            ("scan.new", json!({ "discard_unsaved": true })),
+            ("scan.open", json!({ "name": "one", "discard_unsaved": true })),
+            ("model.export", json!({ "format": "ply", "path": file, "overwrite": true })),
+            ("tags.sheet", json!({ "path": sheet, "overwrite": true })),
+        ] {
+            let before = rig.seen();
+            assert!(find(id).unwrap().confirm().is_some(), "{id}");
+            assert_eq!(rig.run(id, params.clone(), false).unwrap_err().kind, Kind::Unsure, "{id}");
+            assert_eq!(rig.batch(json!([{ "id": "scan.pause" }, { "id": id, "params": params }]), false).unwrap_err().0, 1, "{id}");
+            assert_eq!(rig.seen(), before, "{id}");
+        }
+        for f in [&file, &sheet] {
+            assert_eq!(std::fs::read(f).unwrap(), b"old");
+        }
+        // Off is always possible.
+        rig.run("scanner.color_light", json!({ "on": false }), false).unwrap();
+        rig.run("scanner.stop", json!({}), false).unwrap();
+        for c in COMMANDS {
+            let text = format!("{} {}", c.id, c.doc).to_lowercase();
+            assert!(!["flash", "firmware", "reboot"].iter().any(|w| text.contains(w)), "{}", c.id);
+            // The scanner's own calibration is not to be touched. These keep another one in a
+            // file on this computer.
+            assert!(!text.contains("calibration") || c.id.starts_with("calibration."), "{}", c.id);
+        }
+    }
+
+    /// All that choosing a calibration does is to write a file beside the scans, and the one
+    /// read from the scanner stays there to go back to.
+    #[test]
+    fn a_calibration_is_only_kept_on_this_computer() {
+        let rig = Rig::new("calibration");
+        let own = calibrate::to_json(&calibrate::tests::factory());
+        for sent in [json!({ "which": "new" }), json!({ "which": "made", "number": 0 })] {
+            assert_eq!(rig.run("calibration.use", sent, true).unwrap_err().kind, Kind::Conflict);
+        }
+        // Going back never needs a confirmation.
+        assert_eq!(rig.run("calibration.use", json!({ "which": "factory" }), false).unwrap()["used"], Value::Null);
+        assert!(rig.folder.join("calibration-T1.json").is_file());
+        let s = rig.shared.lock();
+        assert!(!s.wanted && calibrate::to_json(s.desk.store.as_ref().unwrap().current()) == own);
+    }
+
+    #[test]
+    fn refusals_are_for_people_and_for_agents() {
+        let rig = Rig::new("words");
+        let said = |id: &str, params: Value| {
+            let e = rig.run(id, params, true).unwrap_err();
+            (e.why.clone(), e.told())
+        };
+        let (why, told) = said("scan.range", json!({ "near_mm": 600, "far_mm": 200 }));
+        assert_eq!((why.as_str(), told.as_str()), ("Nearest must be less than farthest", "Nearest must be less than farthest. near_mm must be less than far_mm"));
+        let (why, told) = said("scan.range", json!({ "near_mm": 0, "far_mm": 5000 }));
+        assert_eq!((why.as_str(), told.as_str()), ("Farthest must be from 0 to 1000", "Farthest must be from 0 to 1000. scan.range: far_mm must be from 0 to 1000"));
+        assert_eq!(said("scan.range", json!({ "near_mm": null, "far_mm": 5 })).0, "Nearest must be a number");
+        assert_eq!(said("scan.copy", json!({ "name": "one", "to": "one" })).0, "There is a scan or folder with this name already. Choose another");
+        let (why, told) = said("scan.fly", json!({}));
+        assert!(!why.contains("fly") && told.contains("scan.fly"), "{told}");
+        let (_, e) = rig.batch(json!([{ "id": "scan.pause" }, { "id": "scan.open", "params": { "name": "no" } }]), true).unwrap_err();
+        assert_eq!(e.told(), "This scan is not there. scan.list gives the names");
+    }
+
+    #[test]
+    fn lights_need_someone_who_watches() {
+        let rig = Rig::new("watch");
+        rig.shared.lock().viewer_seen = None;
+        for id in ["scanner.start", "scan.start"] {
+            assert!(rig.run(id, json!({}), true).unwrap_err().why.contains("someone watches"));
+        }
+        assert!(!rig.shared.lock().wanted);
+        rig.shared.lock().viewer_seen = Some(Instant::now());
+        rig.shared.lock().scanner = false;
+        assert_eq!(rig.run("scan.start", json!({}), true).unwrap_err().why, "No scanner is connected");
+    }
+
+    #[test]
+    fn a_tick_counts_for_this_scan_and_new_ones() {
+        let rig = Rig::new("ticks");
+        // The open scan came with others than new ones look for.
+        rig.shared.lock().joining.markers = crate::markers::Ticked::from_json(&json!(["tags-50"])).unwrap();
+        assert_eq!(rig.run("markers.tick", json!({ "kind": "dots-3", "on": true }), false).unwrap(), json!({ "on": ["dots-3", "tags-50"] }));
+        assert_eq!(rig.shared.lock().markers.json(), json!(["dots-3", "dots-6", "tags-20"]));
+        rig.run("scan.new", json!({ "discard_unsaved": true }), true).unwrap();
+        assert_eq!(rig.seen()["scan"]["markers"], json!(["dots-3", "dots-6", "tags-20"]));
+    }
+
+    #[test]
+    fn a_batch_is_done_as_a_whole_or_not_at_all() {
+        let rig = Rig::new("batch");
+        let before = rig.seen();
+        // Good parameters, but the last step is refused while it runs.
+        let steps = json!([
+            { "id": "scanner.brightness", "params": { "steps": 2 } },
+            { "id": "model.holes", "params": { "fill": "all" } },
+            { "id": "markers.tick", "params": { "kind": "tags-30", "on": true } },
+            { "id": "scan.new" },
+            { "id": "scanner.start" },
+            { "id": "scan.refine" },
+        ]);
+        let (step, e) = rig.batch(steps, true).unwrap_err();
+        assert_eq!((step, e.kind), (5, Kind::Conflict));
+        assert_eq!(rig.seen(), before);
+        assert_eq!(rig.shared.lock().markers, Default::default());
+        assert!(rig.shared.lock().joining.model.is_some() && !rig.shared.lock().wanted);
+        // Wrong parameters anywhere, unknown commands, and what takes its time.
+        for (last, kind) in [(json!({ "id": "scan.detail", "params": { "mm": 99 } }), Kind::Bad), (json!({ "id": "scan.fly" }), Kind::Missing), (json!({ "id": "model.export", "params": { "format": "ply" } }), Kind::Bad), (json!({ "command": "scan.new" }), Kind::Bad)] {
+            let (step, e) = rig.batch(json!([{ "id": "scan.new" }, last]), true).unwrap_err();
+            assert_eq!((step, e.kind), (1, kind));
+            assert_eq!(rig.seen(), before);
+        }
+        let done = rig.batch(json!([{ "id": "scan.detail", "params": { "mm": 0.5 } }, { "id": "model.holes", "params": { "fill": "all" } }]), false).unwrap();
+        assert_eq!(done, json!([{ "next_mm": 0.5, "now_mm": 1.0 }, { "fill": "all" }]));
+    }
+
+    #[test]
+    fn what_would_be_lost_is_refused() {
+        let rig = Rig::new("lost");
+        rig.shared.lock().joining.saved = None;
+        assert!(rig.run("scan.new", json!({}), true).unwrap_err().why.contains("would be lost"));
+        assert!(rig.run("scan.open", json!({ "name": "one" }), true).is_err());
+        assert_eq!(rig.shared.lock().joining.frames, 1);
+        rig.run("scan.open", json!({ "name": "one", "discard_unsaved": true }), true).unwrap();
+        // Its own settings will come with it.
+        assert!(rig.run("model.holes", json!({ "fill": "all" }), true).unwrap_err().why.contains("being opened"));
+        assert!(rig.run("model.export", json!({ "format": "ply" }), true).unwrap_err().why.contains("still working"));
+        rig.run("scan.copy", json!({ "name": "one", "to": "comb" }), true).unwrap();
+        for to in ["../out", "a/b", "", " ", "x:y", "..", "nul?", "NUL", "com1.x"] {
+            assert_eq!(rig.run("scan.copy", json!({ "name": "one", "to": to }), true).unwrap_err().kind, Kind::Bad, "{to}");
+        }
+        assert_eq!(rig.run("scan.copy", json!({ "name": "one", "to": "one" }), true).unwrap_err().kind, Kind::Conflict);
+    }
+
+    #[test]
+    fn pictures_of_another_scan_are_refused() {
+        let rig = Rig::new("another");
+        let picture = rig.run("model.picture", json!({ "from": "top" }), true).unwrap()["picture"].clone();
+        let cut = json!({ "picture": picture, "outline": [[10, 10], [20, 10], [20, 20]] });
+        let measure = json!({ "picture": picture, "pixels": [[440, 350], [460, 350]] });
+        assert_eq!(rig.run("model.measure", measure.clone(), true).unwrap()["ready"], true);
+        rig.run("model.cut", cut.clone(), true).unwrap();
+        rig.run("scan.new", json!({}), true).unwrap();
+        // The next scan has a model by now, too.
+        let mut model = crate::picture::tests::plate();
+        model.version = 8;
+        rig.shared.lock().joining.model = Some(Arc::new(model));
+        assert!(rig.run("model.cut", cut, true).unwrap_err().hint.contains("another scan"));
+        assert!(rig.run("model.measure", measure, true).unwrap_err().hint.contains("another scan"));
+        assert!(rig.shared.lock().joining.finish.cuts.len() < 2);
+    }
+
+    #[test]
+    fn saving_twice_at_once_makes_two_files() {
+        let rig = Rig::new("twice");
+        let save = || rig.run("model.export", json!({ "format": "ply" }), true).unwrap()["file"].clone();
+        let files: Vec<_> = std::thread::scope(|scope| (0..4).map(|_| scope.spawn(save)).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect());
+        assert_eq!(files.iter().map(Value::to_string).collect::<std::collections::HashSet<_>>().len(), 4);
+        assert_eq!(std::fs::read_dir(rig.folder.join("exports")).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn models_are_saved_only_as_models() {
+        let rig = Rig::new("export");
+        let path = |name: &str| rig.folder.join(name).to_string_lossy().into_owned();
+        let save = |path: &str, over: bool| rig.run("model.export", json!({ "format": "ply", "path": path, "overwrite": over }), true);
+        save(&path("a.PLY"), false).unwrap();
+        assert_eq!(save(&path("a.ply"), false).unwrap_err().kind, Kind::Conflict);
+        save(&path("a.ply"), true).unwrap();
+        for bad in ["a.ply", "//server/share/a.ply", "\\\\server\\share\\a.ply", "\\\\?\\UNC\\server\\share\\a.ply", &path("scans/one/frames.bin"), &path("b.stl"), &path("no/a.ply"), &path("frames.bin:a.ply"), &path("nul.ply")] {
+            assert!(save(bad, true).is_err(), "{bad}");
+        }
+        assert_eq!(std::fs::read(rig.folder.join("scans/one/frames.bin")).unwrap(), b"EINFRM01");
+        // An old model is not saved in place of the one that was asked for.
+        rig.shared.lock().joining.finish.points = true;
+        rig.shared.lock().quit = true;
+        assert!(save(&path("c.ply"), false).unwrap_err().why.contains("being built"));
+    }
+
+    #[test]
+    fn waiting_ends_early_when_there_is_nothing_to_wait_for() {
+        let rig = Rig::new("wait");
+        let wait = |p: Value| rig.run("state.wait", p, true).unwrap();
+        assert_eq!(wait(json!({ "for": "frames", "frames": 1 }))["done"], true);
+        assert_eq!(wait(json!({ "for": "lights_on" }))["done"], false);
+        assert_eq!(wait(json!({ "for": "frames", "frames": 9, "timeout_s": 0.1 }))["why"], "the time is up, and scanning is not on");
+        assert_eq!(rig.run("state.wait", json!({ "for": "frames" }), true).unwrap_err().kind, Kind::Bad);
+        rig.shared.lock().joining.on = true;
+        assert_eq!(rig.run("state.wait", json!({ "for": "ready" }), true).unwrap_err().kind, Kind::Conflict);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| wait(json!({ "for": "frames", "frames": 9 })));
+            std::thread::sleep(Duration::from_millis(200));
+            rig.run("scan.pause", json!({}), true).unwrap();
+            assert_eq!(waiting.join().unwrap()["why"], "scanning stopped");
+        });
+        rig.shared.lock().joining.on = true;
+        rig.shared.lock().joining.problem = Some("Lost".into());
+        let lost = wait(json!({ "for": "frames", "frames": 9 }));
+        assert!(lost["why"].as_str().unwrap().contains("Lost") && lost["waited_s"].as_f64().unwrap() < 6.0, "{lost}");
+    }
+}

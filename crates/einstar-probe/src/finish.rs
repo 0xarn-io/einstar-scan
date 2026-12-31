@@ -1,0 +1,351 @@
+//! What is left out of the finished model or filled in. The scanned data stays as it is,
+//! so all of this can be taken back.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use serde_json::{json, Value};
+
+use crate::calibration::Vec3;
+use crate::depth::cores;
+use crate::mesh::{direction, Mesh};
+use crate::planes::cross;
+use crate::track::Pose;
+use crate::volume::Corner;
+
+/// An outline drawn on the screen; everything behind it is cut away.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cut {
+    /// From the levelled space to the screen, -1 to 1 both ways; column by column.
+    pub view: [f64; 16],
+    pub outline: Vec<[f64; 2]>,
+}
+
+impl Cut {
+    pub const MOST_POINTS: usize = 400;
+
+    /// None when the numbers do not describe an outline.
+    pub fn new(view: &[f64], outline: &[f64]) -> Option<Self> {
+        let points = outline.len() / 2;
+        if outline.len() % 2 != 0 || !(3..=Self::MOST_POINTS).contains(&points) || view.iter().chain(outline).any(|v| !v.is_finite()) {
+            return None;
+        }
+        Some(Cut { view: view.try_into().ok()?, outline: outline.chunks_exact(2).map(|p| [p[0], p[1]]).collect() })
+    }
+
+    fn hides(&self, p: Vec3) -> bool {
+        let m = &self.view;
+        let at = |row: usize| m[row] * p[0] + m[4 + row] * p[1] + m[8 + row] * p[2] + m[12 + row];
+        let w = at(3);
+        if w <= 0.0 {
+            return false;
+        }
+        let (x, y) = (at(0) / w, at(1) / w);
+        let mut inside = false;
+        let mut b = self.outline[self.outline.len() - 1];
+        for &a in &self.outline {
+            if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
+                inside = !inside;
+            }
+            b = a;
+        }
+        inside
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Holes {
+    #[default]
+    Keep,
+    /// Only those up to `SMALL` mm around.
+    Small,
+    All,
+}
+
+const SMALL: f64 = 40.0;
+const HOLES: [(&str, Holes); 3] = [("keep", Holes::Keep), ("small", Holes::Small), ("all", Holes::All)];
+
+impl Holes {
+    pub fn named(name: &str) -> Option<Self> {
+        HOLES.iter().find(|h| h.0 == name).map(|h| h.1)
+    }
+
+    pub fn name(self) -> &'static str {
+        HOLES.iter().find(|h| h.1 == self).map_or("", |h| h.0)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Finish {
+    /// Leave out the table the object stands on, and all below it.
+    pub no_table: bool,
+    pub holes: Holes,
+    pub cuts: Vec<Cut>,
+    /// Points only, no triangles.
+    pub points: bool,
+}
+
+impl Finish {
+    pub fn json(&self) -> Value {
+        json!({
+            "no_table": self.no_table, "holes": self.holes.name(), "points": self.points,
+            "cuts": self.cuts.iter().map(|c| json!({ "view": c.view, "outline": c.outline })).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Self {
+        let numbers = |v: &Value| -> Vec<f64> {
+            v.as_array().into_iter().flatten().flat_map(|v| v.as_array().cloned().unwrap_or_else(|| vec![v.clone()])).filter_map(|v| v.as_f64()).collect()
+        };
+        Finish {
+            no_table: v["no_table"] == true,
+            holes: v["holes"].as_str().and_then(Holes::named).unwrap_or_default(),
+            points: v["points"] == true,
+            cuts: v["cuts"].as_array().into_iter().flatten().filter_map(|c| Cut::new(&numbers(&c["view"]), &numbers(&c["outline"]))).collect(),
+        }
+    }
+
+    /// Turns the corners found by the graphics card into the model. `level` takes grid
+    /// space to the levelled space; `table` tells whether there is one, at height 0.
+    pub fn build(&self, mut corners: Vec<Corner>, spacing: f64, level: &Pose, table: bool) -> Mesh {
+        let floor = (self.no_table && table).then_some((1.5 * spacing).max(1.0));
+        if floor.is_some() || !self.cuts.is_empty() {
+            let keep = |c: &Corner| {
+                let p = level.apply(crate::mesh::position(c, spacing));
+                floor.is_none_or(|f| p[2] > f) && !self.cuts.iter().any(|cut| cut.hides(p))
+            };
+            let size = corners.len().div_ceil(cores()).max(1);
+            corners = std::thread::scope(|scope| {
+                let parts: Vec<_> = corners.chunks(size).map(|part| scope.spawn(|| part.iter().copied().filter(keep).collect::<Vec<_>>())).collect();
+                parts.into_iter().flat_map(|t| t.join().unwrap()).collect()
+            });
+        }
+        if self.points {
+            return Mesh { corners, triangles: Vec::new() };
+        }
+        let mut mesh = Mesh::new(corners);
+        match self.holes {
+            Holes::Keep => {}
+            Holes::Small => fill(&mut mesh, spacing, SMALL),
+            Holes::All => fill(&mut mesh, spacing, f64::INFINITY),
+        }
+        mesh
+    }
+}
+
+pub fn minus(a: Vec3, b: Vec3) -> Vec3 {
+    std::array::from_fn(|k| a[k] - b[k])
+}
+
+fn dot(a: Vec3, b: Vec3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn length(a: Vec3) -> f64 {
+    dot(a, a).sqrt()
+}
+
+/// The rims of all holes, each in the direction the triangles filling it have to go.
+pub fn rims(mesh: &Mesh) -> Vec<Vec<u32>> {
+    // Every edge as low corner, high corner, and which way it is used.
+    let mut edges: Vec<(u32, u32, bool)> = mesh
+        .triangles
+        .iter()
+        .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+        .map(|(a, b)| if a < b { (a, b, false) } else { (b, a, true) })
+        .collect();
+    edges.sort_unstable();
+    // Edges of one triangle only, turned round.
+    let mut open: Vec<(u32, u32)> =
+        edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).filter(|same| same.len() == 1).map(|same| if same[0].2 { (same[0].0, same[0].1) } else { (same[0].1, same[0].0) }).collect();
+    open.sort_unstable();
+    let mut used = vec![false; open.len()];
+    let mut rims = Vec::new();
+    for first in 0..open.len() {
+        if used[first] {
+            continue;
+        }
+        // Where holes touch, a corner has several ways on. A walk that meets itself there
+        // has gone round one hole; take that off and go on.
+        let mut walk = vec![open[first].0];
+        let mut at = first;
+        loop {
+            used[at] = true;
+            let next = open[at].1;
+            if let Some(k) = walk.iter().rposition(|&c| c == next) {
+                rims.push(walk.split_off(k));
+            }
+            walk.push(next);
+            let from = open.partition_point(|e| e.0 < next);
+            match (from..open.len()).take_while(|&i| open[i].0 == next).find(|&i| !used[i]) {
+                Some(i) => at = i,
+                None => break,
+            }
+        }
+    }
+    rims.retain(|r| r.len() >= 3);
+    rims
+}
+
+/// Closes holes that are up to `most` mm around.
+fn fill(mesh: &mut Mesh, spacing: f64, most: f64) {
+    let points = mesh.positions(spacing);
+    let mut new = Vec::new();
+    for rim in rims(mesh) {
+        let around: f64 = (0..rim.len()).map(|i| length(minus(points[rim[i] as usize], points[rim[(i + 1) % rim.len()] as usize]))).sum();
+        if around <= most {
+            close(&rim, &points, mesh, around, &mut new);
+        }
+    }
+    mesh.triangles.extend(new);
+}
+
+/// Fills one rim by cutting off its sharpest corner again and again.
+fn close(rim: &[u32], points: &[Vec3], mesh: &Mesh, around: f64, out: &mut Vec<[u32; 3]>) {
+    let n = rim.len();
+    let p = |i: usize| points[rim[i] as usize];
+    // The way the filling faces: the rim's own plane if it has one, else the surface.
+    let area = (1..n - 1).fold([0.0; 3], |sum: Vec3, i| {
+        let c = cross(minus(p(i), p(0)), minus(p(i + 1), p(0)));
+        std::array::from_fn(|k| sum[k] + c[k] / 2.0)
+    });
+    let flat = length(area) * 4.0 * std::f64::consts::PI / (around * around).max(1e-9);
+    let facing = |i: usize| {
+        let v = if flat > 0.05 { area } else { direction(&mesh.corners[rim[i] as usize]).map(f64::from) };
+        v.map(|x| x / length(v).max(1e-9))
+    };
+    let mut before: Vec<usize> = (0..n).map(|i| (i + n - 1) % n).collect();
+    let mut after: Vec<usize> = (0..n).map(|i| (i + 1) % n).collect();
+    // Angle inside the hole, 0 to a full turn.
+    let angle = |a: usize, i: usize, b: usize| {
+        let (come, go) = (minus(p(i), p(a)), minus(p(b), p(i)));
+        std::f64::consts::PI - dot(cross(come, go), facing(i)).atan2(dot(come, go))
+    };
+    // Sharpest first; an entry counts only while its number is the latest for the corner.
+    let rank = |v: f64| (v * 1e9) as u64;
+    let mut latest = vec![0u32; n];
+    let mut queue: BinaryHeap<_> = (0..n).map(|i| Reverse((rank(angle(before[i], i, after[i])), i, 0u32))).collect();
+    let mut left = n;
+    while left > 2 {
+        let Some(Reverse((_, i, number))) = queue.pop() else { break };
+        if number != latest[i] {
+            continue;
+        }
+        let (a, b) = (before[i], after[i]);
+        out.push([rim[a], rim[i], rim[b]]);
+        latest[i] = u32::MAX;
+        (after[a], before[b]) = (b, a);
+        left -= 1;
+        if left > 2 {
+            for k in [a, b] {
+                latest[k] += 1;
+                queue.push(Reverse((rank(angle(before[k], k, after[k])), k, latest[k])));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// Corners and triangles of a ball with a few triangles missing.
+    fn ball(leave_out: impl Fn(Vec3) -> bool) -> Mesh {
+        let (rings, sides) = (24u32, 48u32);
+        let at = |v: Vec3| {
+            let q = v.map(|x| ((x * 20.0 + 40.0) * 32.0).round() as u32);
+            let s = v.map(f64::abs).iter().sum::<f64>();
+            let (mut x, mut y) = (v[0] / s, v[1] / s);
+            if v[2] < 0.0 {
+                (x, y) = ((1.0 - y.abs()).copysign(x), (1.0 - x.abs()).copysign(y));
+            }
+            let byte = |v: f64| ((v * 0.5 + 0.5) * 255.0).round() as u32;
+            [q[0] | q[1] << 16, q[2] | byte(x) << 16 | byte(y) << 24, 0x808080, 40]
+        };
+        let mut corners = vec![at([0.0, 0.0, 1.0]), at([0.0, 0.0, -1.0])];
+        for r in 1..rings {
+            for s in 0..sides {
+                let (a, b) = (std::f64::consts::PI * f64::from(r) / f64::from(rings), std::f64::consts::TAU * f64::from(s) / f64::from(sides));
+                corners.push(at([a.sin() * b.cos(), a.sin() * b.sin(), a.cos()]));
+            }
+        }
+        let c = |r: u32, s: u32| if r == 0 { 0 } else if r == rings { 1 } else { 2 + (r - 1) * sides + s % sides };
+        let mut triangles = Vec::new();
+        for r in 0..rings {
+            for s in 0..sides {
+                if r > 0 {
+                    triangles.push([c(r, s), c(r + 1, s), c(r, s + 1)]);
+                }
+                if r + 1 < rings {
+                    triangles.push([c(r, s + 1), c(r + 1, s), c(r + 1, s + 1)]);
+                }
+            }
+        }
+        let mut mesh = Mesh { corners, triangles };
+        let points = mesh.positions(1.0);
+        mesh.triangles.retain(|t| !leave_out(std::array::from_fn(|k| t.iter().map(|&i| points[i as usize][k] - 40.0).sum::<f64>() / 60.0)));
+        mesh
+    }
+
+    /// Volume inside, and how many edges are not shared by two triangles in opposite ways.
+    fn check(mesh: &Mesh) -> (f64, usize) {
+        let p = mesh.positions(1.0);
+        let mut edges: HashMap<(u32, u32), i32> = HashMap::new();
+        for t in &mesh.triangles {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                *edges.entry((a, b)).or_default() += 1;
+            }
+        }
+        let open = edges.iter().filter(|((a, b), n)| **n != 1 || edges.get(&(*b, *a)) != Some(&1)).count();
+        (mesh.triangles.iter().map(|t| dot(p[t[0] as usize], cross(p[t[1] as usize], p[t[2] as usize])) / 6.0).sum(), open)
+    }
+
+    #[test]
+    fn closes_holes() {
+        let whole = check(&ball(|_| false));
+        assert_eq!(whole.1, 0);
+        // A small hole at the side and a big one below, where the ball stood on a table.
+        let holed = || ball(|p| p[2] < -0.8 || p[0] > 0.97);
+        assert!(check(&holed()).1 > 0);
+        let mut mesh = holed();
+        fill(&mut mesh, 1.0, 40.0);
+        let some = check(&mesh);
+        fill(&mut mesh, 1.0, f64::INFINITY);
+        let closed = check(&mesh);
+        println!("volume {:.0} whole, {:.0} filled; open edges {} then {}", whole.0, closed.0, some.1, closed.1);
+        assert!(some.1 > 0 && closed.1 == 0);
+        // Filled flat, a ball loses its caps: about 3 % here.
+        assert!(closed.0 < whole.0 && closed.0 > whole.0 * 0.94);
+    }
+
+    #[test]
+    fn holes_that_touch_are_told_apart() {
+        // Two triangles missing from a sheet, sharing one corner.
+        let mut mesh = ball(|_| false);
+        let gone = [mesh.triangles[200], *mesh.triangles.iter().rev().find(|t| t.contains(&mesh.triangles[200][0]) && t.iter().filter(|c| mesh.triangles[200].contains(c)).count() == 1).unwrap()];
+        mesh.triangles.retain(|t| !gone.contains(t));
+        assert_eq!(rims(&mesh).iter().map(Vec::len).collect::<Vec<_>>(), [3, 3]);
+        fill(&mut mesh, 1.0, 1000.0);
+        assert_eq!(check(&mesh).1, 0);
+    }
+
+    #[test]
+    fn cuts_what_lies_behind_the_outline() {
+        // Straight down on the levelled space, 100 mm to each side.
+        let mut view = [0.0; 16];
+        (view[0], view[5], view[10], view[15]) = (0.01, 0.01, 0.01, 1.0);
+        let cut = Cut::new(&view, &[-0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5]).unwrap();
+        assert!(cut.hides([0.0, 0.0, 30.0]) && cut.hides([49.0, -49.0, 0.0]) && !cut.hides([51.0, 0.0, 0.0]));
+        let finish = Finish { no_table: true, holes: Holes::Small, cuts: vec![cut], points: true };
+        assert_eq!(Finish::from_json(&finish.json()), finish);
+        assert_eq!(Finish::from_json(&Value::Null), Finish::default());
+        // Heights 0 and 5 mm at x = 60: only the upper one is left; x = 10 is cut away.
+        let corner = |x: u32, z: u32| [x * 32, z * 32 | 0x8080 << 16, 0, 0];
+        let kept = finish.build(vec![corner(60, 0), corner(60, 5), corner(10, 5)], 1.0, &Pose::default(), true);
+        assert_eq!(kept.corners, [corner(60, 5)]);
+        // Without a table nothing is taken for one.
+        assert_eq!(finish.build(vec![corner(60, 0)], 1.0, &Pose::default(), false).corners.len(), 1);
+        assert!(Cut::new(&view[..15], &[0.0; 6]).is_none() && Cut::new(&view, &[0.0; 4]).is_none() && Cut::new(&view, &[f64::NAN; 6]).is_none());
+    }
+}

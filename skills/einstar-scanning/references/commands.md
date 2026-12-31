@@ -1,0 +1,56 @@
+# Commands
+
+`find_commands {"query": "words"}` gives the exact parameters. Marks: **reads** only looks, **changes** can
+be set again, **files** writes files, **lights** and **overwrites** need `confirm: true`. A batch takes
+those marked with *b*; when one step is refused, none of it is done.
+
+| Command | Mark | Does |
+|---|---|---|
+| `state.read` *b* | reads | What is going on now (tool `state`) |
+| `state.wait` | reads | Waits for ready, frames, lights_on or lights_off (tool `wait`) |
+| `scanner.start` *b* | lights | Lights and cameras on, without scanning |
+| `scanner.stop` *b* | changes | Lights off. Never needs a confirmation |
+| `scanner.brightness` *b* | changes | -3 to 3 steps, for dark or bright objects |
+| `scanner.color_light` *b* | lights | White light and colours on or off; off needs no confirmation |
+| `scan.start` *b* | lights | Scans, or goes on after a pause; adds to the scan that is open |
+| `scan.pause` *b* | changes | Pauses; the lights stay on |
+| `scan.new` *b* | changes | Empty scan; the old one stays saved |
+| `scan.detail` *b* | changes | Distance between points for the next scan or refining, 0.2 to 3 mm |
+| `scan.range` *b* | changes | Uses only what lies between two distances from the scanner |
+| `markers.list` *b* | reads | Kinds of stickers and tags, and which are looked for |
+| `markers.tick` *b* | changes | Looks for one kind, or no longer |
+| `scan.list` | reads | Saved scans |
+| `scan.open` *b* | changes | Opens a saved scan; lights go off; then wait for ready |
+| `scan.copy` | files | Copies a saved scan under a new name |
+| `scan.match` | reads | How two saved scans lie to each other, by numbered tags both saw |
+| `scan.back` *b* | overwrites | Takes the last frames out for good |
+| `scan.refine` *b* | overwrites | Better places for all frames, then wait for ready |
+| `scan.cancel` *b* | changes | Stops opening, refining or taking back |
+| `model.result` *b* | changes | Surface or points |
+| `model.table` *b* | changes | Hides the table, or shows it again |
+| `model.holes` *b* | changes | Fills no holes, small ones or all |
+| `model.cut` *b* | changes | Cuts away what is inside an outline, through the whole depth |
+| `model.uncut` *b* | changes | Takes back the last cut; `all` needs `confirm: true`, and there is no redo |
+| `model.check` | reads | Size, how well seen, open edges |
+| `model.measure` | reads | Distance between two points |
+| `model.stickers` | reads | Stickers and tags the scan knows, and where |
+| `model.picture` | reads | The model from any side (tool `screenshot`) |
+| `model.export` | files | Saves PLY, STL or OBJ. Needs a confirmation only to replace a file |
+| `tags.sheet` | files | Saves an A4 sheet of numbered tags to print. Needs a confirmation only to replace a file |
+| `camera.picture` | reads | What a camera sees (tool `screenshot`) |
+| `calibration.read` | reads | How a check or calibration goes, its result, which one is in use; `wait_s` waits for the end |
+| `calibration.check` | lights | Says from pictures of any scene how good the calibration is |
+| `calibration.guide` | lights | Leads the person round the calibration board or the printed sheet |
+| `calibration.finish` | changes | Makes do with the pictures there are, 9 at least |
+| `calibration.stop` | changes | Ends a check or a calibration, lights off |
+| `calibration.use` | changes | The scanner's own calibration, the new one or an earlier one. All but `factory` need `confirm: true` |
+
+Good to know:
+- `scan.open`, `scan.refine` and `scan.back` only begin the work. Until it is done, more work of
+  this kind and exports are refused, and while opening also settings. `scan.new` and `scan.cancel` stop it. Failures of the work itself show as `message` in the state.
+- Opening a scan brings its own detail, range, cuts and holes. Change settings after it is ready.
+- A picture's number goes with `model.cut` and `model.measure`. The last 12 are known.
+- `scan.new` and `scan.open` refuse to leave a scan that could not be saved, for example with a full disk.
+  `discard_unsaved: true` leaves it all the same and needs `confirm: true`.
+- A refusal has a `kind`: `bad` (parameters), `missing` (no such command, scan or picture), `conflict` (not
+  now), `unconfirmed` (needs confirm), `unreachable` (no live view).

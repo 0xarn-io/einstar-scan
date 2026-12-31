@@ -1,0 +1,15 @@
+[
+  { "id": "dots-3", "name": "Stickers, 3 mm", "about": "White dot 3 mm wide in a black ring. Found up to 400 mm away", "dot_mm": [2.3, 3.8] },
+  { "id": "dots-5", "name": "Stickers, 5 mm", "about": "White dot 5 mm wide in a black ring. Found up to 650 mm away", "dot_mm": [4.3, 5.8] },
+  { "id": "dots-6", "name": "Stickers, 6 mm (Shining3D)", "about": "White dot 6 mm wide in a black ring, as sold for the Einstar", "dot_mm": [5.2, 7.6], "ticked": true },
+  { "id": "dots-8", "name": "Stickers, 8 mm", "about": "White dot 8 mm wide in a black ring", "dot_mm": [7.0, 9.4] },
+  { "id": "dots-10", "name": "Stickers, 10 to 12 mm", "about": "White dot 10 to 12 mm wide in a black ring", "dot_mm": [9.0, 13.5] },
+  { "id": "dots-25", "name": "Stickers, 25 mm", "about": "White dot 25 mm wide in a black ring, for large objects", "dot_mm": [20.0, 28.0] },
+  { "id": "tags-12", "name": "Numbered tags, 12 mm", "about": "AprilTag 36h11, black square 12 mm wide. Found up to 340 mm away", "tag_mm": 12 },
+  { "id": "tags-16", "name": "Numbered tags, 16 mm", "about": "AprilTag 36h11, black square 16 mm wide. Found up to 450 mm away", "tag_mm": 16 },
+  { "id": "tags-20", "name": "Numbered tags, 20 mm", "about": "AprilTag 36h11, black square 20 mm wide. Found up to 570 mm away", "tag_mm": 20, "ticked": true },
+  { "id": "tags-24", "name": "Numbered tags, 24 mm", "about": "AprilTag 36h11, black square 24 mm wide. Found up to 690 mm away", "tag_mm": 24 },
+  { "id": "tags-30", "name": "Numbered tags, 30 mm", "about": "AprilTag 36h11, black square 30 mm wide", "tag_mm": 30 },
+  { "id": "tags-40", "name": "Numbered tags, 40 mm", "about": "AprilTag 36h11, black square 40 mm wide, for large objects", "tag_mm": 40 },
+  { "id": "tags-50", "name": "Numbered tags, 50 mm", "about": "AprilTag 36h11, black square 50 mm wide, for large objects", "tag_mm": 50 }
+]

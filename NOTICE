@@ -1,0 +1,36 @@
+Einstar Scan
+
+An independent program for the Einstar 3D scanner. It is not made, supported or approved by Shining 3D Tech Co.,
+Ltd., and it is not part of SolidCraft. Einstar, EXStar and Shining3D are names of Shining 3D Tech Co., Ltd.
+
+Copyright (c) 2026-2027 the Einstar Scan contributors. MIT OR Apache-2.0, at your option: see LICENSE-MIT and
+LICENSE-APACHE. That holds for everything but these parts, which are by others, each under its own licence:
+
+SolidCraft (https://github.com/tangency-labs/solidcraft)
+  Copyright (c) 2026 SolidCraft contributors. MIT OR Apache-2.0.
+  vendor/solidcraft: see README.md, LICENSE-MIT, LICENSE-APACHE and NOTICE there.
+  SolidCraft's name, logo, app icon and icon artwork are under a licence of their
+  own and are not used here.
+
+solidcore (part of SolidCraft)
+  Copyright (c) 2026 The solidcore contributors; parts Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES.
+  Apache-2.0. vendor/solidcraft/solidcore: LICENSE, NOTICE and ATTRIBUTION.md.
+
+egui (https://github.com/emilk/egui)
+  Emil Ernerfeldt and contributors. MIT OR Apache-2.0. Its fonts have licences of their own.
+  vendor/solidcraft/vendor/egui: LICENSE-MIT, LICENSE-APACHE, crates/epaint_default_fonts/fonts.
+
+winit (https://github.com/rust-windowing/winit)
+  Apache-2.0. vendor/solidcraft/vendor/winit/LICENSE.
+
+IBM Plex Sans and IBM Plex Mono
+  Copyright (c) 2017 IBM Corp. with Reserved Font Name "Plex". SIL Open Font License 1.1.
+  crates/einstar-app/fonts: OFL.txt beside each.
+
+libeinstar (https://github.com/hardparking/libeinstar)
+  Notes on the scanner's USB protocol. BSD-3-Clause. crates/einstar-probe/LICENSE-libeinstar.
+
+AprilTag (family 36h11)
+  The patterns of the numbered tags. BSD-2-Clause. crates/einstar-probe/LICENSE-apriltag.
+
+All other Rust packages are listed in Cargo.lock, each under its own licence.

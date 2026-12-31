@@ -1,0 +1,492 @@
+//! The 3D view: where it looks from, what is drawn on it and how the pointer moves it. The
+//! same behaviour as on the web page, which follows SolidCraft: the wheel zooms to the pointer,
+//! dragging turns about the point under it, Home and End show everything.
+
+use std::sync::Arc;
+
+use egui::{Key, PointerButton, Pos2, Rect, Response};
+
+use crate::camera::{add, along_axis, length, place, turn, Camera, Move, Sight, HOME, HOME_LIVE, M4, UPRIGHT, V3};
+use crate::pictures::Depth;
+use crate::scene::{Colours, Look, Model, Scene};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Cut,
+    Measure,
+}
+
+struct Grip {
+    button: PointerButton,
+    from: Pos2,
+    last: Pos2,
+    /// The point of the scene that was pressed, if there was one.
+    touched: Option<V3>,
+    /// What the view turns about, or what stays under the pointer.
+    point: V3,
+    pan: bool,
+}
+
+/// An outline drawn around what should go.
+pub struct Outline {
+    pub view: M4,
+    /// x and y one after the other, −1 to 1 across and up.
+    pub points: Vec<f64>,
+}
+
+pub struct View {
+    pub camera: Camera,
+    pub colours: Colours,
+    pub tool: Option<Tool>,
+    /// What is being drawn, on the screen.
+    pub outline: Vec<Pos2>,
+    /// The points measured between.
+    pub ends: Vec<V3>,
+    /// Looks from where the scanner is.
+    pub held: bool,
+    /// The space is the model's rather than the scanner's.
+    pub joining: bool,
+    /// Where the scanner is in the model, if known.
+    place: Option<M4>,
+    /// The last frame could be placed.
+    following: bool,
+    /// Middle of what is seen, in the scanner's space.
+    middle: Option<V3>,
+    /// Keep everything in view until the user moves the camera.
+    auto: bool,
+    moving: Option<Move>,
+    grip: Option<Grip>,
+    /// The point the wheel zooms to, until the pointer moves.
+    anchor: Option<V3>,
+    depth: Option<Depth>,
+    /// The camera of the picture on the screen.
+    drawn: Option<Camera>,
+    model: Option<Arc<Model>>,
+    pub dirty: bool,
+    rect: Rect,
+    /// The part of it that no card covers.
+    pub free: Rect,
+}
+
+impl View {
+    pub fn new() -> Self {
+        View {
+            camera: Camera::new(),
+            colours: Colours::Plain,
+            tool: None,
+            outline: Vec::new(),
+            ends: Vec::new(),
+            held: false,
+            joining: false,
+            place: None,
+            following: true,
+            middle: None,
+            auto: true,
+            moving: None,
+            grip: None,
+            anchor: None,
+            depth: None,
+            drawn: None,
+            model: None,
+            dirty: true,
+            rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
+            free: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
+        }
+    }
+
+    pub fn depth(&self) -> Option<&Depth> {
+        self.depth.as_ref()
+    }
+
+    fn aspect(&self) -> f64 {
+        f64::from(self.rect.width().max(1.0)) / f64::from(self.rect.height().max(1.0))
+    }
+
+    /// Everything there is to see, as a middle and a radius.
+    fn extent(&self) -> Option<(V3, f64)> {
+        if let (true, Some([a, b])) = (self.joining, self.model.as_ref().and_then(|m| m.bounds)) {
+            return Some(([0, 1, 2].map(|k| (a[k] + b[k]) / 2.0), (length(add(b, a, -1.0)) / 2.0).max(20.0)));
+        }
+        let middle = self.middle?;
+        let at = self.place.filter(|_| self.joining).unwrap_or(UPRIGHT);
+        Some((place(&at, middle), middle[2] * 0.42))
+    }
+
+    fn framed(&self, angles: (f64, f64)) -> Camera {
+        match self.extent() {
+            Some((middle, radius)) => {
+                // Between the cards there is less room than in the whole picture.
+                let size = self.free.size().max(egui::vec2(50.0, 50.0));
+                let larger = f64::from((self.rect.height() / size.y).max(1.0));
+                Camera::framed(angles, middle, radius * larger, f64::from(size.x / size.y))
+            }
+            None => Camera { yaw: angles.0, pitch: angles.1, ..self.camera },
+        }
+    }
+
+    fn start(&self) -> Camera {
+        self.framed(if self.joining { HOME } else { HOME_LIVE })
+    }
+
+    fn go(&mut self, to: Camera, now: f64, time: f64) {
+        self.moving = Some(Move::new(self.camera, to, now, time));
+        self.dirty = true;
+    }
+
+    pub fn home(&mut self, now: f64) {
+        self.hold(false);
+        self.auto = true;
+        self.go(self.start(), now, 0.35);
+    }
+
+    pub fn fit(&mut self, now: f64) {
+        self.hold(false);
+        self.auto = true;
+        self.go(self.framed((self.camera.yaw, self.camera.pitch)), now, 0.35);
+    }
+
+    pub fn snap(&mut self, direction: V3, now: f64) {
+        self.hold(false);
+        let (yaw, pitch) = along_axis(direction);
+        self.go(Camera { yaw, pitch, ..self.camera }, now, 0.35);
+    }
+
+    /// Turns the view about the middle of what there is to see, by a drag of so many points.
+    pub fn turn(&mut self, dx: f64, dy: f64, now: f64) {
+        self.taken(now);
+        let about = self.extent().map_or(self.camera.target, |e| e.0);
+        self.camera.orbit(dx * 0.008, dy * 0.008, about);
+        self.dirty = true;
+    }
+
+    /// Looks from where the scanner is, or lets go of it.
+    pub fn hold(&mut self, now: bool) {
+        if now == self.held {
+            return;
+        }
+        self.held = now;
+        self.moving = None;
+        if now {
+            self.pick_up(None);
+            self.auto = false;
+        } else {
+            self.camera.let_go();
+        }
+        self.dirty = true;
+    }
+
+    /// Takes a tool in hand, or puts it away.
+    pub fn pick_up(&mut self, tool: Option<Tool>) {
+        if tool.is_some() {
+            self.hold(false);
+        }
+        self.tool = tool;
+        self.outline.clear();
+        if tool != Some(Tool::Measure) {
+            self.ends.clear();
+        }
+    }
+
+    /// The user moves the camera from now on.
+    fn taken(&mut self, now: f64) {
+        self.hold(false);
+        self.auto = false;
+        if let Some(m) = self.moving.take() {
+            self.camera = m.at(now).0;
+        }
+    }
+
+    /// Another session begins.
+    pub fn restart(&mut self) {
+        self.middle = None;
+        self.depth = None;
+        self.dirty = true;
+        self.auto |= !self.joining && !self.held;
+    }
+
+    /// Another scan: what was measured on the last one means nothing any more.
+    pub fn forget(&mut self) {
+        self.ends.clear();
+        self.pick_up(None);
+        self.place = None;
+        self.dirty = true;
+    }
+
+    /// Whether the space is the model's; changing over starts with a fresh view.
+    pub fn join(&mut self, now: bool) {
+        if now == self.joining {
+            return;
+        }
+        self.joining = now;
+        self.place = None;
+        self.auto = true;
+        self.moving = None;
+        if !self.held {
+            self.camera = self.start();
+        }
+        self.dirty = true;
+    }
+
+    pub fn set_model(&mut self, model: Option<Arc<Model>>, now: f64) {
+        // What was drawn on a model that stood another way fits no more.
+        if let (Some(a), Some(b)) = (&self.model, &model)
+            && a.level.iter().zip(&b.level).any(|(a, b)| (a - b).abs() > 1e-6)
+        {
+            self.ends.clear();
+            self.outline.clear();
+        }
+        self.model = model;
+        self.dirty = true;
+        // Keeps everything in view while the user leaves the camera alone.
+        if self.model.is_some() && self.auto && self.moving.is_none() && !self.held {
+            self.go(self.start(), now, 0.5);
+        }
+    }
+
+    /// Takes over the latest depth picture.
+    pub fn show(&mut self, depth: Depth) {
+        self.following = depth.geometry.place.is_some();
+        if self.following {
+            self.place = depth.geometry.place;
+        }
+        // The view follows the middle of what is seen.
+        if let Some(now) = depth.middle {
+            let first = self.middle.is_none();
+            let before = self.middle.unwrap_or(now);
+            let middle = add(before, add(now, before, -1.0), 0.1);
+            self.middle = Some(middle);
+            if !self.joining && !self.held {
+                if first && self.auto {
+                    self.camera = self.start();
+                } else if self.auto && self.moving.is_none() {
+                    self.camera = self.framed((self.camera.yaw, self.camera.pitch));
+                } else if self.grip.is_none() {
+                    self.camera.target = add(self.camera.target, turn(&UPRIGHT, add(middle, before, -1.0)), 1.0);
+                }
+            }
+        }
+        self.depth = Some(depth);
+        self.dirty = true;
+    }
+
+    fn relative(&self, p: Pos2) -> [f64; 2] {
+        [f64::from((p.x - self.rect.left()) / self.rect.width()) * 2.0 - 1.0, 1.0 - f64::from((p.y - self.rect.top()) / self.rect.height()) * 2.0]
+    }
+
+    /// The point of the scene under the pointer.
+    fn pick(&self, p: Pos2, scene: &Scene) -> Option<V3> {
+        let (camera, size) = (self.drawn.as_ref()?, scene.picture()?.1);
+        let at = [f64::from((p.x - self.rect.left()) / self.rect.width()) * f64::from(size[0]), f64::from((p.y - self.rect.top()) / self.rect.height()) * f64::from(size[1])];
+        scene.pick(at, camera)
+    }
+
+    /// Where a point of the space is on the screen.
+    pub fn on_screen(&self, p: V3) -> Option<Pos2> {
+        let m = self.camera.view(self.aspect());
+        let w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+        let [x, y, _] = place(&m, p).map(|v| v / w);
+        (w > 0.0).then(|| self.rect.min + egui::vec2((x as f32 + 1.0) / 2.0 * self.rect.width(), (1.0 - y as f32) / 2.0 * self.rect.height()))
+    }
+
+    /// What the pointer and the keys do to the view this time, unless something else lies under
+    /// the pointer. Gives an outline once it is drawn.
+    pub fn handle(&mut self, response: &Response, rect: Rect, scene: &Scene, covered: bool) -> Option<Outline> {
+        self.rect = rect;
+        let ctx = &response.ctx;
+        let now = ctx.input(|i| i.time);
+        let mut done = None;
+        let (pointer, shift) = ctx.input(|i| (i.pointer.clone(), i.modifiers.shift));
+        // Also where it was pressed when it has left the window since.
+        let at = pointer.interact_pos().unwrap_or(rect.center());
+        let over = response.contains_pointer() && !covered;
+        let buttons = [PointerButton::Primary, PointerButton::Secondary, PointerButton::Middle];
+
+        if pointer.delta() != egui::Vec2::ZERO {
+            self.anchor = None;
+        }
+        if over && self.grip.is_none() && self.outline.is_empty() && let Some(button) = buttons.into_iter().find(|b| pointer.button_pressed(*b)) {
+            self.taken(now);
+            let at = pointer.press_origin().unwrap_or(at);
+            if self.tool == Some(Tool::Cut) && button == PointerButton::Primary && !shift {
+                self.outline = vec![at];
+            } else {
+                let touched = self.pick(at, scene);
+                let point = touched.or(self.extent().map(|e| e.0)).unwrap_or(self.camera.target);
+                self.grip = Some(Grip { button, from: at, last: at, touched, point, pan: button == PointerButton::Middle || shift });
+            }
+        }
+        if !self.outline.is_empty() {
+            if self.outline.last().is_some_and(|last| last.distance(at) > 0.5) {
+                self.outline.push(at);
+            }
+            if !pointer.primary_down() {
+                done = self.finish_outline();
+            }
+        }
+        if let Some(mut grip) = self.grip.take() {
+            let d = at - grip.last;
+            if d != egui::Vec2::ZERO {
+                if grip.pan {
+                    let high = f64::from(rect.height().max(1.0));
+                    self.camera.pan(f64::from(d.x) / high, f64::from(d.y) / high, grip.point);
+                } else {
+                    self.camera.orbit(f64::from(d.x) * 0.008, f64::from(d.y) * 0.008, grip.point);
+                }
+                grip.last = at;
+                self.dirty = true;
+            }
+            if pointer.button_down(grip.button) {
+                self.grip = Some(grip);
+            } else if self.tool == Some(Tool::Measure) && !grip.pan && grip.button == PointerButton::Primary && grip.from.distance(at) < 4.0 && let Some(point) = grip.touched {
+                // A press that did not turn the view marks a point.
+                if self.ends.len() == 2 {
+                    self.ends.clear();
+                }
+                self.ends.push(point);
+            }
+        }
+        if over {
+            // One notch of the wheel is 1; a touchpad gives parts of it.
+            let lines: f32 = ctx.input(|i| {
+                let step = |e: &egui::Event| match e {
+                    egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                        egui::MouseWheelUnit::Point => delta.y / 50.0,
+                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => delta.y,
+                    },
+                    _ => 0.0,
+                };
+                i.events.iter().map(step).sum()
+            });
+            if lines != 0.0 && self.grip.is_none() {
+                self.taken(now);
+                let anchor = self.anchor.or_else(|| self.pick(at, scene)).unwrap_or_else(|| self.camera.along(self.relative(at), self.camera.distance, self.aspect()));
+                self.anchor = Some(anchor);
+                self.camera.zoom(1.12f64.powf(-f64::from(lines).clamp(-5.0, 5.0)), anchor);
+                self.dirty = true;
+            }
+            if self.tool.is_none() && response.double_clicked_by(PointerButton::Primary) || response.double_clicked_by(PointerButton::Middle) {
+                self.home(now);
+            }
+        }
+        self.keys(ctx, now);
+        done
+    }
+
+    fn keys(&mut self, ctx: &egui::Context, now: f64) {
+        // A field being typed in keeps its keys.
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        if pressed(Key::Home) {
+            self.home(now);
+        }
+        if pressed(Key::End) {
+            self.fit(now);
+        }
+        for (key, yaw, pitch) in [(Key::ArrowLeft, -0.1, 0.0), (Key::ArrowRight, 0.1, 0.0), (Key::ArrowUp, 0.0, 0.1), (Key::ArrowDown, 0.0, -0.1)] {
+            if pressed(key) {
+                self.taken(now);
+                self.camera.orbit(yaw, pitch, self.camera.target);
+                self.dirty = true;
+            }
+        }
+        if pressed(Key::Escape) && self.tool.is_some() {
+            self.pick_up(None);
+        }
+    }
+
+    /// Few enough points for the program, in the picture's own measure.
+    fn finish_outline(&mut self) -> Option<Outline> {
+        let drawn = std::mem::take(&mut self.outline);
+        let points: Vec<_> = drawn.iter().step_by(drawn.len().div_ceil(300).max(1)).flat_map(|p| self.relative(*p)).collect();
+        (points.len() > 10).then(|| Outline { view: self.camera.view(self.aspect()), points })
+    }
+
+    /// Moves the camera along and draws if anything changed. Whether there is more to come.
+    pub fn draw(&mut self, scene: &mut Scene, size: [u32; 2], now: f64, lights: bool, scan: (bool, [f64; 2])) -> bool {
+        let mut more = false;
+        if let Some(m) = &self.moving {
+            let (camera, arrived) = m.at(now);
+            self.camera = camera;
+            self.dirty = true;
+            more = !arrived;
+            if arrived {
+                self.moving = None;
+            }
+        }
+        if self.held && self.dirty
+            && let Some(d) = &self.depth
+            && let Some(at) = if self.joining { self.place } else { Some(UPRIGHT) }
+        {
+            let g = &d.geometry;
+            let sight = Sight { at: &at, joining: self.joining, f: g.f, cx: g.cx, cy: g.cy, size: d.size.map(|v| v as f64), distance: self.middle.map_or(300.0, |m| m[2]) };
+            more |= self.camera.follow(&sight);
+        }
+        let resized = scene.picture().is_none_or(|(_, now)| now != size);
+        if self.dirty || resized {
+            let marking = self.joining && self.model.is_some();
+            let live = if self.joining { self.place.filter(|_| self.following) } else { Some(UPRIGHT) };
+            scene.draw(&Look {
+                camera: &self.camera,
+                colours: self.colours,
+                size,
+                live: live.as_ref().filter(|_| !marking || lights),
+                marking,
+                grid: self.joining,
+                used: scan.1,
+                scanner: self.place.as_ref().filter(|_| self.joining && scan.0).map(|p| (p, !self.following)),
+            });
+            self.drawn = Some(self.camera);
+            self.dirty = more;
+        }
+        more
+    }
+
+    pub fn distance_between(&self) -> Option<V3> {
+        match self.ends[..] {
+            [a, b] => Some(add(b, a, -1.0).map(f64::abs)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::pos2;
+
+    use super::*;
+
+    #[test]
+    fn an_outline_is_thinned_and_a_press_is_none() {
+        let mut v = View::new();
+        v.rect = Rect::from_min_size(pos2(100.0, 50.0), egui::vec2(800.0, 400.0));
+        v.outline = (0..1000).map(|i| pos2(100.0 + i as f32 * 0.8, 50.0)).collect();
+        let outline = v.finish_outline().unwrap();
+        assert!(outline.points.len() / 2 <= 300 && v.outline.is_empty());
+        assert_eq!(outline.points[..2], [-1.0, 1.0]);
+        v.outline = vec![pos2(1.0, 1.0); 5];
+        assert!(v.finish_outline().is_none());
+    }
+
+    #[test]
+    fn a_tool_and_the_scanner_s_view_exclude_each_other() {
+        let mut v = View::new();
+        v.pick_up(Some(Tool::Measure));
+        v.ends = vec![[0.0; 3], [3.0, -4.0, 0.0]];
+        assert_eq!(v.distance_between(), Some([3.0, 4.0, 0.0]));
+        v.hold(true);
+        assert!(v.tool.is_none() && v.ends.is_empty());
+        v.pick_up(Some(Tool::Cut));
+        assert!(!v.held);
+    }
+
+    #[test]
+    fn a_marked_point_is_found_on_the_screen() {
+        let mut v = View::new();
+        v.rect = Rect::from_min_size(pos2(100.0, 50.0), egui::vec2(800.0, 400.0));
+        let p = v.camera.along(v.relative(pos2(300.0, 100.0)), 400.0, v.aspect());
+        assert!(v.on_screen(p).unwrap().distance(pos2(300.0, 100.0)) < 0.01);
+        assert!(v.on_screen(add(v.camera.eye(), v.camera.axes().back, 10.0)).is_none());
+    }
+}

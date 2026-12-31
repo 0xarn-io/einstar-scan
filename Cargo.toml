@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Code from others, each with its own workspace.
+exclude = ["vendor"]
+
+# SolidCraft builds on these with small fixes of its own; see vendor/solidcraft/vendor/README.md.
+[patch.crates-io]
+ecolor = { path = "vendor/solidcraft/vendor/egui/crates/ecolor" }
+egui = { path = "vendor/solidcraft/vendor/egui/crates/egui" }
+egui-wgpu = { path = "vendor/solidcraft/vendor/egui/crates/egui-wgpu" }
+egui-winit = { path = "vendor/solidcraft/vendor/egui/crates/egui-winit" }
+emath = { path = "vendor/solidcraft/vendor/egui/crates/emath" }
+epaint = { path = "vendor/solidcraft/vendor/egui/crates/epaint" }
+epaint_default_fonts = { path = "vendor/solidcraft/vendor/egui/crates/epaint_default_fonts" }
+winit = { path = "vendor/solidcraft/vendor/winit" }

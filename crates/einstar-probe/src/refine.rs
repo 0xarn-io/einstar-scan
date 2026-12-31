@@ -1,0 +1,716 @@
+//! Finds better places for all frames of a scan at once.
+//!
+//! While scanning, each frame is laid on the model made by the frames before it, so small
+//! errors add up along the way. Here every frame is compared with its neighbours in time
+//! and with others that saw the same part at another moment, and all places are moved
+//! together until the surfaces lie on each other as well as they can.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use serde_json::{json, Value};
+
+use crate::calibration::{mul, Vec3};
+use crate::depth::cores;
+use crate::finish::Finish;
+use crate::frames::{Notes, Recorder, Recording};
+use crate::gpu::Card;
+use crate::markers::Ticked;
+use crate::planes::cross;
+use crate::scan::Scan;
+use crate::stickers::{distance, Pin, Sticker, PATTERN, TAG};
+use crate::track::{Pose, Surface};
+
+/// Called with what is going on and how far it is, 0 to 1. Answers false to stop.
+pub type Progress<'a> = &'a mut dyn FnMut(&'static str, f64) -> bool;
+
+pub const STOPPED: &str = "stopped";
+const NOTHING: &str = "no frame of this scan shows anything in range";
+/// More frames than this are not moved one by one; those between follow their neighbours.
+const MOST_VIEWS: usize = 2000;
+/// Every so many pixels, both ways, one is compared. Fewer let the noise show.
+const SAMPLE: usize = 6;
+/// Directions are kept for every so many pixels.
+const COARSE: usize = 4;
+/// How far apart surfaces may be, in mm, round by round.
+const GATES: [f64; 16] = [10.0, 10.0, 8.0, 6.0, 5.0, 4.0, 4.0, 3.0, 3.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0];
+/// Turns are measured at this distance, in mm, so that they compare with shifts.
+const REACH: f64 = 150.0;
+
+type Six = [f64; 6];
+type Block = [Six; 6];
+
+/// Works through `0..n` on all cores; the answers are in order.
+pub fn spread<T: Send>(n: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let mut all: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..cores().min(n))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            return mine;
+                        }
+                        mine.push((i, work(i)));
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    all.sort_unstable_by_key(|a| a.0);
+    all.into_iter().map(|a| a.1).collect()
+}
+
+/// A frame ready to be compared with others.
+struct View {
+    frame: usize,
+    pose: Pose,
+    lens: [f64; 3],
+    size: (usize, usize),
+    depth: Vec<u16>,
+    /// Direction of the surface at every `COARSE`th pixel; all 0 where it is unknown.
+    normals: Vec<[i8; 3]>,
+    /// Point, direction and trust.
+    samples: Vec<([f32; 3], [f32; 3], f32)>,
+    stickers: Vec<Sticker>,
+}
+
+impl View {
+    fn new(frame: usize, pose: Pose, surface: &Surface, stickers: Vec<Sticker>) -> Self {
+        let (w, h) = surface.size;
+        let normals = (0..h.div_ceil(COARSE) * w.div_ceil(COARSE)).map(|k| {
+            let i = k / w.div_ceil(COARSE) * COARSE * w + k % w.div_ceil(COARSE) * COARSE;
+            if surface.facing[i] > 0.15 { surface.normals[i].map(|v| (v * 127.0).round() as i8) } else { [0; 3] }
+        });
+        let samples = surface.samples(SAMPLE).into_iter().map(|(p, n, trust)| (p.map(|v| v as f32), n.map(|v| v as f32), trust as f32));
+        View {
+            frame,
+            pose,
+            lens: surface.lens,
+            size: surface.size,
+            depth: surface.depth.iter().map(|z| (z * 10.0).round() as u16).collect(),
+            normals: normals.collect(),
+            samples: samples.collect(),
+            stickers,
+        }
+    }
+
+    /// The surface this frame saw in the direction of `q`, and which way it faces.
+    fn hit(&self, q: Vec3) -> Option<(Vec3, Vec3)> {
+        if q[2] < 50.0 {
+            return None;
+        }
+        let [f, cx, cy] = self.lens;
+        let (x, y) = (q[0] / q[2] * f + cx, q[1] / q[2] * f + cy);
+        let (w, h) = self.size;
+        if x < 0.0 || y < 0.0 || x >= (w - 1) as f64 || y >= (h - 1) as f64 {
+            return None;
+        }
+        let (px, py) = (x as usize, y as usize);
+        let i = py * w + px;
+        let four = [self.depth[i], self.depth[i + 1], self.depth[i + w], self.depth[i + w + 1]];
+        let (low, high) = (*four.iter().min()?, *four.iter().max()?);
+        // Not over unknown depth or an edge.
+        if low == 0 || u32::from(high - low) * 100 > u32::from(low) * 2 {
+            return None;
+        }
+        let n = self.normals[(py + COARSE / 2).min(h - 1) / COARSE * w.div_ceil(COARSE) + (px + COARSE / 2).min(w - 1) / COARSE];
+        if n == [0; 3] {
+            return None;
+        }
+        let (fx, fy) = (x - px as f64, y - py as f64);
+        let [a, b, c, d] = four.map(|z| f64::from(z) / 10.0);
+        let z = (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy;
+        Some(([(x - cx) * z / f, (y - cy) * z / f, z], n.map(|v| f64::from(v) / 127.0)))
+    }
+}
+
+fn dot(a: Vec3, b: Vec3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// How one frame lies on another.
+#[derive(Clone, Copy, Default)]
+struct Meeting {
+    a: Block,
+    b: Six,
+    weight: f64,
+    /// Samples that met a surface at about their distance, and those lying on it.
+    covered: f64,
+    matched: f64,
+    /// Distances added up, none counting for more than the gate.
+    apart: f64,
+}
+
+/// Compares two frames both ways, so that what one way pulls aside at edges the other way
+/// pulls back.
+fn meet_both(a: &View, b: &View, pivot: Vec3, gate: f64) -> Meeting {
+    let (mut m, back) = (meet(a, b, pivot, gate, 1), meet(b, a, pivot, gate, 1));
+    for r in 0..6 {
+        (0..6).for_each(|c| m.a[r][c] += back.a[r][c]);
+        m.b[r] -= back.b[r];
+    }
+    m.weight += back.weight;
+    m.covered += back.covered;
+    m.matched += back.matched;
+    m.apart += back.apart;
+    m
+}
+
+/// Compares every `step`th sample of `a` with what `b` saw. Moves are about `pivot`.
+fn meet(a: &View, b: &View, pivot: Vec3, gate: f64, step: usize) -> Meeting {
+    let mut m = Meeting::default();
+    let into = b.pose.inverse().after(&a.pose);
+    for (p, normal, trust) in a.samples.iter().step_by(step) {
+        let q = into.apply(p.map(f64::from));
+        let Some((hit, facing)) = b.hit(q) else { continue };
+        let d: Vec3 = std::array::from_fn(|k| hit[k] - q[k]);
+        // Further apart one hides the other, which says nothing about the places.
+        if dot(d, d) > 40.0 * 40.0 {
+            continue;
+        }
+        let trust = f64::from(*trust);
+        m.covered += trust;
+        let error = dot(d, facing);
+        if error.abs() >= gate || dot(mul(&into.r, normal.map(f64::from)), facing) < 0.8 {
+            m.apart += trust * gate;
+            continue;
+        }
+        m.apart += trust * error.abs();
+        m.matched += trust;
+        let soft = 1.0 - (error / gate).powi(2);
+        let weight = trust * soft * soft;
+        let world = b.pose.apply(q);
+        let n = mul(&b.pose.r, facing);
+        let turn = cross(std::array::from_fn(|k| (world[k] - pivot[k]) / REACH), n);
+        let row = [turn[0], turn[1], turn[2], n[0], n[1], n[2]];
+        for i in 0..6 {
+            for j in 0..6 {
+                m.a[i][j] += weight * row[i] * row[j];
+            }
+            m.b[i] += weight * row[i] * error;
+        }
+        m.weight += weight;
+    }
+    m
+}
+
+/// Adds the stickers that both frames saw. Each counts for a share of all of the surface, as
+/// when tracking.
+fn meet_stickers(m: &mut Meeting, a: &View, b: &View, pivot: Vec3, gate: f64) {
+    let into = b.pose.inverse().after(&a.pose);
+    let whole = m.weight.max(1.0);
+    let mut pins: Vec<(Pin, Option<u16>)> = Vec::new();
+    for s in &a.stickers {
+        let at = into.apply(s.at);
+        let far = |o: &Sticker| (0..3).map(|k| (o.at[k] - at[k]).powi(2)).sum::<f64>();
+        let Some(o) = b.stickers.iter().filter(|o| o.code == s.code).min_by(|x, y| far(x).total_cmp(&far(y))) else { continue };
+        if dot(mul(&into.r, s.facing), o.facing) < 0.7 {
+            continue;
+        }
+        pins.push((Pin { here: s.at, there: b.pose.apply(o.at), facing: mul(&b.pose.r, o.facing), sure: s.code.is_some() }, s.code.map(|c| c / 4)));
+    }
+    for (pin, tag) in &pins {
+        // Two tags that lie to each other as before were not moved: they are the same ones
+        // however far the places have drifted apart.
+        let same = |o: &Pin| (distance(pin.here, o.here) - distance(pin.there, o.there)).abs() < 2.0;
+        let fixed = tag.is_some() && pins.iter().filter(|(o, other)| other.is_some() && other != tag && same(o)).count() >= TAG;
+        let gate = if fixed { (4.0 * gate).clamp(3.0, 60.0) } else { gate.clamp(3.0, 8.0) };
+        for (row, error, weight) in pin.rows(&a.pose, pivot, REACH, gate).into_iter().flatten() {
+            for i in 0..6 {
+                (0..6).for_each(|j| m.a[i][j] += weight * whole * row[i] * row[j]);
+                m.b[i] += weight * whole * row[i] * error;
+            }
+        }
+    }
+}
+
+/// Which frames to compare: neighbours in time, and for each frame the best one from
+/// every part of the scan that saw the same thing.
+fn pairs(views: &[View], gate: f64) -> Vec<(usize, usize)> {
+    const PARTS: usize = 8;
+    const LATER: usize = 12;
+    /// Samples skipped while only looking for what belongs together.
+    const ROUGH: usize = 96;
+    let n = views.len();
+    let near = (0..n).flat_map(|i| [1, 2, 4, 8].map(|d| (i, i + d))).filter(|&(_, j)| j < n);
+    let far = spread(n, |i| {
+        let mut best = [(0.25, usize::MAX); PARTS];
+        for j in (0..n).filter(|j| j.abs_diff(i) >= LATER) {
+            let (a, b) = (&views[i], &views[j]);
+            let facing = |v: &View| [v.pose.r[0][2], v.pose.r[1][2], v.pose.r[2][2]];
+            if dot(facing(a), facing(b)) < 0.3 {
+                continue;
+            }
+            let m = meet(a, b, [0.0; 3], gate, ROUGH);
+            // Few samples make for a lucky score.
+            let share = m.matched / a.samples.iter().step_by(ROUGH).map(|s| f64::from(s.2)).sum::<f64>().max(1e-9);
+            let best = &mut best[j * PARTS / n];
+            if m.matched > 0.4 * m.covered && share > best.0 {
+                *best = (share, j);
+            }
+        }
+        best.map(|(_, j)| (i, j))
+    });
+    near.chain(far.into_iter().flatten().filter(|&(_, j)| j != usize::MAX)).collect()
+}
+
+fn inverted(a: &Block) -> Option<Block> {
+    let mut out = [[0.0; 6]; 6];
+    for k in 0..6 {
+        let x = crate::track::solve(a, &std::array::from_fn(|i| f64::from(u8::from(i == k))))?;
+        (0..6).for_each(|i| out[i][k] = x[i]);
+    }
+    Some(out)
+}
+
+fn times(a: &Block, x: &Six) -> Six {
+    std::array::from_fn(|i| (0..6).map(|j| a[i][j] * x[j]).sum())
+}
+
+/// The moves that bring all pairs together best, by conjugate gradients. The first frame
+/// stays where it is.
+fn moves(n: usize, meetings: &[(usize, usize, Meeting)]) -> Vec<Six> {
+    let mut diagonal = vec![[[0.0; 6]; 6]; n];
+    let mut rest = vec![[0.0; 6]; n];
+    for (i, j, m) in meetings {
+        for r in 0..6 {
+            for c in 0..6 {
+                diagonal[*i][r][c] += m.a[r][c];
+                diagonal[*j][r][c] += m.a[r][c];
+            }
+            rest[*i][r] += m.b[r];
+            rest[*j][r] -= m.b[r];
+        }
+    }
+    let ready: Vec<Block> = diagonal.iter().map(|d| inverted(d).unwrap_or([[0.0; 6]; 6])).collect();
+    let apply = |x: &[Six]| {
+        let mut out = vec![[0.0; 6]; n];
+        for (i, j, m) in meetings {
+            let force = times(&m.a, &std::array::from_fn(|k| x[*i][k] - x[*j][k]));
+            for k in 0..6 {
+                out[*i][k] += force[k];
+                out[*j][k] -= force[k];
+            }
+        }
+        out[0] = [0.0; 6];
+        out
+    };
+    let inner = |a: &[Six], b: &[Six]| a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| x * y).sum::<f64>();
+    let prepared = |r: &[Six]| {
+        let mut z: Vec<Six> = r.iter().zip(&ready).map(|(r, a)| times(a, r)).collect();
+        z[0] = [0.0; 6];
+        z
+    };
+    rest[0] = [0.0; 6];
+    let mut x = vec![[0.0; 6]; n];
+    let mut z = prepared(&rest);
+    let mut way = z.clone();
+    let mut size = inner(&rest, &z);
+    let goal = size * 1e-10;
+    for _ in 0..400 {
+        if size <= goal || size <= 0.0 {
+            break;
+        }
+        let bent = apply(&way);
+        let along = inner(&way, &bent);
+        if along <= 0.0 {
+            break;
+        }
+        let step = size / along;
+        for i in 0..n {
+            for k in 0..6 {
+                x[i][k] += step * way[i][k];
+                rest[i][k] -= step * bent[i][k];
+            }
+        }
+        z = prepared(&rest);
+        let now = inner(&rest, &z);
+        let keep = now / size;
+        size = now;
+        for (w, z) in way.iter_mut().zip(&z) {
+            (0..6).for_each(|k| w[k] = z[k] + keep * w[k]);
+        }
+    }
+    x
+}
+
+/// How far surfaces lie apart on average, in mm, and how much of them lies together.
+fn judge(views: &[View], pairs: &[(usize, usize)]) -> (f64, f64) {
+    let all = spread(pairs.len(), |k| meet(&views[pairs[k].0], &views[pairs[k].1], [0.0; 3], APART, 1));
+    let sum = |f: fn(&Meeting) -> f64| all.iter().map(f).sum::<f64>();
+    let covered = sum(|m| m.covered).max(1e-9);
+    (sum(|m| m.apart) / covered, sum(|m| m.matched) / covered)
+}
+
+/// How far the stickers that two frames share lie apart on average, in mm. One without its
+/// like counts as `APART`.
+fn stickers_apart(views: &[View], pairs: &[(usize, usize)]) -> f64 {
+    let (mut sum, mut n) = (0.0, 0);
+    for (a, b) in pairs.iter().map(|&(i, j)| (&views[i], &views[j])) {
+        let theirs: Vec<Vec3> = b.stickers.iter().map(|s| b.pose.apply(s.at)).collect();
+        for at in a.stickers.iter().map(|s| a.pose.apply(s.at)) {
+            sum += theirs.iter().map(|o| (0..3).map(|k| (o[k] - at[k]).powi(2)).sum::<f64>().sqrt()).fold(APART, f64::min);
+            n += 1;
+        }
+    }
+    sum / f64::from(n.max(1))
+}
+
+/// What refining did: mean distance between surfaces seen from different places, in mm,
+/// where none counts for more than `APART`, and the share that lies together, before and
+/// after.
+#[derive(Clone, Copy, Debug)]
+pub struct Report {
+    pub frames: usize,
+    /// Frames that were lost while scanning and could be placed now. They are not part of
+    /// the comparison below.
+    pub found: usize,
+    pub before: (f64, f64),
+    pub after: (f64, f64),
+}
+
+/// What lies further apart than this counts as not lying together, in mm.
+const APART: f64 = 3.0;
+
+/// Mean distance of what does lie together, from what `judge` found.
+pub fn between((apart, together): (f64, f64)) -> f64 {
+    ((apart - APART * (1.0 - together)) / together.max(1e-9)).max(0.0)
+}
+
+fn improve(views: &mut [View], from: f64, progress: &mut dyn FnMut(f64) -> bool) -> Result<((f64, f64), (f64, f64)), String> {
+    let old: Vec<Pose> = views.iter().map(|v| v.pose).collect();
+    let centre: Vec3 = {
+        let middle = |v: &View| {
+            let n = v.samples.len().max(1) as f64;
+            v.pose.apply(std::array::from_fn(|k| v.samples.iter().map(|s| f64::from(s.0[k])).sum::<f64>() / n))
+        };
+        std::array::from_fn(|k| views.iter().map(|v| middle(v)[k]).sum::<f64>() / views.len() as f64)
+    };
+    let gates: Vec<f64> = GATES.into_iter().filter(|&g| g <= from).collect();
+    let mut chosen = Vec::new();
+    for (round, &gate) in gates.iter().enumerate() {
+        if !progress(round as f64 / gates.len() as f64) {
+            return Err(STOPPED.into());
+        }
+        // Better places show more of what belongs together.
+        if round % 4 == 0 {
+            chosen = pairs(views, gate.max(4.0));
+        }
+        let met = spread(chosen.len(), |k| {
+            let (i, j) = chosen[k];
+            let mut m = meet_both(&views[i], &views[j], centre, gate);
+            // Holds a pair together where its shape does not, as on a bare table.
+            (0..6).for_each(|k| m.a[k][k] += 1e-5 * m.weight.max(1.0));
+            // A comparison that fits badly is more likely wrong than useful.
+            let trust = if m.matched < 0.3 * m.covered { 0.0 } else { 1.0 };
+            m.b.iter_mut().for_each(|v| *v *= trust);
+            if trust == 0.0 {
+                m.a = std::array::from_fn(|r| std::array::from_fn(|c| if r == c { 1e-3 } else { 0.0 }));
+            }
+            meet_stickers(&mut m, &views[i], &views[j], centre, gate);
+            (i, j, m)
+        });
+        let mut most = 0.0f64;
+        for (view, step) in views.iter_mut().zip(moves(old.len(), &met)) {
+            view.pose = view.pose.moved(&step, centre, REACH);
+            most = step.iter().fold(most, |m, v| m.max(v.abs()));
+        }
+        if gate <= 2.0 && most < 0.005 {
+            break;
+        }
+    }
+    let after = judge(views, &chosen);
+    let stickers_after = stickers_apart(views, &chosen);
+    let new: Vec<Pose> = views.iter().map(|v| v.pose).collect();
+    views.iter_mut().zip(&old).for_each(|(v, p)| v.pose = *p);
+    let before = judge(views, &chosen);
+    // Never make it worse. On a flat thing only the stickers tell.
+    let same = after.0 < before.0 + 0.01 && stickers_after < 0.95 * stickers_apart(views, &chosen);
+    if after.0 < before.0 || same {
+        views.iter_mut().zip(new).for_each(|(v, p)| v.pose = p);
+        Ok((before, after))
+    } else {
+        Ok((before, before))
+    }
+}
+
+/// Improves the places in `poses`.
+fn settle(scan: &Scan, recording: &Recording, poses: &mut [Option<Pose>], from: f64, progress: Progress) -> Result<((f64, f64), (f64, f64)), String> {
+    let placed: Vec<usize> = (0..poses.len()).filter(|&i| poses[i].is_some()).collect();
+    if placed.len() < 3 {
+        return Err("there are too few frames to refine".into());
+    }
+    let step = placed.len().div_ceil(MOST_VIEWS);
+    let picked: Vec<usize> = placed.iter().copied().step_by(step).collect();
+    let mut views = Vec::with_capacity(picked.len());
+    for part in picked.chunks(2 * cores()) {
+        if !progress("Reading frames", views.len() as f64 / picked.len() as f64) {
+            return Err(STOPPED.into());
+        }
+        for view in spread(part.len(), |k| {
+            let frame = recording.read(part[k])?;
+            let surface = scan.surface(&frame.depth, frame.size, frame.lens, 1)?;
+            let stickers = Scan::stickers(frame.color.as_deref(), &frame.camera, &surface, &scan.markers);
+            Ok::<_, String>(View::new(part[k], poses[part[k]].unwrap(), &surface, stickers))
+        }) {
+            views.push(view?);
+        }
+    }
+    let result = improve(&mut views, from, &mut |share| progress("Refining", share))?;
+    // Those between the picked ones move along with the one before them.
+    let mut at = 0;
+    for &i in &placed {
+        while at + 1 < views.len() && views[at + 1].frame <= i {
+            at += 1;
+        }
+        let v = &views[at];
+        let moved = v.pose.after(&poses[v.frame].unwrap().inverse());
+        if i != v.frame {
+            poses[i] = Some(moved.after(&poses[i].unwrap()).cleaned());
+        }
+    }
+    views.iter().for_each(|v| poses[v.frame] = Some(v.pose));
+    Ok(result)
+}
+
+/// Builds the model again from the frames and what `notes` says about them.
+pub fn rebuild(scan: &mut Scan, recording: &Recording, notes: &mut Notes, spacing: f64, progress: Progress) -> Result<(), String> {
+    build(scan, recording, recording.poses(notes), notes, spacing, progress)
+}
+
+/// Builds the model from the frames that have a place, and puts those places in `notes`.
+fn build(scan: &mut Scan, recording: &Recording, mut poses: Vec<Option<Pose>>, notes: &mut Notes, spacing: f64, progress: Progress) -> Result<(), String> {
+    scan.clear(spacing);
+    scan.run = recording.last_run();
+    let placed: Vec<usize> = (0..poses.len()).filter(|&i| poses[i].is_some()).collect();
+    // The grid's middle depends on the spacing, so everything moves along with it.
+    let settled = notes.level.is_some() && notes.spacing == Some(spacing);
+    let mut shift = settled.then(Pose::default);
+    for &i in placed.iter().filter(|_| !settled) {
+        let frame = recording.read(i)?;
+        if let Some(middle) = scan.surface(&frame.depth, frame.size, frame.lens, cores())?.middle() {
+            let pose = poses[i].unwrap();
+            shift = Some(scan.centred(&pose, middle).after(&pose.inverse()));
+            break;
+        }
+    }
+    let Some(shift) = shift else { return Err(NOTHING.into()) };
+    poses.iter_mut().flatten().for_each(|p| *p = shift.after(p));
+    for (n, part) in placed.chunks(cores()).enumerate() {
+        if !progress("Building the model", (n * cores()) as f64 / placed.len() as f64) {
+            return Err(STOPPED.into());
+        }
+        let read = spread(part.len(), |k| {
+            let frame = recording.read(part[k])?;
+            let surface = scan.surface(&frame.depth, frame.size, frame.lens, 1)?;
+            Ok::<_, String>((frame, surface))
+        });
+        for (&i, frame) in part.iter().zip(read) {
+            let (frame, surface) = frame?;
+            scan.aim(frame.lens, &frame.camera);
+            scan.place(&surface, poses[i].unwrap(), frame.color.as_deref())?;
+        }
+        scan.wait()?;
+    }
+    if scan.frames == 0 {
+        return Err(NOTHING.into());
+    }
+    scan.look_away();
+    if let Some((level, table)) = notes.level {
+        (scan.level, scan.table) = (level.after(&shift.inverse()), table);
+    }
+    notes.level = Some((scan.level, scan.table));
+    notes.poses = poses;
+    notes.spacing = Some(spacing);
+    notes.range = Some(scan.range);
+    notes.markers = Some(scan.markers.clone());
+    Ok(())
+}
+
+/// Frames without a place that may lie between a lost one and where its search starts.
+const GAP: usize = 30;
+
+/// Tries to place frames that were lost while scanning, now that there is a whole model.
+fn find_lost(scan: &mut Scan, recording: &Recording, poses: &mut [Option<Pose>], notes: &Notes, progress: Progress) -> Result<usize, String> {
+    let lost: Vec<usize> = (0..poses.len()).filter(|&i| poses[i].is_none() && recording.usable(i, notes)).collect();
+    let mut found = 0;
+    // From both ends of every gap, so that each frame starts from the last one that has a
+    // place, and from where that one was going.
+    let forward = lost.iter().map(|&i| (i, true));
+    let backward = lost.iter().rev().map(|&i| (i, false));
+    for (n, (i, forward)) in forward.chain(backward).enumerate() {
+        if n % 8 == 0 && !progress("Placing lost frames", n as f64 / (2 * lost.len()) as f64) {
+            return Err(STOPPED.into());
+        }
+        if poses[i].is_some() {
+            continue;
+        }
+        let step = |i: usize| if forward { i.checked_sub(1) } else { Some(i + 1).filter(|&i| i < poses.len()) };
+        let mut before = std::iter::successors(step(i), |&i| step(i)).take(GAP);
+        let mut near = Vec::new();
+        if let Some(j) = before.find(|&j| poses[j].is_some()) {
+            near.push(poses[j].unwrap());
+            if let Some(earlier) = step(j).and_then(|k| poses[k]) {
+                near.push(near[0].after(&earlier.inverse().after(&near[0])));
+            }
+        } else if !forward || scan.board.count() < PATTERN {
+            // Only stickers can tell, and they say the same from both sides.
+            continue;
+        }
+        let frame = recording.read(i)?;
+        let surface = scan.surface(&frame.depth, frame.size, frame.lens, cores())?;
+        scan.aim(frame.lens, &frame.camera);
+        if let Some(pose) = scan.find(&surface, frame.color.as_deref(), &near)? {
+            poses[i] = Some(pose);
+            found += 1;
+        }
+    }
+    Ok(found)
+}
+
+/// Refines a whole scan: better places for all frames, lost ones included where possible,
+/// and a new model with the given spacing.
+pub fn refine(scan: &mut Scan, recording: &Recording, notes: &mut Notes, spacing: f64, progress: Progress) -> Result<Report, String> {
+    let mut poses = recording.poses(notes);
+    let (before, after) = settle(scan, recording, &mut poses, f64::INFINITY, progress)?;
+    build(scan, recording, poses, notes, spacing, progress)?;
+    let mut poses = notes.poses.clone();
+    let found = find_lost(scan, recording, &mut poses, notes, progress)?;
+    if found > 0 {
+        settle(scan, recording, &mut poses, 4.0, progress)?;
+        build(scan, recording, poses, notes, spacing, progress)?;
+    }
+    Ok(Report { frames: notes.poses.iter().flatten().count(), found, before, after })
+}
+
+/// Offline: refines a saved scan and writes its model as `model.ply` next to the frames.
+pub fn run(dir: &Path, spacing: Option<f64>, points: bool) -> Result<Value, String> {
+    let recording = Recording::open(dir)?;
+    // Keeps other programs, such as the live view, from changing the scan meanwhile.
+    let _held = Recorder::resume(&recording)?;
+    let mut notes = Notes::load(dir)?;
+    let spacing = spacing.or(notes.spacing).unwrap_or(1.0);
+    let card = Card::open().map_err(|e| format!("refining needs a graphics card: {e}"))?;
+    let mut scan = Scan::new(&card, spacing)?;
+    scan.range = notes.range.unwrap_or(scan.range);
+    scan.markers = notes.markers.clone().unwrap_or_else(Ticked::all);
+    let started = Instant::now();
+    let mut last = "";
+    let report = refine(&mut scan, &recording, &mut notes, spacing, &mut |what, _| {
+        if what != last {
+            eprintln!("{:6.1} s  {what}", started.elapsed().as_secs_f64());
+            last = what;
+        }
+        true
+    })?;
+    let finish = Finish { points, ..Finish::from_json(&notes.finish) };
+    let corners = scan.corners()?;
+    if let Some(better) = scan.upright(&corners).filter(|_| finish.cuts.is_empty()) {
+        (scan.level, scan.table) = better;
+        notes.level = Some(better);
+    }
+    notes.save(dir)?;
+    let mesh = finish.build(corners, spacing, &scan.level, scan.table);
+    let file = dir.join("model.ply");
+    std::fs::write(&file, mesh.ply(spacing, &scan.level)).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(json!({
+        "frames": recording.len(), "used": report.frames, "found_again": report.found,
+        "apart_mm": { "before": between(report.before), "after": between(report.after) },
+        "together": { "before": report.before.1, "after": report.after.1 },
+        "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0, "full": scan.full(),
+        "spacing_mm": spacing, "corners": mesh.corners.len(), "triangles": mesh.triangles.len(), "file": file,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::depth::rotation;
+    use crate::frames::Frame;
+    use crate::scan::tests::{photograph, place, scene, start, LENS};
+
+    /// Once around the simulated table, with places that drift away as they do in a long
+    /// scan, and a stretch in the middle where the way was lost.
+    #[test]
+    fn undoes_drift_and_finds_lost_frames() {
+        let Some(mut scan) = start() else { return };
+        let scans = std::env::temp_dir().join(format!("einstar-refine-{}", std::process::id()));
+        let recorder = Recorder::create(&scans).unwrap();
+        let camera = crate::calibration::Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
+        let n = 90;
+        let truth: Vec<Pose> = (0..n).map(|i| place(f64::from(i) * 4.0)).collect();
+        let drifted = |i: usize| {
+            let share = i as f64 / f64::from(n);
+            Pose { r: rotation([0.012 * share, -0.01 * share, 0.02 * share]), t: [5.0 * share, -3.0 * share, 4.0 * share] }.after(&truth[i])
+        };
+        for i in 0..n as usize {
+            let pose = (!(40..46).contains(&i)).then(|| drifted(i));
+            let depth = photograph(&truth[i], true, i as u32);
+            recorder.keep(Frame { id: i as u32, run: 0, pose, lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth, color: None }).unwrap();
+        }
+        let dir = recorder.dir.clone();
+        drop(recorder);
+        let recording = Recording::open(&dir).unwrap();
+        let mut notes = Notes::default();
+        let report = refine(&mut scan, &recording, &mut notes, 1.0, &mut |_, _| true).unwrap();
+        println!("{report:?}");
+        assert_eq!((report.frames, report.found), (n as usize, 6));
+
+        // Against the first frame, whose place is what everything else is relative to.
+        let first = notes.poses[0].unwrap().after(&truth[0].inverse());
+        let off = |poses: &[Option<Pose>], first: &Pose| {
+            poses.iter().zip(&truth).filter_map(|(p, t)| Some(first.after(t).distance(&(*p)?))).fold((0.0f64, 0.0f64), |m, d| (m.0.max(d.0), m.1.max(d.1)))
+        };
+        let (before, after) = (off(&recording.poses(&Notes::default()), &Pose::default()), off(&notes.poses, &first));
+        println!("places off by at most {before:.2?} (mm, deg) before, {after:.3?} after");
+        assert!(before.0 > 5.0 && after.0 < 0.6 && after.1 < 0.15);
+        let back = first.inverse();
+        let mut errors: Vec<f64> = scan.corners().unwrap().iter().map(|c| scene(back.apply(crate::mesh::position(c, 1.0)), true).abs()).collect();
+        errors.sort_by(f64::total_cmp);
+        println!("surface off by {:.3} mm (median), {:.3} mm (95%)", errors[errors.len() / 2], errors[errors.len() * 95 / 100]);
+        assert!(errors[errors.len() * 95 / 100] < 0.5);
+
+        // With finer detail the same scan lies in another part of the grid.
+        rebuild(&mut scan, &recording, &mut notes, 0.5, &mut |_, _| true).unwrap();
+        let level = |c| scan.level.after(&notes.poses[0].unwrap().after(&truth[0].inverse())).apply(c)[2];
+        assert!(level([-90.0, 0.0, 0.0]).abs() < 0.4 && (level([-30.0, -50.0, 0.0]) - 50.0).abs() < 0.4);
+        // Stopping leaves what was known as it was.
+        let kept = notes.clone();
+        assert_eq!(refine(&mut scan, &recording, &mut notes, 1.0, &mut |_, _| false).unwrap_err(), STOPPED);
+        assert!(notes.spacing == kept.spacing && notes.poses[5].unwrap().t == kept.poses[5].unwrap().t);
+        std::fs::remove_dir_all(&scans).unwrap();
+    }
+
+    /// Frames of a bare table that slid along it, which only its stickers can tell.
+    #[test]
+    fn stickers_straighten_a_bare_table() {
+        for seed in [0, 100, 200] {
+            let Some(mut scan) = start() else { return };
+            let scans = std::env::temp_dir().join(format!("einstar-stickers-{}-{seed}", std::process::id()));
+            let recorder = Recorder::create(&scans).unwrap();
+            let camera = crate::calibration::Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
+            let truth: Vec<Pose> = (0..16).map(|i| place(f64::from(i) * 3.0)).collect();
+            for (i, at) in truth.iter().enumerate() {
+                let share = i as f64 / 16.0;
+                let pose = Pose { r: Pose::default().r, t: [3.0 * share, 0.0, -3.0 * share] }.after(at);
+                let color = Some(crate::scan::tests::picture_of(at, &crate::scan::tests::STICKERS));
+                recorder.keep(Frame { id: i as u32, run: 0, pose: Some(pose), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(at, false, seed + i as u32), color }).unwrap();
+            }
+            let dir = recorder.dir.clone();
+            drop(recorder);
+            let recording = Recording::open(&dir).unwrap();
+            let mut notes = Notes::default();
+            refine(&mut scan, &recording, &mut notes, 1.0, &mut |_, _| true).unwrap();
+            let first = notes.poses[0].unwrap().after(&truth[0].inverse());
+            let off = notes.poses.iter().zip(&truth).map(|(p, t)| first.after(t).distance(&p.unwrap()).0).fold(0.0f64, f64::max);
+            drop(recording);
+            std::fs::remove_dir_all(&scans).unwrap();
+            assert!(off < 0.4, "{off} mm off");
+        }
+    }
+}

@@ -1,0 +1,805 @@
+//! Probe for the SHINING 3D Einstar scanner.
+//!
+//!   einstar-probe            list Shining3D devices (VID 0x3267) with descriptors
+//!   einstar-probe --all      list every USB device (to find a scanner with another VID)
+//!   einstar-probe --query    also claim interface 0, handshake and run status queries
+//!   einstar-probe --capture DIR [--frames N] [--ir-exposure US]
+//!                            switch lights and trigger on, save N frames per camera
+//!                            (default 3) as PNG, switch everything off again.
+//!                            The infrared exposure is found automatically unless given
+//!   einstar-probe --dump-calibration FILE
+//!                            save the scanner's calibration data and show it decoded
+//!   einstar-probe --depth DIR --calibration PATH
+//!                            offline: depth maps from the infrared pairs in DIR, using
+//!                            a dumped file or a folder with EXStar's *CCF.txt files.
+//!                            Camera shift since calibration is estimated from the images
+//!                            and undone, unless --raw-calibration is given
+//!   einstar-probe --join DIR --calibration PATH [--spacing MM] [--points]
+//!                            offline: joins the frames in DIR, taken while the scanner
+//!                            moved, into one model and saves it as DIR/model.ply.
+//!                            Needs a graphics card. Spacing is the detail kept, 1 mm
+//!                            unless given; the model fits a cube of 2047 times that.
+//!                            --points saves a point cloud instead of a surface
+//!   einstar-probe --refine SCAN [--spacing MM] [--points]
+//!                            offline: finds better places for all frames of a scan that
+//!                            --live saved, and saves the new model as SCAN/model.ply.
+//!                            Spacing is the scan's own unless given
+//!   einstar-probe --track SCAN [--spacing MM]
+//!                            offline: follows the frames of a saved scan again, one after
+//!                            the other, and prints where each was placed or why not.
+//!                            Changes nothing
+//!   einstar-probe --match SCAN OTHER
+//!                            Offline: where one saved scan lies in another one of the same
+//!                            object, by the numbered tags that both saw
+//!   einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]
+//!                            Offline: draws a sheet of numbered tags to print, as .pdf or
+//!                            .svg by the file's name. The black squares are 20 mm wide
+//!                            unless given; numbers count up from 0 or from N
+//!   einstar-probe --check-calibration DIR --calibration PATH
+//!                            offline: says from the infrared pairs in DIR how good the
+//!                            calibration is, and gives a better one if it can
+//!   einstar-probe --live [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]
+//!                            serve a page at http://127.0.0.1:8317 showing the cameras
+//!                            and depth as they come in, and the model that is scanned.
+//!                            Lights are on only between Start and Stop, on that page or
+//!                            with the scanner's own buttons, while the page is open
+//!                            or an agent is at work.
+//!                            The calibration is read from the scanner unless given.
+//!                            Every scan is saved in a folder of its own in DIR, `scans`
+//!                            unless given; without a scanner those can still be opened.
+//!                            --replay plays a capture instead of using the scanner, and
+//!                            needs --calibration
+//!   einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png]
+//!                            run one command in the live view that is running, and print
+//!                            the answer as JSON. --with also takes JSON, or - to read it.
+//!                            --confirm is needed for what switches lights on or replaces
+//!                            something. --out saves a picture the command gives
+//!   einstar-probe --shell    the same for many: one JSON request per line in, one JSON
+//!                            answer per line out
+//!   einstar-probe --commands list all commands with their parameters as JSON
+//!   einstar-probe --mcp      let an AI agent use the live view that is running, with the
+//!                            Model Context Protocol on standard input and output
+//!                            --call, --shell and --mcp look for the live view on --port.
+//!                            With --headless they run one of their own instead, for saved
+//!                            scans or --replay. The scanner itself needs --live, which
+//!                            goes on and turns the lights off when an agent is killed
+//!   einstar-probe --json     print one JSON document instead of text
+//!
+//! Without --capture or --live only the getters in `QUERIES` are sent. Those two change
+//! volatile settings only. Flash can only be read, never written, and
+//! reboot is not implemented.
+//!
+//! Protocol constants follow the public notes in hardparking/libeinstar
+//! (docs/PROTOCOL.md, BSD-3-Clause).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use nusb::transfer::{Buffer, Bulk, BulkOrInterrupt, In, Interrupt, Out};
+use nusb::{DeviceInfo, Endpoint, Interface, MaybeFuture};
+use serde_json::{json, Value};
+
+mod app;
+mod board;
+mod calibrate;
+mod calibration;
+mod check;
+mod capture;
+mod client;
+mod commands;
+mod depth;
+mod finish;
+mod frames;
+mod gpu;
+mod joiner;
+mod landmarks;
+mod guide;
+mod live;
+mod markers;
+mod marks;
+mod mcp;
+mod mesh;
+mod picture;
+mod planes;
+mod refine;
+mod same;
+mod scan;
+mod server;
+mod sheet;
+mod solve;
+mod stickers;
+mod tags;
+mod texture;
+mod track;
+mod upright;
+mod volume;
+
+/// The job of a headless run did not go well.
+static HEADLESS_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const VENDOR_ID: u16 = 0x3267;
+const EP_COMMAND_OUT: u8 = 0x01;
+const EP_COMMAND_IN: u8 = 0x81;
+const TIMEOUT: Duration = Duration::from_millis(1000);
+const RETRIES: usize = 3;
+
+const GROUP_SYSTEM: u8 = 0x00;
+const GROUP_CAMERA: u8 = 0x10;
+
+#[derive(Clone, Copy)]
+enum Decode {
+    Text,
+    /// First N value bytes; some replies overstate their length and carry stale bytes.
+    Hex(usize),
+    Uint,
+}
+
+struct Query {
+    name: &'static str,
+    group: u8,
+    opcode: u8,
+    /// Transfer length the vendor software uses for this command.
+    wire: usize,
+    /// Sent once per camera, with the camera mask as a one-byte selector.
+    per_camera: bool,
+    decode: Decode,
+}
+
+const fn q(name: &'static str, group: u8, opcode: u8, wire: usize, per_camera: bool, decode: Decode) -> Query {
+    Query { name, group, opcode, wire, per_camera, decode }
+}
+
+/// Every command `--query` sends. All are getters.
+const QUERIES: &[Query] = &[
+    q("product_name", GROUP_SYSTEM, 0x01, 100, false, Decode::Text),
+    q("serial", GROUP_SYSTEM, 0x04, 64, false, Decode::Hex(8)),
+    q("firmware_version", GROUP_SYSTEM, 0x05, 64, false, Decode::Text),
+    q("status", GROUP_SYSTEM, 0x07, 50, false, Decode::Hex(7)),
+    q("sensor_count", GROUP_CAMERA, 0x51, 16, false, Decode::Uint),
+    q("trigger_counts", GROUP_CAMERA, 0x40, 10, false, Decode::Uint),
+    q("trigger_period", GROUP_CAMERA, 0x48, 50, false, Decode::Uint),
+    q("temperature_raw", GROUP_CAMERA, 0x50, 16, false, Decode::Uint),
+    q("laser_brightness", GROUP_CAMERA, 0x67, 50, false, Decode::Uint),
+    q("max_width", GROUP_CAMERA, 0x16, 16, true, Decode::Uint),
+    q("max_height", GROUP_CAMERA, 0x17, 16, true, Decode::Uint),
+    q("exposure", GROUP_CAMERA, 0x22, 16, true, Decode::Uint),
+    q("gain", GROUP_CAMERA, 0x26, 16, true, Decode::Uint),
+    q("pixel_bits", GROUP_CAMERA, 0x2e, 16, true, Decode::Uint),
+];
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+}
+
+fn describe(di: &DeviceInfo) -> Value {
+    let mut v = json!({
+        "vendor_id": format!("{:04x}", di.vendor_id()),
+        "product_id": format!("{:04x}", di.product_id()),
+        "manufacturer": di.manufacturer_string(),
+        "product": di.product_string(),
+        "serial_number": di.serial_number(),
+        "bus": di.bus_id(),
+        "address": di.device_address(),
+        "speed": di.speed().map(|s| format!("{s:?}")),
+        "usb_version": format!("{:04x}", di.usb_version()),
+        "device_version": format!("{:04x}", di.device_version()),
+    });
+    #[cfg(windows)]
+    {
+        v["driver"] = json!(di.driver());
+    }
+    match di.open().wait() {
+        Ok(dev) => {
+            let configs: Vec<Value> = dev
+                .configurations()
+                .map(|c| {
+                    let interfaces: Vec<Value> = c
+                        .interface_alt_settings()
+                        .map(|i| {
+                            let endpoints: Vec<Value> = i
+                                .endpoints()
+                                .map(|e| {
+                                    json!({
+                                        "address": format!("{:02x}", e.address()),
+                                        "direction": format!("{:?}", e.direction()),
+                                        "type": format!("{:?}", e.transfer_type()),
+                                        "max_packet_size": e.max_packet_size(),
+                                        "interval": e.interval(),
+                                    })
+                                })
+                                .collect();
+                            json!({
+                                "number": i.interface_number(),
+                                "alt_setting": i.alternate_setting(),
+                                "class": format!("{:02x}", i.class()),
+                                "subclass": format!("{:02x}", i.subclass()),
+                                "protocol": format!("{:02x}", i.protocol()),
+                                "endpoints": endpoints,
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "value": c.configuration_value(),
+                        "max_power": c.max_power(),
+                        "interfaces": interfaces,
+                    })
+                })
+                .collect();
+            v["configurations"] = json!(configs);
+        }
+        Err(e) => v["open_error"] = json!(e.to_string()),
+    }
+    v
+}
+
+struct Link<T: BulkOrInterrupt> {
+    out: Endpoint<T, Out>,
+    inp: Endpoint<T, In>,
+    next_id: u8,
+}
+
+impl<T: BulkOrInterrupt> Link<T> {
+    fn open(iface: &Interface) -> Result<Self, String> {
+        Ok(Link {
+            out: iface.endpoint::<T, Out>(EP_COMMAND_OUT).map_err(|e| format!("endpoint 01: {e}"))?,
+            inp: iface.endpoint::<T, In>(EP_COMMAND_IN).map_err(|e| format!("endpoint 81: {e}"))?,
+            next_id: 0,
+        })
+    }
+
+    fn take_id(&mut self) -> u8 {
+        let id = self.next_id;
+        self.next_id = (id + 1) % 0xFE;
+        id
+    }
+
+    fn send(&mut self, data: Vec<u8>, timeout: Duration) -> Result<(), String> {
+        let done = self.out.transfer_blocking(data.into(), timeout);
+        done.status.map_err(|e| format!("send: {e}"))
+    }
+
+    fn receive(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        // 1024 is a multiple of every packet size this endpoint can have.
+        let done = self.inp.transfer_blocking(Buffer::new(1024), timeout);
+        done.status.map_err(|e| format!("receive: {e}"))?;
+        Ok(done.buffer.into_vec())
+    }
+
+    /// Discards stale replies, then exchanges the 0xFF handshake.
+    fn handshake(&mut self) -> Result<Vec<u8>, String> {
+        for _ in 0..5 {
+            if self.receive(Duration::from_millis(10)).is_err() {
+                break;
+            }
+        }
+        let _ = self.inp.clear_halt().wait();
+        let mut hello = vec![0u8; 100];
+        hello[0] = 0xFF;
+        self.send(hello, TIMEOUT)?;
+        self.receive(TIMEOUT)
+    }
+
+    /// Waits for the reply to request `id`. Replies to earlier requests that timed out
+    /// are skipped: answering them with a resend would leave every later reply behind.
+    fn reply_to(&mut self, id: u8, timeout: Duration) -> Result<Vec<u8>, String> {
+        for _ in 0..16 {
+            let reply = self.receive(timeout)?;
+            if reply.first() == Some(&id) {
+                return Ok(reply);
+            }
+        }
+        Err("only replies to earlier requests".into())
+    }
+
+    /// Sends one query and returns the raw reply once it echoes the request.
+    fn transact(&mut self, query: &Query, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let mut last = String::from("no attempt made");
+        for _ in 0..RETRIES {
+            match self.attempt(query, payload, TIMEOUT) {
+                Ok(reply) => return Ok(reply),
+                Err(e) => last = e,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(last)
+    }
+
+    /// One try of `transact`, for what may fail but must not take long.
+    fn attempt(&mut self, query: &Query, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+        let id = self.take_id();
+        let mut packet = vec![0u8; query.wire.max(8 + payload.len())];
+        packet[0] = id;
+        packet[2] = query.group;
+        packet[3] = query.opcode;
+        packet[7] = payload.len() as u8;
+        packet[8..8 + payload.len()].copy_from_slice(payload);
+
+        let result = self.send(packet, timeout).and_then(|()| self.reply_to(id, timeout)).and_then(|reply| {
+            if reply.len() < 5 {
+                Err(format!("reply too short: {}", hex(&reply)))
+            } else if reply[2] != query.group || reply[3] != query.opcode {
+                Err(format!("reply does not echo the request: {}", hex(&reply)))
+            } else if reply[4] != 0 {
+                Err(format!("device status {:#04x}: {}", reply[4], hex(&reply)))
+            } else {
+                Ok(reply)
+            }
+        });
+        if result.is_err() {
+            let _ = self.out.clear_halt().wait();
+            let _ = self.inp.clear_halt().wait();
+        }
+        result
+    }
+
+    fn run(&mut self, query: &Query, camera: Option<u8>) -> Value {
+        let payload: Vec<u8> = camera.map(|c| vec![1u8 << c]).unwrap_or_default();
+        let mut v = json!({
+            "name": query.name,
+            "group": format!("{:02x}", query.group),
+            "opcode": format!("{:02x}", query.opcode),
+        });
+        if let Some(c) = camera {
+            v["camera"] = json!(c);
+        }
+        match self.transact(query, &payload) {
+            Ok(reply) => {
+                // Reply: byte 8 = value length, value from byte 9 (big-endian).
+                let len = reply.get(8).copied().unwrap_or(0) as usize;
+                let value = reply.get(9..).map(|r| &r[..len.min(r.len())]).unwrap_or(&[]);
+                v["value"] = match query.decode {
+                    Decode::Text => {
+                        let end = value.iter().position(|&b| b == 0).unwrap_or(value.len());
+                        json!(String::from_utf8_lossy(&value[..end]))
+                    }
+                    Decode::Hex(n) => json!(hex(&value[..n.min(value.len())])),
+                    Decode::Uint if (1..=4).contains(&value.len()) => {
+                        json!(value.iter().fold(0u32, |n, &b| n << 8 | b as u32))
+                    }
+                    Decode::Uint => json!(hex(value)),
+                };
+                v["raw"] = json!(hex(&reply));
+            }
+            Err(e) => v["error"] = json!(e),
+        }
+        v
+    }
+
+    /// Tells this scanner from others.
+    fn serial(&mut self) -> Option<String> {
+        let query = QUERIES.iter().find(|q| q.name == "serial")?;
+        self.run(query, None)["value"].as_str().map(String::from)
+    }
+
+    fn session(&mut self, iface: &Interface, opts: &Options) -> Value {
+        let mut v = match self.handshake() {
+            Ok(reply) => {
+                let marker = reply.get(9..17).map(|m| String::from_utf8_lossy(m).into_owned());
+                json!({ "handshake": { "marker": marker, "raw": hex(&reply) } })
+            }
+            Err(e) => return json!({ "handshake": { "error": e } }),
+        };
+        if opts.query {
+            let mut results = Vec::new();
+            for query in QUERIES {
+                if query.per_camera {
+                    for camera in 0..3 {
+                        results.push(self.run(query, Some(camera)));
+                    }
+                } else {
+                    results.push(self.run(query, None));
+                }
+            }
+            v["queries"] = json!(results);
+        }
+        if let Some(file) = &opts.dump_calibration {
+            v["calibration"] = calibration::read_blob(self, iface)
+                .and_then(|blob| {
+                    std::fs::write(file, &blob).map_err(|e| format!("{}: {e}", file.display()))?;
+                    calibration::parse(&blob).map(|c| calibration::summary(&c))
+                })
+                .unwrap_or_else(|e| json!({ "error": e }));
+        }
+        if let Some(dir) = &opts.capture {
+            v["capture"] = capture::run(self, iface, dir, opts.frames, opts.ir_exposure).unwrap_or_else(|e| json!({ "error": e }));
+        }
+        if opts.live {
+            v["live"] = match &opts.calibration {
+                Some(path) => calibration::load(path),
+                None => calibration::read_blob(self, iface).and_then(|blob| calibration::parse(&blob)),
+            }
+            .and_then(|calib| live::run(&mut live::Scanner::new(self, iface)?, Some(calib), opts.port, &opts.scans))
+            .unwrap_or_else(|e| json!({ "error": e }));
+        }
+        v
+    }
+}
+
+fn open_session(di: &DeviceInfo, opts: &Options) -> Value {
+    let dev = match di.open().wait() {
+        Ok(d) => d,
+        Err(e) => return json!({ "error": format!("open: {e}") }),
+    };
+    let iface = match dev.claim_interface(0).wait() {
+        Ok(i) => i,
+        Err(e) => {
+            return json!({ "error": format!(
+                "claim interface 0: {e} (close EXStar; on Windows the interface must use the WinUSB driver)"
+            )})
+        }
+    };
+    // The notes say interrupt endpoints; fall back to bulk if this unit differs.
+    let result = match Link::<Interrupt>::open(&iface) {
+        Ok(mut link) => Ok(link.session(&iface, opts)),
+        Err(_) => Link::<Bulk>::open(&iface).map(|mut link| link.session(&iface, opts)),
+    };
+    result.unwrap_or_else(|e| json!({ "error": e }))
+}
+
+fn print_text(report: &Value) {
+    let devices = report["devices"].as_array().unwrap();
+    println!("{} device(s) listed", devices.len());
+    for d in devices {
+        println!(
+            "\n{}:{}  {} / {}  speed {}  driver {}",
+            d["vendor_id"].as_str().unwrap(),
+            d["product_id"].as_str().unwrap(),
+            d["manufacturer"].as_str().unwrap_or("-"),
+            d["product"].as_str().unwrap_or("-"),
+            d["speed"].as_str().unwrap_or("-"),
+            d["driver"].as_str().unwrap_or("-"),
+        );
+        if let Some(e) = d["open_error"].as_str() {
+            println!("  descriptors unavailable: {e}");
+        }
+        for c in d["configurations"].as_array().into_iter().flatten() {
+            for i in c["interfaces"].as_array().unwrap() {
+                println!(
+                    "  interface {} alt {}  class {}",
+                    i["number"],
+                    i["alt_setting"],
+                    i["class"].as_str().unwrap()
+                );
+                for e in i["endpoints"].as_array().unwrap() {
+                    println!(
+                        "    endpoint {}  {:<3} {:<10} max packet {}",
+                        e["address"].as_str().unwrap(),
+                        e["direction"].as_str().unwrap(),
+                        e["type"].as_str().unwrap(),
+                        e["max_packet_size"]
+                    );
+                }
+            }
+        }
+        let Some(session) = d.get("session") else { continue };
+        if let Some(e) = session["error"].as_str() {
+            println!("  query failed: {e}");
+            continue;
+        }
+        let hs = &session["handshake"];
+        match hs["error"].as_str() {
+            Some(e) => println!("  handshake failed: {e}"),
+            None => println!("  handshake marker {}", hs["marker"]),
+        }
+        for r in session["queries"].as_array().into_iter().flatten() {
+            let name = match r["camera"].as_u64() {
+                Some(c) => format!("{} [camera {c}]", r["name"].as_str().unwrap()),
+                None => r["name"].as_str().unwrap().to_string(),
+            };
+            match r["error"].as_str() {
+                Some(e) => println!("  {name:<26} error: {e}"),
+                None => println!("  {name:<26} {}", r["value"]),
+            }
+        }
+        for part in ["calibration", "capture", "live"] {
+            if let Some(c) = session.get(part) {
+                println!("  {part} {c:#}");
+            }
+        }
+    }
+}
+
+struct Options {
+    all: bool,
+    query: bool,
+    json: bool,
+    capture: Option<PathBuf>,
+    frames: usize,
+    ir_exposure: Option<u32>,
+    dump_calibration: Option<PathBuf>,
+    depth: Option<PathBuf>,
+    join: Option<PathBuf>,
+    refine: Option<PathBuf>,
+    track: Option<PathBuf>,
+    same: Option<(PathBuf, PathBuf)>,
+    tag_sheet: Option<PathBuf>,
+    tag_size: Option<f64>,
+    first_tag: Option<usize>,
+    check_calibration: Option<PathBuf>,
+    spacing: Option<f64>,
+    points: bool,
+    calibration: Option<PathBuf>,
+    raw_calibration: bool,
+    live: bool,
+    app: bool,
+    replay: Option<PathBuf>,
+    scans: PathBuf,
+    port: u16,
+    /// Something for a script or an agent to do in a live view.
+    job: Option<client::Job>,
+    /// In one of its own.
+    headless: bool,
+    commands: bool,
+}
+
+fn parse_args() -> Result<Options, String> {
+    let mut o = Options {
+        all: false,
+        query: false,
+        json: false,
+        capture: None,
+        frames: 3,
+        ir_exposure: None,
+        dump_calibration: None,
+        depth: None,
+        join: None,
+        refine: None,
+        track: None,
+        same: None,
+        tag_sheet: None,
+        tag_size: None,
+        first_tag: None,
+        check_calibration: None,
+        spacing: None,
+        points: false,
+        calibration: None,
+        raw_calibration: false,
+        live: false,
+        app: false,
+        replay: None,
+        scans: "scans".into(),
+        port: 8317,
+        job: None,
+        headless: false,
+        commands: false,
+    };
+    let (mut with, mut confirm, mut out, mut port_given) = (Vec::new(), false, None, false);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--all" => o.all = true,
+            "--query" => o.query = true,
+            "--json" => o.json = true,
+            "--capture" => o.capture = Some(args.next().ok_or("--capture needs a directory")?.into()),
+            "--dump-calibration" => {
+                o.dump_calibration = Some(args.next().ok_or("--dump-calibration needs a file")?.into());
+            }
+            "--live" => o.live = true,
+            "--app" => (o.live, o.app) = (true, true),
+            "--raw-calibration" => o.raw_calibration = true,
+            "--depth" => o.depth = Some(args.next().ok_or("--depth needs a directory")?.into()),
+            "--join" => o.join = Some(args.next().ok_or("--join needs a directory")?.into()),
+            "--refine" => o.refine = Some(args.next().ok_or("--refine needs the folder of a scan")?.into()),
+            "--track" => o.track = Some(args.next().ok_or("--track needs the folder of a scan")?.into()),
+            "--match" => {
+                let (a, b) = args.next().zip(args.next()).ok_or("--match needs the folders of two scans")?;
+                o.same = Some((a.into(), b.into()));
+            }
+            "--tag-sheet" => o.tag_sheet = Some(args.next().ok_or("--tag-sheet needs a file")?.into()),
+            "--tag-size" => o.tag_size = Some(args.next().and_then(|n| n.parse().ok()).ok_or("--tag-size needs millimetres, such as 20")?),
+            "--first-tag" => o.first_tag = Some(args.next().and_then(|n| n.parse().ok()).ok_or("--first-tag needs a number from 0")?),
+            "--check-calibration" => o.check_calibration = Some(args.next().ok_or("--check-calibration needs a directory")?.into()),
+            "--replay" => o.replay = Some(args.next().ok_or("--replay needs a directory")?.into()),
+            "--scans" => o.scans = args.next().ok_or("--scans needs a directory")?.into(),
+            "--port" => {
+                let n = args.next().and_then(|n| n.parse().ok()).filter(|&n| n >= 1024);
+                o.port = n.ok_or("--port needs a number from 1024 to 65535")?;
+                port_given = true;
+            }
+            "--points" => o.points = true,
+            "--spacing" => {
+                let n = args.next().and_then(|n| n.parse().ok()).filter(|n| (0.2..=3.0).contains(n));
+                o.spacing = Some(n.ok_or("--spacing needs millimetres from 0.2 to 3")?);
+            }
+            "--calibration" => o.calibration = Some(args.next().ok_or("--calibration needs a file or folder")?.into()),
+            "--ir-exposure" => {
+                let n = args.next().and_then(|n| n.parse().ok()).filter(|n| (1..=10_000).contains(n));
+                o.ir_exposure = Some(n.ok_or("--ir-exposure needs microseconds from 1 to 10000")?);
+            }
+            "--frames" => {
+                let n = args.next().and_then(|n| n.parse().ok()).filter(|n| (1..=50).contains(n));
+                o.frames = n.ok_or("--frames needs a number from 1 to 50")?;
+            }
+            "--mcp" => o.job = Some(client::Job::Mcp),
+            "--shell" => o.job = Some(client::Job::Shell),
+            "--call" => {
+                let id = args.next().ok_or("--call needs a command; --commands lists them")?;
+                o.job = Some(client::Job::Call { id, with: Vec::new(), confirm: false, out: None });
+            }
+            "--with" => with.push(args.next().ok_or("--with needs name=value or JSON")?),
+            "--confirm" => confirm = true,
+            "--out" => out = Some(args.next().ok_or("--out needs a file")?),
+            "--headless" => o.headless = true,
+            "--commands" => o.commands = true,
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    let extra = !with.is_empty() || confirm || out.is_some();
+    match &mut o.job {
+        Some(client::Job::Call { with: w, confirm: c, out: f, .. }) => (*w, *c, *f) = (with, confirm, out),
+        _ if extra => return Err("--with, --confirm and --out go with --call".into()),
+        _ => {}
+    }
+    if o.headless && o.live {
+        return Err("--headless is for saved scans. For the scanner run --live, which turns the lights off when what uses it is gone".into());
+    }
+    if o.headless && o.job.is_none() || !o.headless && o.job.is_some() && (o.live || o.replay.is_some()) {
+        return Err("--headless goes with --mcp, --shell or --call, and those need it to go with --replay".into());
+    }
+    if o.headless && !port_given {
+        // Beside the live view that may be running on the usual port.
+        o.port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
+    }
+    if (o.points || o.spacing.is_some()) && o.join.is_none() && o.refine.is_none() && o.track.is_none() {
+        return Err("--points and --spacing go with --join, --refine or --track".into());
+    }
+    if o.points && o.track.is_some() {
+        return Err("--points does not go with --track".into());
+    }
+    if (o.tag_size.is_some() || o.first_tag.is_some()) && o.tag_sheet.is_none() {
+        return Err("--tag-size and --first-tag go with --tag-sheet".into());
+    }
+    if o.replay.is_some() && !((o.live || o.headless) && o.calibration.is_some()) {
+        return Err("--replay goes with --live and --calibration".into());
+    }
+    let offline = o.depth.is_some() || o.join.is_some() || o.check_calibration.is_some();
+    if offline && o.calibration.is_none() {
+        return Err("--depth, --join and --check-calibration need --calibration".into());
+    }
+    if o.calibration.is_some() && !offline && !o.live && !o.headless {
+        return Err("--calibration goes with --depth, --join, --check-calibration or --live".into());
+    }
+    Ok(o)
+}
+
+fn main() {
+    let mut opts = parse_args().unwrap_or_else(|e| {
+        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points]\n       einstar-probe --refine SCAN [--spacing MM] [--points]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands");
+        std::process::exit(2);
+    });
+    if opts.commands {
+        println!("{:#}", commands::COMMANDS.iter().map(commands::Command::describe).collect::<Value>());
+        return;
+    }
+    if let Some(job) = opts.job.take() {
+        let viewer = client::Remote::new(opts.port, opts.headless, &job);
+        if !opts.headless {
+            std::process::exit(i32::from(!client::run(&job, &viewer)));
+        }
+        std::thread::spawn(move || {
+            let well = client::run(&job, &viewer);
+            HEADLESS_FAILED.store(!well, std::sync::atomic::Ordering::SeqCst);
+            live::quit();
+        });
+    }
+    if opts.app { app::run(move || work(&opts)) } else { work(&opts) }
+}
+
+/// The scanner did not start. The window opens all the same, says why and offers to try again;
+/// saved scans can still be used.
+fn without(why: &str, opts: &Options) -> Result<Value, String> {
+    if !app::waiting() {
+        return Err(why.into());
+    }
+    eprintln!("the scanner did not start: {why}");
+    let why = format!("The scanner did not start: {why}. Press Connect to try again. If its lights are on, unplug it.");
+    live::run(&mut live::Absent(Some(why)), None, opts.port, &opts.scans)
+}
+
+/// Why the live view never began.
+fn not_begun(session: &Value) -> Option<&str> {
+    app::error(session).filter(|_| session["live"]["lights_off"].is_null())
+}
+
+fn work(opts: &Options) {
+    let headless = opts.headless;
+    let finish = |result: Result<Value, String>| match result {
+        // Standard output belongs to the answers.
+        Ok(_) if headless => std::process::exit(i32::from(HEADLESS_FAILED.load(std::sync::atomic::Ordering::SeqCst))),
+        Ok(v) => {
+            if opts.app {
+                app::ended(&v);
+            }
+            println!("{v:#}");
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            app::failed(&e);
+            std::process::exit(1);
+        }
+    };
+    if let Some((dir, other)) = &opts.same {
+        return finish(same::run(dir, other));
+    }
+    if let Some(file) = &opts.tag_sheet {
+        let size = opts.tag_size.unwrap_or(20.0);
+        let sheet = markers::tags_of(size).and_then(|_| tags::Sheet::new(size, opts.first_tag.unwrap_or(0)));
+        return finish(sheet.and_then(|s| s.write(file).map(|()| {
+            let mut told = s.told();
+            told["file"] = json!(file.display().to_string());
+            told
+        })));
+    }
+    if let Some(dir) = &opts.check_calibration {
+        return finish(opts.calibration.as_deref().ok_or("--check-calibration needs --calibration".to_string()).and_then(calibration::load).and_then(|c| calibrate::run(&c, dir)));
+    }
+    if let Some(dir) = &opts.track {
+        return finish(scan::track(dir, opts.spacing));
+    }
+    if let Some(dir) = &opts.refine {
+        return finish(refine::run(dir, opts.spacing, opts.points));
+    }
+    if let Some(dir) = &opts.replay {
+        let calib = opts.calibration.as_deref().ok_or("no calibration".to_string()).and_then(calibration::load);
+        let done = calib.and_then(|calib| live::run(&mut live::Replay::new(dir)?, Some(calib), opts.port, &opts.scans));
+        return finish(done.or_else(|why| without(&why, opts)));
+    }
+    if let (Some(dir), Some(file)) = (opts.depth.as_ref().or(opts.join.as_ref()), &opts.calibration) {
+        let result = calibration::load(file).and_then(|calib| match opts.join {
+            Some(_) => Ok(json!({ "model": scan::run(&calib, dir, opts.spacing.unwrap_or(1.0), opts.points)? })),
+            None => Ok(json!({ "calibration": calibration::summary(&calib), "depth": depth::run(&calib, dir, !opts.raw_calibration)? })),
+        });
+        return finish(result);
+    }
+
+    if opts.headless {
+        return finish(live::run(&mut live::Absent(None), None, opts.port, &opts.scans));
+    }
+    let listed = match nusb::list_devices().wait() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot list USB devices: {e}");
+            app::failed(&format!("Cannot list the USB devices: {e}"));
+            std::process::exit(1);
+        }
+    };
+    let mut devices = Vec::new();
+    let listed: Vec<_> = listed.collect();
+    if opts.live && !listed.iter().any(|di| di.vendor_id() == VENDOR_ID) {
+        eprintln!("no scanner found; saved scans can still be opened");
+        return finish(live::run(&mut live::Absent(None), None, opts.port, &opts.scans));
+    }
+    for di in listed {
+        let ours = di.vendor_id() == VENDOR_ID;
+        if !opts.all && !ours {
+            continue;
+        }
+        let mut v = describe(&di);
+        if ours && (opts.query || opts.capture.is_some() || opts.dump_calibration.is_some() || opts.live) {
+            v["session"] = open_session(&di, opts);
+            // The first try sometimes gets no answer.
+            if opts.live && not_begun(&v["session"]).is_some() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                v["session"] = open_session(&di, opts);
+            }
+        }
+        devices.push(v);
+    }
+
+    let report = json!({ "vendor_filter": if opts.all { Value::Null } else { json!(format!("{VENDOR_ID:04x}")) }, "devices": devices });
+    let failed = report["devices"].as_array().into_iter().flatten().find_map(|d| not_begun(&d["session"])).filter(|_| opts.live);
+    if let Some(why) = failed.filter(|_| app::waiting()) {
+        return finish(without(why, opts));
+    }
+    if opts.app {
+        app::ended(&report);
+    }
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        print_text(&report);
+    }
+    if failed.is_some() {
+        std::process::exit(1);
+    }
+}

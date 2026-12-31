@@ -1,0 +1,257 @@
+//! The program's own window: `--app`. It shows and does the same as the web page, which stays
+//! there too. The window needs the program's first thread, so the rest runs on another one.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use einstar_app::{complain, Gpu, Host, Marker, Mesh, Next, Raw};
+use serde_json::{json, Value};
+
+use crate::commands::{self, Env};
+use crate::gpu::Card;
+use crate::live::{self, Model, Shared};
+use crate::{frames, server, sheet};
+
+/// Where the live view goes when a window is waiting for it.
+static WAITING: Mutex<Option<Sender<Program>>> = Mutex::new(None);
+/// Held while a message is on the screen, which must stay until it was read.
+static SPEAKING: Mutex<()> = Mutex::new(());
+/// The graphics card stopped working, and the window with it.
+static LOST: AtomicBool = AtomicBool::new(false);
+
+/// The program is to start again once it has ended.
+static AGAIN: AtomicBool = AtomicBool::new(false);
+
+struct Program {
+    shared: Arc<Shared>,
+    card: Option<Card>,
+    scans: PathBuf,
+    /// Nobody looks at the window.
+    away: AtomicBool,
+}
+
+impl Mesh for Model {
+    fn marks(&self) -> Value {
+        crate::marks::known(&self.stickers)
+    }
+
+    fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn spacing(&self) -> f64 {
+        self.spacing
+    }
+
+    fn level(&self) -> [f64; 16] {
+        self.level.columns().map(f64::from)
+    }
+
+    fn corners(&self) -> &[[u32; 4]] {
+        &self.mesh.corners
+    }
+
+    fn triangles(&self) -> &[[u32; 3]] {
+        &self.mesh.triangles
+    }
+}
+
+impl Program {
+    fn run(&self, id: &str, params: &Value) -> Result<Value, String> {
+        commands::run(&Env { shared: &self.shared, scans: &self.scans }, id, params, true).map_err(|e| e.why)
+    }
+}
+
+impl Host for Program {
+    fn next(&self, after: u64) -> Next {
+        let (state, images) = server::news(&self.shared, after, !self.away.load(Ordering::SeqCst));
+        let pictures = images.into_iter().map(|i| Raw { view: i.view, frame: i.frame, size: [i.width, i.height], data: i.data, geometry: i.geometry });
+        Next { seq: state["seq"].as_u64().unwrap_or(0), state, pictures: pictures.collect() }
+    }
+
+    fn send(&self, path: &str, query: &str, body: &[u8]) -> Result<(), String> {
+        server::page(&self.shared, &self.scans, path, query, body)
+    }
+
+    fn model(&self) -> Option<Arc<dyn Mesh>> {
+        self.shared.lock().joining.model.clone().map(|m| m as Arc<dyn Mesh>)
+    }
+
+    fn scans(&self) -> (PathBuf, Vec<(String, u64)>) {
+        (self.scans.clone(), frames::list(&self.scans))
+    }
+
+    fn file(&self, kind: &str) -> Result<Vec<u8>, String> {
+        server::file(&self.shared, kind)
+    }
+
+    fn calibration(&self) -> Value {
+        self.shared.lock().desk.json()
+    }
+
+    fn board_sheet(&self) -> Vec<u8> {
+        sheet::pdf()
+    }
+
+    fn markers(&self) -> Vec<Marker> {
+        let list = self.run("markers.list", &json!({})).unwrap_or_default();
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        list["kinds"].as_array().into_iter().flatten().map(|k| Marker { id: text(&k["id"]), name: text(&k["name"]), about: text(&k["about"]) }).collect()
+    }
+
+    fn tag_sheet(&self, size_mm: f64, first: u64, path: &Path) -> Result<(), String> {
+        // The file dialog has asked already whether a file may be replaced.
+        self.run("tags.sheet", &json!({ "size_mm": size_mm, "first": first, "path": path, "overwrite": true })).map(|_| ())
+    }
+
+    fn window_opened(&self) {
+        if let Some(card) = &self.card {
+            card.listen(Some(std::thread::current().id()));
+        }
+    }
+
+    fn closing(&self) {
+        AGAIN.store(false, Ordering::SeqCst);
+        live::quit();
+    }
+
+    fn shared(&self) -> bool {
+        server::used(Duration::from_secs(120))
+    }
+
+    fn away(&self, away: bool) {
+        self.away.store(away, Ordering::SeqCst);
+    }
+
+    fn again(&self) {
+        AGAIN.store(true, Ordering::SeqCst);
+        live::quit();
+    }
+}
+
+/// Hands the live view to the window, if there is to be one.
+pub fn show(shared: &Arc<Shared>, card: Option<&Card>, scans: &Path) {
+    if let Some(window) = WAITING.lock().unwrap().take() {
+        let _unused = window.send(Program { shared: shared.clone(), card: card.cloned(), scans: scans.to_path_buf(), away: AtomicBool::new(false) });
+    }
+}
+
+/// Whether a window still waits for the live view.
+pub fn waiting() -> bool {
+    WAITING.lock().unwrap().is_some()
+}
+
+/// Says why there will be no window, if one is waited for.
+pub fn failed(why: &str) {
+    if WAITING.lock().unwrap().is_some() {
+        complain(why);
+    }
+}
+
+/// Says what the user must know when the program ends.
+pub fn ended(report: &Value) {
+    if let Some(e) = error(report) {
+        failed(e);
+    }
+    if lights_on(report) {
+        complain("The scanner did not confirm that its lights are off. Unplug it to be sure.");
+    }
+}
+
+fn lights_on(report: &Value) -> bool {
+    match report {
+        Value::Object(o) => o.get("lights_off") == Some(&Value::Bool(false)) || o.values().any(lights_on),
+        Value::Array(a) => a.iter().any(lights_on),
+        _ => false,
+    }
+}
+
+/// The first thing that went wrong in a report.
+pub fn error(report: &Value) -> Option<&str> {
+    match report {
+        Value::Object(o) => o.get("error").and_then(Value::as_str).or_else(|| o.values().find_map(error)),
+        Value::Array(a) => a.iter().find_map(error),
+        _ => None,
+    }
+}
+
+/// Runs the program with a window. Closing the window ends the program, once the lights are off.
+pub fn run(work: impl FnOnce() + Send + 'static) {
+    let (window, program) = channel();
+    *WAITING.lock().unwrap() = Some(window);
+    let working = std::thread::spawn(move || {
+        // Whatever happens in there, a window that waits must not wait forever.
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        WAITING.lock().unwrap().take();
+        if LOST.load(Ordering::SeqCst) {
+            complain("The graphics card stopped working, so the program has to end. The scan is saved; start the program again.");
+        }
+        // The lights are off by now. A message must be read and a file be whole before the end.
+        let _read = SPEAKING.lock();
+        let _whole = einstar_app::settle();
+        if AGAIN.load(Ordering::SeqCst) {
+            let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn());
+            if let Err(e) = started {
+                complain(&format!("The program could not start again: {e}"));
+            }
+        }
+        std::process::exit(i32::from(done.is_err()));
+    });
+    if let Ok(program) = program.recv() {
+        if let Some(card) = &program.card {
+            // Nothing can be drawn any more: nobody would see that the lights are still on.
+            card.device.set_device_lost_callback(|why, what| {
+                eprintln!("the graphics card stopped working: {why:?} {what}");
+                LOST.store(true, Ordering::SeqCst);
+                live::quit();
+            });
+        }
+        let gpu = program.card.as_ref().map(|c| Gpu { instance: c.instance.clone(), adapter: c.adapter.clone(), device: c.device.clone(), queue: c.queue.clone() });
+        // The lights must also go off when the window fails.
+        let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| einstar_app::run(Arc::new(program), gpu)));
+        let _speaking = SPEAKING.lock();
+        live::quit();
+        match shown {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => complain(&format!("The window could not be opened: {e}")),
+            Err(_) => complain("The window failed. The scan is saved; start the program again."),
+        }
+    }
+    let _unused = working.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_gets_what_the_page_gets() {
+        let p = Program { shared: Arc::new(Shared::new()), card: None, scans: "no such folder".into(), away: AtomicBool::new(false) };
+        p.shared.show(2, 7, (2, 1), vec![1; 6], Value::Null);
+        let next = p.next(0);
+        assert_eq!((next.pictures.len(), next.pictures[0].view, next.pictures[0].size), (1, 2, [2, 1]));
+        assert!(p.shared.lock().viewer_seen.is_some(), "asking keeps the lights on");
+        p.shared.lock().viewer_seen = None;
+        p.away(true);
+        p.next(0);
+        assert!(p.shared.lock().viewer_seen.is_none(), "but not when nobody looks");
+        assert!(p.next(next.seq).pictures.is_empty());
+        assert_eq!(p.send("/range", "200-600", &[]), Ok(()));
+        assert_eq!(p.next(0).state["scan"]["range_mm"], json!([200.0, 600.0]));
+        assert!(p.send("/range", "600-200", &[]).is_err());
+        assert!(p.send("/reboot", "", &[]).is_err());
+        assert_eq!(p.file("ply"), Err("no model yet".into()));
+        assert!(p.model().is_none() && p.scans().1.is_empty());
+    }
+
+    #[test]
+    fn finds_what_went_wrong() {
+        assert_eq!(error(&json!({ "devices": [{ "a": 1 }, { "session": { "live": { "error": "port 1" } } }] })), Some("port 1"));
+        assert_eq!(error(&json!({ "devices": [], "stop_errors": [] })), None);
+        let session = |off: bool| json!({ "devices": [{ "session": { "live": { "lights_off": off } } }] });
+        assert!(lights_on(&session(false)) && !lights_on(&session(true)) && !lights_on(&json!({})));
+    }
+}

@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Einstar calibration</title>
+<link rel="icon" href="data:,">
+<style>
+  /* The same look as the live view. */
+  :root {
+    color-scheme: dark;
+    --bg: #262b35; --space: #2e3440; --panel: #20242d; --line: #3b414c; --text: #e5e9f0; --dim: #a3abba;
+    --accent: #6eaaeb; --ink: #14181f; --lamp: #ffb454; --bad: #ff7b6e; --good: #4fb06d; --ready: #7fdc9a;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.45 "Segoe UI", system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  h2 { margin: 0 0 4px; font-size: 18px; font-weight: 600; text-wrap: balance; }
+  h3 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+  p { margin: 0 0 14px; color: var(--dim); max-width: 60ch; }
+  .tool { padding: 6px 13px; border: 1px solid var(--line); border-radius: 4px; background: var(--space); color: inherit; font: inherit; text-decoration: none; white-space: nowrap; cursor: pointer; }
+  .tool:hover { border-color: var(--dim); }
+  .tool.first { border-color: var(--accent); background: var(--accent); color: var(--ink); font-weight: 600; }
+  .tool:disabled { opacity: .45; cursor: default; pointer-events: none; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #lights { display: flex; align-items: center; gap: 7px; }
+  #lights::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #59626b; }
+  #lights.on::before { background: var(--lamp); }
+  #lights.unknown::before { background: var(--bad); }
+  #message { padding: 8px 16px; background: #453628; border-bottom: 1px solid var(--line); }
+  #message:empty { display: none; }
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 440px); }
+  #picture { position: relative; min-height: 0; margin: 8px 0 8px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); overflow: hidden; }
+  #picture canvas { width: 100%; height: 100%; object-fit: contain; }
+  #picture p { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; max-width: none; padding: 20px; text-align: center; }
+  /* While being led round the board the space round it fills the view, and the camera picture
+     goes into its corner. */
+  #scene { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  #scene:active { cursor: grabbing; }
+  #picture.guide #camera { position: absolute; right: 12px; bottom: 12px; width: min(26%, 300px); height: auto; aspect-ratio: 5 / 4; border: 1px solid var(--line); border-radius: 4px; }
+  #hint { position: absolute; top: 16px; left: 20px; right: 20px; margin: 0; font-size: clamp(24px, 3.4vw, 44px); line-height: 1.15; font-weight: 600; color: var(--text); text-wrap: balance; pointer-events: none; }
+  #hint.hold { color: var(--ready); }
+  aside { padding: 20px; overflow-y: auto; }
+  section { padding-bottom: 20px; margin-bottom: 20px; border-bottom: 1px solid var(--line); }
+  section:last-child { border: 0; }
+  p.after { margin: 12px 0 0; }
+  a { color: var(--accent); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  progress { width: 100%; height: 8px; margin-bottom: 14px; accent-color: var(--accent); }
+  #title::before { content: ""; display: inline-block; width: 11px; height: 11px; margin-right: 9px; border-radius: 50%; background: var(--mark, #59626b); }
+  dl { display: grid; gap: 12px; margin: 0 0 18px; }
+  dl div { display: grid; grid-template-columns: 1fr auto; gap: 0 12px; }
+  dt { font-weight: 600; }
+  dd { margin: 0; }
+  dd.value { font-variant-numeric: tabular-nums; }
+  dd.what { grid-column: 1 / -1; color: var(--dim); }
+  ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+  li { display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 4px 4px 4px 12px; border: 1px solid var(--line); border-radius: 4px; }
+  li.used { border-color: var(--accent); }
+  li span { flex: 1; font-variant-numeric: tabular-nums; }
+  li small { display: block; color: var(--dim); font-size: 12px; }
+  li b { padding: 6px 13px; font-weight: 600; color: var(--accent); }
+  @media (max-width: 760px) {
+    main { grid-template-columns: minmax(0, 1fr); grid-template-rows: 38vh auto; overflow-y: auto; }
+    #picture { margin: 8px 8px 0; }
+    aside { overflow: visible; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Einstar calibration</h1>
+  <a class="tool" href="/">Back to the live view</a>
+  <span id="lights" role="status">Connecting</span>
+</header>
+<div id="message" role="alert"></div>
+<main>
+  <div id="picture"><canvas id="scene" role="img" aria-label="The board, the scanner, and the places to hold it" hidden></canvas><canvas id="camera"></canvas><div id="hint" role="status" hidden></div><p id="empty">The camera picture shows here while the scanner is on.</p></div>
+  <aside>
+    <section aria-live="polite">
+      <h2 id="title"></h2>
+      <p id="text"></p>
+      <progress id="share" max="1" hidden></progress>
+      <dl id="numbers" hidden></dl>
+      <div class="row">
+        <button class="tool first" id="use" hidden>Use the correction</button>
+        <button class="tool" id="keep" hidden>Keep the old one</button>
+        <button class="tool" id="check" disabled>Check</button>
+        <button class="tool" id="finish" hidden>Finish with these</button>
+        <button class="tool" id="stop" hidden>Stop</button>
+      </div>
+    </section>
+    <section id="board">
+      <h3>With the board</h3>
+      <p>For when the check says so, or for the best the scanner can do. It leads you round the board and takes 15 pictures by itself.</p>
+      <div class="row">
+        <button class="tool" id="start-board">I have the scanner's board</button>
+        <button class="tool" id="start-printed">I printed the sheet</button>
+      </div>
+      <p class="after">No board? <a href="/calibrate/board.svg" download="calibration-sheet.svg">Get the sheet to print</a>. The scanner's own board is more exact.</p>
+    </section>
+    <section id="choice">
+      <h3>Calibration in use</h3>
+      <ul id="list"></ul>
+    </section>
+  </aside>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const canvas = $("camera");
+let refusal = null; // why the last press did nothing, shown for a while
+
+// Brightens dark areas, as in the live view.
+const grey = new Uint32Array(256).map((_, v) => {
+  const g = Math.round(Math.sqrt(Math.max(0, v - 14) / 241) * 255);
+  return 0xff000000 | g << 16 | g << 8 | g;
+});
+
+let dots = []; // of the board, in the full-size left picture
+function draw(info, bytes) {
+  if (canvas.width !== info.width || canvas.height !== info.height) [canvas.width, canvas.height] = [info.width, info.height];
+  const image = new ImageData(info.width, info.height), out = new Uint32Array(image.data.buffer);
+  for (let i = 0; i < out.length; i++) out[i] = grey[bytes[i]];
+  const pen = canvas.getContext("2d");
+  pen.putImageData(image, 0, 0);
+  pen.strokeStyle = "#7fdc9a";
+  pen.lineWidth = 2;
+  for (const [x, y] of dots) {
+    pen.beginPath();
+    pen.arc(x / 2, y / 2, 9, 0, 7);
+    pen.stroke();
+  }
+}
+
+async function send(what) {
+  try {
+    const reply = await fetch("/calibrate/" + what, { method: "POST" });
+    refusal = reply.ok ? null : { text: await reply.text(), until: performance.now() + 5000 };
+  } catch { /* the loop below reports it */ }
+}
+$("check").addEventListener("click", () => send("check"));
+$("stop").addEventListener("click", () => send("stop"));
+$("use").addEventListener("click", () => send("use?new"));
+$("finish").addEventListener("click", () => send("finish"));
+$("keep").addEventListener("click", () => send("stop"));
+let sound = null; // a click when a picture is taken: the eyes are on the board then
+for (const [id, what] of [["start-board", "board"], ["start-printed", "board?printed"]]) {
+  $(id).addEventListener("click", () => {
+    sound ??= new AudioContext();
+    send(what);
+  });
+}
+function beep(high) {
+  if (!sound) return;
+  const tone = sound.createOscillator(), loud = sound.createGain(), now = sound.currentTime;
+  tone.frequency.value = high ? 1320 : 880;
+  loud.gain.setValueAtTime(0.15, now);
+  loud.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+  tone.connect(loud).connect(sound.destination);
+  tone.start(now);
+  tone.stop(now + 0.2);
+}
+
+// The space round the board. What the program sends is in mm from the middle of the board: x
+// to its right, y to its lower edge, z into the table.
+const scene = {
+  canvas: $("scene"), guide: null, taken: 0,
+  turn: null, tip: 0.62, // where it is looked at from; the turn follows where the scanner is held
+  at: null, axes: null, // the scanner, a little behind so that it moves smoothly
+  since: {}, // when each place was done
+};
+const add = (a, b, k = 1) => a.map((v, i) => v + k * b[i]);
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = a => { const n = Math.hypot(...a) || 1; return a.map(v => v / n); };
+
+function follow3d(guide, step) {
+  if (guide && guide.taken > scene.taken) beep(false);
+  // The last picture ends it all at once.
+  if (!guide && scene.guide && step === "work") beep(true);
+  scene.taken = guide ? guide.taken : 0;
+  if (guide && !scene.guide) {
+    [scene.turn, scene.at, scene.axes, scene.since] = [null, null, null, {}];
+    requestAnimationFrame(paint);
+  }
+  scene.guide = guide;
+}
+
+function paint(time) {
+  const g = scene.guide, c = scene.canvas;
+  if (!g) return;
+  requestAnimationFrame(paint);
+  const scale = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (!w || !h) return;
+  if (c.width !== Math.round(w * scale) || c.height !== Math.round(h * scale)) [c.width, c.height] = [Math.round(w * scale), Math.round(h * scale)];
+  const pen = c.getContext("2d"), calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  pen.setTransform(scale, 0, 0, scale, 0, 0);
+  pen.clearRect(0, 0, w, h);
+  pen.lineCap = pen.lineJoin = "round";
+
+  if (g.scanner) {
+    const { at, axes } = g.scanner, k = scene.at && !calm ? 0.2 : 1;
+    scene.at = scene.at ? add(scene.at, add(at, scene.at, -1), k) : at;
+    scene.axes = scene.axes && k < 1 ? axes.map((a, i) => unit(add(scene.axes[i], add(a, scene.axes[i], -1), k))) : axes;
+    // The lower side of the scanner is where the person stands.
+    if (scene.turn === null) scene.turn = Math.atan2(axes[1][0], axes[1][1]);
+  }
+
+  // Seen from the person's side and from above, in the room the words and the picture leave.
+  const turn = scene.turn ?? 0, [s, co] = [Math.sin(turn), Math.cos(turn)], [st, ct] = [Math.sin(scene.tip), Math.cos(scene.tip)];
+  const right = [co, -s, 0], ahead = [-s * ct, -co * ct, st], down = cross3(ahead, right);
+  const top = $("hint").offsetTop + $("hint").offsetHeight, room = h - top;
+  const middle = [0, 0, -235], far = 1500, zoom = Math.min(w / 560, room / 660) * far;
+  const eye = add(middle, ahead, -far), light = unit(add(add([0, 0, -1], right, -0.5), ahead, -0.35));
+  const see = p => {
+    const q = add(p, middle, -1), z = dot3(q, ahead) + far;
+    return [w * 0.48 + dot3(q, right) / z * zoom, top + room * 0.5 + dot3(q, down) / z * zoom, z];
+  };
+  const trace = flat => {
+    pen.beginPath();
+    flat.forEach(([x, y], i) => i ? pen.lineTo(x, y) : pen.moveTo(x, y));
+    pen.closePath();
+  };
+  const line = (a, b) => {
+    const [p, q] = [see(a), see(b)];
+    pen.beginPath();
+    pen.moveTo(p[0], p[1]);
+    pen.lineTo(q[0], q[1]);
+    pen.stroke();
+  };
+  const ring = (middle, a, b, n = 40) => Array.from({ length: n }, (_, i) => add(add(middle, a, Math.cos(i / n * 2 * Math.PI)), b, Math.sin(i / n * 2 * Math.PI)));
+  const flat = (x, y, r) => ring([x, y, 0], [r, 0, 0], [0, r, 0]).map(see);
+  // A soft shadow on the table, of something `size` wide.
+  const shadow = (x, y, size, strength) => {
+    const [px, py, z] = see([x, y, 0]), r = size / z * zoom;
+    pen.save();
+    pen.translate(px, py);
+    pen.scale(1, st);
+    const soft = pen.createRadialGradient(0, 0, 0, 0, 0, r);
+    soft.addColorStop(0, `rgba(10, 13, 18, ${strength})`);
+    soft.addColorStop(1, "rgba(10, 13, 18, 0)");
+    pen.fillStyle = soft;
+    pen.beginPath();
+    pen.arc(0, 0, r, 0, 7);
+    pen.fill();
+    pen.restore();
+  };
+
+  // The plate, a few mm thick, with its dots.
+  const [bw, bh] = g.board.size.map(v => v / 2), corners = [[-bw, -bh], [bw, -bh], [bw, bh], [-bw, bh]];
+  shadow(0, 0, 210, 0.45);
+  corners.forEach(([x, y], i) => {
+    const [u, v] = corners[(i + 1) % 4], out = [(x + u) / 2 / bw, (y + v) / 2 / bh, 0];
+    if (dot3(out, add(eye, [x, y, 0], -1)) <= 0) return;
+    trace([[x, y, 0], [u, v, 0], [u, v, 7], [x, y, 7]].map(see));
+    pen.fillStyle = "#8d95a3";
+    pen.fill();
+  });
+  trace(corners.map(([x, y]) => see([x, y, 0])));
+  pen.fillStyle = "#dfe3ea";
+  pen.fill();
+  for (const [x, y, r] of g.board.points) {
+    trace(flat(x, y, 2 * r));
+    pen.fillStyle = "#3a414e";
+    pen.fill();
+    trace(flat(x, y, r));
+    pen.fillStyle = "#fff";
+    pen.fill();
+  }
+
+  // Where the scanner points, inside or outside of what is allowed.
+  const [ax, ay, az] = scene.axes || [], at = scene.at, seen = !!g.scanner && !!at;
+  const reach = seen && az[2] > 0.05 ? -at[2] / az[2] : 0, hit = reach ? add(at, az, reach) : null;
+  if (hit) {
+    const good = Math.hypot(hit[0], hit[1]) < g.limits.aim_mm, color = good ? "#2f8a50" : "#c26a12";
+    trace(flat(0, 0, g.limits.aim_mm));
+    pen.lineWidth = 2;
+    pen.strokeStyle = color;
+    pen.stroke();
+    trace(flat(hit[0], hit[1], 7));
+    pen.fillStyle = color;
+    pen.fill();
+  }
+  if (at) shadow(at[0], at[1], 95, seen ? 0.32 : 0.12);
+
+  // Rays on which the places lie, so that they read as five ways to go out.
+  pen.lineWidth = 1;
+  pen.strokeStyle = "rgba(163, 171, 186, 0.22)";
+  for (const way of new Set(g.places.map(p => p.toward.join()))) {
+    const on = g.places.filter(p => p.toward.join() === way), aways = on.map(p => p.away);
+    line(on[0].toward.map(v => v * Math.min(...aways)), on[0].toward.map(v => v * Math.max(...aways)));
+  }
+
+  const things = [];
+  const goal = g.places.findIndex((p, i) => g.here === null ? p.next : i === g.here);
+  g.places.forEach((p, i) => {
+    const spot = p.toward.map(v => v * p.away), [x, y, z] = see(spot), size = zoom / z;
+    if (i === goal) {
+      // Exactly the space in which a picture counts, as one solid.
+      const wide = Math.tan(g.limits.angle_deg * Math.PI / 180), a = unit(cross3(p.toward, [0, 1, 0])), b = cross3(p.toward, a);
+      const cut = share => { const d = p.away * share; return ring(p.toward.map(v => v * d), a.map(v => v * d * wide), b.map(v => v * d * wide)).map(see); };
+      const outer = cut(1 + g.limits.share), inner = cut(1 - g.limits.share), color = g.hold ? "127, 220, 154" : "255, 180, 84";
+      things.push({ z, draw() {
+        const shape = outline([...outer, ...inner]), ys = shape.map(q => q[1]);
+        const fade = pen.createLinearGradient(0, Math.min(...ys), 0, Math.max(...ys));
+        fade.addColorStop(0, `rgba(${color}, ${g.hold ? 0.5 : 0.34})`);
+        fade.addColorStop(1, `rgba(${color}, ${g.hold ? 0.26 : 0.1})`);
+        trace(shape);
+        pen.fillStyle = fade;
+        pen.fill();
+        pen.lineWidth = 2.5;
+        pen.strokeStyle = `rgb(${color})`;
+        pen.stroke();
+        trace(outer);
+        pen.lineWidth = 1.25;
+        pen.strokeStyle = `rgba(${color}, 0.7)`;
+        pen.stroke();
+      } });
+      return;
+    }
+    things.push({ z, draw() {
+      // A tick lands with a little swing when its picture has just been taken.
+      if (p.done) scene.since[i] ??= time;
+      else delete scene.since[i];
+      const age = p.done && !calm ? Math.min(1, (time - scene.since[i]) / 450) : 1, r = (p.done ? 11 : 4) * size * (1 + 1.2 * (1 - age) ** 4);
+      pen.beginPath();
+      pen.arc(x, y, r, 0, 7);
+      pen.fillStyle = p.done ? "#4fb06d" : "#59626f";
+      pen.fill();
+      if (!p.done) return;
+      pen.lineWidth = Math.max(1.5, r * 0.24);
+      pen.strokeStyle = "#fff";
+      pen.beginPath();
+      pen.moveTo(x - r * 0.42, y + r * 0.04);
+      pen.lineTo(x - r * 0.1, y + r * 0.36);
+      pen.lineTo(x + r * 0.45, y - r * 0.32);
+      pen.stroke();
+    } });
+  });
+
+  if (at) things.push({ z: see(at)[2], draw() {
+    pen.globalAlpha = seen ? 1 : 0.3;
+    if (hit) {
+      // What it looks at: a beam that fades towards the plate.
+      const [p, q] = [see(at), see(hit)], beam = pen.createLinearGradient(p[0], p[1], q[0], q[1]);
+      beam.addColorStop(0, "rgba(229, 233, 240, 0.4)");
+      beam.addColorStop(1, "rgba(229, 233, 240, 0.12)");
+      pen.lineWidth = 2;
+      pen.strokeStyle = beam;
+      line(at, hit);
+    }
+    // A rounded bar with soft edges, about as big as the real one. It is bulged nowhere
+    // inwards, so whatever faces the eye can be drawn in any order.
+    const n = 36, round = (z, share) => Array.from({ length: n }, (_, i) => {
+      const t = i / n * 2 * Math.PI, bend = v => Math.sign(v) * Math.abs(v) ** 0.55;
+      return add(add(add(at, ax, 108 * share * bend(Math.cos(t))), ay, (27 - 27 * (1 - share) * 2) * bend(Math.sin(t))), az, z);
+    });
+    const rings = [round(-46, 0.93), round(-38, 0.99), round(-8, 1), round(0, 0.95)], center = add(at, az, -23);
+    const face = (points, base) => {
+      let normal = unit(cross3(add(points[1], points[0], -1), add(points[2], points[0], -1)));
+      if (dot3(normal, add(points[0], center, -1)) < 0) normal = normal.map(v => -v);
+      if (dot3(normal, add(eye, points[0], -1)) <= 0) return false;
+      const shade = 0.42 + 0.58 * Math.max(0, dot3(normal, light));
+      trace(points.map(see));
+      pen.fillStyle = pen.strokeStyle = `rgb(${base.map(v => Math.round(v * shade))})`;
+      pen.lineWidth = 0.75;
+      pen.fill();
+      pen.stroke();
+      return true;
+    };
+    for (let k = 0; k < 3; k++) for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      face([rings[k][i], rings[k + 1][i], rings[k + 1][j], rings[k][j]], [208, 214, 224]);
+    }
+    const on = (x, y, z, r) => ring(add(add(add(at, ax, x), ay, y), az, z), ax.map(v => v * r), ay.map(v => v * r), 24).map(see);
+    if (face(rings[0], [222, 227, 235])) {
+      // Its back: three buttons, and the light that shows the same as on the real one.
+      for (const x of [-20, 0, 20]) {
+        trace(on(x, 0, -46, 6));
+        pen.fillStyle = "#77808f";
+        pen.fill();
+      }
+      trace(on(46, 0, -46, 5));
+      pen.fillStyle = g.hold ? "#35c46a" : g.sees ? "#3f8ff0" : "#ff5a4a";
+      pen.fill();
+    }
+    if (face(rings[3], [62, 70, 84])) for (const x of [-80, 0, 80]) {
+      trace(on(x, 0, 0, 12));
+      pen.fillStyle = "#14181f";
+      pen.fill();
+    }
+    pen.globalAlpha = 1;
+  } });
+  things.sort((a, b) => b.z - a.z).forEach(t => t.draw());
+
+  // The way to go, on top of everything.
+  if (seen && goal >= 0 && !g.hold) {
+    const p = g.places[goal], to = p.toward.map(v => v * p.away), [a, b] = [see(at), see(to)], long = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (long > 26) {
+      const u = [(b[0] - a[0]) / long, (b[1] - a[1]) / long], tip = [b[0], b[1]], tail = [b[0] - u[0] * 15, b[1] - u[1] * 15];
+      pen.strokeStyle = pen.fillStyle = "#ffb454";
+      pen.lineWidth = 4;
+      pen.setLineDash([1, 11]);
+      pen.lineDashOffset = calm ? 0 : -(time / 28) % 12;
+      pen.beginPath();
+      pen.moveTo(a[0], a[1]);
+      pen.lineTo(...tail);
+      pen.stroke();
+      pen.setLineDash([]);
+      trace([tip, [tail[0] - u[1] * 9, tail[1] + u[0] * 9], [tail[0] + u[1] * 9, tail[1] - u[0] * 9]]);
+      pen.fill();
+    }
+  }
+}
+
+// The line round some points on the screen.
+function outline(points) {
+  const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const half = list => {
+    const out = [];
+    for (const p of list) {
+      while (out.length > 1) {
+        const [a, b] = out.slice(-2);
+        if ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0) break;
+        out.pop();
+      }
+      out.push(p);
+    }
+    return out.slice(0, -1);
+  };
+  return [...half(sorted), ...half(sorted.reverse())];
+}
+scene.canvas.addEventListener("pointerdown", e => scene.canvas.setPointerCapture(e.pointerId));
+scene.canvas.addEventListener("pointermove", e => {
+  if (!scene.canvas.hasPointerCapture(e.pointerId)) return;
+  scene.turn = (scene.turn ?? 0) + e.movementX * 0.008;
+  scene.tip = Math.min(1.5, Math.max(0.1, scene.tip + e.movementY * 0.006));
+});
+
+const MARKS = { good: "var(--good)", shifted: "var(--lamp)", board: "var(--bad)", unclear: "#59626b" };
+
+function measure(name, value, what) {
+  const row = document.createElement("div");
+  for (const [tag, kind, text] of [["dt", "", name], ["dd", "value", value], ["dd", "what", what]]) {
+    const el = document.createElement(tag);
+    el.className = kind;
+    el.textContent = text;
+    row.append(el);
+  }
+  return row;
+}
+
+function showFound(f) {
+  const rows = [];
+  if (f.rows_after_px !== null) {
+    const before = f.rows_px === null ? "Too far apart to match" : f.rows_px + " px";
+    rows.push(measure("The two infrared pictures", f.correction ? `${before}, corrected ${f.rows_after_px} px` : f.taken ? f.rows_after_px + " px" : before, "How far their rows are apart. Up to 0.45 is good."));
+  }
+  if (f.color_mm !== null) rows.push(measure("Colour beside the shape", f.color_mm + " mm", "At 300 mm distance. Up to 1 mm is good."));
+  if (f.flat_mm !== null) rows.push(measure("Flat things", `flat to ${f.flat_mm} mm`, "At 300 mm distance. Only means something when a table or wall was in view."));
+  if (f.verdict === "good" || f.verdict === "shifted") {
+    rows.push(measure("Distances", f.distance_corrected ? f.taken ? "corrected" : "off, can be corrected" : "nothing wrong seen", "At 300 mm distance, errors up to about 2 mm can stay unseen without a board."));
+  }
+  $("numbers").replaceChildren(...rows);
+  $("numbers").hidden = !rows.length;
+}
+
+function showOutcome(o) {
+  const pair = (a, b, unit) => a === null || b === null ? "not seen" : `${a} → ${b} ${unit}`;
+  $("numbers").replaceChildren(
+    measure("The two infrared pictures", pair(o.before.rows_px, o.after.rows_px, "px"), "How far their rows are apart on the board, before and with the new calibration. Less is better."),
+    measure("Between dots of the board", pair(o.before.distance_mm, o.after.distance_mm, "mm"), "How far off measured distances are."),
+    measure("Colour beside the shape", pair(o.before.color_mm, o.after.color_mm, "mm"), "At 300 mm distance."),
+    measure("What changes", `up to ${o.change_mm[1]} mm`, "In distances of 300 mm."));
+  $("numbers").hidden = false;
+}
+
+let shown = ""; // only touches the page when something changed, so that focus stays
+function show(state) {
+  const now = JSON.stringify(state);
+  if (now === shown) return;
+  shown = now;
+  const { step, share, found, outcome, guide } = state, busy = step === "look" || step === "work" || step === "guide";
+  dots = guide ? guide.dots : [];
+  follow3d(guide, step);
+  $("picture").classList.toggle("guide", !!guide);
+  $("scene").hidden = $("hint").hidden = !guide;
+  if (guide) {
+    if ($("hint").textContent !== guide.hint) $("hint").textContent = guide.hint;
+    $("hint").className = guide.hold ? "hold" : "";
+  }
+  $("title").style.setProperty("--mark", found ? MARKS[found.fine || found.taken ? "good" : found.verdict] : outcome ? outcome.kind === "worse" ? "var(--lamp)" : "var(--good)" : busy ? "var(--accent)" : "#59626b");
+  $("title").textContent = { look: "Taking pictures", work: "Working it out", guide: guide ? `${guide.taken} of ${guide.places.length} pictures` : "" }[step] || (outcome ? outcome.title : found ? found.title : "How good is the calibration?");
+  $("text").textContent = step === "look" ? "Move the scanner slowly over things with edges and patterns, 30 to 50 cm away. A table with a few things on it is best."
+    : step === "work" ? "The lights are off; you can put the scanner down. This takes a few seconds."
+    : step === "guide" ? "Lay the board on the table with its dots up. Bring the scanner into the orange shape, point it at the middle and hold still: the picture is taken by itself, with a beep. Turn the drawing by dragging it."
+    : outcome ? outcome.text
+    : found ? found.text
+    : state.problem || (state.scanner ? "No board needed. Point the scanner at a table with a few things on it, from 30 to 50 cm away, and press Check." : "There is no scanner.");
+  $("share").hidden = !busy;
+  if (step === "work" && !share) $("share").removeAttribute("value");
+  else $("share").value = guide ? guide.taken / guide.places.length : share;
+  $("numbers").hidden = true;
+  if (found && !busy) showFound(found);
+  if (outcome && !busy) showOutcome(outcome);
+  $("use").hidden = busy || !(found && found.correction || outcome && outcome.correction);
+  $("use").textContent = outcome ? "Use the new one" : "Use the correction";
+  $("use").classList.toggle("first", !(outcome && outcome.kind === "same"));
+  $("finish").hidden = !(guide && guide.enough);
+  $("board").hidden = busy || !state.scanner;
+  $("keep").hidden = busy || !(outcome && outcome.correction);
+  $("check").hidden = busy || !$("keep").hidden;
+  $("check").disabled = !state.scanner;
+  $("check").textContent = found ? "Check again" : "Check";
+  $("check").classList.toggle("first", $("use").hidden);
+  $("stop").hidden = !busy;
+  $("choice").hidden = !state.scanner;
+  const line = (name, small, used, query, fits = true) => {
+    const li = document.createElement("li"), text = document.createElement("span"), note = document.createElement("small");
+    text.textContent = name;
+    note.textContent = small;
+    text.append(note);
+    li.className = used ? "used" : "";
+    const end = document.createElement(used ? "b" : "button");
+    end.textContent = used ? "In use" : "Use";
+    if (!used) {
+      end.className = "tool";
+      end.disabled = busy || !fits;
+      end.setAttribute("aria-label", "Use: " + name);
+      end.addEventListener("click", () => send("use?" + query));
+    }
+    li.append(text, end);
+    return li;
+  };
+  const day = at => at.replace(/ (\d+)-(\d+)-\d+$/, " $1:$2");
+  $("list").replaceChildren(
+    line("The scanner's own", "Stored in the scanner, and never changed from here", state.used === null, "factory"),
+    ...state.made.map((m, i) => line((m.about.board ? "Made with the board " : "Corrected ") + day(m.at), !m.fits ? "Made before the scanner was last calibrated" : `Rows ${m.about.rows_after_px} px apart`, state.used === i, i, m.fits)).reverse());
+}
+
+(async function follow() {
+  let after = 0;
+  for (;;) {
+    try {
+      const reply = await fetch("/next?after=" + after);
+      if (!reply.ok) throw new Error(reply.status);
+      const body = new Uint8Array(await reply.arrayBuffer());
+      const length = new DataView(body.buffer).getUint32(0, true);
+      const head = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
+      let at = 4 + length;
+      for (const info of head.images) {
+        if (info.name === "left") draw(info, body.subarray(at, at + info.bytes));
+        at += info.bytes;
+      }
+      after = head.seq;
+      const on = head.phase !== "off";
+      $("lights").textContent = { off: "Lights off", on: "Lights on", starting: "Starting", stopping: "Stopping" }[head.phase] || "Lights may be on";
+      $("lights").className = head.phase === "unknown" ? "unknown" : on ? "on" : "";
+      $("empty").hidden = on || !!scene.guide;
+      canvas.style.visibility = on ? "visible" : "hidden";
+      if (refusal && performance.now() > refusal.until) refusal = null;
+      $("message").textContent = refusal ? refusal.text : head.message || "";
+      show(await (await fetch("/calibrate/state")).json());
+    } catch (e) {
+      console.error(e);
+      after = 0;
+      shown = "";
+      $("check").disabled = $("use").disabled = true;
+      $("lights").textContent = "Not connected";
+      $("lights").className = "";
+      $("message").textContent = "The probe is not running. Start it again with --live and this page will reconnect.";
+      await new Promise(r => setTimeout(r, 1000));
+      $("use").disabled = false;
+    }
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+[package]
+name = "einstar-app"
+version = "0.1.0"
+edition = "2024"
+description = "The scanner's native window, built on SolidCraft's interface kit"
+
+[dependencies]
+egui = { version = "0.37", features = ["default_fonts"] }
+egui-wgpu = "0.37"
+bytemuck = "1.25"
+pollster = "1.0.1"
+rfd = "0.17"
+serde_json = "1.0.158"
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
+solidcraft-ui-kit = { path = "../../vendor/solidcraft/crates/ui-kit" }
+solidcraft-theme = { path = "../../vendor/solidcraft/crates/theme" }
+solidcraft-ui-text = { path = "../../vendor/solidcraft/crates/ui-text" }
+solidcraft-window-gpu = { path = "../../vendor/solidcraft/crates/window-gpu" }

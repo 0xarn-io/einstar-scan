@@ -1,0 +1,112 @@
+---
+name: einstar-scanning
+description: Runs the Einstar handheld 3D scanner program for a person holding the scanner, and judges, refines, cleans up, measures and saves scans. Use when asked to scan an object, continue or check a scan, open or refine a saved scan, or export a scanned model as PLY, STL or OBJ.
+---
+
+# Scanning with the Einstar
+
+A person holds the scanner and moves it. You run the program: you start and pause, watch how it
+goes, tell the person what to do next, and finish the model. You cannot move the scanner or see the
+room, only what its cameras see.
+
+All lengths are millimetres. The model stands upright: z is up, and the table it stands on, if one
+was found, is at height 0.
+
+References, read them when you get there with `skill_reference {"file": ...}`:
+- `references/judging.md`: is this scan good? What the numbers and pictures mean, and what to do.
+- `references/commands.md`: every command, in short.
+- `references/shell.md`: the same from a shell, without MCP.
+
+## Safety
+
+1. **Lights.** `scanner.start`, `scan.start` and `scanner.color_light` (on) switch on bright white
+   light and infrared light. Tell the person before: "I am switching the lights on; do not look into
+   the scanner, and keep it pointed at the object." Then give `confirm: true`. Nobody should look
+   into the front of the scanner, and it should not point at faces or animals.
+2. **Lights off when done.** Call `scanner.stop` as soon as scanning is over, and check that the
+   phase is `off`. `unknown` means that the lights may still be on: say so, and ask the person to
+   unplug the scanner if it stays. As a last resort the lights go off by themselves when nobody has the
+   page of the live view open and you disconnect, or 5 minutes after your last call began. So never
+   `wait` longer than 120 seconds at a time while they are on. If you are connected by
+   address (HTTP), only the open page keeps them on.
+3. **Saved scans.** Every scan is saved while it is made. `scan.refine` and `scan.back` change what
+   is saved for good. Make a copy with `scan.copy` and work on that, unless the person says it is not
+   needed. `scan.start` adds to the scan that is open, also to a saved one. `model.uncut {"all": true}` loses
+   all cuts. No command deletes a scan; do not delete scan folders by other means either.
+4. `confirm: true` says that the person knows. Do not add it by habit or to get past a refusal.
+5. The scanner's own memory, calibration and firmware cannot be changed from here. Do not look for
+   another way to do it. The `calibration` commands keep another calibration on this computer; use one only
+   when the person has seen the result and wants it. `factory` always goes back to the scanner's own.
+
+## A scan session
+
+1. **Look.** `state {}`. Is there a scanner (`scanner: true`)? Is something open or going on already?
+   Do not break into someone else's scan: if `on` under `scan` is true and you did not start it, ask.
+2. **Agree** with the person: what is the object, how big, and what matters (shape, colour, a
+   measure). Suggest: put it on a table with some pattern or a few things around it, matt rather than
+   shiny; round or flat things need stickers or objects beside them to be followed. Numbered tags are
+   the surest: `tags.sheet` saves a sheet to print at 100 %. Each number may be there only once, two or
+   more should always be in view, and nobody may move them during the scan.
+3. **Set up** in one `batch`, before the first frame:
+   ```json
+   {"steps": [
+     {"id": "scan.new"},
+     {"id": "scan.detail", "params": {"mm": 0.5}},
+     {"id": "scan.range", "params": {"near_mm": 200, "far_mm": 600}},
+     {"id": "model.result", "params": {"as": "surface"}}
+   ]}
+   ```
+   Detail: 0.5 for a thing that fits in a hand up to a shoe box, 1 for a chair, 2 to 3 for bigger.
+   The whole scan must fit a cube of about 2000 times the detail, so 0.5 gives about 1 m.
+4. **Look through the cameras.** Tell the person about the lights, then `scanner.start` with
+   confirm, `wait {"for": "lights_on"}`, and `screenshot {"of": "depth"}`. `middle_mm` should be 280 to
+   550. In `screenshot {"of": "left"}` much red means overexposed: `scanner.brightness` down; very dark: up.
+   With stickers or tags, tick the kinds that are really there with `markers.tick`, and no others:
+   letters and signs are easily taken for stickers of other sizes. `seen` in the state says how many are in view. It is null while the colour
+   light is off, as they are found only with it.
+5. **Scan.** `scan.start` with confirm. Tell the person to begin at one side and move slowly, about
+   a hand's width a second, always keeping some of what was already scanned in view.
+6. **Watch.** `wait {"for": "frames", "frames": 50}`, then 100, and so on; a scan gets about 5 to 10
+   frames a second. It ends early when the scanner is lost: tell the person to go back to a place that was
+   already scanned and hold still a moment. Every 100 frames or so take
+   `screenshot {"of": "model", "show": "seen"}`: red is little seen, and gaps are missing. Say where to
+   go in the person's words ("the side towards you, lower down"), not in coordinates.
+7. **Pause**: `scan.pause`, then `wait {"for": "ready"}` and judge it (`references/judging.md`). If
+   something is missing, `scan.start` goes on with the same scan. After a bump or when someone's hand got
+   in, `scan.back` takes the last frames out.
+8. **Stop** the lights: `scanner.stop`, then `wait {"for": "lights_off"}`.
+
+To turn the object over, start a new scan: the two sides are not joined by this program. If tags
+stuck to the object itself show in both, `scan.match` tells how the two lie to each other.
+
+## Finish a scan
+
+1. Copy, open, refine:
+   `scan.copy {"name": "...", "to": "... refined"}`, `scan.open {"name": "... refined"}`,
+   `wait {"for": "ready"}`, `scan.refine` with confirm, `wait {"for": "ready", "timeout_s": 600}`.
+   Then read `refined` under `scan` in the state: `apart_mm` should be less than before. If `message` tells of a
+   problem, the scan is as it was.
+2. Clean up: `model.table {"hide": true}`; for the rest take a `screenshot`, then
+   `model.cut {"picture": 3, "outline": [[x, y], ...]}` in pixels of that picture. A cut goes through the
+   **whole depth**, so choose a side where nothing you want to keep lies in front or behind. Look from two
+   sides afterwards. `model.uncut` takes the last one back.
+3. Holes: `model.holes {"fill": "small"}` for a scan with specks missing. `all` closes everything, also
+   the open bottom; what is filled was not measured, so say so.
+4. Check: `model.check`, and a measure the person knows: `model.measure` with two pixels of a picture.
+5. Save: `model.export {"format": "stl"}`. Without `path` the file goes into `exports`. PLY keeps colours
+   and normals, STL is for printing, OBJ for most other programs. Tell the person the full file name.
+
+## What these tools cannot do
+
+- Move the scanner, focus, or tell what is outside its view. Only the person can.
+- Join two scans, or scans of both sides of an object, into one.
+- Make a solid with exact faces (STEP), or repair a mesh beyond filling holes.
+- Undo `scan.refine` or `scan.back`; hence the copy.
+- Calibrate the scanner. If straight things come out bent or known measures are off by the same share
+  everywhere, tell the person; do not correct for it by scaling.
+- Open or change projects of other scanning programs.
+
+## Report
+
+Say what was scanned, how many frames, how it was judged with the numbers, what is missing or filled
+in, and the files with their full names. If a check was not made or did not pass, say that first.

@@ -1,0 +1,407 @@
+//! What the scanner program says about itself, and what follows from it for the window: which
+//! buttons can be pressed and what the texts say. The same rules as on the web page.
+
+use serde_json::Value;
+
+/// The order pictures come in.
+pub const RIGHT: usize = 0;
+pub const LEFT: usize = 1;
+pub const COLOR: usize = 2;
+pub const DEPTH: usize = 3;
+/// Frames in 3 seconds.
+pub const TAKE_BACK: u64 = 33;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub scanner: bool,
+    pub phase: String,
+    pub color: bool,
+    pub message: Option<String>,
+    pub exposure_us: f64,
+    pub brightness: i64,
+    /// What computes the depth.
+    pub engine: String,
+    pub fps: [f64; 4],
+    /// How many stickers and tags are in view, if they were looked for.
+    pub seen: Option<[u64; 2]>,
+    pub scan: Scan,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scan {
+    /// Why this computer cannot scan.
+    pub unavailable: Option<String>,
+    pub on: bool,
+    pub frames: u64,
+    pub problem: Option<String>,
+    pub spacing: f64,
+    pub next_spacing: f64,
+    pub range: [f64; 2],
+    /// The kinds of stickers and tags that are looked for.
+    pub markers: Vec<String>,
+    pub points: bool,
+    pub table: bool,
+    pub no_table: bool,
+    pub holes: String,
+    pub cuts: u64,
+    /// Name and size on disk.
+    pub saved: Option<(String, f64)>,
+    pub job: Option<(String, f64)>,
+    pub refined: Option<Refined>,
+    pub start: u64,
+    pub model: Option<Size>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Refined {
+    pub found: u64,
+    pub before: f64,
+    pub after: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    pub version: u64,
+    pub corners: u64,
+    pub triangles: u64,
+}
+
+/// What a person can ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Do {
+    Start,
+    Connect,
+    Scan,
+    New,
+    Back,
+    Refine,
+    Cut,
+    Uncut,
+    Measure,
+    Table,
+    Holes,
+    Open,
+    Save,
+    SaveStl,
+}
+
+impl Status {
+    pub fn read(v: &Value) -> Self {
+        let text = |v: &Value| v.as_str().map(str::to_string);
+        let number = |v: &Value| v.as_f64().unwrap_or(0.0);
+        let count = |v: &Value| v.as_u64().unwrap_or(0);
+        let yes = |v: &Value| v.as_bool().unwrap_or(false);
+        let s = &v["scan"];
+        Status {
+            scanner: yes(&v["scanner"]),
+            phase: text(&v["phase"]).unwrap_or_default(),
+            color: yes(&v["color"]),
+            message: text(&v["message"]),
+            exposure_us: number(&v["ir_exposure_us"]),
+            brightness: v["brightness"].as_i64().unwrap_or(0),
+            engine: text(&v["depth_on"]).unwrap_or_default(),
+            fps: std::array::from_fn(|i| number(&v["fps"][i])),
+            seen: v["seen"].is_object().then(|| [count(&v["seen"]["stickers"]), count(&v["seen"]["tags"])]),
+            scan: Scan {
+                unavailable: text(&s["unavailable"]),
+                on: yes(&s["on"]),
+                frames: count(&s["frames"]),
+                problem: text(&s["problem"]),
+                spacing: number(&s["spacing_mm"]),
+                next_spacing: number(&s["next_spacing_mm"]),
+                range: [number(&s["range_mm"][0]), number(&s["range_mm"][1])],
+                markers: s["markers"].as_array().into_iter().flatten().filter_map(text).collect(),
+                points: s["result"] == "points",
+                table: yes(&s["table"]),
+                no_table: yes(&s["no_table"]),
+                holes: text(&s["holes"]).unwrap_or_default(),
+                cuts: count(&s["cuts"]),
+                saved: text(&s["saved"]["name"]).map(|name| (name, number(&s["saved"]["bytes"]))),
+                job: text(&s["job"]["what"]).map(|what| (what, number(&s["job"]["share"]))),
+                refined: s["refined"].is_object().then(|| Refined {
+                    found: count(&s["refined"]["found"]),
+                    before: number(&s["refined"]["apart_before_mm"]),
+                    after: number(&s["refined"]["apart_mm"]),
+                }),
+                start: count(&s["start"]),
+                model: s["model"].is_object().then(|| Size {
+                    version: count(&s["model"]["version"]),
+                    corners: count(&s["model"]["corners"]),
+                    triangles: count(&s["model"]["triangles"]),
+                }),
+            },
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.phase == "on" || self.phase == "starting"
+    }
+
+    /// Whether this picture is of now.
+    pub fn shows(&self, view: usize) -> bool {
+        self.running() && (view != COLOR || self.color)
+    }
+
+    /// What there is to say about stickers and tags in view.
+    pub fn in_view(&self) -> String {
+        let count = |n: u64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        match self.seen {
+            _ if self.phase != "on" => String::new(),
+            Some([stickers, tags]) => format!("{}, {} in view", count(stickers, "sticker"), count(tags, "tag")),
+            None if !self.color => "Colour light is off: stickers and tags are not seen".into(),
+            None if self.scan.markers.is_empty() => "No stickers or tags are ticked".into(),
+            None => String::new(),
+        }
+    }
+
+    /// There is a scan, begun or opened.
+    pub fn some(&self) -> bool {
+        self.scan.frames > 0 || self.scan.model.is_some()
+    }
+
+    pub fn can(&self, what: Do) -> bool {
+        let s = &self.scan;
+        let (busy, saved) = (s.job.is_some(), s.saved.is_some());
+        let model = s.model.filter(|m| m.corners > 0);
+        match what {
+            Do::Start => self.scanner && self.phase != "stopping",
+            Do::Connect => !self.scanner && self.phase == "off" && !busy,
+            Do::Scan => self.scanner && self.phase != "stopping" && s.unavailable.is_none() && !busy,
+            Do::New => self.some() || busy,
+            Do::Back => !busy && saved && s.frames > TAKE_BACK,
+            Do::Refine => !busy && saved && s.frames >= 3,
+            Do::Cut | Do::Measure | Do::Save => model.is_some(),
+            Do::Uncut => s.cuts > 0,
+            Do::Table => s.table || s.no_table,
+            Do::Holes => !s.points,
+            Do::Open => !busy && !s.on,
+            Do::SaveStl => model.is_some_and(|m| m.triangles > 0),
+        }
+    }
+
+    pub fn lights(&self) -> &'static str {
+        match self.phase.as_str() {
+            "off" if !self.scanner => "No scanner",
+            "off" => "Lights off",
+            "starting" => "Starting",
+            "on" => "Lights on",
+            "stopping" => "Turning lights off",
+            "unknown" => "Lights may still be on",
+            _ => "Connecting",
+        }
+    }
+
+    /// What ends when the program does, if that is worth a question. `shared`: others use it too.
+    pub fn at_stake(&self, shared: bool) -> Vec<String> {
+        let s = &self.scan;
+        let mut all = Vec::new();
+        if self.some() && s.saved.is_none() {
+            all.push("This scan is not saved. It will be lost.".into());
+        } else if s.on && s.frames == 0 {
+            all.push("A scan is about to begin. It stops.".into());
+        } else if s.on {
+            all.push(format!("A scan is running. It stops; its {} frames are saved.", s.frames));
+        }
+        if let Some((what, _)) = &s.job {
+            all.push(format!("\u{201c}{what}\u{201d} is not finished. It will have to start again."));
+        }
+        if s.cuts > 0 {
+            all.push("What you cut away comes back when you open the scan again. Save the model as a file to keep the cuts.".into());
+        }
+        if shared {
+            all.push("The web page or an agent is using the program too. It will stop for them.".into());
+        }
+        all
+    }
+
+    pub fn scan_label(&self) -> &'static str {
+        if self.scan.on {
+            "Pause"
+        } else if self.some() {
+            "Continue"
+        } else {
+            "Scan"
+        }
+    }
+
+    /// Frames are being joined but the last one did not fit.
+    pub fn lost(&self) -> bool {
+        self.scan.on && self.scan.problem.is_some()
+    }
+
+    /// How the scan goes on, in one line.
+    pub fn progress(&self) -> String {
+        let s = &self.scan;
+        if let (true, Some(problem)) = (s.on, &s.problem) {
+            return problem.clone();
+        }
+        if s.job.is_some() {
+            return String::new();
+        }
+        let later = if self.some() && s.next_spacing != s.spacing { " · new detail with the next scan, or Refine" } else { "" };
+        let saved = s.saved.as_ref().map(|(_, bytes)| format!(" · {} saved", size(*bytes))).unwrap_or_default();
+        match (s.on, self.some()) {
+            (true, false) => "Point the scanner at the object".into(),
+            (true, true) => format!("Scanning · {} frames joined{saved}{later}", s.frames),
+            (false, true) => match s.refined {
+                Some(r) => {
+                    let found = if r.found > 0 { format!(" · {} lost frames found", r.found) } else { String::new() };
+                    format!("Refined · surfaces {:.2} mm apart, before {:.2}{found}{later}", r.after, r.before)
+                }
+                None => format!("Paused · {} frames joined{saved}{later}", s.frames),
+            },
+            (false, false) => String::new(),
+        }
+    }
+
+    pub fn exposure(&self) -> String {
+        if self.phase != "on" || self.exposure_us == 0.0 {
+            return "–".into();
+        }
+        let more = match self.brightness {
+            0 => String::new(),
+            b if b > 0 => format!(" (+{b})"),
+            b => format!(" (−{})", -b),
+        };
+        format!("{:.1} ms{more}", self.exposure_us / 1000.0)
+    }
+
+    /// The graphics card's name without its maker.
+    pub fn engine_short(&self) -> &str {
+        let name = ["NVIDIA GeForce ", "AMD Radeon ", "Intel(R) "].iter().find_map(|maker| self.engine.strip_prefix(maker)).unwrap_or(&self.engine);
+        name.split(" (").next().unwrap_or(name)
+    }
+}
+
+/// The name of a scan, which is when it was begun, as people write it.
+pub fn day(name: &str) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let read = || {
+        let (day, time) = name.split_once(' ')?;
+        // The second one within a second has a number.
+        let (time, more) = time.split_once(' ').map_or((time, String::new()), |(time, more)| (time, format!(" {more}")));
+        let parts = |s: &str| s.split('-').map(|n| n.parse::<usize>().ok()).collect::<Option<Vec<_>>>();
+        let ([year, month, day], [hour, minute, _]) = (parts(day)?.try_into().ok()?, parts(time)?.try_into().ok()?);
+        let month = MONTHS.get(usize::checked_sub(month, 1)?)?;
+        Some(format!("{day} {month} {year}, {hour:02}:{minute:02}{more}"))
+    };
+    read().unwrap_or_else(|| name.to_string())
+}
+
+pub fn size(bytes: f64) -> String {
+    if bytes < 1e9 { format!("{:.0} MB", bytes / 1e6) } else { format!("{:.1} GB", bytes / 1e9) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn state(scan: Value) -> Status {
+        let mut all = json!({
+            "unavailable": null, "on": false, "frames": 0, "problem": null, "spacing_mm": 1.0, "next_spacing_mm": 1.0, "range_mm": [0.0, 1000.0],
+            "result": "surface", "table": false, "no_table": false, "holes": "keep", "cuts": 0, "saved": null, "job": null, "refined": null, "start": 0, "model": null,
+        });
+        scan.as_object().unwrap().iter().for_each(|(k, v)| all[k] = v.clone());
+        Status::read(&json!({
+            "seq": 3, "scanner": true, "phase": "on", "color": true, "message": null, "ir_exposure_us": 1520, "brightness": -2,
+            "depth_on": "NVIDIA GeForce RTX 4080 (Vulkan)", "scan": all, "fps": [10.0, 10.0, 5.0, 9.5],
+        }))
+    }
+
+    #[test]
+    fn says_how_the_scan_goes_on() {
+        let saved = json!({ "name": "a", "bytes": 2_340_000_000u64 });
+        for (scan, text) in [
+            (json!({}), ""),
+            (json!({ "on": true }), "Point the scanner at the object"),
+            (json!({ "on": true, "problem": "Lost" }), "Lost"),
+            (json!({ "on": true, "frames": 12, "saved": saved }), "Scanning · 12 frames joined · 2.3 GB saved"),
+            (json!({ "frames": 12, "next_spacing_mm": 0.5 }), "Paused · 12 frames joined · new detail with the next scan, or Refine"),
+            (json!({ "frames": 12, "refined": { "found": 4, "apart_before_mm": 0.31, "apart_mm": 0.1 } }), "Refined · surfaces 0.10 mm apart, before 0.31 · 4 lost frames found"),
+            (json!({ "frames": 12, "job": { "what": "Refining", "share": 0.5 } }), ""),
+        ] {
+            assert_eq!(state(scan.clone()).progress(), text, "{scan}");
+        }
+        let s = state(json!({}));
+        assert_eq!((s.exposure().as_str(), s.engine_short(), s.lights()), ("1.5 ms (−2)", "RTX 4080", "Lights on"));
+    }
+
+    #[test]
+    fn writes_when_a_scan_was_begun() {
+        for (name, text) in [("2026-12-31 20-45-14", "31 Dec 2026, 20:45"), ("2026-01-02 03-04-05", "2 Jan 2026, 03:04"), ("2026-12-31 22-03-04 (2)", "31 Dec 2026, 22:03 (2)"), ("cup", "cup"), ("2026-13-01 01-01-01", "2026-13-01 01-01-01"), ("my-cup is blue", "my-cup is blue")] {
+            assert_eq!(day(name), text);
+        }
+    }
+
+    #[test]
+    fn says_what_ends_with_the_program() {
+        let saved = json!({ "name": "a", "bytes": 5 });
+        for (scan, shared, starts) in [
+            (json!({}), false, &[][..]),
+            // Everything of a paused scan is on the disk.
+            (json!({ "frames": 12, "saved": saved }), false, &[]),
+            (json!({}), true, &["The web page"]),
+            (json!({ "on": true }), false, &["A scan is about to begin"]),
+            (json!({ "frames": 12, "on": true }), false, &["This scan is not saved"]),
+            (json!({ "frames": 12, "saved": saved, "on": true, "cuts": 1 }), true, &["A scan is running. It stops; its 12 frames", "What you cut", "The web page"]),
+            (json!({ "frames": 12, "saved": saved, "job": { "what": "Refining", "share": 0.5 } }), false, &["\u{201c}Refining\u{201d}"]),
+        ] {
+            let all = state(scan.clone()).at_stake(shared);
+            assert!(all.len() == starts.len() && all.iter().zip(starts).all(|(a, b)| a.starts_with(b)), "{scan}: {all:?}");
+        }
+    }
+
+    #[test]
+    fn counts_stickers_and_tags() {
+        let on = |color, seen, markers: &[&str]| {
+            let mut s = Status { phase: "on".into(), color, seen, ..Status::default() };
+            s.scan.markers = markers.iter().map(|m| m.to_string()).collect();
+            s
+        };
+        assert_eq!(on(true, Some([7, 1]), &["dots-6"]).in_view(), "7 stickers, 1 tag in view");
+        assert_eq!(on(true, None, &["dots-6"]).in_view(), "");
+        assert_eq!(on(true, None, &[]).in_view(), "No stickers or tags are ticked");
+        assert!(on(false, None, &["dots-6"]).in_view().starts_with("Colour light is off"));
+        assert_eq!(Status { phase: "off".into(), ..on(true, Some([7, 1]), &[]) }.in_view(), "");
+        let read = Status::read(&json!({ "seen": { "stickers": 2, "tags": 3, "known": 1 }, "scan": { "markers": ["dots-6", "tags-20"] } }));
+        assert_eq!((read.seen, read.scan.markers), (Some([2, 3]), vec!["dots-6".to_string(), "tags-20".to_string()]));
+    }
+
+    #[test]
+    fn shows_no_old_pictures() {
+        let shows = |phase: &str, color| {
+            let s = Status { phase: phase.into(), color, ..Status::default() };
+            [RIGHT, LEFT, COLOR, DEPTH].map(|k| s.shows(k))
+        };
+        assert_eq!(shows("on", true), [true; 4]);
+        assert_eq!(shows("on", false), [true, true, false, true]);
+        for phase in ["", "off", "stopping", "unknown"] {
+            assert_eq!(shows(phase, true), [false; 4], "{phase}");
+        }
+    }
+
+    #[test]
+    fn looks_for_the_scanner_again() {
+        let without = |scan| Status { scanner: false, phase: "off".into(), ..state(scan) };
+        assert!(without(json!({})).can(Do::Connect) && !without(json!({})).can(Do::Start));
+        assert!(!state(json!({})).can(Do::Connect));
+        assert!(!without(json!({ "job": { "what": "x", "share": 0 } })).can(Do::Connect));
+    }
+
+    #[test]
+    fn offers_only_what_can_be_done() {
+        let all = [Do::Start, Do::Scan, Do::New, Do::Back, Do::Refine, Do::Cut, Do::Uncut, Do::Measure, Do::Table, Do::Holes, Do::Open, Do::Save, Do::SaveStl];
+        let can = |scan| {
+            let s = state(scan);
+            all.into_iter().filter(|d| s.can(*d)).collect::<Vec<_>>()
+        };
+        assert_eq!(can(json!({})), [Do::Start, Do::Scan, Do::Holes, Do::Open]);
+        let (saved, cloud) = (json!({ "name": "a", "bytes": 5 }), json!({ "version": 1, "corners": 9, "triangles": 0 }));
+        assert_eq!(
+            can(json!({ "frames": 40, "saved": saved, "model": cloud, "result": "points", "cuts": 1, "table": true })),
+            [Do::Start, Do::Scan, Do::New, Do::Back, Do::Refine, Do::Cut, Do::Uncut, Do::Measure, Do::Table, Do::Open, Do::Save]
+        );
+        assert_eq!(can(json!({ "frames": 40, "saved": saved, "job": { "what": "x", "share": 0 } })), [Do::Start, Do::New, Do::Holes]);
+    }
+}

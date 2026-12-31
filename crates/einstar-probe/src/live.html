@@ -1,0 +1,1268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Einstar live view</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #262b35; --space: #2e3440; --panel: #20242d; --line: #3b414c; --text: #e5e9f0; --dim: #a3abba;
+    --accent: #6eaaeb; --ink: #14181f; --lamp: #ffb454; --bad: #ff7b6e;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+  header, .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  .group { display: flex; align-items: center; gap: 6px; }
+  .tool { padding: 6px 13px; border: 1px solid var(--line); border-radius: 4px; background: var(--space); color: inherit; font: inherit; text-decoration: none; white-space: nowrap; cursor: pointer; }
+  .tool:hover { border-color: var(--dim); }
+  .tool.first { min-width: 84px; font-weight: 600; text-align: center; }
+  #scan { border-color: var(--accent); background: var(--accent); color: var(--ink); }
+  #scan.on { background: var(--text); border-color: var(--text); }
+  .tool:disabled, .tool[aria-disabled=true] { opacity: .45; cursor: default; pointer-events: none; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #lights { display: flex; align-items: center; gap: 7px; }
+  #lights::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #59626b; }
+  #lights.on::before { background: var(--lamp); }
+  #lights.unknown { color: var(--bad); }
+  #lights.unknown::before { background: var(--bad); }
+  label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+  input[type=checkbox] { appearance: none; position: relative; width: 32px; height: 18px; margin: 0; border-radius: 9px; background: #59626b; cursor: pointer; }
+  input[type=checkbox]::before { content: ""; position: absolute; left: 2px; top: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .12s; }
+  input[type=checkbox]:checked { background: var(--accent); }
+  input[type=checkbox]:checked::before { transform: translateX(14px); }
+  select { padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: inherit; font: inherit; }
+  dl { display: flex; gap: 20px; margin: 0 0 0 auto; }
+  dl div { display: flex; gap: 6px; }
+  dt { color: var(--dim); }
+  dd { margin: 0; min-width: 4.5em; font-variant-numeric: tabular-nums; }
+  #message { padding: 8px 16px; background: #453628; border-bottom: 1px solid var(--line); }
+  #message:empty { display: none; }
+  main { flex: 1; min-height: 0; display: grid; gap: 8px; padding: 8px; grid-template-columns: minmax(0, 1fr) minmax(180px, 20vw); grid-template-rows: repeat(4, minmax(0, 1fr)); }
+  .view { position: relative; display: flex; min-width: 0; min-height: 0; padding: 0; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: inherit; font: inherit; text-align: left; overflow: hidden; cursor: pointer; }
+  .view.main { grid-column: 1; grid-row: 1 / -1; cursor: crosshair; }
+  .view canvas { width: 100%; height: 100%; object-fit: contain; }
+  .view > span { position: absolute; left: 8px; top: 6px; padding: 2px 7px; border-radius: 3px; background: #20242dd9; }
+  .view i { font-style: normal; color: var(--dim); font-variant-numeric: tabular-nums; }
+  #scale { position: absolute; right: 10px; bottom: 10px; display: none; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 3px; background: #20242dd9; font-variant-numeric: tabular-nums; }
+  .main #scale { display: flex; }
+  .view.main[data-view=solid] { background: var(--space); cursor: grab; touch-action: none; }
+  .view.main[data-view=solid]:active { cursor: grabbing; }
+  #hint { position: absolute; left: 10px; bottom: 10px; display: none; padding: 4px 8px; border-radius: 3px; background: #20242dd9; color: var(--dim); }
+  .main #hint { display: block; }
+  #grid:not(:empty)::after { content: " · "; }
+  /* Lies over the 3D view while that is the large one. */
+  #space { grid-column: 1; grid-row: 1 / -1; position: relative; z-index: 1; pointer-events: none; }
+  main:not(:has(.main[data-view=solid])) #space { display: none; }
+  #space > * { position: absolute; }
+  #compass { right: 10px; top: 10px; width: 92px; height: 92px; pointer-events: auto; cursor: pointer; }
+  #space .group { right: 10px; top: 106px; width: 92px; justify-content: center; }
+  #space #povGroup { top: 138px; }
+  #space .tool { padding: 3px 8px; font-size: 12px; pointer-events: auto; }
+  #space .tool[aria-pressed=false], #space .tool:not([aria-pressed]) { background: #20242dd9; }
+  #progress { left: 50%; top: 12px; transform: translateX(-50%); padding: 7px 14px; border: 1px solid var(--line); border-radius: 4px; background: #20242df2; font-size: 15px; font-variant-numeric: tabular-nums; text-align: center; }
+  #progress:empty { display: none; }
+  #progress.lost { border-color: var(--bad); color: var(--bad); font-weight: 600; }
+  .view.off canvas { visibility: hidden; }
+  #scale b { width: 120px; height: 8px; border-radius: 2px; background: linear-gradient(90deg, #f00, #ff0, #0f0, #0ff, #00f); }
+  .bar { gap: 8px 10px; padding: 6px 14px; }
+  .bar .tool { padding: 4px 9px; }
+  .bar i { width: 1px; height: 20px; background: var(--line); }
+  .tool[aria-pressed=true] { border-color: var(--accent); background: var(--accent); color: var(--ink); }
+  input[type=number] { width: 4.6em; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: inherit; font: inherit; }
+  #space #job { left: 50%; top: 58px; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; padding: 8px 14px; border: 1px solid var(--accent); border-radius: 4px; background: #20242df2; font-variant-numeric: tabular-nums; }
+  #space #job[hidden] { display: none; }
+  progress { width: 160px; height: 8px; accent-color: var(--accent); }
+  #gauge { left: 10px; top: 42px; width: 190px; padding: 6px 10px; border-radius: 3px; background: #20242dd9; font-variant-numeric: tabular-nums; }
+  #gauge[hidden], #legend[hidden] { display: none; }
+  #gauge b { display: block; position: relative; height: 8px; margin-top: 5px; border-radius: 2px; background: linear-gradient(90deg, #ff7b6e 0 6%, #f2c14e 6% 12%, #4fb06d 12% 45%, #f2c14e 45% 63%, #ff7b6e 63%); }
+  #gauge u { position: absolute; top: -3px; width: 4px; height: 14px; margin-left: -2px; border-radius: 2px; background: #fff; box-shadow: 0 0 0 1px var(--ink); }
+  #legend { right: 10px; bottom: 10px; display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 3px; background: #20242dd9; }
+  #legend b { width: 120px; height: 8px; border-radius: 2px; background: linear-gradient(90deg, #e8524a, #f2c14e, #4fb06d); }
+  #marks { inset: 0; width: 100%; height: 100%; }
+  #marks polygon { fill: #ff7b6e33; stroke: var(--bad); stroke-width: 1.5; }
+  #marks line { stroke: var(--lamp); stroke-width: 2; }
+  #marks circle { fill: var(--lamp); stroke: var(--ink); stroke-width: 1.5; }
+  #marks text { fill: var(--text); font-weight: 600; paint-order: stroke; stroke: var(--ink); stroke-width: 4px; text-anchor: middle; }
+  dialog { width: min(520px, 92vw); max-height: 80vh; padding: 18px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: inherit; }
+  dialog::backdrop { background: #0008; }
+  dialog h2 { margin: 0 0 6px; font-size: 15px; }
+  #kinds { margin: 0 0 12px; }
+  #kinds label { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+  dialog p { margin: 0 0 12px; color: var(--dim); overflow-wrap: anywhere; }
+  #scans { display: grid; gap: 6px; margin-bottom: 14px; }
+  #scans .tool { display: flex; justify-content: space-between; gap: 12px; text-align: left; font-variant-numeric: tabular-nums; }
+  @media (max-width: 720px) {
+    dl { margin-left: 0; }
+    #space { grid-column: 1 / -1; grid-row: 1; }
+    main { grid-template-columns: repeat(4, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr) 20vw; }
+    .view.main { grid-column: 1 / -1; grid-row: 1; }
+    .view:not(.main) span i { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Einstar live view</h1>
+  <div class="group"><button class="tool first" id="toggle" disabled>Start</button><button class="tool first" id="scan" disabled>Scan</button><button class="tool" id="fresh" disabled>New scan</button></div>
+  <span id="lights" role="status">Connecting</span>
+  <label><input type="checkbox" role="switch" id="color" checked disabled>Colour light</label>
+  <dl>
+    <div><dt>Distance</dt><dd id="distance">–</dd></div>
+    <div><dt>Depth found</dt><dd id="found">–</dd></div>
+    <div title="Set by itself. The outer buttons on the scanner make the images darker and brighter"><dt>Exposure</dt><dd id="exposure">–</dd></div>
+    <div title="Stickers and numbered tags the colour camera sees now"><dt>In view</dt><dd id="seen">–</dd></div>
+    <div><dt>Depth on</dt><dd id="engine">–</dd></div>
+  </dl>
+</header>
+<div class="bar" role="toolbar" aria-label="Model">
+  <label>Colours <select id="surface"><option value="2">Plain</option><option value="1">Camera colour</option><option value="4">Scan quality</option><option value="0">Distance (live)</option></select></label>
+  <label title="Finer detail fills up sooner. Used by the next new scan, and by Refine">Detail <select id="detail"><option value="0.5">0.5 mm</option><option value="1" selected>1 mm</option><option value="2">2 mm</option></select></label>
+  <span class="group" title="Only what is this far from the scanner is used">Range <input type="number" id="nearest" min="0" max="990" step="10" value="0" aria-label="Nearest distance in mm">–<input type="number" id="farthest" min="10" max="1000" step="10" value="1000" aria-label="Farthest distance in mm"> mm</span>
+  <button class="tool" id="markers" title="Which kinds of stickers and numbered tags the program looks for">Stickers and tags</button>
+  <i></i>
+  <button class="tool" id="back" title="Forgets the last 3 seconds of the scan" disabled>Take back 3 s</button>
+  <button class="tool" id="refine" title="Finds better places for all frames of this scan together, then builds the model again with the detail chosen" disabled>Refine</button>
+  <i></i>
+  <button class="tool" id="cut" aria-pressed="false" title="Draw around what should go" disabled>Cut</button>
+  <button class="tool" id="uncut" disabled>Undo cut</button>
+  <button class="tool" id="measure" aria-pressed="false" title="Press two points of the model" disabled>Measure</button>
+  <label title="Leaves out the table the object stands on"><input type="checkbox" role="switch" id="table" disabled>Hide table</label>
+  <label title="Small holes are up to 40 mm around">Holes <select id="holes"><option value="keep">Keep</option><option value="small">Fill small</option><option value="all">Fill all</option></select></label>
+  <label>Result <select id="result"><option value="surface">Surface</option><option value="points">Point cloud</option></select></label>
+  <i></i>
+  <button class="tool" id="open">Open scan</button>
+  <a class="tool" href="/calibrate" title="Check how well the cameras are calibrated, and correct it">Calibration</a>
+  <div class="group">Save <a class="tool" id="ply" href="/model.ply" download aria-disabled="true">PLY</a><a class="tool" id="stl" href="/model.stl" download aria-disabled="true">STL</a><a class="tool" id="obj" href="/model.obj" download aria-disabled="true">OBJ</a></div>
+</div>
+<dialog id="library" aria-labelledby="libraryTitle"><h2 id="libraryTitle">Stickers and tags to look for</h2><p>Tick only what is really there. Other things that look alike are then left alone. With nothing ticked, the program looks for none. If you untick a kind, the scan forgets where it saw them until you refine it.</p><div id="kinds"></div><button class="tool" id="closeLibrary">Close</button></dialog>
+<dialog id="chooser" aria-labelledby="chooserTitle"><h2 id="chooserTitle">Open a saved scan</h2><p id="folder"></p><div id="scans"></div><button class="tool" id="closeChooser">Close</button></dialog>
+<div id="message" role="alert"></div>
+<main>
+  <button class="view main" data-view="solid"><canvas></canvas><span>3D <i></i></span><div id="hint"><span id="grid"></span><span id="how"></span></div></button>
+  <div id="space"><svg id="marks" aria-hidden="true"></svg><div id="progress" role="status"></div><div id="job" hidden><span id="jobName"></span><progress id="jobShare" max="1"></progress><button class="tool" id="cancel">Cancel</button></div>
+    <div id="gauge" hidden><span id="gaugeText"></span><b><u id="gaugeMark"></u></b></div><div id="legend" hidden>Seen little <b></b> well</div><canvas id="compass" role="img" aria-label="Axes: press one to look along it"></canvas><div class="group"><button class="tool" id="home" title="Home key, or double-click">Home</button><button class="tool" id="fit" title="End key">Fit</button></div><div class="group" id="povGroup"><button class="tool" id="pov" aria-pressed="false" title="See the model from where the scanner is. Turn the view by hand to leave">Scanner view</button></div></div>
+  <button class="view" data-view="depth"><canvas></canvas><span>Depth <i></i></span><div id="scale"><span id="near"></span><b></b><span id="far"></span></div></button>
+  <button class="view" data-view="left"><canvas></canvas><span>Left infrared <i></i></span></button>
+  <button class="view" data-view="right"><canvas></canvas><span>Right infrared <i></i></span></button>
+  <button class="view" data-view="color"><canvas></canvas><span>Colour <i></i></span></button>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const ORDER = ["right", "left", "color", "depth"]; // as in the server's fps list
+const views = {};
+let solid = null; // the 3D view, set up further down
+for (const el of document.querySelectorAll(".view")) {
+  views[el.dataset.view] = { el, canvas: el.querySelector("canvas"), rate: el.querySelector("i"), image: null };
+  el.addEventListener("click", () => {
+    document.querySelector(".view.main").classList.remove("main");
+    el.classList.add("main");
+    if (solid) solid.redraw();
+  });
+}
+
+// Brightens dark areas; overexposed pixels (255) are drawn red.
+const grey = new Uint32Array(256);
+for (let v = 0; v < 255; v++) {
+  const g = Math.round(Math.sqrt(Math.max(0, v - 14) / 241) * 255);
+  grey[v] = 0xff000000 | g << 16 | g << 8 | g;
+}
+grey[255] = 0xff2020ff;
+
+// The colour camera sees little light, and more green than red and blue; the gains were
+// measured on a white object. The same as in the scanner program.
+const [liftRed, liftGreen, liftBlue] = [1.87, 1, 1.73].map(gain => new Uint8Array(256).map((_, v) => Math.sqrt(Math.min(1, Math.max(0, v - 12) * gain / 243)) * 255));
+
+// Near is red, far is blue.
+const rainbow = new Uint32Array(256);
+for (let k = 0; k < 256; k++) {
+  const h = k / 255 * 4, ramp = v => Math.round(Math.min(1, Math.max(0, v)) * 255);
+  rainbow[k] = 0xff000000 | ramp(h - 2) << 16 | ramp(Math.min(h, 4 - h)) << 8 | ramp(2 - h);
+}
+
+const colors = [];   // the latest colour images, for the 3D view
+let depth = null;    // latest depth image: { z, width, height }, z in 0.1 mm
+let range = null;    // colour range in mm, smoothed so that colours do not flicker
+let used = [0, 1000]; // distances that go into the model, in mm
+let pointer = null;  // position over the depth image, as fractions
+
+function drawDepth(z, out) {
+  const bins = new Uint32Array(1100);
+  let count = 0;
+  for (const v of z) if (v) { bins[Math.min(1099, v / 10 | 0)]++; count++; }
+  if (count > 500) {
+    const at = share => { let sum = 0, i = 0; while ((sum += bins[i]) < count * share) i++; return i; };
+    const now = [at(0.02), Math.max(at(0.98), at(0.02) + 20)];
+    range = range ? range.map((r, i) => r + 0.2 * (now[i] - r)) : now;
+  }
+  out.fill(0xff000000);
+  if (range) {
+    const near = range[0] * 10, k = 255 / ((range[1] - range[0]) * 10);
+    for (let i = 0; i < z.length; i++) if (z[i]) out[i] = rainbow[Math.max(0, Math.min(255, (z[i] - near) * k | 0))];
+    $("near").textContent = Math.round(range[0]) + " mm";
+    $("far").textContent = Math.round(range[1]) + " mm";
+  }
+  $("found").textContent = Math.round(100 * count / z.length) + "%";
+  guide(bins, count, z.length);
+}
+
+// Tells how far to hold the scanner. Closer than 230 mm it loses sight of the object easily;
+// noise grows with the square of the distance.
+const GUIDE = [[230, "too close"], [280, "a little close"], [550, "good"], [700, "a little far"], [Infinity, "too far"]];
+function guide(bins, count, pixels) {
+  let sum = 0, middle = 0, known = 0;
+  for (let i = used[0]; i <= used[1] && i < bins.length; i++) known += bins[i];
+  if (known * 50 > pixels) for (middle = used[0]; (sum += bins[middle]) * 2 < known;) middle++;
+  $("gaugeText").textContent = middle ? middle + " mm · " + GUIDE.find(g => middle < g[0])[1] : "Nothing in range";
+  $("gaugeMark").hidden = !middle;
+  $("gaugeMark").style.left = Math.max(0, Math.min(100, (middle - 180) / 8.2)) + "%";
+}
+
+// Middle of the known depths in a small square under the pointer, or at the centre.
+function showDistance() {
+  let text = "–";
+  if (depth) {
+    const { z, width, height } = depth, p = pointer || { x: 0.5, y: 0.5 }, near = [];
+    const cx = Math.floor(p.x * width), cy = Math.floor(p.y * height);
+    for (let y = Math.max(0, cy - 4); y <= Math.min(height - 1, cy + 4); y++)
+      for (let x = Math.max(0, cx - 4); x <= Math.min(width - 1, cx + 4); x++)
+        if (z[y * width + x]) near.push(z[y * width + x]);
+    if (near.length > 8) text = (near.sort((a, b) => a - b)[near.length >> 1] / 10).toFixed(1) + " mm";
+  }
+  $("distance").textContent = text;
+}
+
+views.depth.canvas.addEventListener("pointermove", e => {
+  const c = e.target, box = c.getBoundingClientRect();
+  // The image is centred in the canvas box with its shape kept.
+  const s = Math.min(box.width / c.width, box.height / c.height);
+  const x = (e.clientX - box.left - (box.width - c.width * s) / 2) / (c.width * s);
+  const y = (e.clientY - box.top - (box.height - c.height * s) / 2) / (c.height * s);
+  pointer = x >= 0 && x < 1 && y >= 0 && y < 1 ? { x, y } : null;
+  showDistance();
+});
+views.depth.canvas.addEventListener("pointerleave", () => { pointer = null; showDistance(); });
+
+function draw(info, bytes) {
+  const v = views[info.name], { width, height } = info;
+  if (!v.image || v.canvas.width !== width || v.canvas.height !== height) {
+    v.canvas.width = width;
+    v.canvas.height = height;
+    v.image = new ImageData(width, height);
+  }
+  const out = new Uint32Array(v.image.data.buffer);
+  if (info.name === "depth") {
+    depth = { z: new Uint16Array(bytes.slice().buffer), width, height };
+    drawDepth(depth.z, out);
+    if (solid) solid.show(depth, info.geometry, info.frame);
+    showDistance();
+  } else if (info.name === "color") {
+    for (let i = 0, j = 0; i < out.length; i++, j += 3) out[i] = 0xff000000 | liftBlue[bytes[j + 2]] << 16 | liftGreen[bytes[j + 1]] << 8 | liftRed[bytes[j]];
+    // Depth arrives later than the colour image taken with it, so keep the latest few.
+    colors.push({ frame: info.frame, width, height, pixels: new Uint8Array(v.image.data) });
+    if (colors.length > 10) colors.shift();
+  } else {
+    for (let i = 0; i < out.length; i++) out[i] = grey[bytes[i]];
+  }
+  v.canvas.getContext("2d").putImageData(v.image, 0, 0);
+}
+
+// ---- 3D space. World coordinates in mm with z up. Navigation, colours and light follow
+// SolidCraft (MIT OR Apache-2.0): the wheel zooms to the pointer, dragging turns about the
+// point under it, Home and End show everything.
+const V = {
+  add: (a, b, k = 1) => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k],
+  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  unit: a => { const l = Math.hypot(...a) || 1; return a.map(v => v / l); },
+};
+// 4x4 matrices, column by column.
+const multiply = (a, b) => Array.from({ length: 16 }, (_, i) => [0, 1, 2, 3].reduce((s, k) => s + a[k * 4 + i % 4] * b[(i >> 2) * 4 + k], 0));
+const place3 = (m, p) => [0, 1, 2].map(i => m[i] * p[0] + m[4 + i] * p[1] + m[8 + i] * p[2] + m[12 + i]);
+// The scanner looks along its z with y down; without a model, that is forward and up.
+const UPRIGHT = [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1];
+const FOV = 0.61;
+// Without a model the view starts nearly where the scanner is, as only that side is seen.
+const HOME = { yaw: -0.4, pitch: 0.6155 }, HOME_LIVE = { yaw: -0.3, pitch: 0.2 };
+
+function setUpSolid(view) {
+  const canvas = view.canvas, gl = canvas.getContext("webgl2", { antialias: false, alpha: false });
+  if (!gl) { view.el.querySelector("span").textContent = "3D needs WebGL 2"; return null; }
+
+  const LIT = `
+    uniform vec3 back;
+    vec3 decode(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+    vec3 encode(vec3 c) { c = clamp(c, 0.0, 1.0); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
+    // Studio light: a key over the shoulder, a fill from the eye and a sky from above.
+    vec3 lit(vec3 base, vec3 n) {
+      if (dot(n, back) < 0.0) n = -n;
+      vec3 key = normalize(back * 0.8 + vec3(-0.3, 0.2, 0.6));
+      float diff = max(dot(n, key), 0.0), fill = max(dot(n, back), 0.0);
+      float sky = mix(0.18, 0.42, n.z * 0.5 + 0.5), rim = 0.04 + 0.2 * pow(1.0 - fill, 5.0);
+      float shine = pow(max(dot(n, normalize(key + back)), 0.0), 40.0) * 0.12;
+      return encode(decode(base) * (0.41 * diff + 0.66 * sky + 0.2 * fill) + rim * sky) + shine;
+    }
+    // The pictures already hold the light they were taken in, so they need less taken away.
+    vec3 lifted(vec3 c) { return encode(decode(c) * 2.2); }
+    // Picking draws one pixel and reads its depth back from the colour.
+    vec4 packed(float z) { vec3 v = fract(z * vec3(1.0, 255.0, 65025.0)); return vec4(v - v.yzz * vec3(1.0 / 255.0, 1.0 / 255.0, 0.0), 1.0); }`;
+
+  const build = (vertex, fragment) => {
+    const program = gl.createProgram();
+    for (const [kind, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+      const shader = gl.createShader(kind);
+      gl.shaderSource(shader, "#version 300 es\nprecision highp float; precision highp int; precision highp usampler2D;\n" + source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+      gl.attachShader(program, shader);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+    const known = {};
+    return { program, at: name => known[name] ??= gl.getUniformLocation(program, name) };
+  };
+
+  // The joined model: corners packed by the scanner program in 16 bytes.
+  const meshShader = build(`
+    layout(location = 0) in uvec4 corner;
+    uniform mat4 view, level;
+    uniform float spacing, dot1;   // size of a point in pixels at distance 1
+    uniform bool rated;
+    out vec3 normal, color;
+    // How well a point was seen, from once to twenty times squarely from 300 mm.
+    vec3 rating(float seen) {
+      float t = clamp(log(max(seen, 1.0)) / log(20.0), 0.0, 1.0) * 2.0;
+      return t < 1.0 ? mix(vec3(0.91, 0.32, 0.29), vec3(0.95, 0.76, 0.31), t) : mix(vec3(0.95, 0.76, 0.31), vec3(0.31, 0.69, 0.43), t - 1.0);
+    }
+    void main() {
+      vec3 p = vec3(corner.x & 0xffffu, corner.x >> 16, corner.y & 0xffffu) * spacing / 32.0;
+      vec2 o = vec2(corner.y >> 16 & 0xffu, corner.y >> 24) / 255.0 * 2.0 - 1.0;
+      vec3 n = vec3(o, 1.0 - abs(o.x) - abs(o.y));
+      if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * vec2(n.x < 0.0 ? -1.0 : 1.0, n.y < 0.0 ? -1.0 : 1.0);
+      normal = mat3(level) * n;
+      color = vec3(corner.z & 0xffu, corner.z >> 8 & 0xffu, corner.z >> 16 & 0xffu) / 255.0;
+      if (rated) color = rating(float(corner.w) / 4.0);
+      gl_Position = view * level * vec4(p, 1.0);
+      gl_PointSize = clamp(dot1 / gl_Position.w, 1.5, 16.0);
+    }`, `
+    uniform bool colored, picking;
+    uniform bool rated;
+    in vec3 normal, color;
+    out vec4 result;` + LIT + `
+    void main() {
+      if (picking) { result = packed(gl_FragCoord.z); return; }
+      result = vec4(lit(rated ? color : colored ? lifted(color) : vec3(0.596, 0.612, 0.635), normalize(normal)), 1.0);
+    }`);
+
+  // The latest depth image: every six vertices are one of its squares, as two triangles.
+  const liveShader = build(`
+    uniform usampler2D depth;
+    uniform mat4 view, place;
+    uniform vec3 lens;
+    uniform vec2 range, used;
+    uniform mat3 colorTurn;
+    uniform vec3 colorShift;
+    uniform vec4 colorLens;
+    uniform float k[5];
+    uniform vec2 colorSize;
+    out vec3 normal;
+    out vec2 colorAt;
+    out vec2 pixel;
+    out float far;
+    const ivec2 corner[6] = ivec2[](ivec2(0,0), ivec2(0,1), ivec2(1,0), ivec2(1,0), ivec2(0,1), ivec2(1,1));
+    float at(ivec2 p) { return float(texelFetch(depth, clamp(p, ivec2(0), textureSize(depth, 0) - 1), 0).r) * 0.1; }
+    vec3 point(ivec2 p, float z) { return vec3((vec2(p) - lens.yz) * z / lens.x, z); }
+    // Direction along the surface, from neighbours that belong to it.
+    vec3 along(ivec2 p, ivec2 d, float z) {
+      float a = at(p - d), b = at(p + d), limit = z * 0.03;
+      bool useA = a > 0.0 && abs(a - z) < limit, useB = b > 0.0 && abs(b - z) < limit;
+      return point(useB ? p + d : p, useB ? b : z) - point(useA ? p - d : p, useA ? a : z);
+    }
+    void main() {
+      int width = textureSize(depth, 0).x - 1, cell = gl_VertexID / 6, n = gl_VertexID % 6;
+      ivec2 origin = ivec2(cell % width, cell / width), p = origin + corner[n];
+      int first = n < 3 ? 0 : 3;
+      vec3 z = vec3(at(origin + corner[first]), at(origin + corner[first + 1]), at(origin + corner[first + 2]));
+      float low = min(z.x, min(z.y, z.z)), high = max(z.x, max(z.y, z.z));
+      // Do not stretch the surface over unknown depth or from an edge to the background.
+      if (low <= used.x || high >= used.y || high - low > low * 0.012) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+      float mine = at(p);
+      pixel = vec2(p);
+      vec3 q = point(p, mine);
+      normal = mat3(place) * cross(along(p, ivec2(0, 3), mine), along(p, ivec2(3, 0), mine));
+      far = (mine - range.x) / (range.y - range.x);
+      vec3 c = colorTurn * q + colorShift;
+      vec2 m = c.xy / c.z;
+      float r2 = dot(m, m), radial = 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * k[4]));
+      m = m * radial + vec2(2.0 * k[2] * m.x * m.y + k[3] * (r2 + 2.0 * m.x * m.x), k[2] * (r2 + 2.0 * m.y * m.y) + 2.0 * k[3] * m.x * m.y);
+      colorAt = (m * colorLens.xy + colorLens.zw + 0.5) / colorSize;
+      gl_Position = view * place * vec4(q, 1.0);
+    }`, `
+    uniform sampler2D colors;
+    uniform usampler2D depth;
+    uniform vec2 used;
+    uniform int mode;
+    uniform bool picking;
+    in vec3 normal;
+    in vec2 colorAt;
+    in vec2 pixel;
+    in float far;
+    out vec4 result;` + LIT + `
+    // How much of what lies around this pixel of the depth image is not seen.
+    float unseen() {
+      float missing = 0.0;
+      for (int i = 0; i < 16; i++) {
+        float a = float(i) * 0.3927;
+        ivec2 p = ivec2(pixel + 7.0 * vec2(cos(a), sin(a)) + 0.5);
+        bool inside = all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, textureSize(depth, 0)));
+        float z = inside ? float(texelFetch(depth, p, 0).r) * 0.1 : 0.0;
+        if (z <= used.x || z >= used.y) missing += 1.0 / 16.0;
+      }
+      return missing;
+    }
+    void main() {
+      if (picking) { result = packed(gl_FragCoord.z); return; }
+      vec3 n = normalize(normal), base = vec3(0.596, 0.612, 0.635);
+      // Blue is in none of the quality colours; the edge is nearly white. Scattered bits have none.
+      if (mode == 3) {
+        float missing = unseen(), edge = smoothstep(0.2, 0.35, missing) * (1.0 - smoothstep(0.55, 0.65, missing));
+        result = vec4(mix(lit(vec3(0.1, 0.45, 1.0), n), vec3(0.85, 0.95, 1.0), edge), mix(0.42, 0.95, edge));
+        return;
+      }
+      if (mode == 0) { float h = clamp(far, 0.0, 1.0) * 4.0; base = clamp(vec3(2.0 - h, min(h, 4.0 - h), h - 2.0), 0.08, 0.92); }
+      if (mode == 1 && all(greaterThan(colorAt, vec2(0.0))) && all(lessThan(colorAt, vec2(1.0)))) base = lifted(texture(colors, colorAt).rgb);
+      result = vec4(lit(base, n), 1.0);
+    }`);
+
+  // The table grid, with the x and y axes in it.
+  const gridShader = build(`
+    uniform mat4 view;
+    uniform vec3 target;
+    uniform float reach;
+    out vec2 at;
+    void main() {
+      vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0;
+      at = target.xy + c * reach;
+      // A little below the table, which is part of the scan.
+      gl_Position = view * vec4(at, -1.0, 1.0);
+    }`, `
+    uniform vec3 target;
+    uniform float reach, step1;
+    in vec2 at;
+    out vec4 result;
+    float lines(vec2 p, vec2 w) { vec2 d = abs(fract(p - 0.5) - 0.5) / w; return 1.0 - min(min(d.x, d.y), 1.0); }
+    void main() {
+      vec2 w = fwidth(at);
+      float fade = 1.0 - smoothstep(0.35, 1.0, length(at - target.xy) / reach);
+      float fine = lines(at / step1, w / step1) * (1.0 - smoothstep(0.15, 0.5, max(w.x, w.y) / step1));
+      float coarse = lines(at / step1 / 10.0, w / step1 / 10.0) * (1.0 - smoothstep(0.15, 0.5, max(w.x, w.y) / step1 / 10.0));
+      vec4 c = vec4(vec3(59.0, 65.0, 76.0) / 255.0, fine);
+      if (coarse > 0.0) c = vec4(mix(c.rgb, vec3(82.0, 89.0, 102.0) / 255.0, coarse), max(fine, coarse));
+      float x = 1.0 - min(abs(at.y) / w.y / 1.2, 1.0), y = 1.0 - min(abs(at.x) / w.x / 1.2, 1.0);
+      c = mix(c, vec4(220.0, 60.0, 60.0, 255.0) / 255.0, x);
+      c = mix(c, vec4(60.0, 170.0, 60.0, 255.0) / 255.0, y);
+      result = vec4(c.rgb, c.a * fade);
+    }`);
+
+  // Where the scanner is.
+  const lineShader = build(`
+    layout(location = 0) in vec3 p;
+    uniform mat4 view, place;
+    void main() { gl_Position = view * place * vec4(p, 1.0); }`, `
+    uniform vec4 color;
+    out vec4 result;
+    void main() { result = color; }`);
+
+  // Soft shadows where surfaces meet, from the depth of the picture.
+  const FULL = `out vec2 at; void main() { at = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0; gl_Position = vec4(at * 2.0 - 1.0, 0.0, 1.0); }`;
+  const shadeShader = build(FULL, `
+    uniform sampler2D depths;
+    uniform vec2 clip, slope;   // near and far; half size of the view at distance 1
+    uniform float radius;
+    in vec2 at;
+    out vec4 result;
+    vec3 point(vec2 uv) {
+      float z = texture(depths, uv).r;
+      float d = clip.x * clip.y / (clip.y - z * (clip.y - clip.x));
+      return vec3((uv * 2.0 - 1.0) * slope * d, d);
+    }
+    void main() {
+      if (texture(depths, at).r >= 1.0) { result = vec4(1.0); return; }
+      vec2 px = 1.0 / vec2(textureSize(depths, 0));
+      vec3 p = point(at);
+      vec3 r = point(at + vec2(px.x, 0.0)) - p, l = p - point(at - vec2(px.x, 0.0));
+      vec3 u = point(at + vec2(0.0, px.y)) - p, d = p - point(at - vec2(0.0, px.y));
+      vec3 n = normalize(cross(abs(r.z) < abs(l.z) ? r : l, abs(u.z) < abs(d.z) ? u : d));
+      if (n.z > 0.0) n = -n;
+      ivec2 cell = ivec2(gl_FragCoord.xy) & 3;
+      float turn = float((cell.x * 5 + cell.y * 7 + cell.x * cell.y * 3) & 15) / 16.0;
+      vec2 size = min(radius / p.z / slope * 0.5, vec2(0.15));
+      float sum = 0.0;
+      for (int i = 0; i < 24; i++) {
+        float share = (float(i) + turn) / 24.0, angle = (float(i) * 2.399963 + turn * 6.2831853);
+        vec3 v = point(at + vec2(cos(angle), sin(angle)) * share * size) - p;
+        float far = dot(v, v), rise = dot(v, n) - 0.0025 * p.z;
+        sum += max(rise, 0.0) / (far + 0.01 * radius * radius) * max(0.0, 1.0 - far / (radius * radius)) * radius;
+      }
+      result = vec4(clamp(1.0 - sum / 24.0 * 1.3, 0.0, 1.0));
+    }`);
+  const finishShader = build(FULL, `
+    uniform sampler2D picture, shade;
+    in vec2 at;
+    out vec4 result;
+    void main() {
+      vec2 px = 1.0 / vec2(textureSize(shade, 0));
+      float sum = 0.0;
+      for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) sum += texture(shade, at + (vec2(x, y) - 1.5) * px).r;
+      result = vec4(texture(picture, at).rgb * mix(0.4, 1.0, sum / 16.0), 1.0);
+    }`);
+
+  const texture = (unit, filter) => {
+    const made = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, made);
+    for (const [key, value] of [[gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+      gl.texParameteri(gl.TEXTURE_2D, key, value);
+    return made;
+  };
+  // Units: 0 depth image, 1 colour picture, 2 drawn picture, 3 its depth, 4 its shadows.
+  texture(0, gl.NEAREST);
+  texture(1, gl.LINEAR);
+  const drawn = texture(2, gl.NEAREST), drawnDepth = texture(3, gl.NEAREST), shade = texture(4, gl.NEAREST);
+  const smooth = gl.createFramebuffer(), plain = gl.createFramebuffer(), shading = gl.createFramebuffer(), spot = gl.createFramebuffer();
+  const smoothColor = gl.createRenderbuffer(), smoothDepth = gl.createRenderbuffer();
+  const attach = (target, color, depth) => {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+  };
+  {
+    const color = gl.createRenderbuffer(), depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, color);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 1, 1);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, 1, 1);
+    attach(spot, color, depth);
+  }
+  let width = 0, height = 0;
+  function resize(w, h) {
+    [width, height, canvas.width, canvas.height] = [w, h, w, h];
+    const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
+    gl.bindRenderbuffer(gl.RENDERBUFFER, smoothColor);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.RGBA8, w, h);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, smoothDepth);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, w, h);
+    attach(smooth, smoothColor, smoothDepth);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, w, h, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, plain);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, drawn, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, drawnDepth, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shading);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, shade, 0);
+  }
+
+  const nothing = gl.createVertexArray();
+  const meshArray = gl.createVertexArray(), cornerBuffer = gl.createBuffer(), triangleBuffer = gl.createBuffer();
+  gl.bindVertexArray(meshArray);
+  gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuffer);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribIPointer(0, 4, gl.UNSIGNED_INT, 16, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triangleBuffer);
+  const lineArray = gl.createVertexArray(), lineBuffer = gl.createBuffer();
+  gl.bindVertexArray(lineArray);
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffer);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+  let model = null;       // { version, spacing, level, triangles, bounds }
+  let shown = null;       // latest depth image, with its geometry
+  let colored = false;    // there is a colour picture for it
+  let place = null;       // where the scanner is in the model, if known
+  let following = true;   // the last frame could be placed
+  let joining = false;    // the space is the model's rather than the scanner's
+  let middle = null;      // middle of the live surface, in the scanner's space
+  let camera = { target: [0, 300, 0], yaw: HOME.yaw, pitch: HOME.pitch, distance: 600 };
+  let auto = true;        // keep everything in view until the user moves the camera
+  let move = null;        // camera on its way: { from, to, start }
+  let queued = false;
+
+  // In the scanner's view `basis` holds the directions, as the scanner can also lean sideways.
+  const axes = c => {
+    if (c.basis) return c.basis;
+    const right = [Math.cos(c.yaw), -Math.sin(c.yaw), 0];
+    const back = [-Math.sin(c.yaw) * Math.cos(c.pitch), -Math.cos(c.yaw) * Math.cos(c.pitch), Math.sin(c.pitch)];
+    return { right, back, up: V.cross(back, right) };
+  };
+  const eye = c => V.add(c.target, axes(c).back, c.distance);
+  const slope = () => {
+    const a = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+    if (camera.half) { const t = Math.max(camera.half[1], camera.half[0] / a) * 1.08; return [t * a, t]; }
+    const t = Math.tan(FOV / 2);
+    return [t * a, t];
+  };
+  const clip = () => [camera.distance * 0.02, camera.distance * 20 + 1000];
+  function viewing(c) {
+    const { right, up, back } = axes(c), e = eye(c), [sx, sy] = slope(), [n, f] = clip();
+    const look = [right[0], up[0], back[0], 0, right[1], up[1], back[1], 0, right[2], up[2], back[2], 0, -V.dot(right, e), -V.dot(up, e), -V.dot(back, e), 1];
+    return multiply([1 / sx, 0, 0, 0, 0, 1 / sy, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0], look);
+  }
+
+  // Follows the scanner: looks through the middle of its image, a little smoothed because
+  // hands are not steady.
+  let pov = false;
+  function lookAlong() {
+    const at = joining ? place : UPRIGHT;
+    if (!pov || !shown || !at) return;
+    const { f, cx, cy } = shown.geometry, w = shown.width, h = shown.height;
+    const turn = v => [0, 1, 2].map(i => at[i] * v[0] + at[4 + i] * v[1] + at[8 + i] * v[2]);
+    const back = V.unit(turn([(w / 2 - cx) / f, (h / 2 - cy) / f, 1]).map(v => -v));
+    // Up stays up, however the scanner is held. Looking straight down there is no up; the
+    // view then keeps the way it had.
+    const held = turn([1, 0, 0]), flat = v => V.unit(V.add(v, back, -V.dot(v, back)));
+    const level = !joining ? held : Math.abs(back[2]) < 0.95 ? V.unit(V.cross([0, 0, 1], back)) : flat(camera.basis ? camera.basis.right : held);
+    const wanted = { eye: at.slice(12, 15), back, right: level, distance: middle ? middle[2] : 300 };
+    const near = camera.basis && Math.hypot(...V.add(wanted.eye, eye(camera), -1)) < 150, k = near ? 0.3 : 1;
+    const was = near ? { eye: eye(camera), back: camera.basis.back, right: camera.basis.right, distance: camera.distance } : wanted;
+    const mix = (a, b) => a.map((v, i) => v + (b[i] - v) * k);
+    const e = mix(was.eye, wanted.eye), b = V.unit(mix(was.back, wanted.back)), r = V.dot(was.right, wanted.right) < -0.8 ? wanted.right : mix(was.right, wanted.right);
+    const right = V.unit(V.add(r, b, -V.dot(r, b))), distance = was.distance + (wanted.distance - was.distance) * k;
+    // Room for all the scanner sees, also when it is held sideways.
+    const along = Math.min(1, Math.abs(V.dot(right, held))), across = Math.sqrt(1 - along * along);
+    const half = [(along * w + across * h) / 2 / f, (across * w + along * h) / 2 / f];
+    camera = { target: V.add(e, b, -distance), distance, basis: { right, back: b, up: V.cross(b, right) }, half, yaw: 0, pitch: 0 };
+    if (Math.hypot(...V.add(wanted.eye, e, -1)) > 0.1 || V.dot(b, wanted.back) < 0.999999) redraw();
+  }
+  function setPov(now) {
+    if (now === pov) return;
+    pov = now;
+    $("pov").setAttribute("aria-pressed", String(pov));
+    move = null;
+    if (pov) { tool(null); auto = false; }
+    else if (camera.basis) {
+      // Stay where the scanner was, upright.
+      const { back } = camera.basis, limit = Math.PI / 2 - 1e-4;
+      const c = { yaw: Math.atan2(-back[0], -back[1]), pitch: Math.max(-limit, Math.min(limit, Math.asin(back[2]))), distance: camera.distance * Math.max(...camera.half) / Math.tan(FOV / 2), target: camera.target };
+      camera = c;
+    }
+    redraw();
+  }
+  $("pov").addEventListener("click", () => { if (!pov) setPov(true); else home(); });
+
+  // Everything there is to see, as a middle and a radius.
+  function extent() {
+    if (joining && model && model.bounds) {
+      const [a, b] = model.bounds;
+      return { target: a.map((v, k) => (v + b[k]) / 2), radius: Math.max(20, Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) / 2) };
+    }
+    if (!middle) return null;
+    return { target: place3(joining && place ? place : UPRIGHT, middle), radius: middle[2] * 0.42 };
+  }
+  function framed(angles) {
+    const all = extent();
+    if (!all) return { ...camera, ...angles };
+    const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+    return { ...angles, target: all.target, distance: all.radius / Math.sin(FOV / 2) * Math.max(1, 1 / aspect) * 0.95 };
+  }
+  function go(to, time = 350) {
+    // Turn the short way round.
+    const turns = Math.round((to.yaw - camera.yaw) / (2 * Math.PI));
+    move = { from: { ...camera, yaw: camera.yaw + turns * 2 * Math.PI }, to, start: performance.now(), time };
+    redraw();
+  }
+  const start = () => framed(joining ? HOME : HOME_LIVE);
+  const home = () => { setPov(false); auto = true; go(start()); };
+  const fit = () => { setPov(false); auto = true; go(framed({ yaw: camera.yaw, pitch: camera.pitch })); };
+
+  function travel() {
+    if (!move) return;
+    const t = Math.min(1, (performance.now() - move.start) / move.time), k = t * t * (3 - 2 * t), { from, to } = move;
+    const between = (a, b) => a + (b - a) * k;
+    camera = { target: from.target.map((v, i) => between(v, to.target[i])), yaw: between(from.yaw, to.yaw), pitch: between(from.pitch, to.pitch), distance: from.distance * (to.distance / from.distance) ** k };
+    if (t < 1) redraw(); else move = null;
+  }
+
+  function drawModel(view, picking) {
+    if (!joining || !model || !model.corners) return;
+    gl.useProgram(meshShader.program);
+    gl.uniformMatrix4fv(meshShader.at("view"), false, view);
+    gl.uniformMatrix4fv(meshShader.at("level"), false, model.level);
+    gl.uniform1f(meshShader.at("spacing"), model.spacing);
+    gl.uniform3f(meshShader.at("back"), ...axes(camera).back);
+    gl.uniform1i(meshShader.at("picking"), picking);
+    gl.uniform1i(meshShader.at("colored"), $("surface").value === "1");
+    gl.uniform1i(meshShader.at("rated"), $("surface").value === "4");
+    gl.bindVertexArray(meshArray);
+    // Without triangles it is a point cloud; the points leave a little room between them.
+    gl.uniform1f(meshShader.at("dot1"), picking ? 0 : model.spacing * 0.7 * height / 2 / slope()[1]);
+    if (model.triangles) gl.drawElements(gl.TRIANGLES, model.triangles * 3, gl.UNSIGNED_INT, 0);
+    else gl.drawArrays(gl.POINTS, 0, model.corners);
+  }
+  function drawLive(view, picking) {
+    if (!shown || !range || joining && !(place && following)) return;
+    // Over a model it only marks what the scanner sees now.
+    const marking = joining && Boolean(model);
+    if (marking && (picking || phase !== "on")) return;
+    const { geometry: g, width: w, height: h } = shown, c = g.color, u = liveShader.at, wanted = Number($("surface").value);
+    gl.useProgram(liveShader.program);
+    gl.uniform1i(u("depth"), 0);
+    gl.uniform1i(u("colors"), 1);
+    gl.uniformMatrix4fv(u("view"), false, view);
+    gl.uniformMatrix4fv(u("place"), false, joining ? place : UPRIGHT);
+    gl.uniform3f(u("back"), ...axes(camera).back);
+    gl.uniform3f(u("lens"), g.f, g.cx, g.cy);
+    gl.uniform2f(u("range"), range[0], range[1]);
+    gl.uniform2f(u("used"), used[0], used[1]);
+    gl.uniformMatrix3fv(u("colorTurn"), true, c.rotation.flat());
+    gl.uniform3f(u("colorShift"), ...c.translation);
+    gl.uniform4f(u("colorLens"), ...c.f, ...c.center);
+    gl.uniform1fv(u("k"), c.distortion);
+    gl.uniform2f(u("colorSize"), ...c.size);
+    gl.uniform1i(u("picking"), picking);
+    gl.uniform1i(u("mode"), marking ? 3 : wanted === 4 || wanted === 1 && !colored ? 2 : wanted);
+    gl.bindVertexArray(nothing);
+    if (marking) {
+      gl.enable(gl.BLEND);
+      gl.depthMask(false);
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(-4, -40);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, (w - 1) * (h - 1) * 6);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+  }
+  function drawScanner(view) {
+    if (!joining || !place || !shown || !scanning) return;
+    const { f, cx, cy } = shown.geometry, z = pov ? camera.distance : 60, x = v => (v - cx) * z / f, y = v => (v - cy) * z / f;
+    const c = [[x(0), y(0), z], [x(shown.width), y(0), z], [x(shown.width), y(shown.height), z], [x(0), y(shown.height), z]], o = [0, 0, 0];
+    gl.useProgram(lineShader.program);
+    gl.uniformMatrix4fv(lineShader.at("view"), false, view);
+    gl.uniformMatrix4fv(lineShader.at("place"), false, place);
+    gl.uniform4f(lineShader.at("color"), ...(following ? [0.43, 0.67, 0.92, 1] : [1, 0.42, 0.37, 1]));
+    gl.bindVertexArray(lineArray);
+    gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([o, c[0], o, c[1], o, c[2], o, c[3], c[0], c[1], c[1], c[2], c[2], c[3], c[3], c[0]].flat()), gl.STREAM_DRAW);
+    // From where the scanner is, only the edge of what it sees, in front of everything.
+    if (pov) gl.disable(gl.DEPTH_TEST);
+    gl.drawArrays(gl.LINES, pov ? 8 : 0, pov ? 8 : 16);
+    gl.enable(gl.DEPTH_TEST);
+  }
+
+  function render() {
+    queued = false;
+    const ratio = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(canvas.clientWidth * ratio)), h = Math.max(1, Math.round(canvas.clientHeight * ratio));
+    if (w !== width || h !== height) resize(w, h);
+    travel();
+    lookAlong();
+    const view = viewing(camera), step = 10 ** Math.floor(Math.log10(camera.distance / 25));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, smooth);
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(46 / 255, 52 / 255, 64 / 255, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    drawModel(view, false);
+    drawLive(view, false);
+    if (joining) {
+      gl.useProgram(gridShader.program);
+      gl.uniformMatrix4fv(gridShader.at("view"), false, view);
+      gl.uniform3f(gridShader.at("target"), ...camera.target);
+      gl.uniform1f(gridShader.at("reach"), camera.distance * 2.5);
+      gl.uniform1f(gridShader.at("step1"), step);
+      gl.bindVertexArray(nothing);
+      gl.enable(gl.BLEND);
+      gl.depthMask(false);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    }
+    drawScanner(view);
+
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, smooth);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, plain);
+    gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+    gl.disable(gl.DEPTH_TEST);
+    gl.bindVertexArray(nothing);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shading);
+    gl.useProgram(shadeShader.program);
+    gl.uniform1i(shadeShader.at("depths"), 3);
+    gl.uniform2f(shadeShader.at("clip"), ...clip());
+    gl.uniform2f(shadeShader.at("slope"), ...slope());
+    gl.uniform1f(shadeShader.at("radius"), camera.distance * 0.04);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(finishShader.program);
+    gl.uniform1i(finishShader.at("picture"), 2);
+    gl.uniform1i(finishShader.at("shade"), 4);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    drawAxes();
+    drawMarks(view);
+    $("legend").hidden = !(joining && model && $("surface").value === "4");
+    $("grid").textContent = joining ? (step < 1 ? step.toFixed(1) : step) + " mm grid" : "";
+  }
+  const redraw = () => { if (!queued) { queued = true; requestAnimationFrame(render); } };
+
+  // The axes in the corner; pressing one looks along it.
+  const compass = $("compass"), pen = compass.getContext("2d");
+  let balls = [];
+  function drawAxes() {
+    const ratio = window.devicePixelRatio || 1, size = 92;
+    if (compass.width !== size * ratio) compass.width = compass.height = size * ratio;
+    pen.setTransform(ratio, 0, 0, ratio, 0, 0);
+    pen.clearRect(0, 0, size, size);
+    const { right, up, back } = axes(camera);
+    const colors = ["#dc3c3c", "#3caa3c", "#3c64e6"];
+    balls = [0, 1, 2].flatMap(k => [1, -1].map(sign => ({ k, sign, x: size / 2 + right[k] * sign * 33, y: size / 2 - up[k] * sign * 33, z: back[k] * sign }))).sort((a, b) => a.z - b.z);
+    pen.font = "600 11px 'Segoe UI', system-ui, sans-serif";
+    pen.textAlign = "center";
+    pen.textBaseline = "middle";
+    for (const b of balls) {
+      pen.globalAlpha = b.z < -0.2 ? 0.6 : 1;
+      if (b.sign > 0) {
+        pen.strokeStyle = colors[b.k];
+        pen.lineWidth = 2;
+        pen.beginPath(); pen.moveTo(size / 2, size / 2); pen.lineTo(b.x, b.y); pen.stroke();
+      }
+      pen.beginPath(); pen.arc(b.x, b.y, b.sign > 0 ? 9 : 6, 0, 7);
+      pen.fillStyle = b.sign > 0 ? colors[b.k] : "#2e3440"; pen.fill();
+      if (b.sign < 0) { pen.strokeStyle = colors[b.k]; pen.lineWidth = 1.5; pen.stroke(); }
+      else { pen.fillStyle = "#fff"; pen.fillText("XYZ"[b.k], b.x, b.y + 0.5); }
+    }
+    pen.globalAlpha = 1;
+  }
+  compass.addEventListener("click", e => {
+    const near = balls.map(b => ({ ...b, d: Math.hypot(b.x - e.offsetX, b.y - e.offsetY) })).filter(b => b.d < 13).sort((a, b) => a.d - b.d || b.z - a.z)[0];
+    if (!near) return;
+    const top = Math.PI / 2 - 1e-4;
+    const to = [{ yaw: -Math.PI / 2, pitch: 0 }, { yaw: Math.PI, pitch: 0 }, { yaw: 0, pitch: top }][near.k];
+    if (near.sign < 0) { if (near.k === 2) to.pitch = -top; else to.yaw += Math.PI; }
+    setPov(false);
+    go({ ...camera, ...to });
+  });
+  $("home").addEventListener("click", home);
+  $("fit").addEventListener("click", fit);
+
+  // The point of the scene under the pointer, or null.
+  function pick(x, y) {
+    const w = canvas.clientWidth, h = canvas.clientHeight, nx = x / w * 2 - 1, ny = 1 - y / h * 2;
+    // Between the points of a cloud, take the nearest one around the pointer.
+    const around = joining && model && !model.triangles ? 9 : 1, a = w / around, b = h / around;
+    const spread = [a, 0, 0, 0, 0, b, 0, 0, 0, 0, 1, 0, -nx * a, -ny * b, 0, 1];
+    const view = multiply(spread, viewing(camera)), out = new Uint8Array(4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, spot);
+    gl.viewport(0, 0, 1, 1);
+    gl.clearColor(1, 1, 1, 1);
+    gl.enable(gl.DEPTH_TEST);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    drawModel(view, true);
+    drawLive(view, true);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, out);
+    if (out[0] === 255 && out[1] === 255) return null;
+    const z = out[0] / 255 + out[1] / 65025 + out[2] / 16581375, [n, f] = clip();
+    return along(x, y, n * f / (f - z * (f - n)));
+  }
+  // The point at a depth from the eye under the pointer.
+  function along(x, y, depth) {
+    const { right, up, back } = axes(camera), [sx, sy] = slope();
+    const nx = x / canvas.clientWidth * 2 - 1, ny = 1 - y / canvas.clientHeight * 2;
+    return V.add(V.add(V.add(eye(camera), back, -depth), right, nx * sx * depth), up, ny * sy * depth);
+  }
+
+  // Cutting and measuring. What they draw lies over the picture.
+  const marks = $("marks"), HOW = { null: "Drag to turn, wheel to zoom, middle-drag to move", cut: "Draw around what should go; it is cut right through. Right-drag turns, Esc ends", measure: "Press two points of the model. Drag still turns, Esc ends" };
+  let using = null, outline = [], ends = [];
+  function tool(which) {
+    if (which) setPov(false);
+    using = which;
+    outline = [];
+    if (which !== "measure") ends = [];
+    for (const name of ["cut", "measure"]) $(name).setAttribute("aria-pressed", String(using === name));
+    $("how").textContent = HOW[using];
+    canvas.style.cursor = using ? "crosshair" : "";
+    redraw();
+  }
+  $("how").textContent = HOW[null];
+  for (const name of ["cut", "measure"]) $(name).addEventListener("click", () => {
+    if (!active()) view.el.click();
+    tool(using === name ? null : name);
+  });
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && using) tool(null); });
+  const onScreen = (m, p) => {
+    const w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15], [x, y] = place3(m, p);
+    return w > 0 ? [(x / w + 1) / 2 * canvas.clientWidth, (1 - y / w) / 2 * canvas.clientHeight] : null;
+  };
+  function drawMarks(view) {
+    let text = "";
+    if (outline.length > 1) text = `<polygon points="${outline.map(p => p.map(v => v.toFixed(1)).join()).join(" ")}"/>`;
+    const at = ends.map(p => onScreen(view, p)).filter(Boolean);
+    if (ends.length === 2 && at.length === 2) {
+      const d = V.add(ends[1], ends[0], -1).map(Math.abs), [a, b] = at;
+      text += `<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}"/><text x="${(a[0] + b[0]) / 2}" y="${(a[1] + b[1]) / 2 - 24}">${Math.hypot(...d).toFixed(2)} mm</text>`
+        + `<text x="${(a[0] + b[0]) / 2}" y="${(a[1] + b[1]) / 2 - 8}" font-size="12">x ${d[0].toFixed(1)}  y ${d[1].toFixed(1)}  z ${d[2].toFixed(1)}</text>`;
+    }
+    text += at.map(p => `<circle cx="${p[0]}" cy="${p[1]}" r="5"/>`).join("");
+    if (marks.innerHTML || text) marks.innerHTML = text;
+  }
+  function sendCut() {
+    // Few enough points for the program, in the picture's own measure, -1 to 1.
+    const every = Math.ceil(outline.length / 300), points = outline.filter((_, i) => i % every === 0);
+    const around = points.flatMap(([x, y]) => [x / canvas.clientWidth * 2 - 1, 1 - y / canvas.clientHeight * 2]);
+    if (points.length > 5) send("/cut", { view: Array.from(viewing(camera)), outline: around, version: model && model.version });
+    outline = [];
+    redraw();
+  }
+
+  let grip = null, anchor = null;
+  const active = () => view.el.classList.contains("main");
+  const taken = () => { setPov(false); auto = false; if (move) { travel(); move = null; } };
+  canvas.addEventListener("pointerdown", e => {
+    if (!active()) return;
+    canvas.setPointerCapture(e.pointerId);
+    if (using === "cut" && e.button === 0 && !e.shiftKey) { taken(); outline = [[e.offsetX, e.offsetY]]; return; }
+    taken();
+    const point = pick(e.offsetX, e.offsetY), all = extent();
+    grip = { from: [e.clientX, e.clientY], touched: point, x: e.clientX, y: e.clientY, pan: e.button === 1 || e.shiftKey, point: point || (all ? all.target : camera.target) };
+  });
+  canvas.addEventListener("pointermove", e => {
+    anchor = null;
+    if (outline.length) { outline.push([e.offsetX, e.offsetY]); redraw(); return; }
+    if (!grip) return;
+    const dx = e.clientX - grip.x, dy = e.clientY - grip.y, { right, up, back } = axes(camera);
+    [grip.x, grip.y] = [e.clientX, e.clientY];
+    const from = V.add(grip.point, camera.target, -1);
+    if (grip.pan) {
+      // The point that was gripped stays under the pointer.
+      const size = 2 * slope()[1] * Math.max(camera.distance - V.dot(from, back), camera.distance * 0.02) / canvas.clientHeight;
+      camera.target = V.add(V.add(camera.target, right, -dx * size), up, dy * size);
+    } else {
+      const keep = [V.dot(from, right), V.dot(from, up), V.dot(from, back)], limit = Math.PI / 2 - 1e-4;
+      camera.yaw += dx * 0.008;
+      camera.pitch = Math.max(-limit, Math.min(limit, camera.pitch + dy * 0.008));
+      const now = axes(camera);
+      camera.target = V.add(V.add(V.add(grip.point, now.right, -keep[0]), now.up, -keep[1]), now.back, -keep[2]);
+    }
+    redraw();
+  });
+  for (const end of ["pointerup", "pointercancel"]) canvas.addEventListener(end, e => {
+    if (outline.length) { if (end === "pointerup") sendCut(); else { outline = []; redraw(); } }
+    // A press that did not turn the view marks a point.
+    else if (using === "measure" && grip && grip.touched && end === "pointerup" && Math.hypot(e.clientX - grip.from[0], e.clientY - grip.from[1]) < 4) {
+      ends = ends.length === 2 ? [grip.touched] : [...ends, grip.touched];
+      redraw();
+    }
+    grip = null;
+  });
+  canvas.addEventListener("contextmenu", e => { if (active()) e.preventDefault(); });
+  // The middle button would start the browser's own scrolling; twice is Home.
+  let pressed = 0;
+  canvas.addEventListener("mousedown", e => {
+    if (e.button !== 1 || !active()) return;
+    e.preventDefault();
+    if (e.timeStamp - pressed < 350) home();
+    pressed = e.timeStamp;
+  });
+  canvas.addEventListener("dblclick", () => { if (!using) home(); });
+  canvas.addEventListener("wheel", e => {
+    if (!active()) return;
+    e.preventDefault();
+    taken();
+    const lines = e.deltaMode === 1 ? e.deltaY / 3 : e.deltaY / 100, factor = 1.12 ** Math.max(-5, Math.min(5, lines));
+    anchor ??= pick(e.offsetX, e.offsetY) || along(e.offsetX, e.offsetY, camera.distance);
+    camera.target = anchor.map((a, k) => a + (camera.target[k] - a) * factor);
+    camera.distance *= factor;
+    // Very close, move ahead instead of shrinking the view to nothing.
+    const least = 8;
+    if (camera.distance < least) { camera.target = V.add(camera.target, axes(camera).back, camera.distance - least); camera.distance = least; }
+    camera.distance = Math.min(camera.distance, 5000);
+    redraw();
+  }, { passive: false });
+  view.el.addEventListener("keydown", e => {
+    if (!active()) return;
+    const turn = { ArrowLeft: [-0.1, 0], ArrowRight: [0.1, 0], ArrowUp: [0, 0.1], ArrowDown: [0, -0.1] }[e.key];
+    if (e.key === "Home") home();
+    else if (e.key === "End") fit();
+    else if (turn) { taken(); camera.yaw += turn[0]; camera.pitch = Math.max(-1.57, Math.min(1.57, camera.pitch + turn[1])); redraw(); }
+    else return;
+    e.preventDefault();
+  });
+  $("surface").addEventListener("change", redraw);
+  new ResizeObserver(redraw).observe(canvas);
+
+  // Keeps everything in view while the user leaves the camera alone.
+  const settle = () => { if (auto && !move && !pov) go(start(), 500); };
+
+  return {
+    redraw,
+    restart() { middle = null; if (!joining && !pov) auto = true; },
+    // Another scan: what was measured on the last one means nothing any more.
+    forget() { ends = []; tool(null); place = null; redraw(); },
+    // Whether the space is the model's; changing over starts with a fresh view.
+    join(now) {
+      if (now === joining) return;
+      joining = now;
+      place = null;
+      auto = true;
+      move = null;
+      if (!pov) camera = start();
+      redraw();
+    },
+    setModel(head, corners, triangles) {
+      // What was drawn on a model that stood another way fits no more.
+      if (head && model && head.level.some((v, i) => Math.abs(v - model.level[i]) > 1e-6)) ends = outline = [];
+      model = head;
+      if (head) {
+        gl.bindVertexArray(meshArray);
+        gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, corners, gl.DYNAMIC_DRAW);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, triangles, gl.DYNAMIC_DRAW);
+        settle();
+      }
+      redraw();
+    },
+    show(image, geometry, frame) {
+      shown = { ...image, geometry };
+      following = Boolean(geometry.place);
+      if (following) place = geometry.place;
+      gl.activeTexture(gl.TEXTURE0);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16UI, image.width, image.height, 0, gl.RED_INTEGER, gl.UNSIGNED_SHORT, image.z);
+      const picture = colors.find(p => p.frame === frame) || colors.at(-1);
+      colored = Boolean(picture);
+      if (picture) {
+        gl.activeTexture(gl.TEXTURE1);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, picture.width, picture.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, picture.pixels);
+      }
+      // The view follows the middle of what is seen, the median point.
+      const known = [];
+      for (let i = 0; i < image.z.length; i += 37) if (image.z[i]) known.push([i, image.z[i] / 10]);
+      if (known.length > 100 && range) {
+        const median = k => known.map(k).sort((a, b) => a - b)[known.length >> 1];
+        const now = [
+          median(([i, z]) => (i % image.width - geometry.cx) * z / geometry.f),
+          median(([i, z]) => (Math.floor(i / image.width) - geometry.cy) * z / geometry.f),
+          median(([, z]) => z),
+        ];
+        const first = !middle, before = middle || now;
+        middle = before.map((p, k) => p + 0.1 * (now[k] - p));
+        if (!joining) {
+          if (pov) { /* follows the scanner */ }
+          else if (first && auto) camera = start();
+          else if (auto && !move) camera = framed({ yaw: camera.yaw, pitch: camera.pitch });
+          else if (!grip) camera.target = V.add(camera.target, V.add(place3(UPRIGHT, middle), place3(UPRIGHT, before), -1));
+        }
+      }
+      redraw();
+    },
+  };
+}
+solid = setUpSolid(views.solid);
+
+// ---- The model grows in the scanner program; fetch it when there is a newer one.
+let scanning = false; // frames are being joined
+let wantedModel = null, loadedModel = null, loading = false;
+async function followModel(scan) {
+  wantedModel = scan.model ? scan.model.version : null;
+  if (!solid) return;
+  solid.join(scan.frames > 0 || Boolean(scan.model));
+  if (wantedModel === null && loadedModel !== null) { loadedModel = null; solid.setModel(null); }
+  if (loading || wantedModel === null || wantedModel === loadedModel) return;
+  loading = true;
+  try {
+    const reply = await fetch("/model");
+    if (reply.ok) {
+      const body = await reply.arrayBuffer(), length = new DataView(body).getUint32(0, true);
+      const head = JSON.parse(new TextDecoder().decode(new Uint8Array(body, 4, length))), at = 4 + length;
+      if (wantedModel !== null) {
+        solid.setModel(head, new Uint32Array(body, at, head.corners * 4), new Uint32Array(body, at + head.corners * 16, head.triangles * 3));
+        loadedModel = head.version;
+      }
+    }
+  } catch { /* the loop below reports a lost connection */ }
+  loading = false;
+}
+
+let scanner = true, scanStart = null;
+let refusal = { text: "", until: 0 }; // why the last press did nothing, shown for a while
+const LIGHTS = { off: "Lights off", starting: "Starting", on: "Lights on", stopping: "Turning lights off", unknown: "Lights may still be on" };
+let phase = null;
+
+function showState(s) {
+  if (s.phase === "starting" && phase !== "starting") { range = null; colors.length = 0; if (solid) solid.restart(); }
+  phase = s.phase;
+  scanner = s.scanner;
+  $("lights").textContent = scanner || phase !== "off" ? LIGHTS[phase] : "No scanner";
+  $("lights").className = phase === "on" || phase === "stopping" ? "on" : phase === "unknown" ? "unknown" : "";
+  const running = phase === "on" || phase === "starting";
+  $("toggle").textContent = running ? "Stop" : "Start";
+  $("toggle").disabled = phase === "stopping" || !scanner;
+  $("message").textContent = performance.now() < refusal.until ? refusal.text : s.message || "";
+  $("color").disabled = false;
+  $("color").checked = s.color;
+  if (!s.color) colors.length = 0;
+  views.color.el.classList.toggle("off", !s.color);
+  const count = (n, one) => n + " " + one + (n === 1 ? "" : "s"), { seen } = s;
+  $("seen").textContent = seen ? count(seen.stickers, "sticker") + ", " + count(seen.tags, "tag") : phase !== "on" ? "–" : !s.color ? "colour light is off" : !s.scan.markers.length ? "none ticked" : "–";
+  for (const box of $("kinds").querySelectorAll("input")) follow1(box.id, s.scan.markers.includes(box.value), "checked");
+  $("exposure").textContent = phase === "on" ? (s.ir_exposure_us / 1000).toFixed(1) + " ms" + (s.brightness ? ` (${s.brightness > 0 ? "+" : "−"}${Math.abs(s.brightness)})` : "") : "–";
+  $("engine").textContent = s.depth_on.replace(/^NVIDIA GeForce |^AMD Radeon |^Intel\(R\) /, "").replace(/ \(.*/, "");
+  $("engine").title = s.depth_on;
+  ORDER.forEach((name, i) => { views[name].rate.textContent = phase === "on" && s.fps[i] ? s.fps[i].toFixed(1) + " fps" : ""; });
+  if (!s.color) views.color.rate.textContent = "off";
+  $("gauge").hidden = phase !== "on" || !depth;
+  if (solid) views.solid.rate.textContent = views.depth.rate.textContent;
+  showScan(s.scan);
+}
+
+// Sets a control only when the program's own value changes, so that it does not jump back
+// while someone is using it.
+const last = {};
+function follow1(id, value, key = "value") {
+  if (last[id] !== value) $(id)[key] = last[id] = value;
+}
+const size = bytes => bytes < 1e9 ? Math.round(bytes / 1e6) + " MB" : (bytes / 1e9).toFixed(1) + " GB";
+
+function showScan(scan) {
+  scanning = scan.on;
+  const some = scan.frames > 0 || Boolean(scan.model), busy = Boolean(scan.job), model = scan.model && scan.model.corners;
+  if (scan.start !== scanStart) { if (scanStart !== null && solid) solid.forget(); scanStart = scan.start; }
+  $("scan").textContent = scan.on ? "Pause" : some ? "Continue" : "Scan";
+  $("scan").classList.toggle("on", scan.on);
+  $("scan").disabled = Boolean(scan.unavailable) || phase === "stopping" || !solid || !scanner || busy;
+  $("scan").title = scan.unavailable ? "Scanning needs a graphics card: " + scan.unavailable : "Also the middle button on the scanner: once to look, again to scan, again to pause; hold it to turn everything off";
+  $("fresh").disabled = !some && !busy;
+  $("back").disabled = busy || !scan.saved || scan.frames <= TAKE_BACK;
+  $("refine").disabled = busy || !scan.saved || scan.frames < 3;
+  $("cut").disabled = $("measure").disabled = !model;
+  $("uncut").disabled = !scan.cuts;
+  $("uncut").textContent = scan.cuts > 1 ? "Undo cut (" + scan.cuts + ")" : "Undo cut";
+  $("table").disabled = !scan.table && !scan.no_table;
+  $("open").disabled = busy || scan.on;
+  $("holes").disabled = scan.result === "points";
+  follow1("table", scan.no_table, "checked");
+  follow1("holes", scan.holes);
+  follow1("result", scan.result);
+  follow1("detail", String(scan.next_spacing_mm));
+  if (String(used) !== String(scan.range_mm)) { used = scan.range_mm; [$("nearest").value, $("farthest").value] = used; }
+  $("ply").setAttribute("aria-disabled", String(!model));
+  $("obj").setAttribute("aria-disabled", String(!model));
+  $("stl").setAttribute("aria-disabled", String(!(scan.model && scan.model.triangles)));
+  $("stl").title = scan.result === "points" ? "STL holds triangles; choose Surface for it" : "";
+  $("job").hidden = !busy;
+  if (busy) { $("jobName").textContent = scan.job.what; $("jobShare").value = scan.job.share; }
+  const lost = scan.on && Boolean(scan.problem);
+  $("progress").classList.toggle("lost", lost);
+  const later = some && scan.next_spacing_mm !== scan.spacing_mm ? " · new detail with the next scan, or Refine" : "";
+  const saved = scan.saved ? " · " + size(scan.saved.bytes) + " saved" : "";
+  const r = scan.refined;
+  const refined = r ? "Refined · surfaces " + r.apart_mm.toFixed(2) + " mm apart, before " + r.apart_before_mm.toFixed(2) + (r.found ? " · " + r.found + " lost frames found" : "") : null;
+  $("progress").textContent = lost ? scan.problem
+    : busy ? ""
+    : scan.on && !some ? "Point the scanner at the object"
+    : scan.on ? "Scanning · " + scan.frames + " frames joined" + saved + later
+    : some ? (refined || "Paused · " + scan.frames + " frames joined" + saved) + later : "";
+  followModel(scan);
+}
+
+// Frames in 3 seconds.
+const TAKE_BACK = 33;
+$("toggle").addEventListener("click", () => {
+  send(phase === "on" || phase === "starting" ? "/stop" : "/start");
+});
+
+const send = async (what, more) => {
+  try {
+    const reply = await fetch(what, { method: "POST", body: more && JSON.stringify(more) });
+    if (!reply.ok) $("message").textContent = (refusal = { text: await reply.text(), until: performance.now() + 5000 }).text;
+    // What was refused gives way to what is in use, with the next state.
+    if (!reply.ok) for (const id in last) delete last[id];
+    return reply.ok;
+  } catch { /* the loop below reports it */ }
+};
+$("color").addEventListener("change", e => send("/color?" + (e.target.checked ? "on" : "off")));
+$("scan").addEventListener("click", e => send("/scan?" + (e.target.classList.contains("on") ? "off" : "on")));
+$("fresh").addEventListener("click", () => send("/scan?new"));
+$("result").addEventListener("change", e => send("/result?" + e.target.value));
+$("detail").addEventListener("change", e => send("/detail?" + e.target.value));
+for (const id of ["nearest", "farthest"]) $(id).addEventListener("change", async () => {
+  // What was refused gives way to what is in use.
+  if (!await send("/range?" + Number($("nearest").value) + "-" + Number($("farthest").value))) [$("nearest").value, $("farthest").value] = used;
+});
+$("back").addEventListener("click", () => send("/back?" + TAKE_BACK));
+$("refine").addEventListener("click", () => send("/refine"));
+$("cancel").addEventListener("click", () => send("/cancel"));
+$("uncut").addEventListener("click", () => send("/uncut"));
+$("table").addEventListener("change", e => send("/table?" + (e.target.checked ? "remove" : "keep")));
+$("holes").addEventListener("change", e => send("/holes?" + e.target.value));
+$("closeLibrary").addEventListener("click", () => $("library").close());
+$("markers").addEventListener("click", async () => {
+  try {
+    const { kinds } = await (await fetch("/markers")).json();
+    $("kinds").replaceChildren(...kinds.map(({ id, name, about, on }) => {
+      const label = document.createElement("label"), box = document.createElement("input");
+      [box.type, box.id, box.value, box.checked] = ["checkbox", "kind-" + id, id, on];
+      last[box.id] = on;
+      box.addEventListener("change", () => send("/marker?" + id + "=" + (box.checked ? "on" : "off")));
+      label.title = about;
+      label.append(box, name);
+      return label;
+    }));
+    $("library").showModal();
+  } catch { /* the loop below reports a lost connection */ }
+});
+$("closeChooser").addEventListener("click", () => $("chooser").close());
+$("open").addEventListener("click", async () => {
+  try {
+    const { folder, scans } = await (await fetch("/scans")).json();
+    $("folder").textContent = scans.length ? "Every scan is kept in " + folder : "No scans yet. Every scan will be kept in " + folder;
+    $("scans").replaceChildren(...scans.map(({ name, bytes }) => {
+      const button = document.createElement("button"), amount = document.createElement("span");
+      button.className = "tool";
+      button.textContent = name;
+      amount.textContent = size(bytes);
+      button.append(amount);
+      button.addEventListener("click", () => { $("chooser").close(); send("/open?" + encodeURIComponent(name)); });
+      return button;
+    }));
+    $("chooser").showModal();
+  } catch { /* the loop below reports a lost connection */ }
+});
+
+(async function follow() {
+  let after = 0;
+  for (;;) {
+    try {
+      const reply = await fetch("/next?after=" + after);
+      if (!reply.ok) throw new Error(reply.status);
+      const body = new Uint8Array(await reply.arrayBuffer());
+      const length = new DataView(body.buffer).getUint32(0, true);
+      const head = JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + length)));
+      let at = 4 + length;
+      for (const info of head.images) {
+        draw(info, body.subarray(at, at + info.bytes));
+        at += info.bytes;
+      }
+      showState(head);
+      after = head.seq;
+    } catch (e) {
+      console.error(e);
+      after = 0;
+      $("toggle").disabled = $("color").disabled = $("scan").disabled = $("fresh").disabled = $("back").disabled = $("refine").disabled = $("open").disabled = true;
+      $("lights").textContent = "Not connected";
+      $("lights").className = "";
+      $("message").textContent = "The probe is not running. Start it again with --live and this page will reconnect.";
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,537 @@
+//! The web server behind the live view. It listens on 127.0.0.1 and refuses requests made
+//! through other sites. Everything the page can do, a script can do as well.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::commands::{self, Env, Kind, Refusal};
+use crate::live::{Model, Shared, State, DEPTH, VIEWS};
+use crate::refine::between;
+
+/// Longest text sent along with a request: an outline of `Cut::MOST_POINTS` points.
+pub const LONGEST: usize = 64 * 1024;
+
+pub fn state_json(s: &State) -> Value {
+    let j = &s.joining;
+    let round = |v: f64| (v * 1000.0).round() / 1000.0;
+    json!({
+        "seq": s.seq,
+        "scanner": s.scanner,
+        "phase": s.phase,
+        "color": s.color,
+        "message": s.message,
+        "ir_exposure_us": s.exposure,
+        "brightness": s.brightness,
+        "tilt_deg": s.tilt_deg,
+        "depth_on": s.engine,
+        // What was seen long ago is not in view.
+        "seen": s.seen.filter(|_| s.phase == "on" && s.color && s.views[DEPTH].fps() > 0.0).map(|n| json!({ "stickers": n.stickers, "tags": n.tags, "known": n.known })),
+        "scan": {
+            "unavailable": j.unavailable,
+            "on": j.on,
+            "frames": j.frames,
+            "problem": j.problem,
+            "spacing_mm": j.spacing,
+            "next_spacing_mm": j.next_spacing,
+            "range_mm": j.range,
+            "markers": j.markers.json(),
+            "result": if j.finish.points { "points" } else { "surface" },
+            "table": j.table,
+            "no_table": j.finish.no_table,
+            "holes": j.finish.holes.name(),
+            "cuts": j.finish.cuts.len(),
+            "saved": j.saved.as_ref().map(|(name, bytes)| json!({ "name": name, "bytes": bytes })),
+            "job": j.job.as_ref().map(|job| json!({ "what": job.what, "share": round(job.share) })),
+            "refined": j.report.map(|r| json!({
+                "frames": r.frames, "found": r.found,
+                "apart_before_mm": round(between(r.before)), "apart_mm": round(between(r.after)),
+                "together_before": round(r.before.1), "together": round(r.after.1),
+            })),
+            "start": j.start,
+            "model": j.model.as_ref().map(|m| json!({ "version": m.version, "corners": m.mesh.corners.len(), "triangles": m.mesh.triangles.len() })),
+        },
+        "fps": s.views.each_ref().map(|v| (v.fps() * 10.0).round() / 10.0),
+    })
+}
+
+/// An image as last taken.
+pub struct Image {
+    pub view: usize,
+    pub frame: u32,
+    pub width: usize,
+    pub height: usize,
+    pub data: Arc<Vec<u8>>,
+    pub geometry: Value,
+}
+
+/// Waits for something newer than `after`, then gives the state and all newer images.
+/// Without `watching`, being asked does not keep the lights on.
+pub fn news(shared: &Shared, after: u64, watching: bool) -> (Value, Vec<Image>) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let seen = |s: &mut State| {
+        if watching {
+            s.viewer_seen = Some(Instant::now());
+        }
+    };
+    let mut state = shared.lock();
+    seen(&mut state);
+    while state.seq <= after {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        state = shared.wait(state, left);
+    }
+    seen(&mut state);
+    let newer = state.views.iter().enumerate().filter(|(_, v)| v.seq > after && !v.data.is_empty());
+    let images = newer.map(|(view, v)| Image { view, frame: v.frame, width: v.width, height: v.height, data: v.data.clone(), geometry: v.geometry.clone() });
+    (state_json(&state), images.collect())
+}
+
+/// The same for the page: a 4-byte little-endian length, that many bytes of JSON, then the
+/// image data.
+fn next(shared: &Shared, after: u64) -> Vec<u8> {
+    let (mut head, images) = news(shared, after, true);
+    let described = images.iter().map(|i| {
+        json!({ "name": VIEWS[i.view], "frame": i.frame, "width": i.width, "height": i.height, "bytes": i.data.len(), "geometry": i.geometry })
+    });
+    head["images"] = described.collect();
+    let head = head.to_string();
+    let mut body = (head.len() as u32).to_le_bytes().to_vec();
+    body.extend(head.as_bytes());
+    images.iter().for_each(|i| body.extend(i.data.iter()));
+    body
+}
+
+/// The model for the page: a 4-byte little-endian length, that many bytes of JSON, then
+/// the corners, 16 bytes each, and the triangles, 12 bytes each. The JSON is padded so
+/// that they line up.
+fn pack_model(m: &Model) -> Vec<u8> {
+    // Where most of it is; a few far bits should not decide what the page shows.
+    let every = m.mesh.corners.len() / 20_000 + 1;
+    let some: Vec<_> = m.mesh.corners.iter().step_by(every).map(|c| m.level.apply(crate::mesh::position(c, m.spacing))).collect();
+    let (low, high): (Vec<f64>, Vec<f64>) = (0..3)
+        .map(|k| {
+            let mut v: Vec<f64> = some.iter().map(|p| p[k]).collect();
+            v.sort_unstable_by(f64::total_cmp);
+            let at = |share: f64| v.get((v.len() as f64 * share) as usize).copied().unwrap_or(0.0);
+            (at(0.02), at(0.98))
+        })
+        .unzip();
+    let mut head = json!({
+        "version": m.version,
+        "spacing": m.spacing,
+        "level": m.level.columns(),
+        "corners": m.mesh.corners.len(),
+        "triangles": m.mesh.triangles.len(),
+        "bounds": if some.is_empty() { Value::Null } else { json!([low, high]) },
+    })
+    .to_string();
+    while head.len() % 4 != 0 {
+        head.push(' ');
+    }
+    let mut body = Vec::with_capacity(4 + head.len() + 16 * m.mesh.corners.len() + 12 * m.mesh.triangles.len());
+    body.extend((head.len() as u32).to_le_bytes());
+    body.extend(head.as_bytes());
+    m.mesh.corners.iter().flatten().chain(m.mesh.triangles.iter().flatten()).for_each(|v| body.extend(v.to_le_bytes()));
+    body
+}
+
+struct Request {
+    method: String,
+    path: String,
+    host: String,
+    origin: Option<String>,
+    /// The browser says that another site is behind this.
+    foreign: bool,
+    body: Vec<u8>,
+}
+
+fn read_request(input: &mut impl BufRead) -> Option<Request> {
+    // The head is a few hundred bytes; anything longer is not from our page.
+    let mut head = input.by_ref().take(16 * 1024);
+    let mut line = String::new();
+    head.read_line(&mut line).ok()?;
+    let mut parts = line.split_whitespace();
+    let (method, path) = (parts.next()?.to_string(), parts.next()?.to_string());
+    let mut request = Request { method, path, host: String::new(), origin: None, foreign: false, body: Vec::new() };
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if head.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else { continue };
+        match name.to_ascii_lowercase().as_str() {
+            "host" => request.host = value.trim().to_string(),
+            "origin" => request.origin = Some(value.trim().to_string()),
+            "sec-fetch-site" => request.foreign = !matches!(value.trim(), "same-origin" | "none"),
+            "content-length" => length = value.trim().parse().ok().filter(|&n| n <= LONGEST)?,
+            // Not something our page sends; the next request could not be told from this one.
+            "transfer-encoding" => return None,
+            _ => {}
+        }
+    }
+    request.body = vec![0; length];
+    input.read_exact(&mut request.body).ok()?;
+    Some(request)
+}
+
+/// Only pages served from here may see the images or switch the lights on.
+fn allowed(r: &Request, port: u16) -> bool {
+    let ours = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    // A link to the page itself may be anywhere.
+    let foreign = r.foreign && !(r.method == "GET" && r.path == "/");
+    !foreign && ours.contains(&r.host) && r.origin.as_ref().is_none_or(|o| *o == format!("http://{}", r.host))
+}
+
+/// Undoes the %20 kind of writing.
+fn decoded(text: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut rest = text.as_bytes();
+    while let [first, after @ ..] = rest {
+        rest = after;
+        if *first == b'%' {
+            out.push(u8::from_str_radix(std::str::from_utf8(rest.get(..2)?).ok()?, 16).ok()?);
+            rest = &rest[2..];
+        } else {
+            out.push(*first);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+struct Answer {
+    status: &'static str,
+    kind: &'static str,
+    /// Name to save it under.
+    file: Option<String>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn ok(kind: &'static str, body: Vec<u8>) -> Self {
+        Answer { status: "200 OK", kind, file: None, body }
+    }
+
+    fn done() -> Self {
+        Answer { status: "204 No Content", ..Self::ok("text/plain", Vec::new()) }
+    }
+
+    fn no(status: &'static str, why: &str) -> Self {
+        Answer { status, ..Self::ok("text/plain; charset=utf-8", why.into()) }
+    }
+
+    /// What was asked for, or why not.
+    fn result(self) -> Result<Vec<u8>, String> {
+        if self.status.starts_with('2') { Ok(self.body) } else { Err(String::from_utf8_lossy(&self.body).into_owned()) }
+    }
+
+    fn send(&self, out: &mut TcpStream) -> std::io::Result<()> {
+        let file = self.file.as_ref().map(|f| format!("Content-Disposition: attachment; filename=\"{f}\"\r\n")).unwrap_or_default();
+        let head = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\n{file}\r\n",
+            self.status,
+            self.kind,
+            self.body.len()
+        );
+        out.write_all(head.as_bytes())?;
+        out.write_all(&self.body)
+    }
+}
+
+/// The model as a file, or for the page.
+fn model(shared: &Shared, path: &str) -> Answer {
+    let (model, name) = {
+        let s = shared.lock();
+        (s.joining.model.clone(), s.joining.saved.as_ref().map_or("scan".to_string(), |s| s.0.clone()))
+    };
+    let Some(m) = model else { return Answer::no("404 Not Found", "no model yet") };
+    let body = match path {
+        "/model" => return Answer::ok("application/octet-stream", pack_model(&m)),
+        "/model.stl" if m.mesh.triangles.is_empty() => return Answer::no("409 Conflict", "a point cloud has no triangles for STL; use /model.ply"),
+        "/model.stl" => m.mesh.stl(m.spacing, &m.level),
+        "/model.obj" => m.mesh.obj(m.spacing, &m.level),
+        _ => m.mesh.ply(m.spacing, &m.level),
+    };
+    Answer { file: Some(format!("{name}{}", &path["/model".len()..])), ..Answer::ok("application/octet-stream", body) }
+}
+
+/// The model as a file of one kind: ply, stl or obj.
+pub fn file(shared: &Shared, kind: &str) -> Result<Vec<u8>, String> {
+    model(shared, &format!("/model.{kind}")).result()
+}
+
+/// Does what the page asks for with the same words.
+pub fn page(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -> Result<(), String> {
+    change(shared, scans, path, query, body).ok_or("not found")?.result().map(|_| ())
+}
+
+fn refused(e: &Refusal) -> Answer {
+    let status = match e.kind {
+        Kind::Missing => "404 Not Found",
+        Kind::Bad => "400 Bad Request",
+        Kind::Conflict => "409 Conflict",
+        Kind::Unsure => "428 Precondition Required",
+    };
+    Answer::no(status, &e.why)
+}
+
+/// The page's own short ways to call commands. None for unknown paths. Whoever presses a
+/// button there is sure about it.
+fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -> Option<Answer> {
+    let number = |text: &str| json!(text.parse::<f64>().ok());
+    // A page that is just being opened has not asked for images yet.
+    let watched = || shared.update(|s| s.viewer_seen = Some(Instant::now()));
+    let (id, params) = match path {
+        "/scan" => match query {
+            "on" => {
+                watched();
+                ("scan.start", json!({}))
+            }
+            "off" => ("scan.pause", json!({})),
+            "new" => ("scan.new", json!({ "discard_unsaved": true })),
+            _ => return Some(Answer::done()),
+        },
+        "/result" => ("model.result", json!({ "as": query })),
+        "/detail" => ("scan.detail", json!({ "mm": number(query) })),
+        "/range" => {
+            let (near, far) = query.split_once('-').unwrap_or_default();
+            ("scan.range", json!({ "near_mm": number(near), "far_mm": number(far) }))
+        }
+        "/marker" => {
+            let (kind, on) = query.split_once('=').unwrap_or((query, ""));
+            ("markers.tick", json!({ "kind": kind, "on": on == "on" }))
+        }
+        "/table" => match query {
+            "keep" | "remove" => ("model.table", json!({ "hide": query == "remove" })),
+            _ => return Some(Answer::no("400 Bad Request", "keep or remove")),
+        },
+        "/holes" => ("model.holes", json!({ "fill": query })),
+        "/cut" => {
+            let sent: Value = serde_json::from_slice(body).unwrap_or_default();
+            let pairs: Vec<_> = sent["outline"].as_array().map(|a| a.chunks(2).map(|p| json!(p)).collect()).unwrap_or_default();
+            let mut params = json!({ "view": sent["view"], "outline": pairs });
+            if sent["version"].is_u64() {
+                params["version"] = sent["version"].clone();
+            }
+            ("model.cut", params)
+        }
+        "/uncut" => ("model.uncut", json!({ "all": query == "all" })),
+        "/open" => ("scan.open", json!({ "name": decoded(query).unwrap_or_default(), "discard_unsaved": true })),
+        "/refine" => ("scan.refine", json!({})),
+        "/back" => ("scan.back", json!({ "frames": query.parse::<u64>().ok() })),
+        "/cancel" => ("scan.cancel", json!({})),
+        "/start" => {
+            watched();
+            ("scanner.start", json!({}))
+        }
+        "/brightness" => ("scanner.brightness", json!({ "steps": query.parse::<i64>().ok() })),
+        "/color" => ("scanner.color_light", json!({ "on": query == "on" })),
+        "/stop" => ("scanner.stop", json!({})),
+        "/calibrate/check" => {
+            watched();
+            ("calibration.check", json!({}))
+        }
+        "/calibrate/board" => {
+            watched();
+            ("calibration.guide", json!({ "with": if query == "printed" { "sheet" } else { "board" } }))
+        }
+        "/calibrate/finish" => ("calibration.finish", json!({})),
+        "/calibrate/stop" => ("calibration.stop", json!({})),
+        "/calibrate/use" => ("calibration.use", match query.parse::<u64>() {
+            Ok(n) => json!({ "which": "made", "number": n }),
+            Err(_) => json!({ "which": query }),
+        }),
+        // An agent program does this for as long as its agent is at work.
+        "/watch" => {
+            watched();
+            return Some(Answer::ok("application/json", json!({ "wanted": shared.lock().wanted }).to_string().into()));
+        }
+        _ => return None,
+    };
+    Some(commands::run(&Env { shared, scans }, id, &params, true).map_or_else(|e| refused(&e), |_| Answer::done()))
+}
+
+impl crate::client::Viewer for Env<'_> {
+    fn ask(&self, path: &str, body: &Value) -> Result<Value, Value> {
+        let answer = commands::ask(self, path, body).unwrap_or(Ok(Value::Null));
+        answer.map_err(|e| e.json())
+    }
+}
+
+/// Any command by its name, with JSON both ways. None for unknown paths.
+fn command(shared: &Shared, scans: &Path, path: &str, body: &[u8]) -> Option<Answer> {
+    let sent: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(body).unwrap_or_default() };
+    let answer = commands::ask(&Env { shared, scans }, path, &sent)?;
+    let (status, body) = match answer {
+        Ok(v) => ("200 OK", v),
+        Err(e) => (refused(&e).status, e.json()),
+    };
+    Some(Answer { status, ..Answer::ok("application/json", body.to_string().into()) })
+}
+
+fn answer(shared: &Shared, scans: &Path, port: u16, request: &Request) -> Answer {
+    if !allowed(request, port) {
+        return Answer::no("403 Forbidden", "not allowed from here");
+    }
+    let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+    let known = match (request.method.as_str(), path) {
+        ("GET", "/") => Some(Answer::ok("text/html; charset=utf-8", include_bytes!("live.html").to_vec())),
+        ("GET", "/next") => {
+            let after = query.strip_prefix("after=").and_then(|n| n.parse().ok()).unwrap_or(0);
+            Some(Answer::ok("application/octet-stream", next(shared, after)))
+        }
+        ("GET", "/state") => Some(Answer::ok("application/json", state_json(&shared.lock()).to_string().into())),
+        ("GET", "/scans") => commands::run(&Env { shared, scans }, "scan.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
+        ("GET", "/markers") => commands::run(&Env { shared, scans }, "markers.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
+        ("GET", "/model" | "/model.ply" | "/model.stl" | "/model.obj") => Some(model(shared, path)),
+        ("GET", "/commands") => command(shared, scans, path, &[]),
+        ("POST", "/mcp") => {
+            let sent: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            // Without an answer there was nothing to answer.
+            Some(crate::mcp::handle(&Env { shared, scans }, &sent).map_or(Answer { status: "202 Accepted", ..Answer::done() }, |v| Answer::ok("application/json", v.to_string().into())))
+        }
+        (_, "/mcp") => Some(Answer::no("405 Method Not Allowed", "send messages with POST")),
+        ("POST", _) => command(shared, scans, path, &request.body).or_else(|| change(shared, scans, path, query, &request.body)),
+        ("GET", "/calibrate") => Some(Answer::ok("text/html; charset=utf-8", include_bytes!("calibrate.html").to_vec())),
+        ("GET", "/calibrate/board.svg") => Some(Answer::ok("image/svg+xml", crate::guide::sheet().into())),
+        ("GET", "/calibrate/state") => Some(Answer::ok("application/json", shared.lock().desk.json().to_string().into())),
+        _ => None,
+    };
+    known.unwrap_or_else(|| Answer::no("404 Not Found", "not found"))
+}
+
+/// When a page or an agent last asked for something. Not for the state alone: scripts only
+/// look at it to see whether the scanner is free.
+static USED: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn used(within: Duration) -> bool {
+    USED.lock().unwrap().is_some_and(|t| t.elapsed() < within)
+}
+
+fn serve(shared: &Shared, scans: &Path, port: u16, mut out: TcpStream) -> std::io::Result<()> {
+    out.set_nodelay(true)?;
+    out.set_read_timeout(Some(Duration::from_secs(30)))?;
+    out.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut input = BufReader::new(out.try_clone()?);
+    while let Some(request) = read_request(&mut input) {
+        let answer = answer(shared, scans, port, &request);
+        if answer.status.starts_with("20") && request.path != "/state" {
+            *USED.lock().unwrap() = Some(Instant::now());
+        }
+        answer.send(&mut out)?;
+        // After a refusal the rest of what was sent cannot be trusted either.
+        if answer.status.starts_with("403") {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Answers requests for as long as the program runs.
+pub fn run(shared: &Arc<Shared>, scans: &Path, listener: &TcpListener) {
+    let Ok(port) = listener.local_addr().map(|a| a.port()) else { return };
+    for connection in listener.incoming().flatten() {
+        let (shared, scans) = (shared.clone(), scans.to_path_buf());
+        // A page that goes away mid-answer is not an error.
+        std::thread::spawn(move || serve(&shared, &scans, port, connection).ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(text: &str) -> Request {
+        read_request(&mut text.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn refuses_other_sites() {
+        let allowed = |text| super::allowed(&request(text), 8317);
+        assert!(allowed("POST /start HTTP/1.1\r\nHost: 127.0.0.1:8317\r\nOrigin: http://127.0.0.1:8317\r\n\r\n"));
+        assert!(allowed("GET / HTTP/1.1\r\nhost: localhost:8317\r\n\r\n"));
+        assert!(!allowed("POST /start HTTP/1.1\r\nHost: 127.0.0.1:8317\r\nOrigin: https://example.com\r\n\r\n"));
+        assert!(!allowed("GET /next HTTP/1.1\r\nHost: example.com:8317\r\n\r\n"));
+        assert!(!allowed("GET /next HTTP/1.1\r\nHost: 127.0.0.1:8317\r\nSec-Fetch-Site: cross-site\r\n\r\n"));
+        assert!(allowed("GET / HTTP/1.1\r\nHost: 127.0.0.1:8317\r\nSec-Fetch-Site: cross-site\r\n\r\n"));
+        assert!(allowed("GET /next HTTP/1.1\r\nHost: 127.0.0.1:8317\r\nSec-Fetch-Site: same-origin\r\n\r\n"));
+        assert!(!allowed("GET / HTTP/1.1\r\nHost: 127.0.0.1:8318\r\n\r\n"));
+        assert!(read_request(&mut "GET / HTTP/1.1\r\nHost: x".as_bytes()).is_none());
+    }
+
+    #[test]
+    fn reads_what_is_sent_along() {
+        let text = "POST /cut HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabcGET / HTTP/1.1\r\nHost: y\r\n\r\n";
+        let mut input = text.as_bytes();
+        let (first, second) = (read_request(&mut input).unwrap(), read_request(&mut input).unwrap());
+        assert_eq!((&first.body[..], second.path.as_str(), second.host.as_str()), (&b"abc"[..], "/", "y"));
+        assert!(read_request(&mut "POST /cut HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n".as_bytes()).is_none());
+        assert!(read_request(&mut "POST /cut HTTP/1.1\r\nContent-Length: 5\r\n\r\nabc".as_bytes()).is_none());
+    }
+
+    #[test]
+    fn decodes_names() {
+        assert_eq!(decoded("2026-01-02%2003-04-05%20(2)").as_deref(), Some("2026-01-02 03-04-05 (2)"));
+        assert!(decoded("a%2").is_none() && decoded("%zz").is_none() && decoded("%ff").is_none());
+    }
+
+    #[test]
+    fn sends_only_newer_images() {
+        let shared = Shared::new();
+        shared.show(1, 7, (2, 1), vec![5, 6], Value::Null);
+        let split = |body: Vec<u8>| {
+            let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+            (serde_json::from_slice::<Value>(&body[4..4 + n]).unwrap(), body[4 + n..].to_vec())
+        };
+        let (head, data) = split(next(&shared, 0));
+        assert_eq!((head["images"][0]["name"].as_str(), data), (Some("left"), vec![5, 6]));
+        let (head, data) = split(next(&shared, head["seq"].as_u64().unwrap()));
+        assert_eq!((head["images"].as_array().unwrap().len(), data.len()), (0, 0));
+    }
+
+    #[test]
+    fn refuses_nonsense() {
+        let shared = Shared::new();
+        let nowhere = Path::new("no such folder");
+        let post = |path: &str, query: &str, body: &str| change(&shared, nowhere, path, query, body.as_bytes()).map(|a| a.status[..3].to_string());
+        let view = vec!["1"; 16].join(",");
+        shared.lock().joining.turned = 5;
+        for (path, query, body, status) in [
+            ("/range", "200-600", "", "204"),
+            ("/range", "600-200", "", "400"),
+            ("/range", "NaN-600", "", "400"),
+            ("/marker", "dots-99=on", "", "400"),
+            ("/marker", "dots-3=on", "", "204"),
+            ("/detail", "9", "", "400"),
+            ("/detail", "0.5", "", "204"),
+            ("/brightness", "4", "", "400"),
+            ("/brightness", "-2", "", "204"),
+            ("/holes", "some", "", "400"),
+            ("/holes", "small", "", "204"),
+            ("/cut", "", "{}", "400"),
+            ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,\"x\",1]}}"), "400"),
+            ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,1,1]}}"), "204"),
+            // Drawn on a model that has been turned since.
+            ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,1,1],\"version\":4}}"), "409"),
+            ("/open", "..%2Fsecret", "", "404"),
+            ("/refine", "", "", "409"),
+            ("/back", "0", "", "400"),
+        ] {
+            assert_eq!(post(path, query, body).as_deref(), Some(status), "{path}?{query} {body}");
+        }
+        assert!(post("/reboot", "", "").is_none());
+        let s = shared.lock();
+        assert_eq!((s.joining.range, s.joining.finish.cuts.len(), s.joining.next_spacing), ([200.0, 600.0], 1, 0.5));
+    }
+}
