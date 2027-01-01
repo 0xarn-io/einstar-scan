@@ -6,6 +6,7 @@ mod body;
 mod calibrate;
 mod camera;
 mod chat;
+mod compare;
 mod compass;
 mod edit;
 mod follow;
@@ -17,6 +18,7 @@ mod make;
 mod markdown;
 mod measure;
 mod navigator;
+mod opened;
 mod pages;
 mod pictures;
 mod prefs;
@@ -26,8 +28,8 @@ mod spacemouse;
 mod status;
 mod start;
 mod stickers;
-mod themes;
 mod tabs;
+mod themes;
 mod tree;
 mod view;
 mod window;
@@ -69,6 +71,17 @@ pub trait Mesh: Send + Sync {
     fn marks(&self) -> Value {
         Value::Null
     }
+}
+
+/// Where a scan is shown beside the one that is worked on, column by column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lay {
+    /// As it stands by itself.
+    Alone,
+    /// From its own space to that of the one that is worked on.
+    On([f64; 16]),
+    /// From its own space to the one all are shown in.
+    In([f64; 16]),
 }
 
 /// A part of a model.
@@ -129,8 +142,16 @@ pub trait Host: Send + Sync {
     fn chosen(&self) -> Option<Arc<dyn Chosen>>;
     /// What is wrong with the mesh, while `scan.edit.problems` tells that it was looked for.
     fn problems(&self) -> Value;
+    /// Whether `model` may soon give that one again, so that it is worth its room on the card.
+    fn keeps(&self, _epoch: u64) -> bool {
+        false
+    }
     /// Where scans are kept, and their names and sizes, newest first.
     fn scans(&self) -> (PathBuf, Vec<(String, u64)>);
+    /// The scans that are shown beside the one that is worked on, and where.
+    fn others(&self) -> Vec<(Arc<dyn Mesh>, Lay)> {
+        Vec::new()
+    }
     /// Runs one of the program's commands by its name, as a person who is sure of it. Can take long.
     fn command(&self, _id: &str, _params: &Value) -> Result<Value, String> {
         Err("This program cannot do that".into())

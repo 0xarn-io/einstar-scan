@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use egui::{Key, PointerButton, Pos2, Rect, Response};
 
-use crate::camera::{add, along_axis, length, place, turn, Camera, Move, Sight, HOME, HOME_LIVE, M4, UPRIGHT, V3};
+use crate::camera::{add, along_axis, length, place, turn, Camera, Move, Sight, HOME, HOME_LIVE, M4, UPRIGHT, V3, TOP};
 use crate::pictures::Depth;
-use crate::scene::{Colours, Look, Model, Scene};
+use crate::scene::{both, Colours, Look, Model, Scene};
+use crate::status::Ask;
 use crate::spacemouse::Push;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +79,10 @@ pub struct View {
     fresh: bool,
     /// The model has colours that tell its parts apart.
     pub tinted: bool,
+    /// Where the scans are that are shown beside the model.
+    pub beside: Option<[V3; 2]>,
+    /// They are to be read off a scale.
+    pub even: bool,
     /// Looks from where the scanner is.
     pub held: bool,
     /// The space is the model's rather than the scanner's.
@@ -133,6 +138,8 @@ impl View {
             over: None,
             away: false,
             tinted: false,
+            beside: None,
+            even: false,
             undrawn: false,
             fresh: false,
             held: false,
@@ -175,7 +182,8 @@ impl View {
     }
 
     fn extent(&self) -> Option<(V3, f64)> {
-        if let (true, Some([a, b])) = (self.joining, self.model.as_ref().and_then(|m| m.bounds)) {
+        let all = [self.model.as_ref().and_then(|m| m.bounds), self.beside.filter(|_| !self.tinted)];
+        if let (true, Some([a, b])) = (self.joining, all.into_iter().flatten().reduce(both)) {
             return Some(([0, 1, 2].map(|k| (a[k] + b[k]) / 2.0), (length(add(b, a, -1.0)) / 2.0).max(20.0)));
         }
         let middle = self.middle?;
@@ -247,6 +255,18 @@ impl View {
         self.hold(false);
         self.auto = true;
         self.go(Camera { roll: self.camera.roll, ..self.framed((self.camera.yaw, self.camera.pitch)) }, now, self.glide);
+    }
+
+    /// Looks as an agent asked to: at all of the model, or at a spot with so many mm across.
+    pub fn look(&mut self, ask: &Ask, now: f64) {
+        self.hold(false);
+        self.auto = false;
+        let angles = (-ask.yaw.to_radians(), ask.pitch.to_radians().clamp(-TOP, TOP));
+        let to = match ask.centre {
+            Some(spot) => Camera::at_spot(angles, spot, ask.width, self.aspect()),
+            None => self.framed(angles),
+        };
+        self.go(to, now, 0.5);
     }
 
     /// Something else is drawn from now on: what is being pressed does not count on it, and it is
@@ -454,6 +474,14 @@ impl View {
         (self.dirty, self.undrawn) = (true, true);
         // Keeps everything in view while the user leaves the camera alone.
         if self.model.is_some() && self.auto && self.moving.is_none() && !self.held {
+            self.go(self.start(), now, 0.5);
+        }
+    }
+
+    /// Other scans are shown beside the model now, there.
+    pub fn show_beside(&mut self, bounds: Option<[V3; 2]>, now: f64) {
+        (self.beside, self.dirty) = (bounds, true);
+        if bounds.is_some() && self.auto && self.moving.is_none() && !self.held {
             self.go(self.start(), now, 0.5);
         }
     }
@@ -687,10 +715,11 @@ impl View {
         let resized = scene.picture().is_none_or(|(_, now)| now != size);
         if self.dirty || resized {
             let marking = self.joining && self.model.is_some();
+            scene.alone = self.tinted || !self.joining;
             let live = if self.joining { self.place.filter(|_| self.following) } else { Some(UPRIGHT) };
             scene.draw(&Look {
                 camera: &self.camera,
-                colours: if self.tinted { Colours::Camera } else { self.colours },
+                colours: if self.even { Colours::Even } else if self.tinted { Colours::Camera } else { self.colours },
                 size,
                 live: live.as_ref().filter(|_| !marking || lights),
                 marking,

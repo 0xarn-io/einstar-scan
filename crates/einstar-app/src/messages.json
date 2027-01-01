@@ -89,7 +89,7 @@
  "prefs.structure.appearance": "Appearance",
  "prefs.structure.appearance_note": "Colours, text and accessibility.",
  "prefs.structure.scale_percent": "{percent}%",
- "prefs.theme_import_hint": "Click to choose a theme file, drop one here, or press Ctrl+V (Cmd+V on a Mac) with a theme copied",
+ "prefs.theme_import_hint": "A theme file, as SolidCraft saves them. You can also drop one here, or copy one and press Ctrl+V",
  "prefs.theme_option_accent": "Accent",
  "prefs.theme_option_accent_help": "Color of what is chosen, of highlights and of controls. Colors that mean something stay",
  "prefs.theme_option_opacity": "Opacity",

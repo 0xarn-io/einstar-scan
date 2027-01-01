@@ -32,6 +32,7 @@ pub struct Status {
     pub phase: String,
     /// Whether scanning makes sounds; None if this program makes none.
     pub sounds: Option<bool>,
+    pub ask: Ask,
     pub color: bool,
     pub message: Option<String>,
     pub exposure_us: f64,
@@ -75,6 +76,10 @@ pub struct Scan {
     pub cuts: u64,
     /// The project that is open, by its folder.
     pub project: Option<String>,
+    /// Counts the changes to the scans that are shown beside it.
+    pub others: u64,
+    /// How many those are.
+    pub beside: usize,
     /// Name and size on disk.
     pub saved: Option<(String, f64)>,
     pub job: Option<(String, f64)>,
@@ -94,6 +99,9 @@ pub struct Scan {
     pub adds: bool,
     /// The other scan is being added, and the person has to say how.
     pub adding: Option<Adding>,
+    /// Whether the program can compare the scan with a model of how it should be.
+    pub compares: bool,
+    pub comparing: Option<Comparing>,
     /// The kinds of file the model can be saved as now; None if the program does not tell.
     pub saves: Option<Vec<String>>,
     pub thin: Option<Thin>,
@@ -151,6 +159,18 @@ pub enum Do {
     SaveStl,
 }
 
+/// How an agent asked to show the model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ask {
+    /// Tells one time from the next; 0 before the first.
+    pub count: u64,
+    /// Degrees to the right of the front, and up.
+    pub yaw: f64,
+    pub pitch: f64,
+    pub centre: Option<[f64; 3]>,
+    pub width: f64,
+}
+
 impl Status {
     pub fn read(v: &Value) -> Self {
         let text = |v: &Value| v.as_str().map(str::to_string);
@@ -168,6 +188,13 @@ impl Status {
             version: text(&v["version"]).unwrap_or_default(),
             phase: text(&v["phase"]).unwrap_or_default(),
             sounds: v["sounds"].as_bool(),
+            ask: Ask {
+                count: count(&v["view"]["count"]),
+                yaw: number(&v["view"]["yaw"]),
+                pitch: number(&v["view"]["pitch"]),
+                centre: v["view"]["centre"].as_array().filter(|c| c.len() == 3).map(|c| [0, 1, 2].map(|k| number(&c[k]))),
+                width: v["view"]["width_mm"].as_f64().unwrap_or(100.0),
+            },
             color: yes(&v["color"]),
             message: text(&v["message"]),
             exposure_us: number(&v["ir_exposure_us"]),
@@ -197,6 +224,8 @@ impl Status {
                 holes: text(&s["holes"]).unwrap_or_default(),
                 cuts: count(&s["cuts"]),
                 project: text(&s["project"]),
+                others: count(&s["others"]["version"]),
+                beside: s["others"]["scans"].as_array().map_or(0, Vec::len),
                 saved: text(&s["saved"]["name"]).map(|name| (name, number(&s["saved"]["bytes"]))),
                 job: text(&s["job"]["what"]).map(|what| (what, number(&s["job"]["share"]))),
                 refined: s["refined"].is_object().then(|| Refined {
@@ -216,6 +245,8 @@ impl Status {
                 thin: thin(&s["thin"]),
                 adds: s.get("adding").is_some(),
                 adding: adding(&s["adding"]),
+                compares: s.get("compare").is_some(),
+                comparing: comparing(&s["compare"]),
                 make: s["make"].as_object().cloned(),
                 edit: crate::edit::Edit::read(&s["edit"]),
                 mesh: s["mesh"].as_object().map(|m| Mesh {
@@ -435,6 +466,9 @@ pub struct Adding {
     pub other: String,
     /// It needs the same places on both; otherwise one of the ways.
     pub points: bool,
+    /// Only its place in the project is looked for, against this one.
+    pub putting: bool,
+    pub first: String,
     pub why: Option<String>,
     pub ways: Vec<Way>,
     /// What is drawn: the number of the way, or 0 for this scan and 1 for the other.
@@ -445,10 +479,105 @@ fn adding(v: &Value) -> Option<Adding> {
     let ways = v["ways"].as_array().into_iter().flatten().map(|w| Way { overlap: w["overlap"].as_f64(), apart: w["apart_mm"].as_f64() });
     Some(Adding {
         other: v["other"].as_str()?.into(),
+        first: v["first"].as_str().unwrap_or_default().into(),
+        putting: v["putting"] == true,
         points: v["step"] == "points",
         why: v["why"].as_str().map(str::to_string),
         ways: ways.collect(),
         look: if v["look"] == "other" { 1 } else { v["look"].as_u64().unwrap_or(0) as usize },
+    })
+}
+
+/// What is drawn of a comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Look {
+    Way(usize),
+    Scan,
+    Reference,
+    #[default]
+    Distance,
+}
+
+/// How far the scan is from the reference, in mm or as a share.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Found {
+    pub within: f64,
+    pub half: f64,
+    pub most: f64,
+    pub outside: f64,
+    pub inside: f64,
+    pub seen: f64,
+    pub beyond: f64,
+}
+
+/// The reference the scan is compared with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Comparing {
+    pub id: u64,
+    pub file: String,
+    /// The scan is still as it was then.
+    pub current: bool,
+    /// It is what one sees, in Inspection.
+    pub shown: bool,
+    pub why: Option<String>,
+    pub note: Option<String>,
+    /// In so many ways it fits.
+    pub ways: usize,
+    pub look: Look,
+    pub within: f64,
+    /// Only once it is sure how the reference lies.
+    pub found: Option<Found>,
+}
+
+impl Comparing {
+    /// The way that is asked about.
+    pub fn way(&self) -> Option<usize> {
+        if let Look::Way(k) = self.look { Some(k).filter(|_| self.found.is_none()) } else { None }
+    }
+
+    /// Places have to be pressed on both.
+    pub fn points(&self) -> bool {
+        self.current && self.found.is_none() && self.way().is_none()
+    }
+
+    /// Which of the two is drawn for that: 0 for the scan.
+    pub fn side(&self) -> usize {
+        usize::from(self.look == Look::Reference)
+    }
+
+    /// Why it is not sure, as a sentence before others.
+    pub fn reason(&self) -> String {
+        self.why.as_ref().map_or(String::new(), |w| format!("{w}. "))
+    }
+}
+
+fn comparing(v: &Value) -> Option<Comparing> {
+    let number = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let r = &v["result"];
+    Some(Comparing {
+        id: v["id"].as_u64()?,
+        file: text(&v["file"]).unwrap_or_default(),
+        current: v["current"] == true,
+        shown: v["shown"] == true,
+        why: text(&v["why"]),
+        note: text(&v["note"]),
+        ways: v["ways"].as_array().map_or(0, Vec::len),
+        look: match v["look"].as_str() {
+            Some("scan") => Look::Scan,
+            Some("reference") => Look::Reference,
+            _ => v["look"].as_u64().map_or(Look::Distance, |k| Look::Way(k as usize)),
+        },
+        within: number(&v["within_mm"]),
+        found: r.is_object().then(|| Found {
+            within: number(&r["within_share"]),
+            half: number(&r["half_mm"]),
+            most: number(&r["most_mm"]),
+            outside: number(&r["outside_mm"]),
+            inside: number(&r["inside_mm"]),
+            seen: number(&r["seen_share"]),
+            beyond: number(&r["beyond_share"]),
+        }),
     })
 }
 
@@ -545,7 +674,7 @@ mod tests {
     #[test]
     fn says_which_scans_come_from_exstar() {
         for (name, title, about) in [
-            ("2026-12-31 23-53-52", "31 Dec 2026, 23:53", ""),
+            ("2026-11-05 14-20-30", "5 Nov 2026, 14:20", ""),
             ("Finger - ProjectGroup_3 (EXStar) (2)", "Finger (2)", "EXStar, ProjectGroup_3"),
             ("Finger (EXStar)", "Finger", "EXStar"),
         ] {
@@ -574,10 +703,10 @@ mod tests {
 
     #[test]
     fn shows_thin_places_only_on_their_model() {
-        let thin = json!({ "version": 4, "advice": "Go on at the back", "spots": [{ "at": [1, 2, 3], "facing": [0, 0, 1], "radius_mm": 8, "kind": "slant" }] });
+        let thin = json!({ "version": 4, "advice": "Go on at the back", "spots": [{ "at": [1, 2, 3], "facing": [0, 0, 1], "radius_mm": 8, "edge": [[9, 2, 3], [1, 9, 3], [1, 2, 9]] }] });
         let of = |version: u64, on: bool| state(json!({ "frames": 12, "on": on, "checking": true, "thin": thin, "model": { "version": version, "corners": 9, "triangles": 0 } }));
         let s = of(4, false);
-        assert_eq!(s.thin().map(|t| (t.advice.as_str(), t.spots[0].0.at[0], t.spots[0].1)), Some(("Go on at the back", [1.0, 2.0, 3.0], "Seen only at a slant")));
+        assert_eq!(s.thin().map(|t| (t.advice.as_str(), t.spots[0].0.at[0], t.spots[0].1.len())), Some(("Go on at the back", [1.0, 2.0, 3.0], 3)));
         assert!(of(5, false).thin().is_none() && of(4, true).thin().is_none());
         // Nor unless someone asked.
         let mut unasked = of(4, false);
@@ -683,5 +812,17 @@ mod tests {
             [Do::Start, Do::Scan, Do::New, Do::Back, Do::Refine, Do::Cut, Do::Uncut, Do::Measure, Do::Table, Do::Open, Do::Save]
         );
         assert_eq!(can(json!({ "frames": 40, "saved": saved, "job": { "what": "x", "share": 0 } })), [Do::Start, Do::New, Do::Holes]);
+    }
+
+    #[test]
+    fn reads_how_a_comparison_goes() {
+        let of = |compare: Value| Status::read(&json!({ "workspace": "inspection", "scan": { "frames": 3, "compare": compare } })).scan;
+        assert!(of(Value::Null).compares && of(Value::Null).comparing.is_none());
+        let asks = of(json!({ "id": 7, "file": "a.stl", "current": true, "shown": true, "sure": false, "why": "It fits in more than one way", "step": "way", "look": 1, "ways": [{}, {}], "within_mm": 0.2, "result": null })).comparing.unwrap();
+        assert!(asks.way() == Some(1) && !asks.points() && asks.ways == 2 && asks.reason() == "It fits in more than one way. ");
+        let places = of(json!({ "id": 7, "file": "a.stl", "current": true, "shown": true, "step": "points", "look": "reference", "ways": [], "result": null })).comparing.unwrap();
+        assert!(places.points() && places.side() == 1 && places.way().is_none());
+        let done = of(json!({ "id": 7, "current": true, "shown": true, "step": "done", "look": "distance", "ways": [{}], "within_mm": 0.3, "result": { "within_share": 0.9, "inside_mm": -0.987 } })).comparing.unwrap();
+        assert!(!done.points() && done.way().is_none() && done.found.is_some_and(|f| f.inside == -0.987 && f.within == 0.9) && done.within == 0.3);
     }
 }

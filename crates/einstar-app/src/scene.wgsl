@@ -68,6 +68,7 @@ fn unpacked(corner: vec4u) -> Corner {
     out.normal = turned(scene.level, n);
     let mode = i32(scene.back.w);
     if (mode == 4) { out.color = rating(f32(corner.w & 0xff) / 4); }
+    else if (mode == 5) { out.color = vec3f(vec3u(corner.z, corner.z >> 8, corner.z >> 16) & vec3u(0xff)) / 255; }
     else if (mode == 1) { out.color = lifted(vec3f(vec3u(corner.z, corner.z >> 8, corner.z >> 16) & vec3u(0xff)) / 255); }
     else { out.color = PLAIN; }
     out.at = scene.view * scene.level * vec4f(p, 1);
@@ -82,7 +83,10 @@ fn unpacked(corner: vec4u) -> Corner {
     out.at += vec4f((vec2f(vec2u(i & 1, i >> 1 & 1)) * 2 - 1) * pixels / scene.size.xy * out.at.w, 0, 0);
     return out;
 }
-@fragment fn mesh_color(in: Corner) -> @location(0) vec4f { return lit(in.color, normalize(in.normal)); }
+@fragment fn mesh_color(in: Corner) -> @location(0) vec4f {
+    if (i32(scene.back.w) == 5) { return vec4f(in.color * min(0.6 + 0.45 * abs(dot(normalize(in.normal), scene.back.xyz)), 1.0), 1); }
+    return lit(in.color, normalize(in.normal));
+}
 
 // What is chosen: the same surface in another colour, a little nearer to the eye than what it
 // lies on, and more so where that is drawn coarser.

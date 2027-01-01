@@ -147,7 +147,7 @@ fn parts(file: &Path) -> Result<Vec<Part>, String> {
 
 /// What the scan will be called: folders of EXStar are mostly called `ProjectGroup_1` or so,
 /// and only the one above says what it is.
-fn name(file: &Path) -> String {
+pub fn name(file: &Path) -> String {
     let name = |p: Option<&Path>| p.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
     let folder = file.parent();
     let parts = [name(folder.and_then(Path::parent)), name(folder).or(name(Some(&file.with_extension(""))))];
@@ -188,7 +188,6 @@ const NOWHERE: &str = "the project does not say where its frames belong";
 /// refining the scan may shift them, and whoever keeps the place has to follow that. All or
 /// nothing: unless all goes well, none stays. Those with nothing to show are left out, and the
 /// report says which and why.
-#[allow(dead_code)] // Until projects open groups.
 pub fn import_each(file: &Path, folder: &Path, whole: bool, markers: &Ticked, progress: Progress) -> Result<(Vec<(PathBuf, String, Pose)>, Value), String> {
     away_from_exstar(&std::path::absolute(folder).map_err(|e| format!("{}: {e}", folder.display()))?)?;
     let mut parts = parts(file)?;

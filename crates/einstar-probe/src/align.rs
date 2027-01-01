@@ -1,0 +1,488 @@
+//! Finds where one scan of a project lies on another: by numbered tags, by the pattern of
+//! plain stickers or by the surfaces, whichever is the surest, or by places someone shows.
+//! What was scanned may have stayed as it was, as the parts of something big do; then all
+//! that both show counts. Or an object was turned over in between; then only the object does.
+
+use std::path::Path;
+
+use crate::both::{ask, by_points, by_shape, Laid, Place, Placed, Side, Ways};
+use crate::calibration::{mul, Vec3};
+use crate::frames::{Notes, Recording};
+use crate::planes::normalize;
+use crate::refine::{Progress, STOPPED};
+use crate::same;
+use crate::shape::{Fit, Pair};
+use crate::stickers::{distance, frame, Board, Sticker, PATTERN, SURE};
+use crate::thing::{Split, Thing};
+use crate::track::{dot, solve_rigid, Pose};
+
+/// An object was moved if this much of it is where the other scan saw nothing, and that is more
+/// than `RATHER` of what can be compared. At edges some always is.
+const MOVED: f64 = 0.15;
+const RATHER: f64 = 0.35;
+/// Markers that lie right may still have surfaces that disagree by this much.
+const AGAINST: f64 = 0.15;
+/// With less of the surfaces together than this they say nothing about the place.
+const SOME: f64 = 0.01;
+/// The surfaces may move what the markers say by this much, in mm.
+const SETTLE: f64 = 3.0;
+
+/// A saved scan with all it shows, all but the table, and the object in it alone.
+struct Scan {
+    whole: Side,
+    above: Option<Thing>,
+    object: Result<Thing, String>,
+    board: Option<Board>,
+}
+
+impl Scan {
+    fn open(dir: &Path, markers: bool, progress: Progress) -> Result<Self, String> {
+        let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
+        let Split { whole: thing, above, object } = Thing::split(&recording, &notes, progress)?;
+        let board = markers.then(|| same::learn(&recording, &notes, None, progress)).transpose()?;
+        Ok(Scan { whole: Side { recording, notes, thing }, above, object, board })
+    }
+
+    /// Its markers, all or only those on the object.
+    fn markers(&self, object: bool) -> Vec<Sticker> {
+        let all = self.board.as_ref().map(Board::known).unwrap_or_default();
+        match &self.object {
+            Ok(thing) if object => all.into_iter().filter(|s| thing.holds(s.at)).collect(),
+            _ => all,
+        }
+    }
+
+    fn thing(&self, object: bool) -> Option<&Thing> {
+        if object { self.object.as_ref().ok() } else { Some(&self.whole.thing) }
+    }
+
+    /// For showing it, all or the object alone.
+    fn side(self, object: bool) -> Side {
+        match self.object {
+            Ok(thing) if object => Side { thing, ..self.whole },
+            _ => self.whole,
+        }
+    }
+}
+
+/// Whether the object itself is elsewhere when all around it lies like this.
+fn moved(objects: &Pair, pose: &Pose) -> bool {
+    objects.clash(pose) > MOVED && objects.there(*pose).against > RATHER
+}
+
+/// How they lie, and what both have.
+struct Found {
+    ways: Ways,
+    /// Only the object counted, not all around it.
+    object: bool,
+    tags: usize,
+    stickers: usize,
+}
+
+pub fn place(first: &Path, second: &Path, told: Option<&(Place, [Pose; 2])>, progress: Progress) -> Result<Laid, String> {
+    let (place, levels) = told.map_or((&Place::Found, [Pose::default(); 2]), |t| (&t.0, t.1));
+    let markers = matches!(place, Place::Found | Place::Tags | Place::Stickers | Place::Shape);
+    let (one, other) = (Scan::open(first, markers, progress)?, Scan::open(second, markers, progress)?);
+    if !progress("Finding how they fit", 0.0) {
+        return Err(STOPPED.into());
+    }
+    let [a, b] = levels.map(|l| l.inverse());
+    let found = match place {
+        Place::At(pose) => told_to(&one, &other, a.after(pose).after(&levels[1]), 2.0, false)?,
+        Place::Own(pose) => told_to(&one, &other, *pose, 2.0, true)?,
+        Place::Points(points) => {
+            let points: Vec<(Vec3, Vec3)> = points.iter().map(|p| (a.apply(p.0), b.apply(p.1))).collect();
+            told_to(&one, &other, by_points(&points)?, 6.0, true)?
+        }
+        _ => search(&one, &other, place, progress)?,
+    };
+    if let Some(doubt) = found.ways.doubt {
+        let (one, other) = (one.side(found.object), other.side(found.object));
+        return ask(&one, &other, [first, second], &found.ways, doubt.into(), progress).map(|a| Laid::Unsure(Box::new(a)));
+    }
+    let fit = found.ways.fits[0];
+    Ok(Laid::Sure(Placed { pose: fit.pose, how: found.ways.how, overlap: fit.near, apart: fit.apart, rank: rank(&found, &fit), tags: found.tags, stickers: found.stickers, say: say(&found, &fit) }))
+}
+
+/// Both scans with what of them belongs together when the second one lies at `pose`, for
+/// making one of them.
+pub fn laid(first: &Path, second: &Path, pose: Pose, progress: Progress) -> Result<(Side, Side, Ways), String> {
+    let (one, other) = (Scan::open(first, false, progress)?, Scan::open(second, false, progress)?);
+    let found = told_to(&one, &other, pose, 2.0, true)?;
+    Ok((one.side(found.object), other.side(found.object), found.ways))
+}
+
+/// Tags count for more than stickers, and those for more than surfaces.
+fn rank(found: &Found, fit: &Fit) -> f64 {
+    let many = |n: usize| (n as f64 / 100.0).min(0.9);
+    match found.ways.how {
+        "tags" if found.tags > 1 => 3.0 + many(found.tags),
+        "stickers" => 2.0 + many(found.stickers),
+        "shape" | "tags" => 1.0 + 0.9 * fit.near,
+        _ => 0.9 * fit.near,
+    }
+}
+
+/// How well it fits, in plain words.
+fn say(found: &Found, fit: &Fit) -> String {
+    let by = match found.ways.how {
+        "tags" if found.tags == 1 => "Put in place by the surfaces and one numbered tag.".into(),
+        "tags" => format!("Put in place by {} numbered tags.", found.tags),
+        "stickers" => format!("Put in place by {} stickers.", found.stickers),
+        "shape" => "Put in place by the surfaces.".into(),
+        _ => String::from("Put in place as you showed."),
+    };
+    let share = format!("{:.0} % of what both show lies together, {:.2} mm apart", 100.0 * fit.near, fit.apart);
+    let well = if fit.near < 0.02 {
+        "Hardly any surface is in both, so nothing shows whether that is exact".into()
+    } else if fit.against > AGAINST {
+        format!("It does not fit well: one shows surfaces where the other saw nothing. {share}")
+    } else if fit.clean() > 0.6 {
+        format!("It fits well: {share}")
+    } else {
+        format!("It fits roughly: {share}")
+    };
+    format!("{by} {well}")
+}
+
+/// What becomes of a place someone told, which is right to about `off` mm. A place they
+/// showed by hand counts also where the surfaces say nothing.
+fn told_to(one: &Scan, other: &Scan, pose: Pose, off: f64, by_hand: bool) -> Result<Found, String> {
+    let whole = Pair::new(&one.whole.thing, &other.whole.thing);
+    let object = one.thing(true).zip(other.thing(true)).map(|(a, b)| Pair::new(a, b));
+    let settled = |pair: &Pair| pair.at(pose, off).filter(|f| f.tight > SOME && f.against < 0.3 && f.pose.distance(&pose).1 < 20.0 && pair.between(&f.pose, &pose) < 4.0 * off);
+    // Where nothing was moved all of it counts, and the object only where it was.
+    let all = settled(&whole).filter(|f| object.as_ref().is_none_or(|o| !moved(o, &f.pose)));
+    if let Some(fit) = all.filter(|f| f.tight > 5.0 * SOME && f.hold > 0.0005) {
+        return Ok(Found { ways: Ways { fits: vec![fit], how: "chosen", doubt: None }, object: false, tags: 0, stickers: 0 });
+    }
+    let fits = [object.as_ref().and_then(settled).map(|f| (f, true)), all.map(|f| (f, false))];
+    let best = fits.into_iter().flatten().max_by(|a, b| a.0.score().total_cmp(&b.0.score()));
+    let (fit, object) = match best {
+        Some(best) => best,
+        None if by_hand => (whole.there(pose), false),
+        None => return Err("The two scans do not lie on each other there".into()),
+    };
+    Ok(Found { ways: Ways { fits: vec![fit], how: "chosen", doubt: None }, object, tags: 0, stickers: 0 })
+}
+
+/// The surest way there is, or only the one that was asked for.
+fn search(one: &Scan, other: &Scan, only: &Place, progress: Progress) -> Result<Found, String> {
+    let wanted = |p: &Place| matches!(only, Place::Found) || std::mem::discriminant(only) == std::mem::discriminant(p);
+    let objects = one.thing(true).zip(other.thing(true)).map(|(a, b)| Pair::new(a, b));
+    // All around an object can lie as before while the object itself was turned over.
+    let stayed = |pose: &Pose| objects.as_ref().is_none_or(|pair| !moved(pair, pose));
+    let whole = Pair::new(&one.whole.thing, &other.whole.thing);
+    let scopes: Vec<(bool, &Pair, [Vec<Sticker>; 2])> = std::iter::once((false, &whole)).chain(objects.as_ref().map(|o| (true, o)))
+        .map(|(object, pair)| (object, pair, [one.markers(object), other.markers(object)])).collect();
+    // What the markers say, exactly as the surfaces then have it where they tell.
+    let settled = |object: bool, pair: &Pair, pose: Pose, enough: bool| -> Option<Fit> {
+        let there = pair.there(pose);
+        let fit = pair.at(pose, 2.0).filter(|f| f.tight > SOME && f.hold > 0.0005 && f.against < AGAINST && pair.between(&f.pose, &pose) < SETTLE);
+        let fit = fit.or((enough && there.against < AGAINST).then_some(there))?;
+        (object || stayed(&fit.pose)).then_some(fit)
+    };
+    let (mut tags, mut stickers) = (0, 0);
+    // One tag for each: all around and on the object.
+    let mut single: [Option<Pose>; 2] = [None; 2];
+    let mut guess: Option<(Ways, bool)> = None;
+    for (object, pair, [a, b]) in &scopes {
+        let Some((pose, together, _)) = Board::of(b).within(&Board::of(a)) else { continue };
+        tags = tags.max(together);
+        if together == 1 {
+            single[usize::from(*object)] = Some(pose);
+        }
+        if !wanted(&Place::Tags) {
+            continue;
+        }
+        // Three are right whatever little of the surfaces is in both.
+        match settled(*object, pair, pose, together > 2) {
+            Some(fit) if together > 1 => return Ok(Found { ways: Ways { fits: vec![fit], how: "tags", doubt: None }, object: *object, tags: together, stickers: 0 }),
+            Some(fit) => _ = guess.get_or_insert((Ways { fits: vec![fit], how: "tags", doubt: Some("Only one numbered tag is on both. See whether it is right") }, *object)),
+            None => {}
+        }
+    }
+    if matches!(only, Place::Tags) {
+        return match (guess, tags) {
+            (Some((ways, object)), _) => Ok(Found { ways, object, tags, stickers }),
+            (None, 0) => Err("The two scans have no numbered tags in common, or most of those were moved".into()),
+            _ => Err("The numbered tags do not go with the surfaces. They may have been moved".into()),
+        };
+    }
+    let mut guess: Option<(Ways, bool)> = None;
+    for (object, pair, [a, b]) in &scopes {
+        let Some((pose, together, sure)) = pattern(a, b) else { continue };
+        stickers = stickers.max(together);
+        if !wanted(&Place::Stickers) {
+            continue;
+        }
+        let Some(fit) = settled(*object, pair, pose, sure && together > SURE) else { continue };
+        if sure {
+            return Ok(Found { ways: Ways { fits: vec![fit], how: "stickers", doubt: None }, object: *object, tags, stickers: together });
+        }
+        guess.get_or_insert((Ways { fits: vec![fit], how: "stickers", doubt: Some("The stickers alone do not make it certain. See whether it is right") }, *object));
+    }
+    if matches!(only, Place::Stickers) {
+        return match (guess, stickers) {
+            (Some((ways, object)), _) => Ok(Found { ways, object, tags, stickers }),
+            (None, 0) => Err(format!("No pattern of stickers is in both scans. It takes {SURE} of the same ones")),
+            _ => Err("The stickers do not go with the surfaces. They may have been moved".into()),
+        };
+    }
+    // What stands on a table tells more than the table, which fits in many places about as well.
+    let above = one.above.as_ref().zip(other.above.as_ref());
+    let alone = one.thing(true).zip(other.thing(true)).zip(above).is_some_and(|((a, b), (p, q))| a.spots.len() == p.spots.len() && b.spots.len() == q.spots.len());
+    if let Some((a, b)) = above.filter(|_| !alone) {
+        if let Some(fit) = unmoved(&Pair::new(a, b), &whole).filter(|f| stayed(&f.pose)) {
+            return Ok(Found { ways: Ways { fits: vec![fit], how: "shape", doubt: None }, object: false, tags, stickers });
+        }
+    }
+    let mut unsure: Option<Found> = None;
+    for (object, pair, _) in scopes.iter().rev() {
+        // An object that fits in several ways may have been turned over. The table cannot tell.
+        if unsure.as_ref().is_some_and(|u| !u.ways.fits.is_empty()) {
+            break;
+        }
+        if !progress("Finding how they fit", if *object { 0.3 } else { 0.7 }) {
+            return Err(STOPPED.into());
+        }
+        let things = [one, other].map(|s| s.thing(*object).expect("there is a pair of them"));
+        let mut ways = by_shape(pair, things, single[usize::from(*object)]);
+        if !object {
+            ways.fits.retain(|f| stayed(&f.pose));
+        }
+        if ways.doubt.is_none() && !ways.fits.is_empty() {
+            return Ok(Found { ways, object: *object, tags, stickers });
+        }
+        // Ways to choose from help more than none.
+        if ways.doubt.is_some() && (unsure.is_none() || !ways.fits.is_empty()) {
+            unsure = Some(Found { ways, object: *object, tags, stickers });
+        }
+    }
+    unsure.ok_or("The two scans have nothing in common".into())
+}
+
+/// The place where everything that stands around fits together, if there is one far better than
+/// all others and all of both scans goes with it.
+fn unmoved(above: &Pair, whole: &Pair) -> Option<Fit> {
+    let fits = above.places();
+    let best = fits.first()?;
+    let clear = best.tight >= 0.12 && best.against < AGAINST && best.clean() > 0.5 && best.hold > 0.0005;
+    let alone = fits.get(1).is_none_or(|f| f.score() < 0.5 * best.score());
+    let fit = whole.at(best.pose, 2.0).filter(|_| clear && alone)?;
+    (fit.tight >= 0.12 && fit.against < 0.1 && fit.clean() > 0.5 && whole.between(&fit.pose, &best.pose) < SETTLE).then_some(fit)
+}
+
+/// Lays the plain stickers `b` on those of `a` by their pattern: the place, how many lie
+/// together, and whether that is certain. Only a part of them needs to be in both.
+fn pattern(a: &[Sticker], b: &[Sticker]) -> Option<(Pose, usize, bool)> {
+    /// Each is paired with so many next to it: what is in both lies side by side.
+    const NEXT: usize = 12;
+    /// Further apart than this, in mm, two are not the same.
+    const CLOSE: f64 = 1.5;
+    /// Places that are looked at closely.
+    const TRIES: usize = 300;
+    let plain = |all: &[Sticker]| all.iter().filter(|s| s.code.is_none()).copied().collect::<Vec<_>>();
+    let (mut a, b) = (plain(a), plain(b));
+    if a.len() < PATTERN || b.len() < PATTERN {
+        return None;
+    }
+    a.sort_by(|p, q| p.at[0].total_cmp(&q.at[0]));
+    let pairs = |all: &[Sticker]| -> Vec<(f64, usize, usize)> {
+        let mut pairs: Vec<(f64, usize, usize)> = (0..all.len()).flat_map(|i| {
+            let mut next: Vec<(f64, usize, usize)> = (0..all.len()).filter(|&j| j != i).map(|j| (distance(all[i].at, all[j].at), i, j)).filter(|p| p.0 > 8.0).collect();
+            next.sort_by(|p, q| p.0.total_cmp(&q.0));
+            next.truncate(NEXT);
+            next
+        }).collect();
+        pairs.sort_by(|p, q| p.0.total_cmp(&q.0));
+        pairs
+    };
+    let alike = |p: &Sticker, q: &Sticker| (p.radius - q.radius).abs() < 0.3 + 0.25 * p.radius.max(q.radius);
+    let way = |p: &Sticker, q: &Sticker| normalize(std::array::from_fn(|k| q.at[k] - p.at[k]));
+    let seen_from = |p: &Sticker, q: &Sticker| { let d = way(p, q); [dot(p.facing, d), dot(q.facing, d), dot(p.facing, q.facing)] };
+    let stand = |p: &Sticker, q: &Sticker| frame(p.at, q.at, normalize(std::array::from_fn(|k| p.facing[k] + q.facing[k])));
+    // Every one of `b` with the closest of `a`, each of those once.
+    let meet = |pose: &Pose, gate: f64| -> Vec<(Vec3, Vec3)> {
+        let mut used = vec![false; a.len()];
+        b.iter().filter_map(|s| {
+            let (at, facing) = (pose.apply(s.at), mul(&pose.r, s.facing));
+            let from = a.partition_point(|k| k.at[0] < at[0] - gate);
+            let (d, i) = (from..a.len()).take_while(|&i| a[i].at[0] < at[0] + gate).filter(|&i| !used[i] && alike(&a[i], s) && dot(a[i].facing, facing) > 0.8).map(|i| (distance(a[i].at, at), i)).min_by(|p, q| p.0.total_cmp(&q.0))?;
+            (d < gate).then(|| { used[i] = true; (s.at, a[i].at) })
+        }).collect()
+    };
+    let (there, mut tries) = (pairs(&a), Vec::new());
+    for (far, i, j) in pairs(&b) {
+        let (s, t) = (&b[i], &b[j]);
+        let (mine, stands) = (seen_from(s, t), stand(s, t));
+        // Facing each other they leave open how they are turned.
+        if mine[2] < -0.5 {
+            continue;
+        }
+        let from = there.partition_point(|p| p.0 < far - 1.0);
+        for &(_, k, l) in there[from..].iter().take_while(|p| p.0 < far + 1.0) {
+            let (p, q) = (&a[k], &a[l]);
+            if !alike(p, s) || !alike(q, t) || seen_from(p, q).iter().zip(mine).any(|(x, y)| (x - y).abs() > 0.2) {
+                continue;
+            }
+            let pose = stand(p, q).after(&stands.inverse());
+            let n = meet(&pose, 2.0 * CLOSE).len();
+            if n >= 3 {
+                tries.push((n, pose));
+            }
+        }
+    }
+    tries.sort_by_key(|t| std::cmp::Reverse(t.0));
+    let middle: Vec3 = std::array::from_fn(|k| b.iter().map(|s| s.at[k]).sum::<f64>() / b.len() as f64);
+    let mut found: Vec<(usize, Pose)> = Vec::new();
+    for (_, mut pose) in tries.into_iter().take(TRIES) {
+        for gate in [2.0, 2.0, 1.5, 1.0, 1.0] {
+            let on = meet(&pose, gate * CLOSE);
+            if on.len() >= 3 {
+                pose = solve_rigid(&on, pose).unwrap_or(pose);
+            }
+        }
+        let n = meet(&pose, CLOSE).len();
+        let same = |p: &Pose| distance(p.apply(middle), pose.apply(middle)) < 5.0 && p.distance(&pose).1 < 5.0;
+        match found.iter_mut().find(|f| same(&f.1)) {
+            Some(f) if f.0 < n => *f = (n, pose),
+            Some(_) => {}
+            None => found.push((n, pose)),
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let &(n, pose) = found.first().filter(|f| f.0 >= PATTERN)?;
+    // In a grid of stickers many places are about as good.
+    let alone = found.get(1).is_none_or(|f| f.0 + 1 < n && f.0 * 4 < n * 3);
+    Some((pose, n, n >= SURE && alone))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::both::tests::{block, parts, two};
+    use crate::depth::rotation;
+
+    fn sure(laid: Laid) -> Placed {
+        match laid {
+            Laid::Sure(placed) => placed,
+            Laid::Unsure(asked) => panic!("not sure: {}", asked.why),
+        }
+    }
+
+    fn off(pose: &Pose, right: &Pose, at: &[Vec3]) -> f64 {
+        at.iter().map(|&p| distance(pose.apply(p), right.apply(p))).fold(0.0, f64::max)
+    }
+
+    fn dots(seed: u64, n: usize) -> Vec<Sticker> {
+        let mut s = seed;
+        let mut next = || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; (s % 10_000) as f64 / 10_000.0 };
+        (0..n).map(|_| Sticker { at: [next() * 600.0, next() * 200.0, next() * 20.0], facing: [0.0, 0.0, 1.0], radius: 3.0, code: None }).collect()
+    }
+
+    /// Two parts of something long with stickers all over, of which only some are in both.
+    #[test]
+    fn stickers_in_both_parts_tell_the_place() {
+        let all = dots(0x1234_5678_9abc, 60);
+        let pose = Pose { r: rotation([0.4, -2.0, 1.0]), t: [100.0, 2000.0, -300.0] };
+        let back = pose.inverse();
+        let first: Vec<Sticker> = all.iter().filter(|s| s.at[0] < 360.0).copied().collect();
+        let second = |from: f64| -> Vec<Sticker> {
+            all.iter().enumerate().filter(|(_, s)| s.at[0] > from).map(|(i, s)| {
+                let rough = [i % 3, i % 5, i % 2].map(|v| v as f64 * 0.15 - 0.2);
+                Sticker { at: back.apply(std::array::from_fn(|k| s.at[k] + rough[k])), facing: mul(&back.r, s.facing), ..*s }
+            }).collect()
+        };
+        let common = all.iter().filter(|s| (240.0..360.0).contains(&s.at[0])).count();
+        let (found, n, sure) = pattern(&first, &second(240.0)).unwrap();
+        let by = off(&found, &pose, &[back.apply([300.0, 100.0, 0.0])]);
+        println!("{n} of {common} in both, {by:.2} mm off");
+        assert!(sure && n + 1 >= common && by < 0.6);
+        // Nothing in common, and a grid, which fits in many places.
+        assert!(pattern(&first, &second(360.0)).is_none_or(|p| !p.2));
+        let grid: Vec<Sticker> = (0..36).map(|i| Sticker { at: [f64::from(i % 6) * 30.0, f64::from(i / 6) * 30.0, 0.0], ..all[0] }).collect();
+        assert!(pattern(&grid, &grid[..18]).is_none_or(|p| !p.2));
+    }
+
+    #[test]
+    fn a_turned_object_is_noticed_on_the_same_table() {
+        let scans = std::env::temp_dir().join(format!("einstar-align-turned-{}", std::process::id()));
+        for shape in ["thing", "brick"] {
+            let dirs = two(&scans.join(shape), shape);
+            let [one, other] = dirs.map(|d| Scan::open(&d, false, &mut |_, _| true).unwrap());
+            // Where the table, and tags on it, would have it.
+            let around = one.whole.level().inverse().after(&other.whole.level());
+            let pair = Pair::new(one.thing(true).unwrap(), other.thing(true).unwrap());
+            println!("{shape}: {:.2} of it where nothing was, {:.2} against", pair.clash(&around), pair.there(around).against);
+            assert!(moved(&pair, &around));
+        }
+        std::fs::remove_dir_all(&scans).unwrap();
+    }
+
+    /// Without a known level, and with too little on the table to be sure.
+    #[test]
+    fn what_cannot_be_told_is_asked() {
+        let scans = std::env::temp_dir().join(format!("einstar-align-ask-{}", std::process::id()));
+        let ([a, b], right) = parts(&scans.join("room"), room, false);
+        let found = sure(place(&a, &b, None, &mut |_, _| true).unwrap());
+        let ([c, d], _) = parts(&scans.join("bare"), |_| 1e3, true);
+        let bare = place(&c, &d, None, &mut |_, _| true);
+        std::fs::remove_dir_all(&scans).unwrap();
+        let by = off(&found.pose, &right.0, &[right.1.apply([90.0, -30.0, 20.0]), right.1.apply([-90.0, 0.0, 50.0])]);
+        println!("{} {by:.2} mm off, a bare table: {}", found.how, match &bare { Ok(Laid::Sure(p)) => format!("sure, {}", p.say), Ok(Laid::Unsure(a)) => a.why.clone(), Err(e) => e.clone() });
+        assert!(by < 0.5 && !matches!(bare, Ok(Laid::Sure(_))));
+    }
+
+    /// Three blocks and a ledge on a table, each scan from one side and nothing moved.
+    fn room(p: Vec3) -> f64 {
+        let on = block(p, [-90.0, -25.0, 10.0], [22.0, 25.0, 15.0]).min(block(p, [10.0, -15.0, -35.0], [30.0, 15.0, 12.0]));
+        on.min(block(p, [85.0, -35.0, 30.0], [14.0, 35.0, 24.0])).min(block(p, [20.0, -8.0, 60.0], [40.0, 8.0, 9.0]))
+    }
+
+    #[test]
+    fn parts_of_something_bigger_are_laid_together() {
+        let scans = std::env::temp_dir().join(format!("einstar-align-parts-{}", std::process::id()));
+        let ([a, b], right) = parts(&scans, room, true);
+        let began = std::time::Instant::now();
+        let placed = sure(place(&a, &b, None, &mut |_, _| true).unwrap());
+        let took = began.elapsed();
+        let corners = [[0.0, 0.0, 0.0], [90.0, -30.0, 20.0], [-90.0, 0.0, 50.0]].map(|p| right.1.apply(p));
+        let by = off(&placed.pose, &right.0, &corners);
+        println!("{} {by:.2} mm off in {took:.1?}: {}", placed.how, placed.say);
+        assert!(placed.how == "shape" && by < 0.5);
+        // What is not there cannot be chosen.
+        let only = |p: Place| place(&a, &b, Some(&(p, [Pose::default(); 2])), &mut |_, _| true);
+        for (p, word) in [(Place::Tags, "tags"), (Place::Stickers, "stickers")] {
+            let why = only(p).err().unwrap();
+            assert!(why.contains(word), "{why}");
+        }
+        // Shown by hand, not quite right, in the scans' own spaces.
+        let shown = [[90.0, -70.0, 20.0], [-90.0, -50.0, 10.0], [20.0, -16.0, 60.0]].map(|p: Vec3| {
+            let there = right.0.apply(right.1.apply(p));
+            ([there[0] + 2.0, there[1], there[2] - 1.5], right.1.apply(p))
+        });
+        let hand = sure(only(Place::Points(shown.to_vec())).unwrap());
+        let by = off(&hand.pose, &right.0, &corners);
+        // One scan of both keeps all there was.
+        let (dir, told) = crate::both::join(&a, &b, &Place::Own(placed.pose), &scans, &mut |_, _| true).unwrap();
+        let joined = Scan::open(&dir, false, &mut |_, _| true).unwrap().whole.thing.spots.len();
+        let each = [&a, &b].map(|d| Scan::open(d, false, &mut |_, _| true).unwrap().whole.thing.spots.len());
+        std::fs::remove_dir_all(&scans).unwrap();
+        println!("{joined} spots of {each:?}, {told}");
+        assert!(joined > each[0].max(each[1]) * 11 / 10 && told["apart_after_mm"].as_f64().unwrap() < 0.3);
+        println!("by hand {by:.2} mm off: {}", hand.say);
+        assert!(hand.how == "chosen" && by < 0.5);
+    }
+
+    #[test]
+    fn what_someone_shows_counts_without_surfaces_in_both() {
+        let scans = std::env::temp_dir().join(format!("einstar-align-hand-{}", std::process::id()));
+        let [a, b] = two(&scans, "thing");
+        let far = [[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [0.0, 50.0, 0.0]].map(|p: Vec3| ([p[0] + 9000.0, p[1], p[2]], p));
+        let placed = sure(place(&a, &b, Some(&(Place::Points(far.to_vec()), [Pose::default(); 2])), &mut |_, _| true).unwrap());
+        std::fs::remove_dir_all(&scans).unwrap();
+        println!("{}", placed.say);
+        assert!(placed.overlap < 0.02 && placed.say.contains("Hardly any") && distance(placed.pose.t, [9000.0, 0.0, 0.0]) < 1e-3);
+    }
+}

@@ -24,6 +24,9 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.open` *b* | changes | Opens a saved scan; lights go off; then wait for ready |
 | `scan.copy` | files | Copies a saved scan under a new name |
 | `scan.rename` | changes | Gives a scan a title for people; its name here stays |
+| `scan.show` | changes | Shows another scan of the project beside the open one, or hides it |
+| `scan.place` | changes | Finds where a scan lies in its project; `to`, and `place` or `points`, when it is not sure; then wait for ready |
+| `scan.unplace` | changes | Forgets that place |
 | `scan.import` | files | Copies a scan into the open project or another one; the original stays as it is |
 | `scan.delete` | overwrites | Puts a scan into the Recycle Bin; `bytes` as `scan.list` gives them |
 | `project.list` | reads | Projects with their scans, the open one, and scans in none |
@@ -32,11 +35,11 @@ those marked with *b*; when one step is refused, none of it is done.
 | `project.close` | changes | Leaves the open project; new scans are on their own then |
 | `project.rename` | changes | Gives a project another title |
 | `project.delete` | overwrites | Puts a project with all its scans into the Recycle Bin; `scans` and `bytes` as `project.list` gives them |
-| `exstar.open` *b* | files | Makes a new scan from an EXStar project and opens it; then wait for ready |
+| `exstar.open` *b* | files | Makes a new scan from an EXStar project and opens it, or a project of one with several scans; then wait for ready |
 | `exstar.show` *b* | changes | Shows the finished model EXStar made of a project, to look at, measure and export |
-| `exstar.save` *b* | files | Saves the scan as a new EXStar project in a new folder; then wait for ready |
+| `exstar.save` *b* | files | Saves the scan, or with `whole_project` all scans in place, as a new EXStar project in a new folder; then wait for ready |
 | `scan.match` | reads | How two saved scans lie to each other, by numbered tags both saw |
-| `scan.advice` | reads | Holes and places seen badly, worst first, and what to do about them; while paused |
+| `scan.advice` | reads | Gaps nobody looked into yet, the largest first, and what to do about them; while paused |
 | `scan.check` *b* | changes | Shows that to the person on the model, or puts it away. Only when they ask |
 | `scan.fit` | reads | How two scans of one object lie on each other, also when it was turned over; takes some seconds |
 | `scan.join` *b* | files | Makes one new scan of two and opens it, without the table; then wait for ready |
@@ -73,7 +76,9 @@ those marked with *b*; when one step is refused, none of it is done.
 | `compare.result` | reads | The numbers, once it is sure; `within_mm` is the tolerance |
 | `compare.report` | files | Saves them as a PDF page with two views. Needs a confirmation only to replace a file |
 | `compare.close` *b* | changes | Forgets the reference |
+| `calibration.sheet` | files | Saves the printed calibration board as a PDF. Needs a confirmation only to replace a file |
 | `tags.sheet` | files | Saves an A4 sheet of numbered tags to print. Needs a confirmation only to replace a file |
+| `window.view` *b* | changes | Turns what the person sees to a side or a spot, to show them something. Same words as `model.picture` |
 | `camera.picture` | reads | What a camera sees (tool `screenshot`) |
 | `calibration.read` | reads | How a check or calibration goes, its result, which one is in use; `wait_s` waits for the end |
 | `calibration.check` | lights | Says from pictures of any scene how good the calibration is |
@@ -85,6 +90,7 @@ those marked with *b*; when one step is refused, none of it is done.
 Good to know:
 - While a project is open, `scan.new`, `exstar.open` and scanning put new scans into it. `scan.open` of a scan
   in another project, or in none, changes to that. What copies or deletes scans is refused while anything works.
+- `place` in `project.list` tells how a scan was put in place, against which one and how far apart they lie; null when it was not.
 - A scan with `copy_of` in `project.list` is a copy; the scan named there stays when it is deleted.
 - `scan.open`, `scan.refine` and `scan.back` only begin the work. Until it is done, more work of
   this kind and exports are refused, and while opening also settings. `scan.new` and `scan.cancel` stop it. Failures of the work itself show as `message` in the state.

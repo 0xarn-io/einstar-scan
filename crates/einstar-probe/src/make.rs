@@ -197,8 +197,9 @@ impl Made {
     }
 }
 
-fn read(data: &[u8], stickers: Vec<Sticker>) -> Option<Made> {
-    let rest = data.strip_prefix(MAGIC)?;
+/// What a file holds that begins with this: what is said about a mesh, and the mesh.
+pub fn unpacked(data: &[u8], magic: &[u8]) -> Option<(Value, Mesh)> {
+    let rest = data.strip_prefix(magic)?;
     let (size, rest) = rest.split_at_checked(4)?;
     let (head, rest) = rest.split_at_checked(u32::from_le_bytes(size.try_into().ok()?) as usize)?;
     let head: Value = serde_json::from_slice(head).ok()?;
@@ -213,10 +214,15 @@ fn read(data: &[u8], stickers: Vec<Sticker>) -> Option<Made> {
     if triangles.iter().flatten().any(|&i| i as usize >= corners.len()) {
         return None;
     }
+    Some((head, Mesh { corners, triangles }))
+}
+
+fn read(data: &[u8], stickers: Vec<Sticker>) -> Option<Made> {
+    let (head, mesh) = unpacked(data, MAGIC)?;
     let spacing = head["spacing_mm"].as_f64().filter(|s| (0.1..=10.0).contains(s))?;
     let (finish, [half, most, worst]) = (Finish::from_json(&head["finish"]), numbers(&head["apart_mm"])?);
     let level = pose_from(&head["level"])?;
-    let mut model = aside(|| Model::finished(Mesh { corners, triangles }, spacing, level, next_version()));
+    let mut model = aside(|| Model::finished(mesh, spacing, level, next_version()));
     model.stickers = stickers;
     Some(Made {
         make: Make::from_json(&head["settings"]).ok()?,
@@ -261,7 +267,10 @@ pub fn make(card: &Card, scan: &mut Scan, recording: &Recording, notes: &Notes, 
         }
         let mut grid = Scan::new(card, detail)?;
         (grid.range, grid.markers) = (scan.range, Ticked::default());
-        refine::rebuild(&mut grid, recording, &mut Notes { level: Some((level, table)), ..notes.clone() }, detail, &mut |_, share| go(0.1 + 0.7 * share).is_ok())?;
+        // A table that is left out takes more than half of the memory of most scans. Half of the
+        // height, as depths are not exact and the surface just above it must be whole.
+        let low = left.floor(detail, table).map(|f| f / 2.0);
+        refine::rebuild_above(&mut grid, recording, &mut Notes { level: Some((level, table)), ..notes.clone() }, detail, low, &mut |_, share| go(0.1 + 0.7 * share).is_ok())?;
         let corners = all(&mut grid)?;
         space = (grid.spacing(), grid.level);
         if detail < spacing && space.0 >= spacing {
@@ -603,7 +612,8 @@ mod tests {
             (scan.range, scan.markers) = (notes.range.unwrap_or(crate::scan::RANGE), Ticked::default());
             let spacing = notes.spacing.unwrap_or(1.0);
             refine::rebuild(&mut scan, &recording, &mut notes, spacing, &mut |_, _| true).unwrap();
-            println!("{dir}: {} frames, {} mm", scan.frames, scan.spacing());
+            let points = scan.corners().unwrap().len();
+            println!("{dir}: {} frames, {} mm, {points} points", scan.frames, scan.spacing());
             for how in &settings {
                 let (finish, began) = (Finish::from_json(&notes.finish), Instant::now());
                 let made = make(&card, &mut scan, &recording, &notes, &finish, &Make::from_json(how).unwrap(), &mut |_, share| { if std::env::var("STEPS").is_ok() { println!("    {share:.2} at {:.2} s", began.elapsed().as_secs_f64()); } true }).unwrap();
@@ -613,7 +623,7 @@ mod tests {
                 let one: Vec<u32> = mesh.corners.iter().map(|c| { let n = same.len() as u32; *same.entry(crate::volume::steps(c)).or_insert(n) }).collect();
                 let joined: Vec<[u32; 3]> = mesh.triangles.iter().map(|t| t.map(|i| one[i as usize])).filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).collect();
                 println!("  {how} {} {:?}", made.json(true, true)["apart_mm"], made.told);
-                println!("    {} triangles, {} mm, {:.1} s, flaws {} as numbered, {} by place, {} corners in a shared place", mesh.triangles.len(), made.model.spacing, made.seconds, fewer::flaws(&mesh.triangles), fewer::flaws(&joined), mesh.corners.len() as u32 - same.len() as u32 - count);
+                println!("    {} corners, {} triangles, {} mm, {:.1} s, flaws {} as numbered, {} by place, {} corners in a shared place", mesh.corners.len(), mesh.triangles.len(), made.model.spacing, made.seconds, fewer::flaws(&mesh.triangles), fewer::flaws(&joined), mesh.corners.len() as u32 - same.len() as u32 - count);
                 if let Ok(out) = std::env::var("PICTURES") {
                     // All of it, and its middle from close by.
                     for width in [None, Some(60.0)] {

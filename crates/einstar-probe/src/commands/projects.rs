@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::{leave, name_of, no, queue, Answer, Env, Kind, Refusal, BUSY, NO_SCAN, NO_SCAN_HINT};
+use crate::both::Place;
 use crate::export::Baking;
 use crate::joiner::Task;
 use crate::live::Joining;
-use crate::{frames, project};
+use crate::{frames, make, project};
 
 const NO_PROJECT: &str = "This project is not there";
 const NO_PROJECT_HINT: &str = "project.list gives the names";
@@ -110,15 +111,18 @@ fn changed(env: &Env) {
 
 pub fn list(env: &Env, _: &Value) -> Answer {
     let open = env.shared.lock().joining.project.clone();
+    let mesh = |dir: &Path| dir.join(make::FILE).metadata().ok().map(|m| m.len());
     let projects: Vec<_> = project::list(env.scans)
         .into_iter()
         .map(|name| {
             let dir = env.scans.join(&name);
-            let scans: Vec<_> = project::scans_in(&dir).into_iter().map(|e| json!({ "name": format!("{name}/{}", e.folder), "title": e.title, "bytes": e.bytes, "copy_of": project::original(env.scans, &dir.join(&e.folder)) })).collect();
+            let (hidden, places) = (project::hidden(&dir), project::places(&dir));
+            let place = |folder: &str| places.iter().find(|p| p.0 == folder).map(|p| p.1.json());
+            let scans: Vec<_> = project::scans_in(&dir).into_iter().map(|e| json!({ "name": format!("{name}/{}", e.folder), "title": e.title, "bytes": e.bytes, "hidden": hidden.contains(&e.folder), "place": place(&e.folder), "mesh": mesh(&dir.join(&e.folder)), "copy_of": project::original(env.scans, &dir.join(&e.folder)) })).collect();
             json!({ "name": name, "title": project::called(&dir), "scans": scans })
         })
         .collect();
-    let alone: Vec<_> = frames::list(env.scans).into_iter().map(|(name, bytes)| json!({ "title": project::title(&env.scans.join(&name)), "name": name, "bytes": bytes })).collect();
+    let alone: Vec<_> = frames::list(env.scans).into_iter().map(|(name, bytes)| json!({ "title": project::title(&env.scans.join(&name)), "mesh": mesh(&env.scans.join(&name)), "name": name, "bytes": bytes })).collect();
     Ok(json!({ "folder": env.scans, "open": open, "projects": projects, "scans": alone, "free": project::room(env.scans) }))
 }
 
@@ -171,6 +175,80 @@ pub fn rename_scan(env: &Env, p: &Value) -> Answer {
     project::entitle(&dir, &title).or_else(|e| no(Kind::Conflict, format!("The name could not be saved: {e}"), ""))?;
     changed(env);
     Ok(json!({ "title": title }))
+}
+
+/// Shows a scan of a project beside the open one, or hides it.
+pub fn show(env: &Env, p: &Value) -> Answer {
+    let (project, dir) = inside(env, p)?;
+    let show = p["show"] == true;
+    {
+        let _one = project::alone();
+        project::hide(&project, &last(&dir), !show).or_else(|e| no(Kind::Conflict, format!("This could not be saved: {e}"), ""))?;
+    }
+    changed(env);
+    Ok(json!({ "shown": show }))
+}
+
+/// The scan asked for and the project it is in.
+fn inside(env: &Env, p: &Value) -> Result<(PathBuf, PathBuf), Refusal> {
+    let dir = scan(env, p)?;
+    let Some(project) = dir.parent().filter(|d| *d != env.scans).map(Path::to_path_buf) else {
+        return no(Kind::Conflict, "This scan is in no project", "scan.import brings it into one");
+    };
+    Ok((project, dir))
+}
+
+/// Has it looked for where a scan lies in its project.
+pub fn place(env: &Env, p: &Value) -> Answer {
+    let (project, dir) = inside(env, p)?;
+    let others: Vec<PathBuf> = project::scans_in(&project).into_iter().map(|e| project.join(e.folder)).filter(|d| *d != dir).collect();
+    let told = super::told(p)?;
+    let against = if let Some(to) = p["to"].as_str() {
+        let Some(to) = frames::find(env.scans, to).filter(|d| others.contains(d)) else {
+            return no(Kind::Missing, "There is no such other scan in this project", "project.list gives the names");
+        };
+        vec![to]
+    } else {
+        let mut placed: Vec<PathBuf> = project::places(&project).into_iter().map(|(folder, _)| project.join(folder)).filter(|d| others.contains(d)).collect();
+        if placed.is_empty() {
+            let open = name_of(&env.shared.lock().joining).cloned().map(|n| env.scans.join(n));
+            placed.extend(others.iter().find(|d| open.as_ref() == Some(d)).or(others.first()).cloned());
+        }
+        placed
+    };
+    if against.is_empty() {
+        return no(Kind::Conflict, "There is no other scan in this project to put it against", "");
+    }
+    let told = match (told, &against[..]) {
+        (Place::Found, _) => None,
+        (told, [to]) => {
+            // As both stand now, which is what was told goes by.
+            let stands = |d: &Path| frames::Notes::load(d).map(|n| n.level.map(|l| l.0).unwrap_or_default()).or_else(|e| no(Kind::Conflict, e, ""));
+            Some((told, [stands(to)?, stands(&dir)?]))
+        }
+        _ => return no(Kind::Bad, "Say against which scan", "Give to, too"),
+    };
+    let mut done = no(Kind::Conflict, BUSY, super::WAIT);
+    env.shared.update(|s| {
+        if s.joining.on || s.joining.baking.is_some() {
+            return;
+        }
+        done = queue(s, Task::Put(against, dir, told), "placing", false);
+        if done.is_ok() {
+            s.joining.adding = None;
+        }
+    });
+    done
+}
+
+pub fn unplace(env: &Env, p: &Value) -> Answer {
+    let (project, dir) = inside(env, p)?;
+    {
+        let _one = project::alone();
+        project::lay(&project, &last(&dir), None).or_else(|e| no(Kind::Conflict, format!("This could not be saved: {e}"), ""))?;
+    }
+    changed(env);
+    Ok(json!({ "name": project::name_of(env.scans, &dir) }))
 }
 
 /// Copies another scan into a project. That one stays as it is.

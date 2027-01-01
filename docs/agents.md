@@ -1,7 +1,8 @@
 # Using the scanner with AI agents
 
 An AI agent such as Claude Code can run the scanner program for you: start and pause a scan while you hold
-the scanner, tell you what is missing, then refine, clean up, measure and save the model. It uses the same
+the scanner, tell you what is missing, then refine, clean up, repair, measure and save the model, compare it with
+the file it was made from, and turn your view to what it means. It uses the same
 commands as the buttons, and you see everything it does in the live view.
 
 There are two ways: the assistant in the program's window, or an agent outside that you connect to it.
@@ -54,10 +55,11 @@ Opening one of the other two switches the lights off.
 
 ## Connect Claude Code from outside
 
-Start the live view as usual. Then, once, in PowerShell in the folder of this repository:
+Start the program as usual. Then, once, open PowerShell in the folder that `einstar-probe.exe` is in (`target/release`
+if you built it yourself):
 
 ```powershell
-claude mcp add --scope user einstar -- "$PWD/target/release/einstar-probe.exe" --mcp
+claude mcp add --scope user einstar -- "$PWD/einstar-probe.exe" --mcp
 ```
 
 From the next session on, Claude Code has the scanner's tools. Say for example "Scan the thing on my table
@@ -67,7 +69,7 @@ To take it out again: `claude mcp remove --scope user einstar`.
 
 ## Connect other agents from outside
 
-In the lines below, put the folder of this repository in place of `C:/path/to/einstar-scan`.
+In the lines below, put the folder that `einstar-probe.exe` is in, in place of `C:/path/to/einstar-scan`.
 
 Most take these lines in their settings file for MCP servers (Claude Desktop, Cursor and others):
 
@@ -75,7 +77,7 @@ Most take these lines in their settings file for MCP servers (Claude Desktop, Cu
 {
   "mcpServers": {
     "einstar": {
-      "command": "C:/path/to/einstar-scan/target/release/einstar-probe.exe",
+      "command": "C:/path/to/einstar-scan/einstar-probe.exe",
       "args": ["--mcp"]
     }
   }
@@ -86,16 +88,16 @@ Codex, in `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.einstar]
-command = 'C:/path/to/einstar-scan/target/release/einstar-probe.exe'
+command = 'C:/path/to/einstar-scan/einstar-probe.exe'
 args = ["--mcp"]
 ```
 
-Agents that connect by address can use `http://127.0.0.1:8317/mcp` while the live view runs. That way they can
+Agents that connect by address can use `http://127.0.0.1:8317/mcp` while the program runs. That way they can
 switch the lights on only while the program's window is open, or its page in a browser.
 
-## Without the live view
+## Without the window
 
-For saved scans only, no live view is needed. Add these words after `--mcp`:
+For saved scans only, the program need not be open. Add these words after `--mcp`, with the folder your scans are in:
 
 ```
 --headless --scans C:/path/to/einstar-scan/scans
@@ -110,7 +112,7 @@ For saved scans only, no live view is needed. Add these words after `--mcp`:
   has to confirm. They go to the Recycle Bin, and you can bring them back from there. Refining and taking back frames change a saved scan; an
   agent has to confirm that too, as well as undoing all cuts at once, and is told to work on a copy.
 - **Files.** An agent can save files anywhere on this computer's drives, but only models (PLY, STL, OBJ, ASC, GLB, 3MF, and the material and picture of an OBJ with photos),
-  sheets of tags (PDF, SVG), comparisons with a reference (PDF) and new EXStar projects. It has to confirm before it replaces a file; an EXStar
+  sheets of tags (PDF, SVG), the calibration sheet and comparisons with a reference (PDF), outlines (DXF) and new EXStar projects. It has to confirm before it replaces a file; an EXStar
   project never replaces anything. Pictures it takes from the shell never replace one.
 - **The scanner itself.** Nothing an agent can call changes the scanner's calibration, firmware or memory.
   An agent can check the calibration and make a better one, which is kept on this computer; it has to confirm
@@ -118,5 +120,5 @@ For saved scans only, no live view is needed. Add these words after `--mcp`:
 - While an agent is connected, Windows does not let the program file be replaced. Close the agent before
   installing a new version.
 
-Skill files that explain scanning to agents are in `skills/einstar-scanning`. The program hands them out
+Skill files that explain scanning to agents are in `skills/einstar-scanning` of the source code. The program hands them out
 itself; agents that read skills from a folder can be given that folder.

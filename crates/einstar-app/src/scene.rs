@@ -9,7 +9,7 @@ use crate::camera::{dot, multiply, Axes, Camera, M4, V3};
 use crate::edit::Picked;
 use crate::hidden::Hidden;
 use crate::pictures::{spots, ColorCamera, Depth, Geometry, Spot};
-use crate::{Mesh, Piece};
+use crate::{Lay, Mesh, Piece};
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -28,6 +28,8 @@ pub enum Colours {
     Camera = 1,
     Plain = 2,
     Quality = 4,
+    /// As the program made them, in even light: they are read off a scale.
+    Even = 5,
 }
 
 /// A joined model in the card's memory.
@@ -114,6 +116,37 @@ impl Shelf {
 /// Notes what goes wrong on the card from now on, for `checked`.
 pub fn watched(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 3] {
     [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::OutOfMemory].map(|f| device.push_error_scope(f))
+}
+
+/// The model on the screen and the one shown before it, so that going back and forth between the
+/// points and the mesh copies nothing.
+#[derive(Default)]
+pub struct Shelves {
+    now: Shelf,
+    before: Option<Shelf>,
+}
+
+impl Shelves {
+    /// Lets go of the one before, if it is not asked for again. Says whether there still is one.
+    pub fn tidy(&mut self, has: impl Fn(u64) -> bool) -> bool {
+        self.before.take_if(|b| !has(b.epoch));
+        self.before.is_some()
+    }
+
+    /// As `Shelf::take`. `has` tells which epochs may be asked for again.
+    pub fn take(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &dyn Mesh, has: impl Fn(u64) -> bool) -> Result<Model, String> {
+        if self.now.epoch != mesh.epoch() {
+            let back = self.before.take().filter(|b| b.epoch == mesh.epoch()).unwrap_or_default();
+            self.before = Some(std::mem::replace(&mut self.now, back));
+        }
+        self.tidy(has);
+        let taken = self.now.take(device, queue, mesh);
+        if taken.is_err() {
+            // What is wanted now goes first, when it is tried again.
+            self.before = None;
+        }
+        taken
+    }
 }
 
 /// What went wrong on the card meanwhile.
@@ -243,11 +276,32 @@ pub struct Scene {
     pub model: Option<Arc<Model>>,
     /// What is chosen of it.
     pub picked: Option<Picked>,
+    /// Those shown beside it, each with its own numbers for the shaders.
+    others: Vec<(Arc<Model>, Lay, wgpu::Buffer, wgpu::BindGroup)>,
+    layout: wgpu::BindGroupLayout,
+    /// Leaves those out.
+    pub alone: bool,
     /// How it was last seen.
     camera: Option<Camera>,
     pub hidden: Hidden,
     /// The same for what the scanner sees now.
     pub hidden_now: Hidden,
+}
+
+/// The way back of a turn and a shift.
+fn undone(m: &M4) -> M4 {
+    let turned: [f64; 3] = std::array::from_fn(|i| -(0..3).map(|k| m[i * 4 + k] * m[12 + k]).sum::<f64>());
+    std::array::from_fn(|i| match (i / 4, i % 4) {
+        (3, 3) => 1.0,
+        (_, 3) => 0.0,
+        (3, row) => turned[row],
+        (column, row) => m[row * 4 + column],
+    })
+}
+
+/// A box around a box that was moved.
+fn moved(bounds: [V3; 2], by: &M4) -> Option<[V3; 2]> {
+    (0..8).map(|k| crate::camera::place(by, std::array::from_fn(|i| bounds[k >> i & 1][i]))).map(|p| [p, p]).reduce(both)
 }
 
 impl Scene {
@@ -346,6 +400,9 @@ impl Scene {
             paper: [[46.0, 52.0, 64.0], [59.0, 65.0, 76.0], [82.0, 89.0, 102.0], [110.0, 171.0, 235.0], [255.0, 107.0, 94.0]].map(|c| c.map(|v| v / 255.0)),
             numbers,
             bound,
+            others: Vec::new(),
+            layout: all_layout,
+            alone: false,
             live_layout,
             shade_layout,
             finish_layout,
@@ -430,6 +487,32 @@ impl Scene {
         }
     }
 
+    /// Takes the scans that are shown beside the model.
+    pub fn beside(&mut self, models: Vec<(Arc<Model>, Lay)>) {
+        self.others = models
+            .into_iter()
+            .map(|(m, lay)| {
+                let numbers = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("others"), size: self.numbers.size(), usage: self.numbers.usage(), mapped_at_creation: false });
+                let bound = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("others"), layout: &self.layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: numbers.as_entire_binding() }] });
+                (m, lay, numbers, bound)
+            })
+            .collect();
+    }
+
+    /// Where most of those shown beside the model are.
+    pub fn bounds_beside(&self) -> Option<[V3; 2]> {
+        self.others.iter().filter_map(|(m, lay, ..)| moved(m.bounds?, &multiply(&self.stands(m, lay), &undone(&m.level)))).reduce(both)
+    }
+
+    /// From the own space of one of those to where it is drawn.
+    fn stands(&self, m: &Model, lay: &Lay) -> M4 {
+        match lay {
+            Lay::Alone => m.level,
+            Lay::In(place) => *place,
+            Lay::On(place) => self.model.as_ref().map_or(m.level, |a| multiply(&a.level, place)),
+        }
+    }
+
     /// The picture last drawn, and its size.
     pub fn picture(&self) -> Option<(&wgpu::TextureView, [u32; 2])> {
         self.targets.as_ref().map(|t| (&t.result, t.size))
@@ -439,7 +522,10 @@ impl Scene {
         if self.targets.as_ref().is_none_or(|t| t.size != look.size) {
             self.resize(look.size);
         }
-        self.queue.write_buffer(&self.numbers, 0, bytemuck::cast_slice(&self.describe(look)));
+        self.queue.write_buffer(&self.numbers, 0, bytemuck::cast_slice(&self.describe(look, self.model.as_ref().map(|m| (&**m, m.level)))));
+        for (model, lay, numbers, _) in &self.others {
+            self.queue.write_buffer(numbers, 0, bytemuck::cast_slice(&self.describe(look, Some((model, self.stands(model, lay))))));
+        }
         let Some(t) = &self.targets else { return };
         let [r, g, b] = self.paper[0].map(f64::from);
         let back = wgpu::Color { r, g, b, a: 1.0 };
@@ -460,12 +546,13 @@ impl Scene {
                 }),
                 ..Default::default()
             });
-            pass.set_bind_group(0, &self.bound, &[]);
-            if let Some(m) = &self.model {
+            let others = self.others.iter().filter(|_| !self.alone).map(|(m, lay, _, bound)| (m, self.stands(m, lay), bound));
+            for (m, level, bound) in self.model.iter().map(|m| (m, m.level, &self.bound)).chain(others) {
+                pass.set_bind_group(0, bound, &[]);
                 let aspect = f64::from(look.size[0]) / f64::from(look.size[1].max(1));
                 let k = m.spacing;
                 let grid = [k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, 1.0];
-                let whole = multiply(&multiply(&look.camera.view(aspect), &m.level), &grid);
+                let whole = multiply(&multiply(&look.camera.view(aspect), &level), &grid);
                 let size = k * f64::from(look.size[1]) / 2.0 / look.camera.slope(aspect)[1];
                 pass.set_pipeline(if m.cloud { &self.dots } else { &self.mesh });
                 for part in &m.parts {
@@ -492,6 +579,7 @@ impl Scene {
                     }
                 }
             }
+            pass.set_bind_group(0, &self.bound, &[]);
             if let (Some(live), Some(_)) = (&self.live, look.live) {
                 pass.set_pipeline(if look.marking { &self.mark } else { &self.surface });
                 pass.set_bind_group(1, &live.bound, &[]);
@@ -532,7 +620,10 @@ impl Scene {
     /// Another picture of the same, aside from the one that is shown.
     pub fn snap(&mut self, look: &Look) -> Option<egui::ColorImage> {
         let shown = (self.targets.take(), self.camera.take());
+        // This scan only, not those beside it.
+        let alone = std::mem::replace(&mut self.alone, true);
         self.draw(look);
+        self.alone = alone;
         let (aside, _) = (self.targets.take(), self.camera.take());
         (self.targets, self.camera) = shown;
         let [wide, high] = look.size;
@@ -560,7 +651,7 @@ impl Scene {
         self.hidden.update(&self.device, &self.queue, &t.found, camera, known) | self.hidden_now.update(&self.device, &self.queue, &t.found, camera, now)
     }
 
-    fn describe(&self, look: &Look) -> Vec<f32> {
+    fn describe(&self, look: &Look, model: Option<(&Model, M4)>) -> Vec<f32> {
         let c = look.camera;
         let aspect = f64::from(look.size[0]) / f64::from(look.size[1].max(1));
         let ([sx, sy], [near, far], Axes { back, .. }) = (c.slope(aspect), c.clip(), c.axes());
@@ -574,9 +665,9 @@ impl Scene {
             (column, row) => k.turn[row][column],
         });
         let place = look.live.or(look.scanner.map(|s| s.0)).unwrap_or(&crate::camera::UPRIGHT);
-        let (level, spacing) = self.model.as_ref().map_or((crate::camera::UPRIGHT, 1.0), |m| (m.level, m.spacing));
+        let (level, spacing) = model.map_or((crate::camera::UPRIGHT, 1.0), |(m, level)| (level, m.spacing));
         // Without a colour picture the live surface has no camera colour.
-        let mode = if self.model.is_none() && (look.colours == Colours::Quality || look.colours == Colours::Camera && !colored) { Colours::Plain } else { look.colours };
+        let mode = if model.is_none() && (look.colours == Colours::Quality || look.colours == Colours::Camera && !colored) { Colours::Plain } else { look.colours };
         let lost = matches!(look.scanner, Some((_, true)));
         let line = self.paper[if lost { 4 } else { 3 }].map(f64::from);
         let reach = if c.held.is_some() { c.distance } else { 60.0 };
@@ -646,6 +737,11 @@ impl Scene {
         dot(point, point).is_finite().then_some(point)
     }
 
+}
+
+/// A box around two.
+pub fn both(a: [V3; 2], b: [V3; 2]) -> [V3; 2] {
+    [std::array::from_fn(|k| a[0][k].min(b[0][k])), std::array::from_fn(|k| a[1][k].max(b[1][k]))]
 }
 
 /// Distance between the grid's lines, in mm.
@@ -767,6 +863,28 @@ mod tests {
     }
 
     #[test]
+    fn going_back_to_the_model_before_copies_nothing() {
+        let (device, queue) = card();
+        let (mut shelves, points, mut mesh) = (Shelves::default(), plate(false), plate(true));
+        mesh.epoch = 2;
+        let take = |shelves: &mut Shelves, mesh: &Sheet, has: bool| shelves.take(&device, &queue, mesh, |_| has).unwrap().parts;
+        let same = |a: &[Arc<Part>], b: &[Arc<Part>]| a.len() == 25 && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b));
+        let (one, two) = (take(&mut shelves, &points, true), take(&mut shelves, &mesh, true));
+        assert!(same(&one, &take(&mut shelves, &points, true)) && same(&two, &take(&mut shelves, &mesh, true)));
+        // Another scan, or scanning: what was there before must not take room.
+        assert!(same(&two, &take(&mut shelves, &mesh, false)) && !same(&one, &take(&mut shelves, &points, true)));
+        // So it is when nothing new is to be shown, as at the beginning of a long job.
+        take(&mut shelves, &mesh, true);
+        assert!(shelves.tidy(|epoch| epoch == 1) && !shelves.tidy(|_| false));
+        // Of three, the oldest goes.
+        let mut third = plate(true);
+        third.epoch = 3;
+        let (one, two) = (take(&mut shelves, &points, true), take(&mut shelves, &mesh, true));
+        take(&mut shelves, &third, true);
+        assert!(same(&two, &take(&mut shelves, &mesh, true)) && !same(&one, &take(&mut shelves, &points, true)));
+    }
+
+    #[test]
     fn draws_a_part_as_fine_as_it_can_be_seen() {
         let (device, queue) = card();
         let model = Shelf::default().take(&device, &queue, &plate(true)).unwrap();
@@ -826,6 +944,41 @@ mod tests {
         scene.model = None;
         scene.draw(&Look { camera: &camera, colours: Colours::Quality, size: [300, 200], live: None, marking: false, grid: true, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
         assert!(scene.pick([150.0, 100.0], &camera).is_none());
+    }
+
+    #[test]
+    fn several_scans_are_drawn_each_where_it_lies() {
+        let (device, queue) = card();
+        let mut scene = Scene::new(&device, &queue);
+        let take = |surface, aside: f64| {
+            let mut m = Shelf::default().take(&device, &queue, &plate(surface)).unwrap();
+            m.level[12] += aside;
+            m.bounds = Some([[aside, 0.0, 50.0], [aside + 200.0, 200.0, 50.0]]);
+            Arc::new(m)
+        };
+        scene.model = Some(take(true, 0.0));
+        scene.beside(vec![(take(true, 400.0), Lay::Alone), (take(false, -400.0), Lay::Alone)]);
+        let camera = Camera::framed((0.0, 1.2), [100.0, 100.0, 50.0], 700.0, 1.6);
+        let found = |scene: &mut Scene, x: f64| {
+            scene.draw(&Look { camera: &camera, colours: Colours::Plain, size: [640, 400], live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 0.0 });
+            let (m, at) = (camera.view(1.6), [x, 100.0, 50.0, 1.0]);
+            let [a, b, w] = [0, 1, 3].map(|row| (0..4).map(|k| m[k * 4 + row] * at[k]).sum::<f64>());
+            let p = [(a / w + 1.0) * 320.0, (1.0 - b / w) * 200.0];
+            scene.pick(p, &camera).is_some_and(|f| length(crate::camera::add(f, [x, 100.0, 50.0], -1.0)) < 6.0)
+        };
+        assert_eq!([100.0, 500.0, -300.0, 300.0].map(|x| found(&mut scene, x)), [true, true, true, false]);
+        scene.alone = true;
+        assert_eq!([100.0, 500.0, -300.0].map(|x| found(&mut scene, x)), [true, false, false]);
+        assert!(scene.bounds_beside().is_some_and(|[a, b]| a[0] < -350.0 && b[0] > 550.0));
+        // One that was put in place goes with the one it lies on, not as it stands by itself.
+        scene.alone = false;
+        let aside = std::array::from_fn(|i| match i { 12 => 300.0, i if i % 5 == 0 => 1.0, _ => 0.0 });
+        let other = take(true, -400.0);
+        for lay in [Lay::On(aside), Lay::In(multiply(&scene.model.as_ref().unwrap().level, &aside))] {
+            scene.beside(vec![(other.clone(), lay)]);
+            assert_eq!([100.0, 400.0, -300.0].map(|x| found(&mut scene, x)), [true, true, false]);
+            assert!(scene.bounds_beside().is_some_and(|[a, b]| a[0] > 250.0 && b[0] > 450.0 && b[0] < 650.0));
+        }
     }
 
     #[test]

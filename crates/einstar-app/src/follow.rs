@@ -1,7 +1,8 @@
 //! Threads that bring news to the window, so that it only has to draw.
 
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 
 use egui::ColorImage;
 use serde_json::Value;
@@ -9,9 +10,9 @@ use serde_json::Value;
 use crate::calibrate::Desk;
 use crate::camera::M4;
 use crate::pictures::{spots, Depth, Geometry, Mark, Pictures, Spot};
-use crate::scene::{Model, Shelf};
+use crate::scene::{Model, Shelf, Shelves};
 use crate::status::{Status, COLOR, DEPTH};
-use crate::Host;
+use crate::{Host, Lay};
 
 #[derive(Default)]
 pub struct News {
@@ -98,23 +99,74 @@ pub fn follow(host: Arc<dyn Host>, ctx: egui::Context) -> Receiver<News> {
     news
 }
 
+/// The same for the scans that are shown beside it, all of them each time. Says which ones had
+/// no room, and why.
+pub fn others(host: Arc<dyn Host>, ctx: egui::Context, device: wgpu::Device, queue: wgpu::Queue) -> (Sender<()>, Receiver<(Vec<(Arc<Model>, Lay)>, Option<String>)>) {
+    let (ask, asked) = channel();
+    let (out, loaded) = channel();
+    std::thread::spawn(move || {
+        let mut had: Vec<(u64, Arc<Model>)> = Vec::new();
+        while asked.recv().is_ok() {
+            // Only the last time counts when it was asked several times.
+            while asked.try_recv().is_ok() {}
+            let all = host.others();
+            let shown = |had: &[(u64, Arc<Model>)]| all.iter().filter_map(|(mesh, lay)| Some((had.iter().find(|h| h.0 == mesh.epoch())?.1.clone(), *lay))).collect::<Vec<_>>();
+            // Lets go of the others first, and so does the picture: a scan may be waiting for that room.
+            let before = had.len();
+            had.retain(|h| all.iter().any(|(m, _)| m.epoch() == h.0));
+            if had.len() < before {
+                if out.send((shown(&had), None)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+            let mut trouble = None;
+            for (mesh, _) in all.iter() {
+                if had.iter().any(|h| h.0 == mesh.epoch()) {
+                    continue;
+                }
+                match Shelf::default().take(&device, &queue, &**mesh) {
+                    Ok(model) => had.push((mesh.epoch(), Arc::new(model))),
+                    Err(why) => trouble = Some(why),
+                }
+            }
+            if out.send((shown(&had), trouble)).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+        }
+    });
+    (ask, loaded)
+}
+
 /// Copies the program's model to the graphics card whenever it is asked to.
 /// Without a model there is nothing to say; otherwise says which one could not be shown, and why.
 pub fn loader(host: Arc<dyn Host>, ctx: egui::Context, device: wgpu::Device, queue: wgpu::Queue) -> (Sender<()>, Receiver<Option<Result<Model, String>>>) {
     let (ask, asked) = channel();
     let (out, loaded) = channel();
     std::thread::spawn(move || {
-        let mut shelf = Shelf::default();
-        while asked.recv().is_ok() {
+        let mut shelves = Shelves::default();
+        let mut spare = false;
+        loop {
+            // The model before makes room as soon as scanning or a long job begins.
+            match if spare { asked.recv_timeout(Duration::from_millis(300)) } else { asked.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    spare = shelves.tidy(|epoch| host.keeps(epoch));
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
             let mesh = host.model();
             if mesh.is_none() {
-                shelf = Shelf::default();
+                shelves = Shelves::default();
             }
-            let model = mesh.map(|mesh| shelf.take(&device, &queue, &*mesh));
+            let model = mesh.map(|mesh| shelves.take(&device, &queue, &*mesh, |epoch| host.keeps(epoch)));
             if out.send(model).is_err() {
                 return;
             }
             ctx.request_repaint();
+            spare = shelves.tidy(|epoch| host.keeps(epoch));
         }
     });
     (ask, loaded)

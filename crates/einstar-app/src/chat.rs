@@ -986,7 +986,13 @@ impl Chat {
         // One types on after any of these: the letters must not go to the keys of the window.
         let mut back = send || stop;
         ui.horizontal(|ui| {
-            back |= ui_kit::checkbox(ui, "Attach view", &mut self.picture).backing_on_hover_text("Sends a picture of the 3D view with your message").clicked();
+            // Without a model no picture goes along, whatever was ticked; the tick comes back with one.
+            let mut none = false;
+            let wish = if self.model { &mut self.picture } else { &mut none };
+            back |= ui.add_enabled_ui(self.model, |ui| ui_kit::checkbox(ui, "Attach view", wish)).inner
+                .backing_on_hover_text("Sends a picture of the 3D view with your message")
+                .backing_on_disabled_hover_text("Nothing to take a picture of yet: scan something or open a scan")
+                .clicked();
             let (own, level) = (self.chosen().filter(|a| !a.permission.is_empty()), self.level());
             let (_, name, about) = ASKS.iter().find(|a| a.0 == level).unwrap_or(&ASKS[0]);
             let mut chosen = None;

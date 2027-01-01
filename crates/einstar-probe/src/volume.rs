@@ -31,6 +31,7 @@ const POOLS: usize = 8;
 const FIRST: usize = 2 << 30;
 /// Memory that has to stay free for the screen and other programs when another one is added.
 const SPARE: u64 = 1 << 30;
+const MOMENT: std::time::Duration = std::time::Duration::from_millis(300);
 /// Most tiles that can have bricks.
 const BLOCKS: usize = 1 << 15;
 /// Bricks per row of workgroups; each brick takes two groups.
@@ -46,7 +47,7 @@ const COUNTS: usize = 20;
 const GROUPS: usize = 20;
 const MARKS: usize = 32;
 const LISTS: usize = MARKS + TILES.pow(3) / 4;
-const PARAMS: usize = 256;
+const PARAMS: usize = 272;
 /// About so many changed tiles are fetched in one go, unless more have new surface, and the
 /// others wait for this many goes at most. The simulated table is small.
 const AT_ONCE: usize = if cfg!(test) { 4 } else { 48 };
@@ -54,6 +55,14 @@ const MOST_TURNS: usize = 8;
 
 /// One mesh corner, packed as `find_corners` in the shader describes.
 pub type Corner = [u32; 4];
+/// Asks a second time a moment later if the answer is no.
+fn again(ask: impl Fn() -> bool) -> bool {
+    ask() || {
+        std::thread::sleep(MOMENT);
+        ask()
+    }
+}
+
 /// The surface by the number of the tile, the corners of each sorted by `cube_id`.
 pub type Tiles = BTreeMap<u32, Arc<Vec<Corner>>>;
 
@@ -98,10 +107,14 @@ pub struct Volume {
     pub spacing: f64,
     /// How often there was no room left and the grid was made coarser.
     pub coarser: u32,
-    /// That was because the card had no more memory to give, not because the model is too big.
+    /// That was, at least once, because the card had no more memory to give, not because the model
+    /// is too big.
     pub short: bool,
     /// Something was beyond the sides of the grid.
     pub outside: bool,
+    /// Takes grid space to the levelled space, and the height there from which on the surface is
+    /// wanted. What lies lower gets no bricks, but still shows what is empty.
+    pub above: Option<(Pose, f64)>,
     /// The surface as last fetched, how many tiles had changed then, whether some of those
     /// still wait, and whose turn it was.
     tiles: Tiles,
@@ -213,6 +226,7 @@ impl Volume {
             coarser: 0,
             short: false,
             outside: false,
+            above: None,
             tiles: Tiles::new(),
             changed: 0,
             behind: false,
@@ -234,6 +248,11 @@ impl Volume {
             bindings,
             steps: Steps { open, reserve, pick_seen, blend, cast, pick_wanted, count, find, list_coarser, fill_coarser, empty_free, list_again, enter_again },
         })
+    }
+
+    #[cfg(test)]
+    pub fn bricks(&self) -> usize {
+        self.used
     }
 
     /// Length of a side in mm.
@@ -274,10 +293,13 @@ impl Volume {
 
     /// Whether another pool can be added without taking memory other programs need.
     fn can_grow(&self) -> bool {
-        self.pools.len() < self.most && self.card.allows((self.chunk * 4096) as u64) && {
-            let first = self.room() * 4096 < FIRST;
-            self.card.free().map_or(first, |free| free > (self.chunk * 4096) as u64 + if first { SPARE / 2 } else { SPARE })
-        }
+        self.pools.len() < self.most && self.card.allows((self.chunk * 4096) as u64) && self.spare()
+    }
+
+    /// Whether other programs left enough for another pool.
+    fn spare(&self) -> bool {
+        let first = self.room() * 4096 < FIRST;
+        self.card.free().map_or(first, |free| free > (self.chunk * 4096) as u64 + if first { SPARE / 2 } else { SPARE })
     }
 
     /// There is little room left and no way to get more.
@@ -287,7 +309,10 @@ impl Volume {
 
     /// Makes room for more bricks.
     fn grow(&mut self) -> bool {
-        let new = if self.can_grow() { self.card.try_buffer(self.chunk * 4096, Use::STORAGE | Use::COPY_DST) } else { None };
+        // Another program, or the window of this one, may need much for a moment only, and getting
+        // coarser lasts.
+        let can = self.pools.len() < self.most && again(|| self.can_grow());
+        let new = if can { self.card.try_buffer(self.chunk * 4096, Use::STORAGE | Use::COPY_DST) } else { None };
         let grown = new.is_some();
         self.pools.extend(new);
         if grown {
@@ -362,7 +387,9 @@ impl Volume {
         for v in [self.size.0, self.size.1, size.0, size.1, rays.0, rays.1, RAY_STEP, CORNERS, tiles[0], tiles[1], tiles[2], tiles[3], self.room(), coarser[0], coarser[1], 0] {
             data.extend((v as u32).to_le_bytes());
         }
-        data.resize(PARAMS, 0);
+        let above = self.above.as_ref().map_or([0.0, 0.0, 0.0, 1.0], |(level, low)| [level.r[2][0], level.r[2][1], level.r[2][2], level.t[2] - low]);
+        data.extend(bytes(&above.map(|v| v as f32)));
+        debug_assert_eq!(data.len(), PARAMS);
         self.card.queue.write_buffer(&self.params, 0, &data);
     }
 
@@ -402,7 +429,7 @@ impl Volume {
             // Those that got no room are counted too.
             self.card.queue.write_buffer(&self.store, 4, &(self.used as u32).to_le_bytes());
             if blocks > BLOCKS || !self.grow() {
-                self.short = blocks <= BLOCKS && self.pools.len() < self.most;
+                self.short |= blocks <= BLOCKS && self.pools.len() < self.most;
                 if let Some(most) = self.card.most.filter(|_| self.short) {
                     eprintln!("The model gets coarser than {} mm: this program may take {} MB of the graphics card.", self.spacing, most >> 20);
                 }
@@ -414,9 +441,10 @@ impl Volume {
         self.card.check()
     }
 
-    /// What the scanner would see of the model from `pose`.
-    pub fn look(&self, pose: &Pose) -> Result<Sight, String> {
-        self.set(pose, 0.0, None, [0; 4], [0; 2], 1.0);
+    /// What the scanner would see of the model from `pose`. With `smooth` the surface directions
+    /// are taken over at least 1 mm: a finer model then agrees more where it is right.
+    pub fn look(&self, pose: &Pose, smooth: bool) -> Result<Sight, String> {
+        self.set(pose, 0.0, None, [usize::from(smooth), 0, 0, 0], [0; 2], 1.0);
         let size = self.rays();
         let commands = self.pass(&[(&self.steps.cast, [size.0.div_ceil(8), size.1.div_ceil(8), 1])]);
         let hits = self.card.fetch(commands, &self.seen, size.0 * size.1 * 32, |data| {
@@ -617,8 +645,15 @@ mod tests {
     }
 
     #[test]
+    fn one_bad_answer_does_not_count() {
+        let asked = std::cell::Cell::new(0);
+        let ask = |right: u32| { asked.set(0); again(|| { asked.set(asked.get() + 1); asked.get() >= right }) };
+        assert_eq!([(ask(1), asked.get()), (ask(2), asked.get()), (ask(3), asked.get())], [(true, 1), (true, 2), (false, 2)]);
+    }
+
+    #[test]
     fn gets_coarser_instead_of_passing_the_limit() {
-        let Ok(mut card) = Card::open() else { return };
+        let mut card = Card::open().unwrap();
         let (whole, ..) = turned(&card, 0.5, 1 << 18, 1);
         let small = (whole.used / 6).next_power_of_two();
         drop(whole);
@@ -637,7 +672,7 @@ mod tests {
 
     #[test]
     fn grows_and_then_gets_coarser() {
-        let Ok(card) = Card::open() else { return };
+        let card = Card::open().unwrap();
         let (whole, corners, _) = turned(&card, 0.5, 1 << 18, 1);
         assert_eq!((whole.coarser, whole.pools.len()), (0, 1));
         // The same from many small pools.
@@ -657,7 +692,7 @@ mod tests {
         assert!(at(&off, 0.5) < at(&best, 0.5) + 0.02 && at(&off, 0.95) < at(&best, 0.95) + 0.05);
         // It looks the same from the scanner too.
         let from = Pose { t: place(40.0).t.map(|v| v + 500.0), ..place(40.0) };
-        let seen = coarser.look(&from).unwrap();
+        let seen = coarser.look(&from, false).unwrap();
         let far = seen.hits.iter().flatten().map(|h| scene(h.0.map(|v| f64::from(v) - 500.0), true).abs());
         assert!(far.clone().count() > seen.hits.len() / 2 && far.fold(0.0, f64::max) < 4.0);
         // All places are in use once: what became free has been taken again or is empty.

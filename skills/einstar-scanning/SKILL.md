@@ -1,6 +1,6 @@
 ---
 name: einstar-scanning
-description: Runs the Einstar handheld 3D scanner program for a person holding the scanner, and judges, refines, cleans up, measures and saves scans. Use when asked to scan an object, continue or check a scan, open or refine a saved scan, or export a scanned model as PLY, STL or OBJ.
+description: Runs the Einstar handheld 3D scanner program for a person holding the scanner, and judges, refines, cleans up, repairs, measures, compares and saves scans. Use when asked to scan an object, continue or check a scan, open or refine a saved scan, put scans into a project, join two scans, repair or edit a scanned mesh, compare a part with its CAD model, or export a scanned model as PLY, STL, 3MF or OBJ.
 ---
 
 # Scanning with the Einstar
@@ -80,7 +80,7 @@ Scanning. If the person switched, do not switch back without a reason.
    550. In `screenshot {"of": "left"}` much red means overexposed: `scanner.brightness` down; very dark: up.
    With stickers or tags, tick the kinds that are really there with `markers.tick`, and no others:
    letters and signs are easily taken for stickers of other sizes. What is ticked stays so for the next scan,
-   so untick what an earlier one needed and this one does not have. `seen` in the state says how many are in view. It is null while no kind is ticked or the colour
+   so untick what an earlier one needed and this one does not have. A saved scan brings its own ticks when it is opened. `seen` in the state says how many are in view. It is null while no kind is ticked or the colour
    light is off, as they are found only with it.
 5. **Scan.** `scan.start` with confirm. Tell the person to begin at one side and move slowly, about
    a hand's width a second, always keeping some of what was already scanned in view.
@@ -99,10 +99,21 @@ Scanning. If the person switched, do not switch back without a reason.
    After a bump or when someone's hand got in, `scan.back` takes the last frames out.
 8. **Stop** the lights: `scanner.stop`, then `wait {"for": "lights_off"}`.
 
+Scans of one thing or one job belong in a project: `project.new {"title": ...}` before the first scan. What is scanned
+or imported while it is open goes into it. Scans are then named `project/scan`; take the names from `project.list` or
+`scan.list` and do not put them together yourself. `scan.rename` changes only the title people see.
+
 To scan the other side, pause, start a new scan, have the object turned over and scan again. Some of the
 object must be in both, such as its walls all around; a tag or two stuck to the object itself help with plain
 or regular shapes. Then `scan.join {"name": first, "other": second}` and `wait {"for": "ready"}`: it makes a new
 scan of both, without the table, and keeps the two. If the `message` says that it was not sure, see `scan.fit`.
+
+Scans of one thing or one job belong in a project: `project.new {"title": ...}` before the first scan; new scans made
+while it is open, and scans imported into it, go into it. `project.list` shows all. Scans are then named `project/scan`;
+take the names from `project.list` or `scan.list` and do not put them together yourself. `scan.rename` changes only the
+title people see. To see several scans of a project as one thing, `scan.place {"name": ...}` finds where one lies on the
+others, and `wait {"for": "ready"}`. It changes nothing in the scans. Neighbours need something in common: a part of the
+object, or stickers or tags that stay on it. If the `message` says that it was not sure, see `scan.fit`.
 
 ## Finish a scan
 
@@ -128,6 +139,9 @@ scan of both, without the table, and keeps the two. If the `message` says that i
    out is as usual, not as last time. To measure something exactly, make it with `"smooth": "off"`.
 4. Check: `model.check`, which is of the mesh now, and a measure the person knows: `model.measure` with two
    pixels of a picture.
+   To show the person a spot, `window.view {"centre": [x, y, z], "width_mm": 40, "from": "right"}` turns their own
+   view there; without `centre` all of the model shows. Say what they are looking at. `watched: false` means that
+   nobody has the window or the page open. A `screenshot` is only for you and turns nothing.
 5. Save: `model.export {"format": "stl"}`. Without `path` the file goes into `exports`. PLY keeps colours
    and normals, STL and 3MF are for printing, OBJ for most other programs, ASC is the points alone as plain text.
    GLB is one file with the colour photos on the surface, for viewers and Blender: the best one for colours. If a
@@ -149,7 +163,12 @@ To tell how far a part is from how it should be, as a file from a CAD program or
    scanned was not checked. Then half, most and the furthest to both sides, and where; look at the picture how large
    that spot is. Tell `note`, if there is one. Say that this is a handheld scanner, good to about 0.1 mm at best,
    and no certified measurement.
-6. `compare.report {}` saves a page as PDF.
+6. Show the person the worst spot: `window.view` with `centre` at `inside_at` or `outside_at` and `width_mm` 20 to 40.
+7. `compare.report {}` saves a page as PDF.
+
+Only one reference is kept at a time. When it is not clear which of several files is right, open one after the other and
+write down the numbers of each, as the next one forgets them. A file that stays `sure: false` with no `ways` does not
+fit. Open the right one again at the end, so that the window shows it.
 
 The reference is laid where most of it fits best, not by holes or faces named in a drawing. If the whole part is
 bent or has another size, the error is spread over all of it. Of a part scanned mostly from one side, an even error
@@ -185,7 +204,8 @@ Making the mesh anew loses all edits: `model.mesh` is refused then until the per
 - Make a solid with exact faces (STEP), or put back a shape that was never scanned.
 - Undo `scan.refine` or `scan.back`; hence the copy.
 - Correct a measure by scaling. If straight things come out bent or known measures are off by the same share
-  everywhere, tell the person and offer `calibration.check`.
+  everywhere, tell the person and offer `calibration.check`. If the board is not at hand, `calibration.sheet`
+  saves a sheet to print at 100 % and lay flat.
 - Open projects of scanning programs other than EXStar, or change one: `exstar.save` always makes a new one.
 
 ## Report

@@ -40,6 +40,7 @@ pub struct Dot {
 }
 
 /// What one frame saw.
+#[derive(Clone)]
 pub struct View {
     /// From the scan's space into the frame's.
     pub into: Pose,
@@ -61,6 +62,16 @@ pub struct Thing {
     cuts: (Vec<Cut>, Pose),
     /// There is no table to tell by, and much that does not hang together.
     mixed: bool,
+}
+
+/// A scan taken apart.
+pub struct Split {
+    /// All it shows.
+    pub whole: Thing,
+    /// The same without the table, if there is one and something on it.
+    pub above: Option<Thing>,
+    /// The object alone, or why none can be made out.
+    pub object: Result<Thing, String>,
 }
 
 /// The cube and roughly which way it faces, so that both sides of a thin wall stay apart.
@@ -90,6 +101,10 @@ fn add(sums: &mut Sums, key: Key, at: Vec3, facing: Vec3, n: f64, aimed: f64) {
 impl Thing {
     /// Reads the scan in a folder. What was cut away of its model does not count.
     pub fn of(recording: &Recording, notes: &Notes, progress: Progress) -> Result<Self, String> {
+        Thing::split(recording, notes, progress)?.object
+    }
+
+    pub fn split(recording: &Recording, notes: &Notes, progress: Progress) -> Result<Split, String> {
         let range = notes.range.unwrap_or(RANGE);
         let placed: Vec<(usize, Pose)> = recording.poses(notes).into_iter().enumerate().filter_map(|(i, p)| Some((i, p?))).collect();
         let picked: Vec<_> = placed.iter().step_by(placed.len().div_ceil(FRAMES).max(1)).collect();
@@ -131,16 +146,22 @@ impl Thing {
         let level = notes.level.map(|l| l.0).unwrap_or_default();
         let finish = Finish::from_json(&notes.finish);
         let table = table(&spots, notes);
-        spots.retain(|(s, _)| table.is_none_or(|t| t.apply(s.at)[2] > FLOOR) && !finish.cuts.iter().any(|c| c.hides(level.apply(s.at))));
+        spots.retain(|(s, _)| !finish.cuts.iter().any(|c| c.hides(level.apply(s.at))));
+        let whole = Thing::made(large(&spots, &pieces(&spots)), views.clone(), None, (finish.cuts.clone(), level));
+        if whole.spots.is_empty() {
+            return Err("There is no surface in one of the scans".into());
+        }
+        spots.retain(|(s, _)| table.is_none_or(|t| t.apply(s.at)[2] > FLOOR));
         let pieces = pieces(&spots);
+        let above = Some(large(&spots, &pieces)).filter(|s| table.is_some() && !s.is_empty()).map(|s| Thing::made(s, views.clone(), table, (finish.cuts.clone(), level)));
         let spots = if table.is_some() && finish.cuts.is_empty() { main(&spots, &pieces) } else { large(&spots, &pieces) };
         if spots.is_empty() {
-            return Err("No object can be made out in one of the scans".into());
+            return Ok(Split { whole, above, object: Err("No object can be made out in one of the scans".into()) });
         }
         // Without a table to tell by, all that was there counts as the object.
         let most = pieces.first().map_or(0, Vec::len);
         let mixed = table.is_none() && finish.cuts.is_empty() && most * 5 < spots.len() * 3;
-        Ok(Thing { mixed, ..Thing::made(spots, views, table, (finish.cuts, level)) })
+        Ok(Split { whole, above, object: Ok(Thing { mixed, ..Thing::made(spots, views, table, (finish.cuts, level)) }) })
     }
 
     pub fn made(spots: Vec<Spot>, views: Vec<View>, table: Option<Pose>, cuts: (Vec<Cut>, Pose)) -> Self {

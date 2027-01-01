@@ -20,7 +20,7 @@ pub struct Place {
 pub const PLACES: [Place; 3] = [
     Place { id: "scanning", name: "Scanning", icon: "scan", about: "Capture the object with the scanner", tabs: &[("scan", "Scan"), ("setup", "Setup"), ("view", "View")], ramp: AccentRamp::Main },
     Place { id: "processing", name: "Processing", icon: "mesh", about: "From the points to a finished mesh", tabs: &[("points", "Points"), ("mesh", "Mesh"), ("edit", "Edit"), ("view", "View")], ramp: AccentRamp::Surface },
-    Place { id: "inspection", name: "Inspection", icon: "measure", about: "Look at the result and measure it", tabs: &[("measure", "Measure"), ("view", "View")], ramp: AccentRamp::Render },
+    Place { id: "inspection", name: "Inspection", icon: "measure", about: "Look at the result, measure it and compare it with a model", tabs: &[("measure", "Measure"), ("compare", "Compare"), ("view", "View")], ramp: AccentRamp::Render },
 ];
 
 /// Which tab is open in each workspace.
@@ -53,6 +53,10 @@ impl Tabs {
         }
         if now.scan.adding.is_some() && was.scan.adding.is_none() {
             self.open(here, "points");
+        }
+        // Begun by an agent or from the tree, too.
+        if now.scan.comparing.as_ref().is_some_and(|c| was.scan.comparing.as_ref().is_none_or(|w| w.id != c.id)) {
+            self.open(Workspace::Inspection, "compare");
         }
         if now.scan.on && !was.scan.on {
             self.open(Workspace::Scanning, "scan");

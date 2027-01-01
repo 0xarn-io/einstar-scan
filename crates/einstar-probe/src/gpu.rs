@@ -1,5 +1,6 @@
 //! Stereo matching on a graphics card: the slow steps of `depth`, in `gpu.wgsl`.
 
+use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,17 +49,27 @@ pub struct Card {
     staging: Arc<Mutex<Option<wgpu::Buffer>>>,
 }
 
-fn limit(named: Option<String>) -> Result<Option<u64>, String> {
+fn limit(named: Option<OsString>) -> Result<Option<u64>, String> {
     let Some(named) = named else { return Ok(TESTS) };
     // A limit that is not understood must not count as none.
-    let mb: u64 = named.trim().parse().map_err(|_| format!("{LIMIT} is \"{named}\", and should be a number of MB"))?;
-    Ok(Some(mb << 20))
+    let bytes = named.to_str().and_then(|n| n.trim().parse::<u64>().ok()).and_then(|mb| mb.checked_mul(1 << 20));
+    bytes.map(Some).ok_or_else(|| format!("{LIMIT} is {named:?}, and should be a number of MB"))
 }
 
 impl Card {
     /// Only separate graphics cards: built-in ones share the processor's slower memory.
     pub fn open() -> Result<Self, String> {
-        let most = limit(std::env::var(LIMIT).ok())?;
+        let opened = Self::opened();
+        // A test that leaves out what needs a card would pass without having tested anything, also
+        // when the card is only full.
+        if let (true, Err(e)) = (cfg!(test), &opened) {
+            panic!("not tested, as the graphics card could not be opened: {e}");
+        }
+        opened
+    }
+
+    fn opened() -> Result<Self, String> {
+        let most = limit(std::env::var_os(LIMIT))?;
         // Loading the driver twice at the same moment can fail.
         static OPENING: Mutex<()> = Mutex::new(());
         let _one_at_a_time = OPENING.lock().unwrap();
@@ -426,8 +437,10 @@ mod tests {
     #[test]
     fn a_program_stays_below_its_limit() {
         assert_eq!((limit(None), limit(Some(" 3000 ".into()))), (Ok(TESTS), Ok(Some(3000 << 20))));
-        assert!(limit(Some("3 GB".into())).is_err_and(|e| e.contains(LIMIT)));
-        let Ok(mut card) = Card::open() else { return };
+        for wrong in ["3 GB", "", "-1", "17592186044416"] {
+            assert!(limit(Some(wrong.into())).is_err_and(|e| e.contains(LIMIT)), "{wrong}");
+        }
+        let mut card = Card::open().unwrap();
         let Some((all, used)) = card.memory() else { return println!("the driver does not tell") };
         println!("the card: {} MB for this program, {} MB in use by it, {} MB free", all >> 20, used >> 20, card.free().unwrap() >> 20);
         // What other programs have counts, too. They may give some back between the two questions.

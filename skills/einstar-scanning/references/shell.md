@@ -7,7 +7,7 @@ The same commands, with the same checks, in the program `einstar-probe`. Answers
 einstar-probe --commands                                       # all commands with parameters
 einstar-probe --call state.read
 einstar-probe --call scan.detail --with mm=0.5
-einstar-probe --call scan.open --with "name=2026-12-31 19-10-05"
+einstar-probe --call scan.open --with "name=chair refined"
 einstar-probe --call state.wait --with for=ready
 einstar-probe --call model.picture --with from=top --with show=seen --out top.png
 einstar-probe --call model.export --with format=stl

@@ -222,6 +222,22 @@ fn a_question_is_answered_in_the_card() {
     assert_eq!(s.sent(), one("answer", json!({ "id": 7, "yes": true, "always": true })));
 }
 
+/// The box does not promise a picture when there is nothing to take one of.
+#[test]
+fn the_view_is_attached_only_with_a_model() {
+    let mut s = Stage::new(&talking("ready", json!([HELLO()])));
+    for (model, ticked) in [(false, false), (true, true), (false, true)] {
+        s.chat.model = model;
+        s.settle();
+        if !(ticked && !model) {
+            s.press("Attach view");
+        }
+        assert_eq!(s.chat.picture, ticked, "with a model: {model}");
+    }
+    s.press("Attach view");
+    assert!(s.chat.picture, "the tick waits for the next model");
+}
+
 /// What the person refused or stopped did not go wrong, and is not shown as if it had.
 #[test]
 fn a_step_the_person_ended_is_no_failure() {

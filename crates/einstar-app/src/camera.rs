@@ -52,7 +52,7 @@ pub const HOME: (f64, f64) = (-0.4, 0.6155);
 /// Without a model the view starts nearly where the scanner is, as only that side is seen.
 pub const HOME_LIVE: (f64, f64) = (-0.3, 0.2);
 /// How close to straight up or down the view may get.
-const TOP: f64 = PI / 2.0 - 1e-4;
+pub const TOP: f64 = PI / 2.0 - 1e-4;
 /// Closest and farthest the eye may be from what it looks at.
 const DISTANCE: std::ops::RangeInclusive<f64> = 8.0..=5000.0;
 
@@ -276,6 +276,12 @@ impl Camera {
         Camera { target: middle, yaw, pitch, roll: 0.0, distance: radius / (FOV / 2.0).sin() * (1.0 / aspect).max(1.0) * 0.95, held: None }
     }
 
+    /// Looks at a point so that `width` mm fit across.
+    pub fn at_spot((yaw, pitch): (f64, f64), spot: V3, width: f64, aspect: f64) -> Self {
+        let distance = width / 2.0 / ((FOV / 2.0).tan() * aspect);
+        Camera { target: spot, yaw, pitch, roll: 0.0, distance: distance.clamp(*DISTANCE.start(), *DISTANCE.end()), held: None }
+    }
+
     /// Leaves the scanner's view, staying where it was but upright.
     pub fn let_go(&mut self) {
         if let Some(h) = self.held.take() {
@@ -406,6 +412,14 @@ mod tests {
         near(&s[..2], &[0.3, -0.6]);
         near(&[c.depth(s[2]).unwrap()], &[180.0]);
         assert_eq!(c.depth(0.0), None);
+    }
+
+    #[test]
+    fn a_spot_fills_the_width_asked_for() {
+        let c = Camera::at_spot((-PI / 2.0, 0.0), [5.0, 6.0, 7.0], 40.0, 1.6);
+        // From the right: what is farther back is farther right in the picture.
+        near(&on_screen(&c, [5.0, 26.0, 7.0], 1.6)[..2], &[1.0, 0.0]);
+        near(&on_screen(&c, [5.0, 6.0, 7.0], 1.6)[..2], &[0.0, 0.0]);
     }
 
     #[test]

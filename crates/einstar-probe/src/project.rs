@@ -14,13 +14,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::{bin, frames, history};
+use crate::bin;
+use crate::calibration::Vec3;
+use crate::frames::{self, Notes, Recording};
+use crate::history;
+use crate::track::Pose;
 
 const FILE: &str = "project.json";
 /// What a person calls a scan. It lies with the scan, so that it goes along when that moves.
 const TITLE: &str = "title.json";
 /// All that the program itself writes into the folder of a scan. Nothing else is deleted.
-const OURS: [&str; 11] = ["frames.bin", "frames.part", "frames.bin.part", "scan.json", "scan.json.new", "mesh.bin", "mesh.bin.new", history::FILE, "picture.png", TITLE, "title.json.new"];
+const OURS: [&str; 13] = ["frames.bin", "frames.part", "frames.bin.part", "scan.json", "scan.json.new", "mesh.bin", "mesh.bin.new", history::FILE, "picture.png", TITLE, "title.json.new", "look.bin", "look.bin.new"];
 const PROJECTS_OWN: [&str; 3] = [FILE, "project.json.new", "project.json.bad"];
 /// What is being deleted is called so while it is looked at, and is no scan then.
 const GOING: &str = ".deleted ";
@@ -87,6 +91,105 @@ pub fn scans_in(dir: &Path) -> Vec<Entry> {
     let mut all = frames::list(dir);
     all.sort_by(|a, b| (place(&a.0), &a.0).cmp(&(place(&b.0), &b.0)));
     all.into_iter().map(|(folder, bytes)| Entry { title: title(&dir.join(&folder)), folder, bytes }).collect()
+}
+
+/// The folders of its scans that are not to be shown beside the open one.
+pub fn hidden(dir: &Path) -> Vec<String> {
+    read(dir).unwrap_or_default()["hidden"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect()
+}
+
+pub fn hide(dir: &Path, folder: &str, hide: bool) -> Result<(), String> {
+    change(dir, |v| {
+        let mut all: Vec<Value> = v["hidden"].as_array().cloned().unwrap_or_default();
+        all.retain(|n| *n != *folder);
+        if hide {
+            all.push(folder.into());
+        }
+        v["hidden"] = all.into();
+    })
+}
+
+/// Where a scan lies in its project. That space is the one of the first scan others were put
+/// against, as it stood then.
+#[derive(Clone, Debug)]
+pub struct Lies {
+    /// From the scan's own space, which its frames are in, to the project's.
+    pub pose: Pose,
+    /// By `tags`, `stickers` or `shape`, `chosen` by someone, as in the project of `exstar` it
+    /// came from, or the `first` one.
+    pub how: String,
+    /// The folder of the scan it was put against, the share that lies together, and how far
+    /// apart that is, in mm.
+    pub to: Option<String>,
+    pub overlap: f64,
+    pub apart: f64,
+}
+
+impl Lies {
+    pub fn json(&self) -> Value {
+        json!({ "how": self.how, "to": self.to, "overlap": self.overlap, "apart_mm": self.apart })
+    }
+}
+
+/// The scans of a project that were put in place, by folder.
+pub fn places(dir: &Path) -> Vec<(String, Lies)> {
+    let about = read(dir).unwrap_or_default();
+    let place = |s: &Value| {
+        let (folder, p) = (s["folder"].as_str()?, &s["place"]);
+        let seen: Vec<(usize, Pose)> = p["seen"].as_array()?.iter().filter_map(|c| Some((c[0].as_u64()? as usize, frames::pose_from(&c[1])?))).collect();
+        let pose = frames::pose_from(&p["pose"])?.after(&moved(&dir.join(folder), &seen).inverse());
+        let number = |key: &str| p[key].as_f64().unwrap_or_default();
+        Some((folder.to_string(), Lies { pose, how: p["how"].as_str()?.into(), to: p["to"].as_str().map(String::from), overlap: number("overlap"), apart: number("apart_mm") }))
+    };
+    about["scans"].as_array().into_iter().flatten().filter_map(place).filter(|(folder, _)| dir.join(folder).is_dir()).collect()
+}
+
+/// Takes the second scan's own space to the first one's, if both were put in place in the
+/// same project.
+pub fn between(first: &Path, second: &Path) -> Option<Pose> {
+    let dir = first.parent().filter(|d| second.parent() == Some(*d))?;
+    let all = places(dir);
+    let [a, b] = [first, second].map(|scan| all.iter().find(|p| scan.file_name().is_some_and(|n| *n == *p.0)).map(|p| p.1.pose));
+    Some(a?.inverse().after(&b?))
+}
+
+/// How the scan's own space has moved since its cameras were where `seen` says. Refining moves
+/// that as a whole, and each camera a little by itself: the one in the middle of all tells.
+fn moved(scan: &Path, seen: &[(usize, Pose)]) -> Pose {
+    let notes = Notes::load(scan).unwrap_or_default();
+    let moves: Vec<Pose> = seen.iter().filter_map(|(k, old)| Some(notes.poses.get(*k).copied()??.after(&old.inverse()))).collect();
+    // Compared where the cameras are, as the space may begin far away from there.
+    let middle: Vec3 = std::array::from_fn(|i| seen.iter().map(|c| c.1.t[i]).sum::<f64>() / seen.len().max(1) as f64);
+    let at = |m: &Pose| Pose { r: m.r, t: m.apply(middle) };
+    let off = |a: &Pose| moves.iter().map(|b| { let (mm, degrees) = at(a).distance(&at(b)); mm + 5.0 * degrees }).sum::<f64>();
+    moves.iter().min_by(|a, b| off(a).total_cmp(&off(b))).copied().unwrap_or_default()
+}
+
+/// Writes down where a scan lies, or that it is not put in place any more.
+pub fn lay(dir: &Path, folder: &str, lies: Option<&Lies>) -> Result<(), String> {
+    let place = match lies {
+        None => Value::Null,
+        Some(l) => {
+            let scan = dir.join(folder);
+            let poses = Recording::open(&scan)?.poses(&Notes::load(&scan)?);
+            let all: Vec<(usize, Pose)> = poses.iter().enumerate().filter_map(|(k, p)| Some((k, (*p)?))).collect();
+            let seen: Vec<Value> = all.iter().step_by(all.len().div_ceil(16).max(1)).map(|(k, p)| json!([k, frames::pose_json(p)])).collect();
+            let mut v = l.json();
+            (v["pose"], v["seen"]) = (frames::pose_json(&l.pose), seen.into());
+            v
+        }
+    };
+    change(dir, |v| {
+        if !v["scans"].is_array() {
+            v["scans"] = json!([]);
+        }
+        let list = v["scans"].as_array_mut().expect("just made");
+        let at = list.iter().position(|s| s["folder"] == *folder).unwrap_or_else(|| {
+            list.push(json!({ "folder": folder }));
+            list.len() - 1
+        });
+        list[at]["place"] = place;
+    })
 }
 
 /// The scan of a project that was open last.
@@ -311,7 +414,7 @@ fn strike(v: &mut Value, folder: &str) {
 }
 
 /// Names a new scan last in the file of its project. Without that it is a scan of it, too.
-fn enter(project: &Path, scan: &Path) {
+pub fn enter(project: &Path, scan: &Path) {
     if !project.join(FILE).is_file() {
         return;
     }
@@ -575,6 +678,36 @@ mod tests {
         drop(recover(&scans).unwrap());
         assert!(!scans.join(".in-use").exists());
         assert!(std::fs::read_dir(&p).unwrap().count() == 1 && a.join("frames.bin").metadata().unwrap().len() == 9 << 20);
+        std::fs::remove_dir_all(&scans).unwrap();
+    }
+
+    #[test]
+    fn a_place_stays_when_the_scan_is_refined() {
+        let scans = folder("lies");
+        let p = create(&scans, "P").unwrap();
+        let [a, _] = crate::both::tests::two(&p, "thing");
+        let poses = Recording::open(&a).unwrap().poses(&Notes::load(&a).unwrap());
+        let turn = |degrees: f64, t| { let (s, c) = degrees.to_radians().sin_cos(); Pose { r: [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], t } };
+        let lies = Lies { pose: turn(40.0, [100.0, 20.0, -5.0]), how: "tags".into(), to: Some("second".into()), overlap: 0.4, apart: 0.1 };
+        lay(&p, "first", Some(&lies)).unwrap();
+        let now = || { let all = places(&p); assert_eq!(all.len(), 1); all[0].1.pose };
+        let middle = poses[3].unwrap().t;
+        // How far off a place is where the scan is.
+        let off = |a: &Pose, b: &Pose| { let at = |m: &Pose| Pose { r: m.r, t: m.apply(middle) }; at(a).distance(&at(b)) };
+        assert!(off(&now(), &lies.pose).0 < 1e-6);
+        // The space moves as a whole, each camera a little by itself, and one goes far off.
+        let by = turn(0.0, [8.0, -16.0, 24.0]);
+        let mut notes = Notes::load(&a).unwrap();
+        let little = |k: usize, p: Pose| { let t = by.apply(p.t); Pose { r: turn(0.01 * (k % 3) as f64, [0.0; 3]).after(&p).r, t: [t[0] + 0.02 * (k % 5) as f64, t[1], t[2] + if k == 0 { 90.0 } else { 0.0 }] } };
+        notes.poses = poses.iter().enumerate().map(|(k, p)| p.map(|p| little(k, p))).collect();
+        notes.save(&a).unwrap();
+        let (now_there, right) = (now(), lies.pose.after(&by.inverse()));
+        let there = |m: &Pose| Pose { r: m.r, t: m.apply(by.apply(middle)) };
+        let (mm, degrees) = there(&now_there).distance(&there(&right));
+        assert!(mm < 0.3 && degrees < 0.05, "{mm} {degrees}");
+        // Its entry goes along with everything else that is known of it.
+        lay(&p, "first", None).unwrap();
+        assert!(places(&p).is_empty() && names(&p).contains(&"first".to_string()));
         std::fs::remove_dir_all(&scans).unwrap();
     }
 

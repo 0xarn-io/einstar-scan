@@ -28,9 +28,9 @@ impl Hint {
     /// A name for programs, and words for people.
     pub fn json(self) -> Value {
         let (name, say) = match self {
-            Hint::Lost => ("lost", "Lost: go back to a part that is already scanned"),
-            Hint::Near => ("near", "Too near: move back a little"),
-            Hint::Far => ("far", "Too far: go closer"),
+            Hint::Lost => ("lost", "Lost: go back to a part you already scanned"),
+            Hint::Near => ("near", "Too close: move back a little"),
+            Hint::Far => ("far", "Too far away: move closer"),
         };
         json!({ "name": name, "say": say })
     }

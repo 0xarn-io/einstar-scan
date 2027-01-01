@@ -154,25 +154,20 @@ impl Spot {
     }
 }
 
-/// Where the scan should be better, found after a pause.
+/// Gaps the scanner never looked into, found when someone asks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Thin {
     /// The model it was found on.
     pub version: u64,
     pub advice: String,
-    /// The places, and in a few words what is wrong there.
-    pub spots: Vec<(Spot, &'static str)>,
+    /// The gaps, each with its edge on the surface.
+    pub spots: Vec<(Spot, Vec<V3>)>,
 }
 
 pub fn thin(v: &Value) -> Option<Thin> {
     let spots = v["spots"].as_array()?.iter().filter_map(|s| {
-        let why = match s["kind"].as_str()? {
-            "hole" => "Nothing seen here",
-            "far" => "Seen from too far away",
-            "slant" => "Seen only at a slant",
-            _ => "Seen too little",
-        };
-        Some((Spot { at: vec![numbers(&s["at"])?], facing: numbers(&s["facing"])?, radius: s["radius_mm"].as_f64()?, id: None, known: true }, why))
+        let edge = s["edge"].as_array()?.iter().map(numbers).collect::<Option<Vec<V3>>>()?;
+        Some((Spot { at: vec![numbers(&s["at"])?], facing: numbers(&s["facing"])?, radius: s["radius_mm"].as_f64()?, id: None, known: true }, edge))
     });
     Some(Thin { version: v["version"].as_u64()?, advice: v["advice"].as_str()?.into(), spots: spots.collect() })
 }

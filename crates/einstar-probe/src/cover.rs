@@ -6,7 +6,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::calibration::{mul, Vec3};
 use crate::finish::{length, minus};
-use crate::track::{Pose, Surface};
+use crate::track::{dot, Pose, Surface};
 
 /// How wide a cell is, in mm.
 pub const CELL: f64 = 8.0;
@@ -18,6 +18,11 @@ const WELL: [f64; 2] = [180.0, 550.0];
 const SQUARE: f32 = 0.5;
 /// Seen well so often, the noise is gone and more looks add little.
 pub const ENOUGH: u16 = 15;
+/// From between these distances, in mm, and this squarely, one looks into a gap.
+const INTO: [f64; 2] = [180.0, 600.0];
+const STRAIGHT: f64 = 0.6;
+/// What was seen less often than this may be noise, and hides nothing behind it.
+const SOLID: u16 = 3;
 
 #[derive(Clone, Copy, Default)]
 pub struct Cell {
@@ -60,6 +65,9 @@ pub struct Cover {
     frame: u32,
     /// Where the last frame was taken from.
     pub last: Option<Pose>,
+    /// Where every frame was taken from, and the lens and size of its depth image.
+    views: Vec<Pose>,
+    lens: ([f64; 3], (usize, usize)),
     /// Where the scanner was first, and how far from there it has been, in mm.
     first: Option<Vec3>,
     pub moved: f64,
@@ -84,6 +92,8 @@ impl Cover {
     pub fn add(&mut self, surface: &Surface, pose: &Pose) {
         self.frame += 1;
         self.last = Some(*pose);
+        self.views.push(*pose);
+        self.lens = (surface.lens, surface.size);
         self.moved = self.moved.max(length(minus(pose.t, *self.first.get_or_insert(pose.t))));
         let ((w, h), [f, cx, cy]) = (surface.size, surface.lens);
         for y in (STEP / 2..h).step_by(STEP) {
@@ -113,6 +123,40 @@ impl Cover {
                 }
             }
         }
+    }
+
+    /// How many frames looked straight at most of these places with nothing in between, counted
+    /// up to `most`. `facing` is where the scanner has to be for that. What the frames saw there
+    /// does not matter: nothing, in a gap.
+    pub fn looked_into(&self, places: &[Vec3], facing: Vec3, most: usize) -> usize {
+        let middle: Vec3 = std::array::from_fn(|k| places.iter().map(|p| p[k]).sum::<f64>() / places.len() as f64);
+        let ([f, cx, cy], (w, h)) = self.lens;
+        let inside = |v: f64, size: usize| (20.0..size as f64 - 20.0).contains(&v);
+        let looks = self.views.iter().filter(|view| {
+            let away = minus(view.t, middle);
+            let far = length(away);
+            if !(INTO[0]..INTO[1]).contains(&far) || dot(away, facing) < STRAIGHT * far {
+                return false;
+            }
+            let back = view.inverse();
+            let free = places.iter().filter(|p| {
+                let q = back.apply(**p);
+                q[2] > 0.0 && inside(f * q[0] / q[2] + cx, w) && inside(f * q[1] / q[2] + cy, h) && !self.hidden(**p, view.t)
+            });
+            2 * free.count() >= places.len()
+        });
+        looks.take(most).count()
+    }
+
+    /// Whether something lies between a place and the scanner, not counting what is right at it.
+    fn hidden(&self, place: Vec3, from: Vec3) -> bool {
+        let way = minus(from, place);
+        let far = length(way);
+        let steps = ((far - 60.0 - 24.0) / 6.0).max(0.0) as usize;
+        (0..steps).any(|i| {
+            let part = (24.0 + 6.0 * i as f64) / far;
+            self.cells.get(&number(std::array::from_fn(|k| place[k] + way[k] * part))).is_some_and(|c| c.looks >= SOLID)
+        })
     }
 
     /// The middle of every cell, and what is known about it.
@@ -160,6 +204,22 @@ mod tests {
         // The table was seen from 320 mm, facing up, which is where y gets less.
         let (_, cell) = cover.cells().filter(|(p, c)| p[1].abs() < CELL && c.looks > 10).max_by_key(|c| c.1.looks).unwrap();
         assert!((150.0..420.0).contains(&cell.away) && cell.facing[1] < 0.0, "{} {:?}", cell.away, cell.facing);
+    }
+
+    #[test]
+    fn knows_what_was_looked_into() {
+        let mut cover = Cover::default();
+        // A wall 300 mm away, and places in front of it and behind it.
+        let z = 300.0;
+        let seen = Surface::new(&vec![3000; Live::SIZE.0 * Live::SIZE.1], Live::SIZE, LENS, [0.0, 1000.0], cores());
+        (0..10).for_each(|_| cover.add(&seen, &Pose::default()));
+        let at = |z: f64| [[0.0, 0.0, z], [5.0, 0.0, z], [0.0, 5.0, z]];
+        let back = [0.0, 0.0, -1.0];
+        assert_eq!(cover.looked_into(&at(z - 20.0), back, 99), 10);
+        assert_eq!(cover.looked_into(&at(z - 20.0), back, 4), 4);
+        assert_eq!(cover.looked_into(&at(z + 60.0), back, 99), 0, "hidden");
+        assert_eq!(cover.looked_into(&at(z - 20.0), [1.0, 0.0, 0.0], 99), 0, "from the side");
+        assert_eq!(cover.looked_into(&at(z - 20.0).map(|p| [p[0] + 400.0, p[1], p[2]]), back, 99), 0, "out of view");
     }
 
     /// It is done with every frame.

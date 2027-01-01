@@ -1,7 +1,8 @@
-//! Where another pass would make the model better: places that were seen only from far away,
-//! at a slant or briefly, and holes. Looked for only when someone asks.
+//! Gaps in the model that the scanner never looked into, so that another pass can close them.
+//! Openings the object has itself were looked into often, and so was what is too dark or shiny
+//! to be seen: another pass changes nothing there. Looked for only when someone asks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,36 +10,13 @@ use serde_json::{json, Value};
 
 use crate::calibration::{mul, Vec3};
 use crate::cover::{Cell, Cover, CELL, ENOUGH};
-use crate::finish::{length, minus, open_edges, rims, Finish, Holes};
+use crate::finish::{length, minus, open_edges, rims, Cut, Finish, Holes};
 use crate::live::Shared;
-use crate::mesh::{direction, position};
+use crate::mesh::{direction, position, root, Mesh};
 use crate::parts::{aside, Model};
 use crate::track::dot;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind {
-    /// Nothing was seen there, but all around.
-    Hole,
-    /// Only from far away.
-    Far,
-    /// Only at a slant.
-    Slant,
-    /// Well, but too seldom.
-    Brief,
-}
-
-impl Kind {
-    pub fn name(self) -> &'static str {
-        match self {
-            Kind::Hole => "hole",
-            Kind::Far => "far",
-            Kind::Slant => "slant",
-            Kind::Brief => "brief",
-        }
-    }
-}
-
-/// A place to go back to, in the levelled space.
+/// A gap to go back to, in the levelled space.
 #[derive(Clone, Debug)]
 pub struct Spot {
     pub at: Vec3,
@@ -46,7 +24,8 @@ pub struct Spot {
     pub facing: Vec3,
     /// About how far it reaches, in mm.
     pub radius: f64,
-    pub kind: Kind,
+    /// Its edge on the surface, all the way round.
+    pub edge: Vec<Vec3>,
     /// Which side of the object it is on, seen from where the scanner was last.
     pub side: &'static str,
 }
@@ -56,7 +35,7 @@ pub struct Spot {
 pub struct Thin {
     /// The model it was looked for in.
     pub version: u64,
-    /// The one most worth it first, and not more than `MOST`.
+    /// The largest first, and not more than `MOST`.
     pub spots: Vec<Spot>,
     /// What is to be said instead of something about the spots.
     pub instead: Option<&'static str>,
@@ -64,20 +43,26 @@ pub struct Thin {
     pub unseen: Option<&'static str>,
 }
 
-const MOST: usize = 12;
+const MOST: usize = 20;
 /// Of what the scanner pointed at most, this share has to be seen often enough before single
 /// places are worth a word, and this share well before it is praised. After 15 frames mostly less
 /// than half was seen well, in finished scans mostly more than 0.8.
 const BEGUN: f64 = 0.6;
-const LITTLE: &str = "Too little was seen well so far: go over all of it once more";
-/// Around that there is often a room, of which nobody knows whether it matters.
-const WELL: &str = "What you pointed at most was seen well";
+const LITTLE: &str = "Not enough was scanned yet to look for gaps. Go over the object once more";
+const POOR: &str = "No gaps found, but much of it was scanned too little. Go over it once more";
+const WELL: &str = "No gaps found";
+/// Someone who sees holes in the model has to know why none of them is marked.
+const OPEN: &str = "No gaps left to scan. What is still open belongs to the object, or is too dark or shiny";
+const BELOW: &str = "No gaps found. The underside was not scanned";
 /// Whatever was seen well from there, a scan has not begun before the scanner was moved this far,
 /// in mm.
 const MOVED: f64 = 100.0;
-const ONCE: &str = "It was seen from one place only so far: move the scanner around it";
-const FAILED: &str = "Which places need another pass could not be found out";
-/// So many cells that belong together are worth a word: about 3 cm across.
+const ONCE: &str = "Scanned from one place only so far. Move the scanner around the object";
+const FAILED: &str = "Looking for gaps failed. Press Find Gaps again";
+const CUT: &str = "No gaps found. The edges of your cuts are not counted";
+/// An edge belongs to a cut when this share of it runs along one.
+const ALONG: f64 = 0.1;
+/// So many cells are worth a word: about 3 cm across.
 const PATCH: usize = 14;
 /// The table itself is not of interest, nor is what touches it, in mm. Farther away it may seem
 /// to lie this much higher.
@@ -85,7 +70,14 @@ const TABLE: f64 = 8.0;
 const SLOPE: f64 = 25.0;
 /// Distance around a hole, in mm. Smaller ones close by themselves or can be filled, and what
 /// is larger is the edge of what was scanned.
-const HOLE: [f64; 2] = [25.0, 500.0];
+const HOLE: [f64; 2] = [40.0, 500.0];
+/// A slit this small, in square mm, is where two surfaces touch.
+const SLIT: f64 = 50.0;
+/// Looked into by so many frames, a gap would be closed if it could be: about two seconds. In
+/// the scans this was tried with, every opening of the object itself had more.
+const TRIED: usize = 30;
+/// An edge is told with no more points than this.
+const POINTS: usize = 80;
 
 impl Thin {
     /// What to do, in one line.
@@ -94,15 +86,13 @@ impl Thin {
             return text.into();
         }
         if let Some(side) = self.unseen {
-            return format!("The {side} was not seen at all: go round to it");
+            return format!("Seen from where you stopped, the {side} was not scanned. Go round to it");
         }
-        let Some(worst) = self.spots.first() else { return WELL.into() };
-        let side = worst.side;
-        match worst.kind {
-            Kind::Hole => format!("There is a hole on the {side}: look at it from other sides"),
-            Kind::Far => format!("The {side} was seen only from far away: go over it from 30 to 45 cm"),
-            Kind::Slant => format!("The {side} was seen only at a slant: point the scanner straight at it"),
-            Kind::Brief => format!("The {side} was seen only briefly: go over it once more"),
+        // Where they are is marked on the model.
+        match self.spots.len() {
+            0 => WELL.into(),
+            1 => "1 gap found. Point the scanner straight into it".into(),
+            n => format!("{n} gaps found. Point the scanner straight into each of them"),
         }
     }
 
@@ -110,7 +100,7 @@ impl Thin {
         let round = |v: Vec3| v.map(|v| (v * 100.0).round() / 100.0);
         json!({
             "version": self.version, "advice": self.advice(),
-            "spots": self.spots.iter().map(|s| json!({ "at": round(s.at), "facing": round(s.facing), "radius_mm": s.radius.round(), "kind": s.kind.name(), "side": s.side })).collect::<Vec<_>>(),
+            "spots": self.spots.iter().map(|s| json!({ "at": round(s.at), "facing": round(s.facing), "radius_mm": s.radius.round(), "edge": s.edge.iter().map(|p| round(*p)).collect::<Vec<_>>(), "side": s.side })).collect::<Vec<_>>(),
         })
     }
 }
@@ -126,9 +116,9 @@ fn ahead(look: Vec3, up: Vec3) -> Vec3 {
     if look[0].hypot(look[1]) < 0.35 { up } else { look }
 }
 
-/// Going round, from the one that faces the scanner. People know where they hold it, but not
-/// what the program takes for the front.
-const ROUND: [&str; 4] = ["side facing the scanner", "side to the scanner's right", "side away from the scanner", "side to the scanner's left"];
+/// Going round, from the one that faces the scanner, as seen from there. People know where they
+/// hold it, but not what the program takes for the front.
+const ROUND: [&str; 4] = ["near side", "right side", "far side", "left side"];
 
 /// Which side faces that way, when the scanner looks along `ahead`; both levelled.
 fn side(facing: Vec3, ahead: Vec3) -> &'static str {
@@ -146,21 +136,33 @@ fn side(facing: Vec3, ahead: Vec3) -> &'static str {
     }
 }
 
-fn kind(c: &Cell) -> Option<Kind> {
-    match () {
-        () if c.well >= ENOUGH / 3 => None,
-        () if c.away > 550.0 => Some(Kind::Far),
-        () if c.square < 0.5 => Some(Kind::Slant),
-        () => Some(Kind::Brief),
+/// Which piece of the surface each corner belongs to.
+fn pieces(mesh: &Mesh) -> Vec<u32> {
+    let mut piece: Vec<u32> = (0..mesh.corners.len() as u32).collect();
+    for t in &mesh.triangles {
+        let a = root(&mut piece, t[0]);
+        for &o in &t[1..] {
+            let b = root(&mut piece, o);
+            piece[b as usize] = a;
+        }
     }
+    (0..piece.len() as u32).map(|i| root(&mut piece, i)).collect()
+}
+
+/// The area a rim goes round, as a direction out of it that is as long as the area is large.
+fn area(rim: &[Vec3]) -> Vec3 {
+    let cross = |a: Vec3, b: Vec3| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    (1..rim.len().saturating_sub(1)).map(|i| cross(minus(rim[i], rim[0]), minus(rim[i + 1], rim[0])).map(|v| v / 2.0)).fold([0.0; 3], add)
+}
+
+fn add(a: Vec3, b: Vec3) -> Vec3 {
+    std::array::from_fn(|k| a[k] + b[k])
 }
 
 /// Which way one looks out of the hole with this rim, where the surface faces as `normals`
 /// tell. None for the outer edge of a loose piece, which goes round the other way.
 fn out_of(rim: &[Vec3], normals: &[Vec3]) -> Option<Vec3> {
-    let cross = |a: Vec3, b: Vec3| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let add = |a: Vec3, b: Vec3| std::array::from_fn(|k| a[k] + b[k]);
-    let out = unit((1..rim.len().saturating_sub(1)).map(|i| cross(minus(rim[i], rim[0]), minus(rim[i + 1], rim[0]))).fold([0.0; 3], add));
+    let out = unit(area(rim));
     let normal = normals.iter().copied().fold([0.0; 3], add).map(|v| v / normals.len().max(1) as f64);
     (dot(out, normal) > -0.2).then_some(out)
 }
@@ -177,7 +179,16 @@ pub fn find(cover: &Cover, model: &Model) -> Thin {
     let Some(last) = cover.last else { return little };
     let ahead = ahead(mul(&level.r, [0, 1, 2].map(|k| last.r[k][2])), mul(&level.r, [0, 1, 2].map(|k| -last.r[k][1])));
     let above = |p: Vec3| !model.table || p[2] > TABLE;
-    let cells: HashMap<[i32; 3], (Vec3, &Cell)> = cover.cells().map(|(p, c)| (p.map(|v| (v / CELL).floor() as i32), (level.apply(p), c))).filter(|(_, (p, c))| above(*p) && (!model.table || p[2] > SLOPE || mul(&level.r, facing(c))[2] < 0.9)).collect();
+    let mut cells: HashMap<[i32; 3], (Vec3, &Cell)> = cover.cells().map(|(p, c)| (p.map(|v| (v / CELL).floor() as i32), (level.apply(p), c))).filter(|(_, (p, c))| above(*p) && (!model.table || p[2] > SLOPE || mul(&level.r, facing(c))[2] < 0.9)).collect();
+    // What was cut away is not of interest, but it was seen.
+    let mut gone = Vec::new();
+    cells.retain(|_, (p, c)| {
+        let stays = !model.finish.cuts.iter().any(|cut| cut.hides(*p));
+        if !stays {
+            gone.push(side(mul(&level.r, facing(c)), ahead));
+        }
+        stays
+    });
     // The object is what the scanner was pointed at; the room behind it is not of interest.
     let often = cells.values().map(|(_, c)| c.aimed).max().unwrap_or(0) / 4;
     let good: Vec<Vec3> = cells.values().filter(|(_, c)| c.well >= ENOUGH && c.aimed >= often.max(ENOUGH)).map(|(p, _)| *p).collect();
@@ -199,78 +210,84 @@ pub fn find(cover: &Cover, model: &Model) -> Thin {
 
     // What stands on a table can be walked round. Without one it may be a wall, or a part of
     // something big.
-    let seen = ROUND.map(|name| cells.values().filter(|(p, c)| inside(*p) && side(mul(&level.r, facing(c)), ahead) == name).count());
+    let seen = ROUND.map(|name| cells.values().filter(|(p, c)| inside(*p) && side(mul(&level.r, facing(c)), ahead) == name).count() + gone.iter().filter(|g| **g == name).count());
     let unseen = unseen(seen).filter(|_| model.table);
 
-    let mut spots: Vec<(f64, Spot)> = Vec::new();
-    let mut left: HashSet<[i32; 3]> = cells.iter().filter(|(_, (p, c))| inside(*p) && kind(c).is_some()).map(|(n, _)| *n).collect();
-    // The same cells give the same spots, in whatever order they come.
-    let mut order: Vec<[i32; 3]> = left.iter().copied().collect();
-    order.sort_unstable();
-    for start in order {
-        if !left.remove(&start) {
-            continue;
-        }
-        // What lies together and faces about the same way.
-        let towards = facing(cells[&start].1);
-        let (mut patch, mut next) = (Vec::new(), vec![start]);
-        while let Some(n) = next.pop() {
-            patch.push(n);
-            for by in (0..27).map(|i| [i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1]) {
-                let to = std::array::from_fn(|k| n[k] + by[k]);
-                if left.contains(&to) && dot(facing(cells[&to].1), towards) > 0.5 {
-                    left.remove(&to);
-                    next.push(to);
-                }
-            }
-        }
-        if patch.len() < PATCH {
-            continue;
-        }
-        let of = |k: Kind| patch.iter().filter(|n| kind(cells[*n].1) == Some(k)).count();
-        let kind = [Kind::Far, Kind::Slant, Kind::Brief].into_iter().max_by_key(|k| of(*k)).expect("there are three");
-        let sum = |f: &dyn Fn(&(Vec3, &Cell)) -> Vec3| patch.iter().map(|n| f(&cells[n])).fold([0.0; 3], |a, b| std::array::from_fn(|k| a[k] + b[k]));
-        let at = sum(&|c| c.0).map(|v| v / patch.len() as f64);
-        let facing = mul(&level.r, unit(sum(&|c| facing(c.1))));
-        let radius = (patch.iter().map(|n| length(minus(cells[n].0, at)).powi(2)).sum::<f64>() * 2.0 / patch.len() as f64).sqrt();
-        spots.push((patch.len() as f64 * CELL * CELL, Spot { at, facing, radius, kind, side: side(facing, ahead) }));
-    }
-
-    // Where something was cut away, edges tell nothing.
-    if model.finish.cuts.is_empty() {
-        let mesh = &Finish { points: false, holes: Holes::Keep, ..model.finish.clone() }.build(model.mesh().corners.clone(), model.spacing, &level, model.table);
-        let point = |i: u32| level.apply(position(&mesh.corners[i as usize], model.spacing));
-        for rim in rims(&open_edges(mesh)) {
-            let points: Vec<Vec3> = rim.iter().map(|&i| point(i)).collect();
-            let around: f64 = (0..points.len()).map(|i| length(minus(points[i], points[(i + 1) % points.len()]))).sum();
-            let at = points.iter().fold([0.0; 3], |a, p| std::array::from_fn(|k| a[k] + p[k] / points.len() as f64));
-            if !(HOLE[0]..=HOLE[1]).contains(&around) || !above(at) || !inside(at) {
-                continue;
-            }
-            let radius = points.iter().map(|p| length(minus(*p, at))).sum::<f64>() / points.len() as f64;
-            // A slit, or the edge of a loose piece that lies flat, is no hole to look into.
-            if around > 9.0 * radius || radius < HOLE[0] / 8.0 {
-                continue;
-            }
-            let around: Vec<Vec3> = rim.iter().map(|&i| mul(&level.r, direction(&mesh.corners[i as usize]).map(f64::from))).collect();
-            let Some(facing) = out_of(&points, &around) else { continue };
-            if model.table && at[2] < SLOPE && facing[2] > 0.9 {
-                continue;
-            }
-            // Nothing at all is worse than something thin.
-            spots.push((3.0 * std::f64::consts::PI * radius * radius, Spot { at, facing, radius, kind: Kind::Hole, side: side(facing, ahead) }));
-        }
-    }
+    let mesh = Finish { points: false, holes: Holes::Keep, ..model.finish.clone() }.build(model.mesh().corners.clone(), model.spacing, &level, model.table);
+    let (spots, cut, open) = gaps(cover, &mesh, model, ahead);
     if spots.is_empty() && unseen.is_none() {
         if share(|c| c.well >= ENOUGH) < BEGUN {
-            return little;
+            return Thin { instead: Some(POOR), ..little };
         }
         if cover.moved < MOVED {
             return Thin { instead: Some(ONCE), ..little };
         }
+        // On a table nobody can see it; the object has to be turned over for that.
+        let below = || model.table && !cells.values().any(|(p, c)| inside(*p) && mul(&level.r, facing(c))[2] < -0.75);
+        let more = if open { Some(OPEN) } else if cut { Some(CUT) } else { below().then_some(BELOW) };
+        if more.is_some() {
+            return Thin { instead: more, ..little };
+        }
+    }
+    Thin { version: model.version, spots, instead: None, unseen: unseen.map(|k| ROUND[k]) }
+}
+
+/// Whether this place on an edge is where something was cut away: a step further on, a cut hides
+/// what is there.
+fn cut_here(cuts: &[Cut], p: Vec3, spacing: f64) -> bool {
+    let ways = (0..27).map(|i| [i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1].map(f64::from)).filter(|w| length(*w) > 0.0);
+    ways.into_iter().any(|w| {
+        let next = add(p, unit(w).map(|v| v * 2.5 * spacing));
+        cuts.iter().any(|cut| cut.hides(next))
+    })
+}
+
+/// The gaps in the object's surface that were hardly looked into, the largest first. Also tells
+/// whether there would be more, were they not the edges of cuts, and whether there are openings
+/// that were looked into often.
+fn gaps(cover: &Cover, mesh: &Mesh, model: &Model, ahead: Vec3) -> (Vec<Spot>, bool, bool) {
+    let (spacing, level, table) = (model.spacing, model.level, model.table);
+    let above = |p: Vec3| !table || p[2] > TABLE;
+    let point = |i: u32| level.apply(position(&mesh.corners[i as usize], spacing));
+    // The object is the largest piece; the others are mostly the room, or scraps.
+    let piece = pieces(mesh);
+    let mut sizes: HashMap<u32, usize> = HashMap::new();
+    (0..).zip(&piece).filter(|(i, _)| above(point(*i))).for_each(|(_, p)| *sizes.entry(*p).or_default() += 1);
+    let object = sizes.into_iter().max_by_key(|(p, n)| (*n, *p)).map(|(p, _)| p);
+    let back = level.inverse();
+    let (mut spots, mut cut, mut open): (Vec<(f64, Spot)>, bool, bool) = (Vec::new(), false, false);
+    for rim in rims(&open_edges(mesh)).into_iter().filter(|r| Some(piece[r[0] as usize]) == object) {
+        let points: Vec<Vec3> = rim.iter().map(|&i| point(i)).collect();
+        let around: f64 = (0..points.len()).map(|i| length(minus(points[i], points[(i + 1) % points.len()]))).sum();
+        let at = points.iter().copied().fold([0.0; 3], add).map(|v| v / points.len() as f64);
+        let size = length(area(&points));
+        if !(HOLE[0]..=HOLE[1]).contains(&around) || size < SLIT || !above(at) {
+            continue;
+        }
+        let normals: Vec<Vec3> = rim.iter().map(|&i| mul(&level.r, direction(&mesh.corners[i as usize]).map(f64::from))).collect();
+        let Some(facing) = out_of(&points, &normals) else { continue };
+        if table && at[2] < SLOPE && facing[2] > 0.9 {
+            continue;
+        }
+        // Its middle, and places half way to the edge all round.
+        let half = (0..6).map(|i| points[i * points.len() / 6]).map(|p| std::array::from_fn(|k| at[k] + 0.45 * (p[k] - at[k])));
+        let places: Vec<Vec3> = std::iter::once(at).chain(half).map(|p| back.apply(p)).collect();
+        let tried = cover.looked_into(&places, mul(&back.r, facing), TRIED) >= TRIED;
+        let along = points.iter().filter(|p| cut_here(&model.finish.cuts, **p, spacing)).count();
+        if along as f64 > ALONG * points.len() as f64 {
+            cut |= !tried;
+            continue;
+        }
+        if tried {
+            open = true;
+            continue;
+        }
+        let radius = points.iter().map(|p| length(minus(*p, at))).sum::<f64>() / points.len() as f64;
+        let edge = points.iter().step_by(points.len().div_ceil(POINTS)).copied().collect();
+        spots.push((size, Spot { at, facing, radius, edge, side: side(facing, ahead) }));
     }
     spots.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Thin { version: model.version, spots: spots.into_iter().take(MOST).map(|s| s.1).collect(), instead: None, unseen: unseen.map(|k| ROUND[k]) }
+    (spots.into_iter().take(MOST).map(|s| s.1).collect(), cut, open)
 }
 
 fn facing(c: &Cell) -> Vec3 {
@@ -326,7 +343,7 @@ pub mod tests {
     use crate::track::{Pose, Surface};
 
     pub fn example() -> Thin {
-        Thin { version: 1, spots: vec![Spot { at: [1.0, 2.0, 30.0], facing: [0.0, 0.0, 1.0], radius: 20.0, kind: Kind::Hole, side: "top" }], ..Thin::default() }
+        Thin { version: 1, spots: vec![Spot { at: [1.0, 2.0, 30.0], facing: [0.0, 0.0, 1.0], radius: 20.0, edge: vec![[21.0, 2.0, 30.0], [1.0, 22.0, 30.0], [-19.0, 2.0, 30.0]], side: "top" }], ..Thin::default() }
     }
 
     #[test]
@@ -370,11 +387,11 @@ pub mod tests {
     }
 
     #[test]
-    fn advice_is_about_the_worst_place() {
-        let spot = |kind| Spot { at: [0.0; 3], facing: [0.0, 0.0, 1.0], radius: 20.0, kind, side: ROUND[3] };
-        let thin = Thin { version: 1, spots: vec![spot(Kind::Far), spot(Kind::Hole)], ..Thin::default() };
-        assert_eq!(thin.advice(), "The side to the scanner's left was seen only from far away: go over it from 30 to 45 cm");
-        assert_eq!(Thin { unseen: Some(ROUND[2]), ..thin }.advice(), "The side away from the scanner was not seen at all: go round to it");
+    fn advice_says_what_to_do() {
+        let thin = |n| Thin { spots: vec![Spot { side: ROUND[3], ..example().spots.remove(0) }; n], ..Thin::default() };
+        assert_eq!(thin(1).advice(), "1 gap found. Point the scanner straight into it");
+        assert_eq!(thin(3).advice(), "3 gaps found. Point the scanner straight into each of them");
+        assert_eq!(Thin { unseen: Some(ROUND[2]), ..thin(2) }.advice(), "Seen from where you stopped, the far side was not scanned. Go round to it");
         assert_eq!(Thin::default().advice(), WELL);
     }
 
@@ -388,11 +405,53 @@ pub mod tests {
         let mut said = Vec::new();
         for _ in 0..2 * ENOUGH {
             cover.add(&surface, &crate::scan::tests::place(0.0));
-            said.push(find(&cover, &model).advice() == LITTLE);
+            said.push(find(&cover, &model).advice());
         }
-        // Once it was seen often enough there is more to say: here most is at a slant.
-        assert!(said[..usize::from(ENOUGH) - 1].iter().all(|l| *l) && !said.last().unwrap(), "{said:?}");
-        assert_eq!(find(&cover, &model).spots[0].kind, Kind::Slant);
+        // Most of it was seen at a slant only.
+        assert!(said[0] == LITTLE && said.iter().all(|s| s == LITTLE || s == POOR) && said.last().unwrap() == POOR, "{said:?}");
+    }
+
+    /// A wall with two holes, and beside it a scrap with one.
+    #[test]
+    fn only_gaps_nobody_looked_into_are_told() {
+        let (step, mut mesh) = (4.0, Mesh { corners: Vec::new(), triangles: Vec::new() });
+        let mut wall = |x: std::ops::Range<u32>, holes: &[u32]| {
+            let first = mesh.corners.len() as u32;
+            let (wide, high) = (x.len() as u32, 50);
+            let n = crate::mesh::folded([0.0, 0.0, -1.0]) << 16;
+            (0..high).flat_map(|b| x.clone().map(move |a| (a, b))).for_each(|(a, b)| mesh.corners.push([a * 32 | b * 32 << 16, 75 * 32 | n, 0x808080, 40]));
+            for (a, b) in (0..high - 1).flat_map(|b| (0..wide - 1).map(move |a| (a, b))) {
+                if holes.iter().any(|h| (*h..h + 6).contains(&(a + x.start)) && (22..28).contains(&b)) {
+                    continue;
+                }
+                let c = |a: u32, b: u32| first + b * wide + a;
+                mesh.triangles.extend([[c(a, b), c(a, b + 1), c(a + 1, b)], [c(a + 1, b), c(a, b + 1), c(a + 1, b + 1)]]);
+            }
+        };
+        wall(10..240, &[47, 197]);
+        wall(300..340, &[317]);
+        // In front of the first hole, which shows nothing, and never near the others.
+        let surface = Surface::new(&vec![3000; Live::SIZE.0 * Live::SIZE.1], Live::SIZE, LENS, crate::scan::RANGE, 2);
+        let mut cover = Cover::default();
+        (0..TRIED).for_each(|_| cover.add(&surface, &Pose { t: [200.0, 100.0, 0.0], ..Pose::default() }));
+        let mut model = Model::finished(Mesh { corners: Vec::new(), triangles: Vec::new() }, step, Pose::default(), 1);
+        let look = |cover: &Cover, model: &Model| gaps(cover, &mesh, model, [0.0, 0.0, 1.0]);
+        let (found, cut, open) = look(&cover, &model);
+        assert!(!cut && open);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].at[0] - 800.0).abs() < 2.0 && found[0].facing[2] < -0.99, "{found:?}");
+        assert!(found[0].edge.len() > 20 && found[0].edge.iter().all(|p| (p[0] - 800.0).abs() < 13.0 && (p[2] - 300.0).abs() < 0.1));
+        // Before anyone looked, both holes of the wall are gaps.
+        assert!(matches!(look(&Cover::default(), &model), (found, false, false) if found.len() == 2));
+        // Cut out as a square along x and y, the second hole is none. A cut elsewhere changes nothing.
+        let square = |x: f64| {
+            let (view, [x, y]) = ([0.001, 0.0, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.0, 1.0], [x / 1000.0, 0.1]);
+            Cut::new(&view, &[x - 0.0115, y - 0.0115, x + 0.0115, y - 0.0115, x + 0.0115, y + 0.0115, x - 0.0115, y + 0.0115]).unwrap()
+        };
+        model.finish.cuts = vec![square(400.0)];
+        assert!(matches!(look(&cover, &model), (found, false, true) if found.len() == 1));
+        model.finish.cuts.push(square(800.0));
+        assert!(matches!(look(&cover, &model), (found, true, true) if found.is_empty()));
     }
 
     #[test]

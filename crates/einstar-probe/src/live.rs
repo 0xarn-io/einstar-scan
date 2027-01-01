@@ -32,6 +32,7 @@ use crate::marks::Count;
 use crate::parts::{Model, ASIDE};
 use crate::both::Adding;
 use crate::compare::Comparing;
+use crate::others::{self, Others};
 use crate::refine::Report;
 use crate::thin::{self, Thin};
 use crate::{depth, scan, server, Link};
@@ -325,9 +326,13 @@ pub struct State {
     pub joining: Joining,
     /// Counts the changes to what scans and projects there are and what they are called.
     pub listed: u64,
+    /// The scans of the project that are only looked at.
+    pub others: Others,
     pub desk: calibrate::Desk,
     /// A few words about the assistant for the window, which asks it for the rest.
     pub chat: serde_json::Value,
+    /// How an agent asked to show the model, with a count that tells one time from the next.
+    pub view: serde_json::Value,
     /// The workspace that was chosen last; see `workspace`.
     pub place: Workspace,
 }
@@ -392,8 +397,17 @@ impl State {
         }
     }
 
+    /// Keeps how the scan looks that is about to be left, to show it beside the next one.
+    pub fn leave_look(&mut self) {
+        let j = &self.joining;
+        if let (Some(_), Some((name, _)), Some(model)) = (&j.project, &j.saved, j.the_mesh().or(j.model.as_ref())) {
+            self.others.left = Some((name.clone(), model.clone()));
+        }
+    }
+
     /// Leaves the scan there is for an empty one.
     pub fn begin(&mut self) {
+        self.leave_look();
         self.joining.forget();
         (self.place, self.joining.show_mesh) = (Workspace::Scanning, false);
         self.joining.finish.cuts.clear();
@@ -534,9 +548,11 @@ impl Shared {
                 editing: Editing::default(),
             },
             listed: 0,
+            others: Others::default(),
             desk: calibrate::Desk::default(),
             place: Workspace::default(),
             chat: serde_json::Value::Null,
+            view: serde_json::Value::Null,
         };
         Shared { state: Mutex::new(state), changed: Condvar::new() }
     }
@@ -1043,12 +1059,15 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
         state.joining.markers = state.markers.clone();
     }
     crate::app::show(&shared, card.as_ref().ok(), &scans);
+    let card_for_others = card.as_ref().ok().cloned();
     let (build, work) = sync_channel(1);
     let folder = scans.clone();
     let depth_ended = spawn(&shared, "depth", move |shared| joiner::depth_loop(shared, live, card, folder, build));
     spawn(&shared, "model", move |shared| joiner::build_loop(shared, &work));
     spawn(&shared, "calibration", calibrate::work_loop);
     spawn(&shared, "advice", thin::work_loop);
+    let (folder, room) = (scans.clone(), card_for_others);
+    spawn(&shared, "others", move |shared| others::run(shared, room, folder));
     let server_shared = shared.clone();
     std::thread::spawn(move || server::run(&server_shared, &scans, &listener));
     eprintln!("live view: http://127.0.0.1:{port}  (Ctrl+C to quit)");

@@ -4,8 +4,11 @@ Pause and `wait {"for": "ready"}` first; otherwise you judge an old model (`read
 
 ## Where to go again: `scan.advice`
 
-It looks only when asked, while the scan is paused, and tells which places were seen only from far away, at a slant or briefly, and where holes are, the
-one most worth it first. Tell the person in your own words where to go and how to hold the scanner, then
+It looks only when asked, while the scan is paused, and tells where the surface of the object has gaps that the
+scanner hardly ever looked into, the largest first. Openings the object has itself are left out, and so are places
+that stayed empty although they were scanned often: those are dark or shiny, and need another angle, more light or
+scanning spray, not just another pass. Places seen badly are red in `screenshot {"of": "model", "show": "seen"}`.
+Tell the person in your own words where to go and how to hold the scanner, then
 `scan.start`. The sides are as seen from where the scanner was last. For something on a table it also says when a
 whole side was never seen; otherwise it cannot know of that, so look at the pictures, too.
 

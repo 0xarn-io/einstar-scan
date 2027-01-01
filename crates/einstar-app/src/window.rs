@@ -20,12 +20,14 @@ use crate::calibrate::{self, Desk, Press, Room, Step};
 use crate::camera::{dot, M4, UPRIGHT};
 use crate::chat::Chat;
 use crate::edit;
-use crate::follow::{follow, loader, News};
+use crate::follow::{follow, loader, others, News};
 use crate::measure::Measure;
 use crate::pictures::{advice, Mark, Spot};
 use crate::scene::{grid_step, Colours, Model, Scene};
 use crate::add::{self, Places, Press as Add};
-use crate::status::{scan_title, size, Adding, Do, Status, Workspace, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
+use crate::compare::{Compare, Press as Against};
+use crate::status::{scan_title, size, Adding, Comparing, Do, Look, Status, Workspace, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
+use crate::opened::Opened;
 use crate::tree::{Show, Tree};
 use crate::view::{Tool, View};
 use crate::prefs::{self, Prefs};
@@ -35,7 +37,7 @@ use crate::body::Body;
 use crate::navigator::{self, Act, Corner, Navigator};
 use crate::spacemouse::{self, Job};
 use crate::themes::{in_view, readable};
-use crate::{look, make, stickers, Gpu, Host, Marker};
+use crate::{look, make, stickers, Gpu, Host, Lay, Marker};
 
 pub const NAME: &str = "Einstar Scan";
 
@@ -126,6 +128,10 @@ struct Window {
     host: Arc<dyn Host>,
     news: Receiver<News>,
     ask_model: Option<Sender<()>>,
+    /// The same for the scans beside it, and which change of them was asked for last.
+    ask_others: Option<Sender<()>>,
+    loaded_others: Receiver<(Vec<(Arc<Model>, Lay)>, Option<String>)>,
+    others: u64,
     loaded: Receiver<Option<Result<Model, String>>>,
     loading: bool,
     /// The last model could not be shown; when to try again.
@@ -160,6 +166,8 @@ struct Window {
     chooser: Option<(PathBuf, Vec<(String, u64)>)>,
     /// The scans of the open project.
     tree: Tree,
+    /// What is open, in the title bar.
+    opened: Opened,
     /// The stickers and tags on the colour picture.
     marks: Vec<Mark>,
     /// The same in the scanner's space, and where the scanner was in the model's.
@@ -186,6 +194,7 @@ struct Window {
     places: Places,
     make: make::Settings,
     measure: Measure,
+    compare: Compare,
     first: StartPage,
     tabs: Tabs,
     /// The scan and its model the last small picture was made of.
@@ -225,6 +234,8 @@ impl Window {
         look::fonts(&ctx);
         let mut prefs = Prefs::default();
         prefs.read(host.kept());
+        let mut opened = Opened::default();
+        opened.read(&prefs.tabs);
         prefs.facts.markers = host.markers();
         prefs.facts.folder = host.scans().0.display().to_string();
         prefs.wear(&ctx);
@@ -248,6 +259,13 @@ impl Window {
             }
             None => (None, channel().1),
         };
+        let (ask_others, loaded_others) = match &drawing {
+            Some(d) => {
+                let (ask, loaded) = others(host.clone(), ctx.clone(), d.render.device.clone(), d.render.queue.clone());
+                (Some(ask), loaded)
+            }
+            None => (None, channel().1),
+        };
         Window {
             tools: edit::Tools::new(host.clone(), ctx.clone()),
             editing: false,
@@ -260,8 +278,12 @@ impl Window {
             news: follow(host.clone(), ctx),
             markers: host.markers(),
             tree: Tree::new(host.clone()),
+            opened,
             host,
             ask_model,
+            ask_others,
+            loaded_others,
+            others: 0,
             loaded,
             loading: false,
             failed: None,
@@ -297,6 +319,7 @@ impl Window {
             places: Places::default(),
             make: make::Settings::new(),
             measure: Measure::default(),
+            compare: Compare::default(),
             desk: Desk::default(),
             room: Room::default(),
             prefs,
@@ -361,9 +384,16 @@ impl Window {
             // What is drawn while another scan is added has colours of its own, and places to press.
             let asked = status.scan.adding.as_ref();
             self.view.tinted = asked.is_some();
-            if asked.is_some_and(|a| a.points) != (self.view.tool == Some(Tool::Match)) {
-                self.view.pick_up(asked.filter(|a| a.points).map(|_| Tool::Match));
+            self.view.even = asked.is_none() && status.workspace == Workspace::Inspection && status.scan.comparing.as_ref().is_some_and(|c| c.shown);
+            if asked.is_some_and(|a| a.points) && self.view.tool != Some(Tool::Match) {
+                self.view.pick_up(Some(Tool::Match));
             }
+            // The reference alone stands where its file has it, perhaps far away.
+            let apart = |s: &Status| s.workspace == Workspace::Inspection && s.scan.comparing.as_ref().is_some_and(|c| c.shown && c.look == Look::Reference);
+            if apart(&status) != apart(&self.status) {
+                self.view.changed();
+            }
+            self.compare.follow(self.status.scan.comparing.as_ref(), status.scan.comparing.as_ref());
             let was = self.status.scan.adding.as_ref();
             let name = |s: &Status| s.scan.saved.as_ref().map(|s| s.0.clone());
             // Done, or left. When the program was sure it asked nothing, and there is another scan.
@@ -387,12 +417,12 @@ impl Window {
                 }
                 if asked.is_none() {
                     // Measuring is what one goes to Inspection for.
-                    self.view.pick_up(Some(Tool::Measure).filter(|_| status.workspace == Workspace::Inspection));
+                    self.view.pick_up(Some(Tool::Measure).filter(|_| status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) != "compare"));
                     self.adding = None;
                 }
                 (self.chooser, self.ticking, self.big) = (None, false, None);
                 self.calibrating &= news.desk.busy();
-            } else if other && asked.is_none() && status.workspace == Workspace::Inspection {
+            } else if other && asked.is_none() && status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) != "compare" {
                 self.view.pick_up(Some(Tool::Measure));
             }
             // What is drawn then is not the scan, and must not be cut.
@@ -450,7 +480,11 @@ impl Window {
                 }
             }
             self.view.dirty |= status.scan.on != self.status.scan.on || status.phase != self.status.phase || status.scan.range != self.status.scan.range;
-            self.view.join(status.some());
+            self.view.join(status.some() || status.scan.beside > 0 && !status.running());
+            // What was asked for before this window was there does not count any more.
+            if !first && status.ask.count > self.status.ask.count {
+                self.view.look(&status.ask, now);
+            }
             self.take_desk(news.desk);
             if let Some(chat) = news.chat {
                 self.chat.take(&chat);
@@ -480,6 +514,18 @@ impl Window {
                 _ => {}
             }
         }
+        if self.others != self.status.scan.others && self.ask_others.as_ref().is_some_and(|ask| ask.send(()).is_ok()) {
+            self.others = self.status.scan.others;
+        }
+        while let Ok((models, trouble)) = self.loaded_others.try_recv() {
+            if let Some(d) = &mut self.drawing {
+                d.scene.beside(models);
+                self.view.show_beside(d.scene.bounds_beside(), now);
+            }
+            if let Some(why) = trouble {
+                self.notice = Some((why, now + 10.0, true));
+            }
+        }
         let have = self.shown_version();
         if have.is_some() && have == self.status.scan.model.map(|m| m.version) {
             self.view.arrived(now);
@@ -496,6 +542,11 @@ impl Window {
             _ => {}
         }
         self.take_chosen(now);
+        while let Ok(file) = self.compare.chosen.1.try_recv() {
+            let with = self.compare.open(&file);
+            self.compare.file = Some(file);
+            self.send_with(now, "/compare/open", "", with.to_string().as_bytes());
+        }
         while let Ok(result) = self.files.1.try_recv() {
             self.saving = false;
             self.notice = match result {
@@ -673,7 +724,7 @@ impl Window {
     fn act(&mut self, ctx: &egui::Context, what: &str) {
         let now = ctx.input(|i| i.time);
         // These show something where the page one begins with is.
-        if self.first.open && ["open", "new", "fresh", "start", "scan", "from exstar", "show exstar", "processing", "inspection", "add", "cut", "measure", "calibrate", "refine", "back", "uncut"].contains(&what) && self.leave_first(what) {
+        if self.first.open && ["open", "new", "fresh", "start", "scan", "from exstar", "show exstar", "processing", "inspection", "show compare", "add", "place", "cut", "measure", "calibrate", "refine", "back", "uncut"].contains(&what) && self.leave_first(what) {
             return;
         }
         // Another card takes its place.
@@ -793,6 +844,7 @@ impl Window {
                 self.adding = if self.adding.is_some() { None } else { Some(self.tree.all()) };
                 (self.chooser, self.ticking, self.calibrating) = (None, false, false);
             }
+            "place" => self.tree.put(ctx, &self.status),
             "calibrate" => {
                 self.stop_looking(now);
                 self.calibrating = !self.calibrating;
@@ -808,6 +860,21 @@ impl Window {
                 self.big = None;
                 self.view.pick_up(if self.view.tool == Some(tool) { None } else { Some(tool) });
             }
+            // Opens it, and never closes it.
+            "show compare" => {
+                (self.chooser, self.ticking) = (None, false);
+                self.tabs.open(Workspace::Inspection, "compare");
+                if self.status.workspace != Workspace::Inspection {
+                    self.send(now, "/workspace", "inspection");
+                }
+            }
+            "compare model" => self.choose_model(ctx),
+            "compare colours" => {
+                let on = self.status.scan.comparing.as_ref().is_some_and(|c| c.shown);
+                self.against(ctx, Against::Look(json!({ "at": if on { "nothing" } else { "distance" } })));
+            }
+            "compare report" => self.against(ctx, Against::Report),
+            "compare close" => self.against(ctx, Against::Close),
             "save" => {
                 let kind = self.save_kind();
                 self.act(ctx, kind);
@@ -853,11 +920,15 @@ impl Window {
         match id {
             "start" if !self.status.scanner => (can(Do::Connect) && !self.saving, "Looks for the scanner again; the program starts anew for that"),
             "start" if self.desk.step == Step::Work => (false, "The calibration is being worked out"),
-            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" | "processing" | "inspection" | "measure" | "make mesh" | "edit" | "add" | "ticks" if self.desk.busy() => (false, "Finish or stop the calibration first"),
+            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" | "processing" | "inspection" | "measure" | "make mesh" | "edit" | "add" | "place" | "ticks" if self.desk.busy() => (false, "Finish or stop the calibration first"),
             "calibrate" if self.status.scan.adding.is_some() => (false, "Finish or leave adding the other scan first"),
-            "measure" if self.matching() => (false, "Mark the places on both scans first"),
+            "measure" if self.matching() => (false, "Mark the places on both first"),
             "add" if self.status.scan.on => (false, "Pause the scan first"),
             "add" => when(can(Do::Add) || self.adding.is_some(), "Makes one model of this scan and another one of the same object, such as of its other side"),
+            "place" => match self.tree.next(&self.status) {
+                Ok(_) => (true, "Finds where the next scan of the project lies, by tags, stickers or shape"),
+                Err(why) => (false, why),
+            },
             "start" => (can(Do::Start), "Turns the scanner's lights and cameras on or off"),
             "scan" => (can(Do::Scan), "Space, or the middle button on the scanner: once to look, again to scan, again to pause; hold it to turn everything off"),
             "fresh" => (!self.status.some() || can(Do::New), "Leaves what is open, which stays saved, for an empty space"),
@@ -866,10 +937,10 @@ impl Window {
             "new" => when(can(Do::New), "Starts a new scan; the last one stays saved"),
             "back" => when(can(Do::Back), "Forgets the last 3 seconds of the scan"),
             "gaps" if self.status.scan.on && !self.status.scan.resting => (false, "Pause the scan first"),
-            "gaps" => when(can(Do::Gaps) || self.status.scan.checking, "Marks where too little was seen, and says where to go on. Press again to hide it"),
+            "gaps" => when(can(Do::Gaps) || self.status.scan.checking, "Marks gaps in the object that were not scanned yet. Press again to hide them"),
             "refine" => when(can(Do::Refine), "Finds better places for all frames of this scan together, then builds the model again with the detail chosen"),
-            "processing" | "inspection" | "measure" if self.status.scan.on => (false, "Pause scanning first"),
-            "scanning" | "inspection" | "measure" if self.status.scan.adding.is_some() => (false, "Finish or leave adding the other scan first"),
+            "processing" | "inspection" | "measure" | "show compare" if self.status.scan.on => (false, "Pause scanning first"),
+            "scanning" | "inspection" | "measure" | "show compare" if self.status.scan.adding.is_some() => (false, "Finish or leave adding the other scan first"),
             "scanning" => (true, "The scanner, and scanning"),
             "processing" => (true, "From the points to the finished mesh. Turns the lights off"),
             "inspection" => (true, "Looking at the result and measuring it. Turns the lights off"),
@@ -882,6 +953,12 @@ impl Window {
             "across x" | "across y" | "across z" => when(can(Do::Measure) && !s.on, "Cuts the model there with a flat plane and shows the outline. The model stays whole"),
             "save cut" if self.measure.axis().is_none() => (false, "Cut across X, Y or Z first"),
             "save cut" => when(self.measure.ready() && !self.saving, "Saves the outline as a drawing in mm (DXF), for CAD programs"),
+            "show compare" => (s.compares, "How far the scan is from a model of how it should be"),
+            "compare model" => when(self.compares(), "Lays a model of how the thing should be on the scan: STL, OBJ, PLY or 3MF"),
+            "compare colours" | "compare report" if !s.comparing.as_ref().is_some_and(|c| c.current && c.found.is_some()) => (false, "Compare the scan with a model first"),
+            "compare colours" => (true, "Shows on the scan how far it is from the model. Press again to hide it"),
+            "compare report" => when(!self.saving && s.job.is_none(), "Saves the numbers with two views as a page (PDF)"),
+            "compare close" => (s.comparing.is_some(), "Forgets the model. The scan stays as it is"),
             "navigator" => (true, "What stands in the corner of the 3D view, and where"),
             "view home" => (true, "Back to the first view"),
             "view fit" => (true, "Everything there is, as large as it fits"),
@@ -962,6 +1039,13 @@ impl Window {
     fn title_bar(&mut self, ui: &mut Ui, bar: Rect) {
         let t = Tokens::get();
         ui.painter().rect_filled(bar, 0.0, t.app_bar);
+        let scan = &self.status.scan;
+        // While a scan is being opened nothing is, for a moment.
+        if scan.saved.is_some() || scan.project.is_some() || scan.job.is_none() {
+            self.opened.follow(scan.project.as_deref(), scan.saved.as_ref().map(|s| s.0.as_str()), |tab| self.tree.has(tab));
+            self.prefs.tabs = self.opened.keep();
+        }
+        let mut turn = None;
         let mut chosen = None;
         let action = TitleBar { caption_buttons: true, ..Default::default() }.show(ui, bar, |ui, content| {
             let mut x = app_bar::paint_brand(ui.painter(), content, &|p, at| look::mark(p, at, 17.0, readable(t.form_primary, t.app_bar, 3.0)), Some(NAME)) + t.space_12;
@@ -997,7 +1081,7 @@ impl Window {
                     chosen = Some(id.to_string());
                 }
             }
-            // The lights at the end, and the scan's name in the middle.
+            // The lights at the end, and what is open between.
             let font = FontId::proportional(t.font_body);
             let color = match self.status.phase.as_str() {
                 "on" => t.agent_ok,
@@ -1025,11 +1109,9 @@ impl Window {
             if !self.status.version.is_empty() {
                 end = ui.painter().text(pos2(end, dot.y), Align2::RIGHT_CENTER, format!("v{}", self.status.version), FontId::proportional(t.font_small), readable(t.text_dim, t.app_bar, 4.5)).left() - t.space_16;
             }
-            if let Some((name, _)) = self.status.scan.saved.as_ref().filter(|_| end - x > 60.0) {
-                let laid = ui.painter().layout_job(one_line(&self.tree.title(name), font, t.app_bar_text, end - x));
-                let half = laid.size().x / 2.0;
-                let middle = pos2(content.center().x.max(x + half).min(end - half), content.center().y);
-                ui.painter().galley(middle - laid.size() / 2.0, laid, t.app_bar_text);
+            if end - x > 60.0 {
+                let fresh = if self.status.shown() { ["EXStar's model", "Only to look at"] } else { ["New scan", "It is saved with its first frame"] };
+                turn = self.opened.show(ui, bar, x + t.space_8, end, fresh, |tab| self.tree.called(tab));
             }
         });
         if let Some(action) = action {
@@ -1037,6 +1119,16 @@ impl Window {
                 *SENDER.lock().unwrap() = Some("with its own button");
             }
             action.send(ui.ctx());
+        }
+        if let Some(step) = turn {
+            match self.tree.turn(ui.ctx(), &self.status, step) {
+                // Otherwise the page one begins with, or the list of scans, stays over what was opened.
+                Ok(()) => (self.first.open, self.chooser) = (false, None),
+                Err(why) => {
+                    self.opened.refused();
+                    self.notice = Some((why.into(), ui.input(|i| i.time) + 5.0, true));
+                }
+            }
         }
         if let Some(id) = chosen {
             self.act(&ui.ctx().clone(), &id);
@@ -1075,8 +1167,13 @@ impl Window {
         if self.editing && id != "edit" {
             self.leave_editing();
         }
+        // Places are marked while their card is there.
+        if id != "compare" && self.status.scan.adding.is_none() && self.view.tool == Some(Tool::Match) {
+            self.view.pick_up(None);
+        }
         match id {
             "edit" if !self.editing && self.command("edit").0 => self.act(ctx, "edit"),
+            "compare" if self.view.tool == Some(Tool::Measure) => self.view.pick_up(None),
             "points" if self.status.finished() => self.act(ctx, "show points"),
             "mesh" if !self.status.finished() && self.status.scan.mesh.as_ref().is_some_and(|m| m.current) => self.act(ctx, "show mesh"),
             _ => {}
@@ -1141,6 +1238,7 @@ impl Window {
                     [button("refine", "Refine", "refine", false)]
                         .into_iter()
                         .chain(s.scan.adds.then(|| button("add", "Add Scan", "add", self.adding.is_some() || s.scan.adding.is_some())))
+                        .chain([button("place", "Put in Place", "target", false)])
                         .collect(),
                 ),
                 group("Clean Up", "cut", vec![button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)), button("uncut", &uncut, "undo", false), button("table", "Hide Table", "table", s.scan.no_table)]),
@@ -1160,6 +1258,11 @@ impl Window {
             "measure" => vec![
                 group("Distance", "measure", vec![button("measure", "Two Points", "measure", self.view.tool == Some(Tool::Measure))]),
                 group("Cross-Section", "section", vec![across(0, "Across X"), across(1, "Across Y"), across(2, "Across Z"), button("save cut", "Save DXF", "export", false)]),
+                group("File", "export", vec![open, save()]),
+            ],
+            "compare" => vec![
+                group("Model", "mesh", vec![button("compare model", "Choose Model", "open", false), button("compare close", "Close", "close", false)]),
+                group("Result", "colours", vec![button("compare colours", "Distances", "colours", s.scan.comparing.as_ref().is_some_and(|c| c.shown && c.found.is_some())), button("compare report", "Save Report", "export", false)]),
                 group("File", "export", vec![open, save()]),
             ],
             _ => vec![
@@ -1333,7 +1436,90 @@ impl Window {
 
     /// Places are being marked on two scans.
     fn matching(&self) -> bool {
-        self.status.scan.adding.as_ref().is_some_and(|a| a.points)
+        self.status.scan.adding.as_ref().is_some_and(|a| a.points) || self.placing().is_some()
+    }
+
+    /// Places are being marked on the scan and its reference, while the card for that is there.
+    fn placing(&self) -> Option<&Comparing> {
+        let here = self.status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) == "compare" && self.status.scan.adding.is_none();
+        self.status.scan.comparing.as_ref().filter(|c| here && c.shown && c.points())
+    }
+
+    /// The scan can be compared with a model now.
+    fn compares(&self) -> bool {
+        let s = &self.status.scan;
+        s.compares && !s.on && s.job.is_none() && s.adding.is_none() && !self.saving && !self.status.shown() && s.frames > 0 && s.model.is_some()
+    }
+
+    /// Asks for the file of a model to compare the scan with.
+    fn choose_model(&mut self, ctx: &egui::Context) {
+        self.saving = true;
+        let (chosen, out, ctx) = (self.compare.chosen.0.clone(), self.files.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let ask = rfd::FileDialog::new().set_title("Choose the model of how it should be").add_filter("Models", &["stl", "obj", "ply", "3mf"]);
+            if let Some(path) = ask.pick_file() {
+                let _unused = chosen.send(path);
+            }
+            let _unused = out.send(Ok(None));
+            ctx.request_repaint();
+        });
+    }
+
+    fn against(&mut self, ctx: &egui::Context, press: Against) {
+        let now = ctx.input(|i| i.time);
+        let (path, with) = match press {
+            Against::Choose => return self.choose_model(ctx),
+            Against::Again => match self.compare.file.clone() {
+                Some(file) => ("/compare/open", self.compare.open(&file)),
+                None => return,
+            },
+            Against::Look(what) => ("/compare/look", what),
+            Against::Way(k) => ("/compare/place", json!({ "way": k })),
+            Against::Points => ("/compare/place", json!({ "points": add::pairs(&self.compare.places) })),
+            Against::Within(mm) => ("/compare/result", json!({ "within_mm": mm })),
+            Against::Close => ("/compare/close", json!({})),
+            Against::Undo => {
+                let side = self.status.scan.comparing.as_ref().map_or(0, Comparing::side);
+                self.compare.places[side].pop();
+                return ctx.request_repaint();
+            }
+            Against::Report => {
+                let host = self.host.clone();
+                // The file dialog has asked already whether a file may be replaced.
+                return self.store(ctx, format!("{} compared", self.scan_name()), "pdf", "", move |path| host.command("compare.report", &json!({ "path": path, "overwrite": true })).map(|_| ()));
+            }
+        };
+        self.send_with(now, path, "", with.to_string().as_bytes());
+    }
+
+    /// The card that compares the scan with a model.
+    fn comparison(&mut self, ui: &mut Ui, bounds: Rect) {
+        let (placing, shown) = (self.placing().map(Comparing::side), self.up_to_date());
+        // In hand only as long as it is asked for, whatever was done in between.
+        if placing.is_some() != (self.view.tool == Some(Tool::Match)) {
+            self.view.pick_up(placing.map(|_| Tool::Match));
+        }
+        if let (Some(at), Some(side), true) = (self.view.pressed.take(), placing, shown) {
+            let places = &mut self.compare.places[side];
+            // A double click is one place, also when it meets two dots next to each other.
+            let again = places.last().is_some_and(|p| crate::camera::length(crate::camera::add(*p, at, -1.0)) < 3.0);
+            if self.status.scan.job.is_none() && !again && places.len() < add::MOST {
+                places.push(at);
+                ui.ctx().request_repaint();
+            }
+        }
+        let (now, ready, some) = (self.status.scan.comparing.clone(), self.compares(), self.status.some());
+        let mut press = None;
+        left_card(ui, bounds, ["compare", "Compare", "colours"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+            if !some {
+                ui_kit::status_line(ui, "Open a saved scan, or scan something first.", StatusTone::Dim);
+                return;
+            }
+            press = self.compare.panel(ui, now.as_ref(), ready, shown);
+        });
+        if let Some(press) = press {
+            self.against(&ui.ctx().clone(), press);
+        }
     }
 
     /// The model the state tells of is the one on the screen.
@@ -1372,7 +1558,7 @@ impl Window {
         let shown = self.up_to_date();
         let ready = !job && (asked.is_some() || self.status.can(Do::Add));
         let this = self.status.scan.saved.as_ref().map(|s| s.0.as_str());
-        left_card(ui, bounds, ["add", "Add another scan", "add"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+        left_card(ui, bounds, ["add", if asked.as_ref().is_some_and(|a| a.putting) { "Put in place" } else { "Add another scan" }, "add"], (&mut self.settings_width, &mut self.settings_height), |ui| {
             // Esc does not throw away what was pressed.
             back = if asked.is_some() { ui_kit::text_button(ui, "‹ Leave it", true).clicked() } else { back_button(ui) };
             press = ui.add_enabled_ui(ready, |ui| match (&asked, &self.adding) {
@@ -1827,7 +2013,7 @@ impl Window {
         if let Some(id) = pressed {
             self.act(&ui.ctx().clone(), &id);
         }
-        if self.big.is_none() && self.view.colours == Colours::Quality && !self.view.tinted && self.view.joining && self.status.scan.model.is_some() {
+        if self.big.is_none() && self.view.colours == Colours::Quality && !self.view.tinted && !self.view.even && self.view.joining && self.status.scan.model.is_some() {
             self.legend(ui, rect.center_top() - vec2(0.0, 22.0));
         }
     }
@@ -1858,6 +2044,7 @@ impl Window {
                 Some(Tool::Lasso) => "Draw around what you want, Ctrl takes away. Right-drag turns",
                 Some(Tool::Area | Tool::Piece) => "Press a place to choose, Ctrl takes away. Drag still turns",
                 Some(Tool::Bridge) => "Press two places at the edge of a hole. Drag still turns",
+                Some(Tool::Match) if self.status.scan.adding.is_none() => "Press the same places on the scan and on the model. Drag still turns",
                 Some(Tool::Match) => "Press the same places on both scans. Drag still turns",
                 Some(Tool::Measure) => "Press two points of the model. Drag still turns, Esc ends",
                 None => "Drag to turn, wheel to zoom, middle-drag to move",
@@ -1895,7 +2082,7 @@ impl Window {
     /// What to do first, while there is nothing else to see.
     fn welcome(&mut self, ui: &Ui, free: Rect) {
         let s = &self.status;
-        if s.phase != "off" || s.some() || s.scan.job.is_some() || self.calibrating || self.chooser.is_some() {
+        if s.phase != "off" || s.some() || s.scan.beside > 0 || s.scan.job.is_some() || self.calibrating || self.chooser.is_some() {
             return;
         }
         let (title, text, first) = match s.scanner {
@@ -1965,6 +2152,12 @@ impl Window {
         }
         match ask {
             Some(prefs::Ask::Folder) => show_folder(&self.host.scans().0),
+            Some(prefs::Ask::Tell(said)) => {
+                self.notice = match said {
+                    Ok(told) => told.map(|told| (told, now + 6.0, false)),
+                    Err(why) => Some((why, now + 10.0, true)),
+                }
+            }
             Some(prefs::Ask::Calibrate) if !self.calibrating => self.act(ctx, "calibrate"),
             Some(prefs::Ask::UseScan) => self.use_scan(now),
             _ => {}
@@ -2297,6 +2490,7 @@ impl Window {
         let out = self.tree.show(ui, bounds, &mut self.settings_width, &self.status);
         if let Some(why) = out.failed {
             self.notice = Some((why, ui.input(|i| i.time) + 5.0, true));
+            self.opened.refused();
         }
         if self.tree.bringing {
             (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
@@ -2385,7 +2579,7 @@ impl Window {
         let axes = self.view.camera.axes();
         let Some(scene) = self.drawing.as_ref().map(|d| &d.scene) else { return };
         // Stickers say nothing about how two scans fit, and may belong to the other one.
-        let plain = self.status.scan.adding.is_some();
+        let plain = self.status.scan.adding.is_some() || self.view.even;
         for (k, spot) in scene.model.iter().filter(|_| !plain).flat_map(|m| &m.spots).enumerate() {
             // Only those that face the eye, with nothing in front.
             if dot(spot.facing, axes.back) <= 0.0 || scene.hidden.is(k) {
@@ -2396,16 +2590,16 @@ impl Window {
         for spot in live_spots(&self.spots, self.view.joining).iter().filter(|s| dot(s.facing, axes.back) > 0.0 && !scene.hidden_now.near(s)) {
             self.spot(p, spot);
         }
-        for (spot, why) in self.status.thin().iter().flat_map(|t| &t.spots) {
+        for (spot, edge) in self.status.thin().iter().flat_map(|t| &t.spots) {
             if dot(spot.facing, axes.back) > 0.0 && !scene.hidden_now.near(spot) && let Some(middle) = self.view.on_screen(spot.at[0]) {
-                thin_place(p, middle, spot.around(48, 1.0).filter_map(|a| self.view.on_screen(a)).collect(), why);
+                gap(p, middle, edge.iter().filter_map(|a| self.view.on_screen(*a)).collect());
             }
         }
         if self.view.outline.len() > 1 {
             p.add(Shape::closed_line(self.view.outline.clone(), beside));
             p.add(Shape::closed_line(self.view.outline.clone(), Stroke::new(2.0, blue)));
         }
-        if self.status.workspace == Workspace::Inspection {
+        if self.status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) != "compare" {
             // Not over a model that grows, nor over two that are being put together.
             let scan = &self.status.scan;
             let shown = scan.model.as_ref().filter(|_| !scan.on && scan.adding.is_none()).map(|m| m.version);
@@ -2435,7 +2629,8 @@ impl Window {
             p.galley(pos2(card.center().x - far.size().x / 2.0, card.top() + 6.0), far.clone(), t.text);
             p.galley(pos2(card.center().x - parts.size().x / 2.0, card.top() + 6.0 + far.size().y), parts, t.text);
         }
-        for (k, place) in self.marked().iter().flat_map(|&k| &self.places[k]).enumerate() {
+        let against = self.placing().filter(|_| self.up_to_date()).map(|c| &self.compare.places[c.side()]);
+        for (k, place) in self.marked().map(|k| &self.places[k]).into_iter().chain(against).flatten().enumerate() {
             if let Some(at) = self.view.on_screen(*place) {
                 p.circle(at, 10.0, blue, Stroke::new(1.5, Color32::WHITE));
                 p.text(at, Align2::CENTER_CENTER, k + 1, ui_kit::type_face::semibold(Tokens::get().font_label), readable(Color32::from_rgb(20, 28, 40), blue, 4.5));
@@ -2681,20 +2876,21 @@ fn sticker(p: &egui::Painter, middle: Pos2, edge: Vec<Pos2>, color: Color32) {
     }
 }
 
-/// A place where the scan should be better: a soft patch on the surface. What is wrong there
-/// comes up under the pointer.
-fn thin_place(p: &egui::Painter, middle: Pos2, edge: Vec<Pos2>, why: &str) {
+/// A gap nobody scanned yet: a line along its edge. What it is comes up under the pointer.
+fn gap(p: &egui::Painter, middle: Pos2, edge: Vec<Pos2>) {
     let radius = edge.iter().map(|e| e.distance(middle)).fold(0.0, f32::max);
+    let amber = Color32::from_rgb(240, 180, 90);
     if edge.len() < 3 || radius < 2.5 {
+        // Too far away for its shape.
+        p.circle_filled(middle, 2.5, amber);
         return;
     }
-    let amber = Color32::from_rgb(240, 180, 90);
     let pointed = p.ctx().pointer_hover_pos().is_some_and(|at| at.distance(middle) < radius.max(10.0));
-    p.add(Shape::convex_polygon(edge.clone(), amber.gamma_multiply(if pointed { 0.28 } else { 0.16 }), Stroke::NONE));
-    soft_line(p, edge, amber.gamma_multiply(0.8), ((radius - 8.0) / 10.0).clamp(0.0, 1.0));
+    p.add(Shape::closed_line(edge.clone(), Stroke::new(4.0, Color32::from_black_alpha(70))));
+    p.add(Shape::closed_line(edge, Stroke::new(if pointed { 2.5 } else { 1.75 }, amber)));
     if pointed {
         let t = Tokens::get();
-        let text = p.layout_no_wrap(why.into(), FontId::proportional(t.font_small), t.text);
+        let text = p.layout_no_wrap("Not scanned yet".into(), FontId::proportional(t.font_small), t.text);
         let card = Rect::from_center_size(middle - vec2(0.0, radius.min(60.0) + 20.0), text.size() + vec2(16.0, 8.0));
         p.rect(card, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
         p.galley(card.min + vec2(8.0, 4.0), text, t.text);
@@ -2979,6 +3175,7 @@ impl Window {
             () if self.ticking => self.ticks(ui, left),
             () if self.tree.bringing => self.bring(ui, left),
             () if self.calibrating => self.calibration(ui, left),
+            () if self.status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) == "compare" => self.comparison(ui, left),
             () if self.status.workspace == Workspace::Inspection => self.measures(ui, left),
             () if self.editing => self.edit(ui, left),
             () if self.status.workspace == Workspace::Processing => self.process(ui, left),

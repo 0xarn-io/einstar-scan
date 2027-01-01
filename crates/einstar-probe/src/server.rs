@@ -65,6 +65,8 @@ pub fn state_json(s: &State) -> Value {
             "saves": j.model.as_ref().filter(|m| m.corners > 0).map_or(Vec::new(), |m| commands::KINDS.into_iter().filter(|k| m.triangles > 0 || j.mesh_current() || !matches!(*k, "stl" | "3mf")).collect()),
             // The project that is open, by its folder; null when the scan is on its own.
             "project": j.project,
+            // The other scans of it that are shown, too.
+            "others": s.others.json(),
             "saved": j.saved.as_ref().map(|(name, bytes)| json!({ "name": name, "bytes": bytes })),
             "job": j.job.as_ref().or(j.baking.as_ref().map(|b| &b.1)).map(|job| json!({ "what": job.what, "share": round(job.share) })),
             "refined": j.report.map(|r| json!({
@@ -83,6 +85,7 @@ pub fn state_json(s: &State) -> Value {
             "edit": j.made.as_ref().filter(|_| j.mesh_current()).map(|_| j.editing.json()),
         },
         "chat": s.chat,
+        "view": s.view,
         "fps": s.views.each_ref().map(|v| (v.fps() * 10.0).round() / 10.0),
     })
 }

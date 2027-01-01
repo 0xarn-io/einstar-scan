@@ -75,36 +75,120 @@ pub fn install() {
     }));
 }
 
-/// The theme of this name; also Dark and Light, which are no files.
-fn named(id: &str) -> Option<&'static ThemeFile> {
-    theme_files::find(id, &[]).or_else(|| theme_files::mode_file(id))
+/// The theme of this name, also of the imported ones; and Dark and Light, which are no files.
+fn named<'a>(id: &str, own: &'a [ThemeFile]) -> Option<&'a ThemeFile> {
+    theme_files::find(id, own).or_else(|| theme_files::mode_file(id))
+}
+
+/// Gives the icon colours the names back that SolidCraft has for them.
+fn their_icons(v: &mut Value) {
+    match v {
+        Value::Object(all) => {
+            for (key, v) in all.iter_mut() {
+                match v {
+                    Value::Object(colours) if key == "icon_palette" => {
+                        for (theirs, own) in RAMPS {
+                            if let Some(colour) = colours.remove(own) {
+                                colours.insert(theirs.into(), colour);
+                            }
+                        }
+                    }
+                    v => their_icons(v),
+                }
+            }
+        }
+        Value::Array(all) => all.iter_mut().for_each(their_icons),
+        _ => {}
+    }
+}
+
+/// Whether this text is meant as a theme.
+pub fn is_theme(text: &str) -> bool {
+    text.trim_start().starts_with('{') && text.contains(theme_files::FORMAT)
+}
+
+/// Reads a theme file of SolidCraft or of this program.
+pub fn read(text: &str) -> Result<ThemeFile, String> {
+    if text.len() > theme_files::MAX_BYTES {
+        return Err(format!("It is larger than {} KB", theme_files::MAX_BYTES / 1024));
+    }
+    let mut theme: Value = serde_json::from_str(text).map_err(|_| "It is not a theme file")?;
+    own_icons(&mut theme);
+    // Colours for SolidCraft's tabs, which are not here.
+    if let Some(theme) = theme.as_object_mut() {
+        theme.remove("tabs");
+    }
+    theme_files::from_value(&theme)
+}
+
+/// A theme as a file, which SolidCraft reads too: its name and the text.
+pub fn write(id: &str, own: &[ThemeFile]) -> (String, String) {
+    use theme_files::Base;
+    let theme = match (FILES.iter().find(|f| f.0 == id), named(id, own)) {
+        (Some((_, text)), _) => {
+            let mut theme: Value = serde_json::from_str(text).unwrap_or_default();
+            if let Some(theme) = theme.as_object_mut() {
+                theme.remove("order");
+                theme.remove("provenance");
+            }
+            theme
+        }
+        (None, Some(file)) if own.iter().any(|f| f.id == id) => {
+            let mut theme = theme_files::export_file(file);
+            their_icons(&mut theme);
+            theme
+        }
+        _ if id == "light" => theme_files::export("Light", Base::Light, &Tokens::light(), None),
+        _ => theme_files::export("Dark", Base::Dark, &Tokens::dark(), None),
+    };
+    let name = theme["name"].as_str().unwrap_or("Theme").replace(['<', '>', ':', '"', '/', '\\', '|', '?', '*'], "-");
+    (name, serde_json::to_string_pretty(&theme).unwrap_or_default())
 }
 
 /// A theme's colours with what was chosen of it. Preferences asks for those of all themes at each
 /// picture, so they are kept.
 pub fn tokens(file: &ThemeFile, chosen: &Chosen) -> Tokens {
-    type Kept = BTreeMap<String, (ColorVision, Chosen, Tokens)>;
+    type Kept = BTreeMap<String, (ColorVision, ThemeFile, Chosen, Tokens)>;
     thread_local!(static KEPT: RefCell<Kept> = RefCell::default());
     let sight = solidcraft_theme::vision();
     KEPT.with_borrow_mut(|kept| match kept.get(&file.id) {
-        Some((s, c, t)) if *s == sight && c == chosen => *t,
+        Some((s, f, c, t)) if *s == sight && c == chosen && f == file => *t,
         _ => {
             let t = theme_files::resolve_with(file, chosen);
-            kept.insert(file.id.clone(), (sight, chosen.clone(), t));
+            kept.insert(file.id.clone(), (sight, file.clone(), chosen.clone(), t));
             t
         }
     })
 }
 
+/// SolidCraft's icons have lines around their areas, ours are made of the areas: in themes of two
+/// colours these would be lost on the cards, and get the third colour of their kind.
+fn seen_icons(mut palette: icons::Palette) -> icons::Palette {
+    let card = Tokens::get().panel.to_opaque();
+    let lost = |[r, g, b]: [u8; 3]| contrast_ratio(Color32::from_rgb(r, g, b), card) < 1.3;
+    for ramp in palette.accents.iter_mut().flatten() {
+        let clear = ramp[2];
+        ramp.iter_mut().filter(|c| lost(**c)).for_each(|c| *c = clear);
+    }
+    let names = icons::installed().data().role_names;
+    let role = |name: &str| names.iter().position(|n| *n == name);
+    if let Some(clear) = role("active-3").and_then(|k| palette.roles[k]) {
+        for k in ["active-1", "active-2"].into_iter().filter_map(role) {
+            palette.roles[k] = palette.roles[k].map(|c| if lost(c) { clear } else { c });
+        }
+    }
+    palette
+}
+
 /// Puts a theme on. Returns whether it is a dark one.
-pub fn wear(id: &str, chosen: Option<&Chosen>) -> bool {
+pub fn wear(id: &str, own: &[ThemeFile], chosen: Option<&Chosen>) -> bool {
     let none = Chosen::new();
     let chosen = chosen.unwrap_or(&none);
-    let file = named(id);
+    let file = named(id, own);
     let dark = file.is_none_or(|f| f.base.is_dark());
     solidcraft_theme::set_custom(file.map(|f| Custom { dark, tokens: tokens(f, chosen) }));
-    icons::set_theme_palette(file.and_then(|f| theme_files::resolve_icon_palette(f, chosen)).map(|p| (dark, p)));
     solidcraft_theme::set_dark(dark);
+    icons::set_theme_palette(file.and_then(|f| theme_files::resolve_icon_palette(f, chosen)).map(|p| (dark, seen_icons(p))));
     dark
 }
 
@@ -114,7 +198,13 @@ pub fn readable(color: Color32, ground: Color32, enough: f64) -> Color32 {
     // Cards let a little of the 3D view through.
     let ground = composite(ground, Tokens::view().viewport_top);
     let end = if contrast_ratio(Color32::WHITE, ground) >= contrast_ratio(Color32::BLACK, ground) { Color32::WHITE } else { Color32::BLACK };
-    (0..10).map(|k| color.lerp_to_gamma(end, k as f32 / 10.0)).find(|c| contrast_ratio(*c, ground) >= enough).unwrap_or(end)
+    (0..20).map(|k| color.lerp_to_gamma(end, k as f32 / 20.0)).find(|c| contrast_ratio(*c, ground) >= enough).unwrap_or(end)
+}
+
+/// Whether light lines show better on this ground than dark ones.
+pub fn is_dark([r, g, b]: [u8; 3]) -> bool {
+    let ground = Color32::from_rgb(r, g, b);
+    contrast_ratio(Color32::WHITE, ground) >= contrast_ratio(Color32::BLACK, ground)
 }
 
 /// The same for what is drawn into the 3D view.
@@ -160,8 +250,8 @@ fn accent(file: &ThemeFile, option: &OptionDef, t: &Tokens) -> Option<AccentView
 }
 
 /// The options of the theme that is on. Returns what was chosen, if that changed.
-pub fn options(ui: &mut Ui, id: &str, chosen: Option<&Chosen>) -> Option<Chosen> {
-    let file = named(id)?;
+pub fn options(ui: &mut Ui, id: &str, own: &[ThemeFile], chosen: Option<&Chosen>) -> Option<Chosen> {
+    let file = named(id, own)?;
     let plain = theme_files::resolve_plain(file);
     let rows: Vec<ThemeOptionRow> = theme_options::offered(file, PROVIDERS)
         .into_iter()
@@ -272,9 +362,29 @@ pub mod tests {
         assert_eq!(theme_files::builtin().len(), FILES.len(), "one that cannot be read leaves none");
         // Their icon colours arrive at ours.
         for (id, _) in FILES {
-            let icons = theme_files::resolve_icon_palette(named(id).unwrap(), &Chosen::new()).unwrap_or_else(|| panic!("{id}"));
+            let icons = theme_files::resolve_icon_palette(named(id, &[]).unwrap(), &Chosen::new()).unwrap_or_else(|| panic!("{id}"));
             assert!(icons.accents[..4].iter().all(Option::is_some), "{id}: {:?}", icons.accents);
         }
+    }
+
+    #[test]
+    fn a_theme_goes_out_and_comes_back() {
+        crate::look::install();
+        for id in all() {
+            let (name, text) = write(id, &[]);
+            assert!(!name.is_empty() && is_theme(&text), "{id}");
+            let mut theme = read(&text).unwrap_or_else(|why| panic!("{id}: {why}"));
+            if let Some(file) = theme_files::find(id, &[]) {
+                assert!(theme_files::resolve(&theme) == theme_files::resolve(file), "{id}");
+            }
+            // And once more, as one that was imported.
+            theme.id = format!("custom-{id}");
+            let own = [theme];
+            let again = read(&write(&own[0].id, &own).1).unwrap_or_else(|why| panic!("{id}: {why}"));
+            assert!(theme_files::resolve(&again) == theme_files::resolve(&own[0]), "{id}");
+            assert_eq!(again.icon_palette, own[0].icon_palette, "{id}");
+        }
+        assert!(read("{}").is_err() && read("no theme").is_err());
     }
 
     #[test]
@@ -312,7 +422,7 @@ pub mod tests {
         .map(|v| crate::calibrate::Desk::read(&v));
         let mut lost = Vec::new();
         for id in all() {
-            wear(id, None);
+            wear(id, &[], None);
             for time in 0..3 {
                 let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 1400.0))), time: Some(f64::from(time)), ..Default::default() };
                 let drawn = ctx.run_ui(input, |ui| {
@@ -347,7 +457,13 @@ pub mod tests {
         crate::look::install();
         let ours = [[110, 172, 235], [255, 107, 94], [240, 180, 90], [120, 214, 150], [196, 168, 255], [255, 180, 84], [127, 220, 154], [120, 130, 146]].map(|[r, g, b]| Color32::from_rgb(r, g, b));
         for id in all() {
-            wear(id, None);
+            wear(id, &[], None);
+            if let Some((_, icons)) = icons::theme_palette_state() {
+                let card = Tokens::get().panel.to_opaque();
+                for [r, g, b] in icons.accents.iter().flatten().map(|ramp| ramp[1]) {
+                    assert!(contrast_ratio(Color32::from_rgb(r, g, b), card) >= 1.3, "{id}: an icon");
+                }
+            }
             for view in [None, Some(true), Some(false)] {
                 solidcraft_theme::set_viewport_dark(view);
                 let (t, v) = (Tokens::get(), Tokens::view());
@@ -362,7 +478,7 @@ pub mod tests {
         }
         solidcraft_theme::set_viewport_dark(None);
         // In the theme most use nothing looks otherwise than before.
-        wear("dark", None);
+        wear("dark", &[], None);
         assert!(ours[..7].iter().all(|c| in_view(*c) == *c));
     }
 }

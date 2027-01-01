@@ -125,10 +125,15 @@ impl Finish {
         }
     }
 
+    /// Up to this height a table is left out, if it is.
+    pub fn floor(&self, spacing: f64, table: bool) -> Option<f64> {
+        (self.no_table && table).then_some((1.5 * spacing).max(1.0))
+    }
+
     /// Tells which corners stay, if some may have to go. `level` takes grid space to the
     /// levelled space; `table` tells whether there is one, at height 0.
     pub fn keeps<'a>(&'a self, spacing: f64, level: &'a Pose, table: bool) -> Option<impl Fn(&Corner) -> bool + Sync + 'a> {
-        let floor = (self.no_table && table).then_some((1.5 * spacing).max(1.0));
+        let floor = self.floor(spacing, table);
         (floor.is_some() || !self.cuts.is_empty()).then_some(move |c: &Corner| {
             let p = level.apply(position(c, spacing));
             floor.is_none_or(|f| p[2] > f) && !self.cuts.iter().any(|cut| cut.hides(p))

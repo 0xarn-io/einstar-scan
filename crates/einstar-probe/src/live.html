@@ -1173,6 +1173,14 @@ function setUpSolid(view) {
 
   return {
     redraw,
+    // As an agent asked to show it: all of the model, or a spot with so many mm across.
+    look(ask) {
+      setPov(false);
+      auto = false;
+      const limit = Math.PI / 2 - 1e-4, angles = { yaw: -ask.yaw * Math.PI / 180, pitch: Math.max(-limit, Math.min(limit, ask.pitch * Math.PI / 180)) };
+      const wide = Math.tan(FOV / 2) * canvas.clientWidth / Math.max(1, canvas.clientHeight);
+      go(ask.centre ? { ...angles, target: ask.centre, distance: Math.max(8, Math.min(5000, (ask.width_mm || 100) / 2 / wide)) } : framed(angles), 500);
+    },
     restart() { middle = null; if (!joining && !pov) auto = true; },
     // Another scan: what was measured on the last one means nothing any more.
     take: tool,
@@ -1337,13 +1345,17 @@ let scanner = true, scanStart = null;
 let refusal = { text: "", until: 0 }; // why the last press did nothing, shown for a while
 let compared = null; // what the program tells of the comparison
 const LIGHTS = { off: "Lights off", starting: "Starting", on: "Lights on", stopping: "Turning lights off", unknown: "Lights may still be on" };
-let phase = null;
+let phase = null, looked = null;
 
 function showState(s) {
   if (s.phase === "starting" && phase !== "starting") { range = null; colors.length = 0; if (solid) solid.restart(); }
   if (phase === "on" && s.phase !== "on" && solid) solid.redraw();
   phase = s.phase;
   scanner = s.scanner;
+  // What was asked for before this page was there does not count any more.
+  const asked = s.view ? s.view.count : 0;
+  if (looked !== null && asked > looked && solid) solid.look(s.view);
+  looked = asked;
   $("lights").textContent = scanner || phase !== "off" ? LIGHTS[phase] : "No scanner";
   $("lights").className = phase === "on" || phase === "stopping" ? "on" : phase === "unknown" ? "unknown" : "";
   const running = phase === "on" || phase === "starting";

@@ -2,6 +2,7 @@
 //! belong together, such as the parts of something big. Here they are begun, brought in, opened,
 //! renamed and deleted. What is brought in is a copy: the scan it is made from stays as it is. Each of it is one of the program's own commands.
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use solidcraft_ui_kit::browser::{Browser, BrowserState, Event, Node, NodeId, Nod
 use solidcraft_ui_kit::{self as ui_kit, Item, Row, StatusTone};
 
 use crate::status::{count, scan_title, size, Status};
+use crate::opened::Tab;
 use crate::window::{back_button, left_card, list_row, section};
 use crate::Host;
 
@@ -20,6 +22,7 @@ use crate::Host;
 const MOST: f32 = 0.45;
 /// So many bytes are not copied without asking.
 const MUCH: f64 = 5e8;
+const NO_MESH: &str = "Mesh, not made yet";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scan {
@@ -28,8 +31,14 @@ pub struct Scan {
     /// What a person called it.
     title: Option<String>,
     bytes: f64,
+    /// Not shown beside the open one.
+    hidden: bool,
     /// The scan it was copied from, if that is still there.
     copy_of: Option<String>,
+    /// How it was put in place, if it was.
+    place: Option<String>,
+    /// How many bytes its mesh has, if one was made.
+    mesh: Option<f64>,
 }
 
 impl Scan {
@@ -46,6 +55,13 @@ pub struct Project {
 }
 
 impl Project {
+    /// The scan to put in place next. The open one is what the others go by, or the first.
+    fn next(&self, open: Option<&str>) -> Option<&Scan> {
+        let first = self.scans.iter().find(|s| Some(s.name.as_str()) == open).or(self.scans.first()).map(|s| &s.name);
+        let begun = self.scans.iter().any(|s| s.place.is_some());
+        self.scans.iter().find(|s| s.place.is_none() && (begun || Some(&s.name) != first))
+    }
+
     /// How many of its scans nothing is left of when it goes: what one was copied from may be
     /// in it, too.
     fn only_here(&self) -> usize {
@@ -63,10 +79,32 @@ struct List {
     free: Option<f64>,
 }
 
+/// Why no other scan can be opened now.
+fn waits(status: &Status, working: bool) -> Option<&'static str> {
+    if status.scan.on {
+        Some("Pause the scan first")
+    } else {
+        (working || status.scan.job.is_some()).then_some("Wait until the program is done")
+    }
+}
+
+/// How a scan was put in place, in a few words.
+fn place(v: &Value) -> Option<String> {
+    let apart = v["apart_mm"].as_f64().unwrap_or(0.0);
+    Some(match v["how"].as_str()? {
+        "first" => "The others are put in place against it".into(),
+        "exstar" => "In place as in EXStar".into(),
+        "tags" => format!("In place by its tags, {apart:.2} mm apart"),
+        "stickers" => format!("In place by its stickers, {apart:.2} mm apart"),
+        "shape" => format!("In place by its shape, {apart:.2} mm apart"),
+        _ => format!("In place as you said, {apart:.2} mm apart"),
+    })
+}
+
 impl List {
     fn read(v: &Value) -> Self {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        let scans = |v: &Value| v.as_array().into_iter().flatten().map(|s| Scan { name: text(&s["name"]), title: s["title"].as_str().map(String::from), bytes: s["bytes"].as_f64().unwrap_or(0.0), copy_of: s["copy_of"].as_str().map(String::from) }).collect();
+        let scans = |v: &Value| v.as_array().into_iter().flatten().map(|s| Scan { name: text(&s["name"]), title: s["title"].as_str().map(String::from), bytes: s["bytes"].as_f64().unwrap_or(0.0), hidden: s["hidden"] == true, copy_of: s["copy_of"].as_str().map(String::from), place: place(&s["place"]), mesh: s["mesh"].as_f64() }).collect();
         List {
             projects: v["projects"].as_array().into_iter().flatten().map(|p| Project { name: text(&p["name"]), title: text(&p["title"]), scans: scans(&p["scans"]) }).collect(),
             alone: scans(&v["scans"]),
@@ -85,7 +123,8 @@ enum Ask {
 }
 
 enum News {
-    List(List),
+    /// None when it could not be read.
+    List(Option<List>),
     /// Something was done, or why not.
     Done(Result<(), String>),
 }
@@ -99,42 +138,43 @@ pub struct Out {
     pub failed: Option<String>,
     /// One of the window's own commands.
     pub act: Option<&'static str>,
-    /// What of the open scan was pressed.
+    /// The points or the mesh of the open scan were pressed.
     pub show: Option<Show>,
 }
 
+/// What of a scan is to be seen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Show {
     Points,
     Mesh,
 }
 
-/// What the mesh is called here and what its tip says; whether it is there as the scan is now.
-fn mesh(status: &Status) -> (String, String, bool) {
-    match &status.scan.mesh {
-        None if status.finished() => ("Mesh".into(), "The finished model of an EXStar project".into(), true),
-        None => ("Mesh, not made yet".into(), "Make it in Processing".into(), false),
-        Some(m) if m.current => ("Mesh".into(), format!("{} triangles", count(m.triangles)), true),
-        Some(_) => ("Mesh, out of date".into(), "The scan has changed since this mesh was made".into(), false),
-    }
+/// Another scan is being opened to show its points or its mesh.
+struct Going {
+    scan: String,
+    to: Show,
+    /// The one that was open.
+    from: Option<String>,
 }
 
-/// The points and the mesh of the open scan, under it.
-fn parts(rows: &mut Rows, depth: usize, status: &Status) {
-    // EXStar's finished model has no points.
-    if !status.shown() {
-        let points = status.scan.model.as_ref().filter(|_| !status.finished()).map(|m| format!("{} points", count(m.corners)));
-        let row = Row { depth, icon: "points", label: "Points", selected: !status.finished(), tip: points.as_deref(), ..Row::default() };
-        rows.row(Node { id: id("/points"), key: "/points", row, select: Selectable::Yes(2), ..Node::default() });
+impl Going {
+    /// Whether it is there; None when something else was opened meanwhile.
+    fn there(&self, status: &Status) -> Option<bool> {
+        let open = status.scan.saved.as_ref().map(|s| &s.0);
+        match open {
+            Some(name) if *name == self.scan => Some(status.scan.job.is_none() && status.scan.model.is_some()),
+            Some(_) if open != self.from.as_ref() => None,
+            _ => Some(false),
+        }
     }
-    let (name, tip, there) = mesh(status);
-    let row = Row { depth, icon: "mesh", label: &name, selected: status.finished(), dim: !there, tip: Some(&tip), ..Row::default() };
-    rows.row(Node { id: id("/mesh"), key: "/mesh", row, select: Selectable::Yes(2), ..Node::default() });
 }
 
 pub struct Tree {
     host: Arc<dyn Host>,
     list: List,
+    /// How often the list is still being read, and whether it was.
+    reading: usize,
+    read: bool,
     /// What the list was asked for last: it is read again when this changes.
     known: Option<(u64, Option<String>, Option<String>)>,
     news: (Sender<News>, Receiver<News>),
@@ -142,6 +182,9 @@ pub struct Tree {
     working: bool,
     rows: BrowserState,
     folded: bool,
+    /// Scans that were folded or unfolded by hand. Of the others only the open one is unfolded.
+    folds: HashMap<NodeId, bool>,
+    going: Option<Going>,
     selected: Option<NodeId>,
     height: f32,
     asking: Option<Ask>,
@@ -155,16 +198,47 @@ fn id(name: &str) -> NodeId {
     hasher.finish()
 }
 
+/// The row of a scan's points or mesh. No folder's name has a line break.
+fn part(scan: &str, to: Show) -> NodeId {
+    id(&format!("{scan}\n{to:?}"))
+}
+
+/// What a scan holds. These are places to go to, not things of their own.
+fn parts(rows: &mut Rows<'_>, scan: &Scan, depth: usize, here: bool, status: &Status) {
+    // Of the open one the program tells more, once it is there.
+    let (label, about) = match &status.scan.mesh {
+        Some(m) if here && m.current => ("Mesh", format!("{} triangles", count(m.triangles))),
+        Some(_) if here => ("Mesh, out of date", "The scan has changed since this mesh was made".into()),
+        None if here && status.finished() => ("Mesh", "The finished model of an EXStar project".into()),
+        None if here && status.scan.model.is_some() => (NO_MESH, "Press to make one".into()),
+        _ => scan.mesh.map_or((NO_MESH, "Press to make one".into()), |bytes| ("Mesh", size(bytes))),
+    };
+    let points = if here { format!("{} frames", count(status.scan.frames)) } else { "What was scanned".into() };
+    for (to, icon, label, tip) in [(Show::Points, "points", "Points", points), (Show::Mesh, "mesh", label, about)] {
+        // EXStar's finished model has no points.
+        if here && to == Show::Points && status.shown() {
+            continue;
+        }
+        let row = Row { depth, icon, label, dim: label == NO_MESH, selected: here && status.finished() == (to == Show::Mesh), tip: Some(&tip), ..Row::default() };
+        let key = format!("{} {}", scan.name, if to == Show::Mesh { "mesh" } else { "points" });
+        rows.row(Node { id: part(&scan.name, to), key: &key, row, ..Node::default() });
+    }
+}
+
 impl Tree {
     pub fn new(host: Arc<dyn Host>) -> Self {
         Tree {
             host,
             list: List::default(),
+            reading: 0,
+            read: false,
             known: None,
             news: channel(),
             working: false,
             rows: BrowserState::default(),
             folded: false,
+            folds: HashMap::new(),
+            going: None,
             selected: None,
             height: 120.0,
             asking: None,
@@ -195,6 +269,33 @@ impl Tree {
         all.into_iter().find(|s| s.name == name).map_or_else(|| scan_title(name).0, Scan::title)
     }
 
+    /// Whether there is such a project or scan, as far as that is known now.
+    pub fn has(&self, tab: &Tab) -> Option<bool> {
+        (self.read && self.reading == 0).then(|| match tab {
+            Tab::Project(name) => self.list.projects.iter().any(|p| p.name == *name),
+            Tab::Scan(name) => self.list.alone.iter().any(|s| s.name == *name),
+        })
+    }
+
+    /// What a person calls it.
+    pub fn called(&self, tab: &Tab) -> String {
+        match tab {
+            Tab::Project(name) => self.list.projects.iter().find(|p| p.name == *name).map_or_else(|| name.clone(), |p| p.title.clone()),
+            Tab::Scan(name) => self.title(name),
+        }
+    }
+
+    /// Opens something else, or tells why that cannot be done now.
+    pub fn turn(&mut self, ctx: &Context, status: &Status, step: (&'static str, Value)) -> Result<(), &'static str> {
+        match waits(status, self.working) {
+            Some(why) => Err(why),
+            None => {
+                self.run(ctx, vec![step]);
+                Ok(())
+            }
+        }
+    }
+
     /// Does these one after the other, beside the drawing: copying takes a while.
     fn run(&mut self, ctx: &Context, steps: Vec<(&'static str, Value)>) {
         if std::mem::replace(&mut self.working, true) {
@@ -203,6 +304,35 @@ impl Tree {
         let (host, news, ctx) = (self.host.clone(), self.news.0.clone(), ctx.clone());
         std::thread::spawn(move || {
             let done = steps.into_iter().try_for_each(|(id, params)| host.command(id, &params).map(|_| ()));
+            _ = news.send(News::Done(done));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Which scan of the open project is to be put in place next, or why none can be now.
+    pub fn next(&self, status: &Status) -> Result<&Scan, &'static str> {
+        let project = self.list.projects.iter().find(|p| Some(&p.name) == status.scan.project.as_ref()).filter(|p| p.scans.len() > 1);
+        let project = project.ok_or("Open a project with at least two scans first")?;
+        let next = project.next(status.scan.saved.as_ref().map(|s| s.0.as_str())).ok_or("All scans of this project are in place")?;
+        waits(status, self.working).map_or(Ok(next), Err)
+    }
+
+    /// Finds where that one lies.
+    pub fn put(&mut self, ctx: &Context, status: &Status) {
+        if let Ok(name) = self.next(status).map(|s| s.name.clone()) {
+            self.run(ctx, vec![("scan.place", json!({ "name": name }))]);
+        }
+    }
+
+    /// Asks where the project is to go for EXStar, and has the program save it there.
+    fn to_exstar(&mut self, ctx: &Context, project: Option<&Project>) {
+        let Some(name) = project.map(|p| p.name.clone()).filter(|_| !self.working) else { return };
+        self.working = true;
+        let (host, news, ctx) = (self.host.clone(), self.news.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            // It becomes a new folder of the name that is typed.
+            let path = rfd::FileDialog::new().set_title("Save as a new EXStar project").set_file_name(name).save_file();
+            let done = path.map_or(Ok(()), |path| host.command("exstar.save", &json!({ "path": path, "whole_project": true })).map(|_| ()));
             _ = news.send(News::Done(done));
             ctx.request_repaint();
         });
@@ -226,7 +356,12 @@ impl Tree {
         let mut failed = None;
         while let Ok(news) = self.news.1.try_recv() {
             match news {
-                News::List(list) => self.list = list,
+                News::List(list) => {
+                    self.reading -= 1;
+                    if let Some(list) = list {
+                        (self.list, self.read) = (list, true);
+                    }
+                }
                 News::Done(done) => {
                     self.working = false;
                     failed = done.err();
@@ -236,13 +371,13 @@ impl Tree {
         let now = (status.listed, status.scan.project.clone(), status.scan.saved.as_ref().map(|s| s.0.clone()));
         if self.known.as_ref() != Some(&now) {
             self.known = Some(now);
+            self.reading += 1;
             let (host, news, ctx) = (self.host.clone(), self.news.0.clone(), ctx.clone());
             // The disk may be asleep.
             std::thread::spawn(move || {
-                if let Ok(list) = host.command("project.list", &json!({})) {
-                    _ = news.send(News::List(List::read(&list)));
-                    ctx.request_repaint();
-                }
+                let list = host.command("project.list", &json!({})).ok();
+                _ = news.send(News::List(list.as_ref().map(List::read)));
+                ctx.request_repaint();
             });
         }
         failed
@@ -254,14 +389,24 @@ impl Tree {
         let mut out = Out { failed: self.follow(&ctx, status), ..Out::default() };
         let project = status.scan.project.as_ref().and_then(|name| self.list.projects.iter().find(|p| p.name == *name)).cloned();
         let open = status.scan.saved.as_ref().map(|s| s.0.as_str());
-        let alone = self.list.alone.iter().find(|s| Some(s.name.as_str()) == open).cloned();
+        let alone = self.list.alone.iter().find(|s| Some(s.name.as_str()) == open).cloned().or_else(|| {
+            // One that is not saved yet, or not in the list so far, or EXStar's model.
+            let title = open.is_none().then(|| if status.shown() { "EXStar's model" } else { "New scan" }.to_string());
+            status.some().then(|| Scan { name: open.unwrap_or_default().into(), title, bytes: 0.0, hidden: false, copy_of: None, place: None, mesh: None })
+        });
         // Scans only come and go while nothing works on them.
-        let rests = !status.scan.on && status.scan.job.is_none() && !self.working;
-        let why = if status.scan.on { "Pause the scan first" } else { "Wait until the program is done" };
+        let waits = waits(status, self.working);
+        let (rests, why) = (waits.is_none(), waits.unwrap_or_default());
+        match self.going.as_ref().map(|g| g.there(status)) {
+            Some(Some(true)) if !self.working => out.show = self.going.take().map(|g| g.to),
+            Some(None) => self.going = None,
+            _ if out.failed.is_some() => self.going = None,
+            _ => {}
+        }
         let upper = Rect::from_min_max(bounds.min, pos2(bounds.right(), bounds.top() + bounds.height() * MOST));
         let mut height = self.height;
         let mut events = Vec::new();
-        let (mut begin, mut bring, mut gather, mut fresh) = (false, false, false, false);
+        let (mut begin, mut bring, mut gather, mut fresh, mut put) = (false, false, false, false, None);
         left_card(ui, upper, ["project", "Project", "folder"], (width, &mut height), |ui| {
             let t = Tokens::get();
             if let Some(p) = &project {
@@ -274,13 +419,19 @@ impl Tree {
                     begin = ui_kit::text_button(ui, "New Scan", rests).on_hover_text("Starts another scan in this project; the last one stays saved").clicked();
                     ui.add_space(t.space_12);
                     bring = ui_kit::text_button(ui, "Bring In\u{2026}", rests).on_hover_text("Copies a saved scan or a project of EXStar into this project").clicked();
+                    if let Some(next) = p.next(open) {
+                        ui.add_space(t.space_12);
+                        let tip = format!("Finds where \u{201c}{}\u{201d} lies, by tags, stickers or shape", next.title());
+                        put = ui_kit::text_button(ui, "Put in Place", rests).on_hover_text(tip).clicked().then(|| next.name.clone());
+                    }
                 });
             } else if let Some(scan) = &alone {
-                events = self.single(ui, &scan.title(), status);
-                ui_kit::status_line(ui, "This scan is in no project. A project puts several scans together, such as the parts of something big.", StatusTone::Dim);
-                gather = ui_kit::text_button(ui, "New Project with a Copy of It", rests).on_hover_text(format!("Takes {} on the disk. This scan stays as it is", size(scan.bytes))).clicked();
-            } else if status.some() {
-                events = self.single(ui, &open.map_or("New scan".to_string(), |name| self.title(name)), status);
+                events = self.row_alone(ui, scan, status);
+                ui.add_space(t.space_6);
+                if scan.bytes > 0.0 {
+                    ui_kit::status_line(ui, "This scan is in no project. A project puts several scans together, such as the parts of something big.", StatusTone::Dim);
+                    gather = ui_kit::text_button(ui, "New Project with a Copy of It", rests).on_hover_text(format!("Takes {} on the disk. This scan stays as it is", size(scan.bytes))).clicked();
+                }
             } else {
                 ui_kit::status_line(ui, "No project is open. A project puts several scans together, such as the parts of something big.", StatusTone::Dim);
                 fresh = ui_kit::text_button(ui, "New Project", rests && !status.some()).clicked();
@@ -294,33 +445,35 @@ impl Tree {
         if fresh {
             self.new_project(&ctx);
         }
-        if let Some(scan) = alone.filter(|_| gather) {
+        if let Some(name) = put {
+            self.run(&ctx, vec![("scan.place", json!({ "name": name }))]);
+        }
+        if let Some(scan) = alone.as_ref().filter(|_| gather) {
             self.run(&ctx, vec![("project.new", json!({})), ("scan.import", json!({ "name": scan.name }))]);
         }
         self.bringing |= bring;
         self.bringing &= project.is_some();
+        let scans = project.as_ref().map_or(alone.as_slice(), |p| &p.scans);
         for event in events {
-            match (&event, &project) {
-                (Event::Select { id: which, .. }, _) if *which == id("/points") => out.show = Some(Show::Points),
-                (Event::Select { id: which, .. }, _) if *which == id("/mesh") => out.show = Some(Show::Mesh),
-                (_, Some(p)) => self.pressed(&ctx, event, p),
-                (Event::Fold { open, .. }, None) => self.folded = !open,
-                _ => {}
+            if let Some(to) = self.pressed(&ctx, event, project.as_ref(), scans) {
+                out.show = Some(to);
             }
         }
         self.question(&ctx);
         out
     }
 
-    /// The open scan when it is in no project.
-    fn single(&mut self, ui: &mut Ui, title: &str, status: &Status) -> Vec<Event> {
-        let folded = self.folded;
-        let browser = Browser::new(&mut self.rows, Style::default(), id("/scan")).scroll(false);
+    /// The open scan, when it is in no project.
+    fn row_alone(&mut self, ui: &mut Ui, scan: &Scan, status: &Status) -> Vec<Event> {
+        let (top, title, tip, saved) = (id(&scan.name), scan.title(), size(scan.bytes), scan.bytes > 0.0);
+        let (unfolded, selected) = (self.folds.get(&top).copied().unwrap_or(true), self.selected);
+        let menu = || vec![Item::action("rename", "Rename", "").on_if(saved)];
+        let browser = Browser::new(&mut self.rows, Style::default(), top).scroll(false).keyboard(true);
         let shown = browser.show(ui, |rows| {
-            let row = Row { fold: Some(!folded), icon: "scan", label: title, name: true, radio: Some(true), ..Row::default() };
-            rows.row(Node { id: id("/scan"), key: "/scan", row, ..Node::default() });
-            if !folded {
-                parts(rows, 1, status);
+            let row = Row { fold: Some(unfolded), icon: "scan", label: &title, name: true, selected: selected == Some(top), tip: saved.then_some(&*tip), ..Row::default() };
+            rows.row(Node { id: top, key: &scan.name, row, rename: if saved { Rename::Inline } else { Rename::default() }, menu: NodeMenu::Items(&menu), select: Selectable::Yes(1), ..Node::default() });
+            if unfolded {
+                parts(rows, scan, 1, true, status);
             }
         });
         shown.events
@@ -331,9 +484,18 @@ impl Tree {
         let entry = |id: &str, label: &str, icon: &str| Item::action(id, label, icon).off_because((!rests).then(|| why.to_string()));
         let project_menu = || {
             let danger = Item { danger: true, ..entry("delete project", "Delete project\u{2026}", "delete") };
-            vec![Item::action("rename", "Rename", ""), entry("close project", "Close project", ""), Item::sep(), danger]
+            let why_not = if !rests {
+                Some(why)
+            } else if project.scans.iter().filter(|s| s.place.is_some()).count() < 2 {
+                Some("Put at least two of its scans in place first")
+            } else {
+                // Any of them, as it is made of what is saved.
+                open.is_none().then_some("Open one of its scans first")
+            };
+            let to_exstar = Item::action("project to exstar", "Save for EXStar\u{2026}", "save").off_because(why_not.map(String::from));
+            vec![Item::action("rename", "Rename", ""), entry("close project", "Close project", ""), to_exstar, Item::sep(), danger]
         };
-        let (folded, selected) = (self.folded, self.selected);
+        let (folded, selected, folds) = (self.folded, self.selected, &self.folds);
         let browser = Browser::new(&mut self.rows, Style::default(), top).scroll(false).keyboard(true);
         let shown = browser.show(ui, |rows| {
             let row = Row { fold: Some(!folded), icon: "folder", label: &project.title, name: true, selected: selected == Some(top), ..Row::default() };
@@ -345,13 +507,20 @@ impl Tree {
                 let (title, here) = (scan.title(), open == Some(scan.name.as_str()));
                 let menu = || {
                     let label = if scan.copy_of.is_some() { "Remove from project\u{2026}" } else { "Delete scan\u{2026}" };
-                    vec![entry("open", "Open", "").on_if(rests && !here), Item::action("rename", "Rename", ""), Item::sep(), Item { danger: true, ..entry("delete", label, "delete") }]
+                    let lies = if scan.place.is_some() { entry("unplace", "Take out of its place", "") } else { entry("place", "Put in place", "").on_if(rests && project.scans.len() > 1) };
+                    vec![entry("open", "Open", "").on_if(rests && !here), lies, Item::action("rename", "Rename", ""), Item::sep(), Item { danger: true, ..entry("delete", label, "delete") }]
                 };
-                let tip = format!("{}. {}", size(scan.bytes), if here { "It is open" } else { "Double-click to open it" });
-                let row = Row { depth: 1, icon: "scan", label: &title, name: true, radio: Some(here), selected: selected == Some(id(&scan.name)), tip: Some(&tip), ..Row::default() };
+                let lies = match &scan.place {
+                    Some(how) => format!(". {how}"),
+                    None if project.scans.len() > 1 => ". Not put in place yet".into(),
+                    None => String::new(),
+                };
+                let tip = format!("{}{lies}. {}", size(scan.bytes), if here { "It is open" } else { "Double-click to open it" });
+                let unfolded = folds.get(&id(&scan.name)).copied().unwrap_or(here);
+                let row = Row { depth: 1, fold: Some(unfolded), icon: "scan", label: &title, name: true, radio: Some(here), eye: (!here).then_some(!scan.hidden), selected: selected == Some(id(&scan.name)), tip: Some(&tip), ..Row::default() };
                 rows.row(Node { id: id(&scan.name), key: &scan.name, row, rename: Rename::Inline, menu: NodeMenu::Items(&menu), select: Selectable::Yes(1), ..Node::default() });
-                if here {
-                    parts(rows, 2, status);
+                if unfolded {
+                    parts(rows, scan, 2, here, status);
                 }
             }
             // One that is not on disk yet.
@@ -363,18 +532,41 @@ impl Tree {
         shown.events
     }
 
-    fn pressed(&mut self, ctx: &Context, event: Event, project: &Project) {
-        let scan = |which: NodeId| project.scans.iter().find(|s| id(&s.name) == which);
-        let top = id(&project.name);
+    /// Does what was pressed. `scans` are those of the project, or the one that is in none. Returns
+    /// where to go when it was the points or the mesh of the open one.
+    fn pressed(&mut self, ctx: &Context, event: Event, project: Option<&Project>, scans: &[Scan]) -> Option<Show> {
+        let scan = |which: NodeId| scans.iter().find(|s| id(&s.name) == which);
+        let top = project.map(|p| id(&p.name));
+        if let Event::Click(which) | Event::Open(which) = event {
+            let to = [Show::Points, Show::Mesh];
+            if let Some((s, to)) = scans.iter().flat_map(|s| to.map(|to| (s, to))).find(|(s, to)| part(&s.name, *to) == which) {
+                let from = self.known.as_ref().and_then(|k| k.2.clone());
+                if from.as_deref().unwrap_or_default() == s.name {
+                    return Some(to);
+                }
+                // A double-click comes as two.
+                if !self.working {
+                    self.going = Some(Going { scan: s.name.clone(), to, from });
+                    self.run(ctx, vec![("scan.open", json!({ "name": s.name }))]);
+                }
+                return None;
+            }
+        }
         match event {
             Event::Select { id, .. } => self.selected = Some(id),
-            Event::Fold { open, .. } => self.folded = !open,
+            Event::Fold { id, open } if Some(id) == top => self.folded = !open,
+            Event::Fold { id, open } => _ = self.folds.insert(id, open),
             Event::Open(which) | Event::Activate(which) => {
                 if let Some(s) = scan(which).filter(|s| self.known.as_ref().is_none_or(|k| k.2.as_ref() != Some(&s.name))) {
                     self.run(ctx, vec![("scan.open", json!({ "name": s.name }))]);
                 }
             }
-            Event::Rename { id, text } if id == top => self.run(ctx, vec![("project.rename", json!({ "project": project.name, "title": text }))]),
+            Event::Eye { id, visible } => {
+                if let Some(s) = scan(id) {
+                    self.run(ctx, vec![("scan.show", json!({ "name": s.name, "show": visible }))]);
+                }
+            }
+            Event::Rename { id, text } if Some(id) == top => self.run(ctx, vec![("project.rename", json!({ "project": project.map(|p| &p.name), "title": text }))]),
             Event::Rename { id, text } => {
                 if let Some(s) = scan(id).filter(|s| s.title() != text.trim()) {
                     self.run(ctx, vec![("scan.rename", json!({ "name": s.name, "title": text }))]);
@@ -383,13 +575,17 @@ impl Tree {
             Event::Action { id: which, action, .. } => match (action.as_str(), scan(which)) {
                 ("rename", _) => self.rows.request_rename(which),
                 ("close project", _) => self.run(ctx, vec![("project.close", json!({}))]),
-                ("delete project", _) => self.asking = Some(Ask::DeleteProject(project.clone())),
+                ("project to exstar", _) => self.to_exstar(ctx, project),
+                ("delete project", _) => self.asking = project.cloned().map(Ask::DeleteProject),
                 ("open", Some(s)) => self.run(ctx, vec![("scan.open", json!({ "name": s.name }))]),
+                ("place", Some(s)) => self.run(ctx, vec![("scan.place", json!({ "name": s.name }))]),
+                ("unplace", Some(s)) => self.run(ctx, vec![("scan.unplace", json!({ "name": s.name }))]),
                 ("delete", Some(s)) => self.asking = Some(Ask::Delete(s.clone())),
                 _ => {}
             },
             _ => {}
         }
+        None
     }
 
     /// Asks before something is deleted or much is copied.
@@ -471,7 +667,7 @@ impl Tree {
         left_card(ui, bounds, ["bring", "Bring a scan in", "add"], sizes, |ui| {
             back = back_button(ui);
             section(ui, "Project of EXStar");
-            if list_row(ui, "Its frames, as a scan\u{2026}", "", "").clicked() {
+            if list_row(ui, "Its scans\u{2026}", "", "").clicked() {
                 out.act = Some("from exstar");
             }
             section(ui, "Saved scans");
@@ -509,20 +705,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn says_what_became_of_the_mesh() {
-        let of = |scan: Value| mesh(&Status::read(&json!({ "scan": scan })));
-        assert!(!of(json!({ "frames": 12 })).2);
-        let made = |current: bool| json!({ "frames": 12, "mesh": { "settings": {}, "detail_mm": 0.5, "corners": 7, "triangles": 1_234_567, "current": current, "shown": current, "apart_mm": { "half": 0, "most": 0, "worst": 0 } } });
-        assert_eq!(of(made(true)).0, "Mesh");
-        assert_eq!(of(made(false)).1, "The scan has changed since this mesh was made");
-    }
-
-    #[test]
     fn reads_what_the_program_lists() {
         let v = json!({ "open": "Bike", "projects": [{ "name": "Bike", "title": "My bike", "scans": [{ "name": "Bike/2027-01-02 10-00-00", "title": null, "bytes": 3e8, "copy_of": "2027-01-02 10-00-00" }, { "name": "Bike/b", "title": "Left side", "bytes": 1 }] }], "scans": [] });
         let list = List::read(&v);
         let titles: Vec<String> = list.projects[0].scans.iter().map(Scan::title).collect();
         assert_eq!((list.projects[0].title.as_str(), titles), ("My bike", vec!["2 Jan 2027, 10:00".to_string(), "Left side".into()]));
         assert!(List::read(&Value::Null) == List::default());
+    }
+
+    #[test]
+    fn goes_to_the_mesh_once_its_scan_is_there() {
+        let status = |open: Option<&str>, busy: bool| {
+            let job = busy.then(|| json!({ "what": "Opening the scan", "share": 0.5 }));
+            let model = (!busy).then(|| json!({ "version": 1, "corners": 3, "triangles": 1 }));
+            Status::read(&json!({ "scan": { "saved": open.map(|n| json!({ "name": n, "bytes": 1 })), "job": job, "model": model } }))
+        };
+        let going = Going { scan: "P/b".into(), to: Show::Mesh, from: Some("P/a".into()) };
+        let there = [(Some("P/a"), false), (None, true), (Some("P/b"), true), (Some("P/b"), false), (Some("c"), false)].map(|(open, busy)| going.there(&status(open, busy)));
+        assert_eq!(there, [Some(false), Some(false), Some(false), Some(true), None]);
+        // The rows of a scan are told from each other and from the scan.
+        assert!(part("P/a", Show::Points) != part("P/a", Show::Mesh) && part("P/a", Show::Points) != id("P/a"));
     }
 }

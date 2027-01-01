@@ -146,6 +146,8 @@ pub struct Notes {
     /// The finer spacing that was wanted, when there was no room for it. It is tried again with
     /// the next opening: other programs may have had the graphics card's memory.
     pub wanted: Option<f64>,
+    /// Since then frames were added, which may lie beyond the finer grid.
+    pub further: bool,
     /// Distances from the scanner that are used, in mm.
     pub range: Option<[f64; 2]>,
     /// The kinds of stickers and tags that were looked for.
@@ -235,6 +237,8 @@ impl Notes {
             Some(Notes {
                 spacing: v["spacing_mm"].as_f64().filter(|s| (0.1..=10.0).contains(s)),
                 wanted: v["wanted_mm"].as_f64().filter(|s| (0.1..=10.0).contains(s)),
+                // 0.5.3 did not write it. Then the far parts must not get lost.
+                further: v["wanted_mm"].is_f64() && v["further"] != false,
                 range: numbers(&v["range_mm"]),
                 markers: Ticked::from_json(&v["markers"]),
                 level: place_from(&v["level"]).map(|l| (l, v["table"] == true)),
@@ -254,8 +258,10 @@ impl Notes {
             let unknown = |id: &&Value| Ticked::from_json(&json!([id])).is_some_and(|t| t.none());
             now.json().as_array().into_iter().flatten().chain(was["markers"].as_array().into_iter().flatten().filter(unknown)).cloned().collect::<Vec<_>>()
         })) };
+        // Beside a finer detail, no word on `further` means that it does: 0.5.3 did not write it.
+        let further = (self.wanted.is_some() && !self.further).then_some(false);
         let known = json!({
-            "spacing_mm": self.spacing, "wanted_mm": self.wanted, "range_mm": self.range, "level": place_json(&was["level"], self.level.as_ref().map(|l| &l.0)),
+            "spacing_mm": self.spacing, "wanted_mm": self.wanted, "further": further, "range_mm": self.range, "level": place_json(&was["level"], self.level.as_ref().map(|l| &l.0)),
             "table": self.level.is_some_and(|l| l.1), "poses": self.poses.iter().enumerate().map(|(i, p)| place_json(&was["poses"][i], p.as_ref())).collect::<Vec<_>>(),
             "dropped": self.dropped, "finish": self.finish, "markers": markers,
         });
@@ -788,7 +794,7 @@ mod tests {
         notes.save(&dir).unwrap();
         let mut wanted = file.clone();
         wanted["poses"][1] = more(9.0);
-        wanted["wanted_mm"].take();
+        (wanted["wanted_mm"], wanted["further"]) = (Value::Null, Value::Null);
         (wanted["finish"]["no_table"], wanted["finish"]["cuts"]) = (json!(true), json!([cut(2.0)]));
         let mut now: Value = serde_json::from_slice(&std::fs::read(dir.join(NOTES)).unwrap()).unwrap();
         let markers = now["markers"].take();
@@ -873,10 +879,19 @@ mod tests {
         // Only the last run counts, and what was taken back does not.
         let known = |notes: &Notes| r.poses(notes).iter().map(Option::is_some).collect::<Vec<_>>();
         assert_eq!(known(&Notes::default()), [false, true, false]);
-        let notes = Notes { spacing: Some(0.5), wanted: Some(0.25), range: Some([200.0, 400.0]), level: Some((place, true)), poses: vec![None, Some(place), Some(place)], dropped: vec![1], finish: json!({ "a": 1 }), markers: Some(Ticked::all()), ..Notes::default() };
+        let notes = Notes { spacing: Some(0.5), wanted: Some(0.25), further: true, range: Some([200.0, 400.0]), level: Some((place, true)), poses: vec![None, Some(place), Some(place)], dropped: vec![1], finish: json!({ "a": 1 }), markers: Some(Ticked::all()), ..Notes::default() };
         notes.save(&dir).unwrap();
         assert!(Notes::load(&dir).is_ok() && Notes::load(&scans).unwrap().poses.is_empty());
         let notes = Notes::load(&dir).unwrap();
+        assert!(notes.further);
+        // 0.5.3 did not say, and scans from before had no finer detail to go back to.
+        for (text, further) in [(r#"{"poses":[],"dropped":[],"wanted_mm":0.25}"#, true), (r#"{"poses":[],"dropped":[],"wanted_mm":0.25,"further":false}"#, false), (r#"{"poses":[],"dropped":[],"wanted_mm":null}"#, false)] {
+            let other = scans.join("other");
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join(NOTES), text).unwrap();
+            assert_eq!(Notes::load(&other).unwrap().further, further, "{text}");
+            std::fs::remove_dir_all(&other).unwrap();
+        }
         assert_eq!((known(&notes), notes.spacing, notes.detail(), &notes.finish), (vec![false, false, true], Some(0.5), 0.25, &json!({ "a": 1 })));
         assert_eq!(notes.markers, Some(Ticked::all()));
         assert_eq!((notes.range, notes.level.map(|l| (l.0.t, l.1))), (Some([200.0, 400.0]), Some((place.t, true))));

@@ -107,6 +107,7 @@ use nusb::transfer::{Buffer, Bulk, BulkOrInterrupt, In, Interrupt, Out};
 use nusb::{DeviceInfo, Endpoint, Interface, MaybeFuture};
 use serde_json::{json, Value};
 
+mod align;
 mod app;
 mod bake;
 mod board;
@@ -146,6 +147,7 @@ mod mcp;
 mod mend;
 mod mesh;
 mod parts;
+mod others;
 mod picture;
 mod planes;
 mod problems;

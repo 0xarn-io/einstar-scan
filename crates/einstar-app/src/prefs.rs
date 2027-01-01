@@ -3,12 +3,15 @@
 //! parts. The program keeps what was set, and the window has it do so again at the next start.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use egui::Ui;
 use serde_json::{json, Map, Value};
+use solidcraft_theme::ViewBackground;
 use solidcraft_ui_kit::prefs_appearance::{self, AppearanceSettings};
 use solidcraft_ui_kit::prefs_appearance_page::{self, AppearanceHost};
-use solidcraft_ui_kit::prefs_appearance_themes;
+use solidcraft_ui_kit::prefs_appearance_themes::{self, ThemeAction};
 use solidcraft_ui_kit::prefs_window::{self, HostPage, Labels, Options, Page};
 use solidcraft_ui_kit::{self as ui_kit, theme_files, Button, Icon, Slider};
 
@@ -28,8 +31,11 @@ pub struct Values {
     look: AppearanceSettings,
     /// What was chosen of each theme's options, such as its accent.
     options: BTreeMap<String, themes::Chosen>,
-    /// The 3D view: as the theme, dark, or light.
+    /// Themes from files.
+    imported: Vec<theme_files::ThemeFile>,
+    /// The 3D view: as the theme, dark, light, or in the colour below.
     view: usize,
+    behind: [u8; 3],
     grid: bool,
     wheel_back: bool,
     reopen: bool,
@@ -55,7 +61,9 @@ impl Default for Values {
         Values {
             look: AppearanceSettings::default(),
             options: BTreeMap::new(),
+            imported: Vec::new(),
             view: 0,
+            behind: [96, 108, 124],
             grid: true,
             wheel_back: false,
             reopen: false,
@@ -98,7 +106,7 @@ impl Values {
     fn write(&self, born: &Values) -> Map<String, Value> {
         let look = serde_json::to_value(&self.look).unwrap_or_default();
         let all = |v: &Values, look: Value| {
-            json!({ "look": look, "theme_options": v.options, "view": v.view, "grid": v.grid, "wheel_back": v.wheel_back, "reopen": v.reopen, "save_as": v.save_as, "detail_mm": v.detail, "range_mm": v.range,
+            json!({ "look": look, "theme_options": v.options, "themes": v.imported, "view": v.view, "behind": v.behind, "grid": v.grid, "wheel_back": v.wheel_back, "reopen": v.reopen, "save_as": v.save_as, "detail_mm": v.detail, "range_mm": v.range,
                 "points": v.points, "sounds": v.sounds, "color": v.color, "brightness": v.brightness, "mesh": v.mesh, "navigator": v.navigator.write(), "assistant": v.chat.write(), "mouse3d": v.mouse3d.write() })
         };
         let usual = all(born, serde_json::to_value(&born.look).unwrap_or_default());
@@ -118,6 +126,9 @@ impl Values {
             self.options.insert(theme.clone(), chosen.collect());
         }
         self.options.retain(|_, chosen| !chosen.is_empty());
+        if let Some(themes) = v["themes"].as_array() {
+            self.imported = themes.iter().filter_map(|theme| serde_json::from_value(theme.clone()).ok()).collect();
+        }
         let flag = |key: &str, now: &mut bool| *now = v[key].as_bool().unwrap_or(*now);
         flag("grid", &mut self.grid);
         flag("wheel_back", &mut self.wheel_back);
@@ -128,7 +139,8 @@ impl Values {
             flag("sounds", sounds);
         }
         self.chat.read(&v["assistant"]);
-        self.view = v["view"].as_u64().filter(|n| *n < 3).map_or(self.view, |n| n as usize);
+        self.view = v["view"].as_u64().filter(|n| *n < 4).map_or(self.view, |n| n as usize);
+        self.behind = serde_json::from_value(v["behind"].clone()).unwrap_or(self.behind);
         if let Some(kind) = v["save_as"].as_str().filter(|k| KINDS.iter().any(|kind| kind.0 == *k)) {
             self.save_as = kind.into();
         }
@@ -176,12 +188,30 @@ pub struct Asks {
 }
 
 /// Something to do that is not a setting.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
+    /// To tell this, or why something did not work.
+    Tell(Result<Option<String>, String>),
     Folder,
     Calibrate,
     /// The scan that is open becomes the body in the corner.
     UseScan,
+}
+
+/// What came of a file dialog.
+enum Arrived {
+    /// The text of a theme file.
+    Theme(String),
+    Said(Result<Option<String>, String>),
+}
+
+impl Arrived {
+    fn of(path: &Path) -> Self {
+        use std::io::Read;
+        let mut text = String::new();
+        let read = std::fs::File::open(path).and_then(|f| f.take(theme_files::MAX_BYTES as u64 + 1).read_to_string(&mut text));
+        read.map_or_else(|e| Arrived::Said(Err(format!("Could not read {}: {e}", path.display()))), |_| Arrived::Theme(text))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -214,6 +244,8 @@ pub struct Prefs {
     kept: Value,
     /// The name of the scan that was open last.
     last: Option<String>,
+    /// What was open beside it.
+    pub tabs: Value,
     /// The scan to open again, until that was asked for.
     pub again: Option<String>,
     started: bool,
@@ -227,11 +259,17 @@ pub struct Prefs {
     /// The 3D mouse that is there.
     pub cap: spacemouse::Cap,
     ask: Option<Ask>,
+    /// What the file dialogs for themes gave.
+    arrived: Arc<Mutex<Vec<Arrived>>>,
+    /// An imported theme is for the night, where there is one for it.
+    night: bool,
+    /// The theme on the clipboard was asked for.
+    pasting: bool,
     /// The assistant, while the window is drawn, and what was pressed on its page.
     pub chat: Chat,
     pub told: Vec<(String, Value)>,
     /// The theme that is on.
-    worn: Option<(String, AppearanceSettings, BTreeMap<String, themes::Chosen>, usize)>,
+    worn: Option<(String, AppearanceSettings, BTreeMap<String, themes::Chosen>, Vec<theme_files::ThemeFile>, usize, Option<[u8; 3]>)>,
     /// What the system's own frame of the window was last told to look like.
     framed: Option<egui::SystemTheme>,
 }
@@ -283,13 +321,58 @@ impl AppearanceHost for Prefs {
         themes::tokens(file, self.now.options.get(&file.id).unwrap_or(&themes::Chosen::new()))
     }
 
+    fn custom_themes(&self) -> &[theme_files::ThemeFile] {
+        &self.now.imported
+    }
+
+    fn theme_files_offered(&self) -> bool {
+        true
+    }
+
+    fn theme_browser_drawn(&mut self, _import: Option<egui::Rect>, night: Option<bool>) {
+        self.night = night.unwrap_or(self.night);
+    }
+
+    fn theme_action(&mut self, ui: &mut Ui, action: ThemeAction, theme: Option<String>) {
+        let id = theme.unwrap_or_else(|| self.theme(ui.ctx()));
+        match action {
+            ThemeAction::Import => self.pick(ui.ctx(), || {
+                let path = rfd::FileDialog::new().set_title("Import a theme file").add_filter("Theme file", &["json"]).pick_file()?;
+                Some(Arrived::of(&path))
+            }),
+            ThemeAction::Export => {
+                let (name, text) = themes::write(&id, &self.now.imported);
+                self.pick(ui.ctx(), move || {
+                    let path = rfd::FileDialog::new().set_file_name(format!("{name}.json")).add_filter("Theme file", &["json"]).save_file()?;
+                    let done = std::fs::write(&path, text).map_err(|e| format!("Could not save {}: {e}", path.display()));
+                    Some(Arrived::Said(done.map(|()| Some(format!("Saved {}", path.display())))))
+                });
+            }
+            ThemeAction::Paste => {
+                self.pasting = true;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            ThemeAction::Remove => {
+                self.now.imported.retain(|t| t.id != id);
+                self.now.options.remove(&id);
+                // Where it was on, what one begins with comes back.
+                let (look, usual) = (&mut self.now.look, AppearanceSettings::default());
+                for (now, usual) in [(&mut look.theme, usual.theme), (&mut look.theme_day, usual.theme_day), (&mut look.theme_night, usual.theme_night)] {
+                    if *now == id {
+                        *now = usual;
+                    }
+                }
+            }
+        }
+    }
+
     fn has_theme_options(&self) -> bool {
         true
     }
 
     fn theme_rows(&mut self, ui: &mut Ui) {
         let id = self.theme(ui.ctx());
-        if let Some(chosen) = themes::options(ui, &id, self.now.options.get(&id)) {
+        if let Some(chosen) = themes::options(ui, &id, &self.now.imported, self.now.options.get(&id)) {
             if chosen.is_empty() { self.now.options.remove(&id) } else { self.now.options.insert(id, chosen) };
         }
     }
@@ -299,8 +382,11 @@ impl AppearanceHost for Prefs {
     }
 
     fn view_rows(&mut self, ui: &mut Ui) {
-        ui_kit::settings_row_help(ui, "Background", "Dark or light behind the model, whatever the rest of the window is", |ui| {
-            ui_kit::settings_segments(ui, "Background", &mut self.now.view, &["As the theme", "Dark", "Light"])
+        ui_kit::settings_row_help(ui, "Background", "What is behind the model, whatever the rest of the window is", |ui| {
+            ui_kit::settings_segments(ui, "Background", &mut self.now.view, &["As the theme", "Dark", "Light", "Own colour"]);
+            if self.now.view == 3 {
+                ui_kit::color_field(ui, &mut self.now.behind);
+            }
         });
         ui_kit::checkbox(ui, "Show the table's grid", &mut self.now.grid);
     }
@@ -310,11 +396,13 @@ const fn page(icon: &'static str, label: &'static str, group: Option<&'static st
     Page::Host(HostPage { icon: Icon::Kit(icon), label, group, handle, scroll: true, draw, defaults })
 }
 
+const APPEARANCE: &str = "prefs:page:Appearance";
+
 const PAGES: &[Page<Prefs>] = &[
     page("home", "einstar.general", None, "prefs:page:General", general, |p| p.now.reopen = p.born.reopen),
-    page("eye", "prefs.structure.appearance", Some("einstar.look"), "prefs:page:Appearance", prefs_appearance_page::appearance_page::<Prefs>, |p| {
+    page("eye", "prefs.structure.appearance", Some("einstar.look"), APPEARANCE, prefs_appearance_page::appearance_page::<Prefs>, |p| {
         prefs_appearance_page::appearance_defaults(p);
-        (p.now.view, p.now.grid) = (p.born.view, p.born.grid);
+        (p.now.view, p.now.behind, p.now.grid) = (p.born.view, p.born.behind, p.born.grid);
         p.now.options.clear();
     }),
     page("scan", "einstar.scanning", Some("einstar.scan"), "prefs:page:Scanning", scanning, |p| {
@@ -501,6 +589,7 @@ impl Prefs {
     pub fn read(&mut self, kept: Value) {
         self.now.read(&kept);
         self.last = kept["last"].as_str().map(str::to_string);
+        self.tabs = if self.now.reopen { kept["tabs"].clone() } else { Value::Null };
         self.again = self.last.clone().filter(|_| self.now.reopen && kept["opening"] != true);
         self.kept = kept;
     }
@@ -604,6 +693,48 @@ impl Prefs {
         }
     }
 
+    /// Asks for a file without holding up the window.
+    fn pick(&self, ctx: &egui::Context, ask: impl FnOnce() -> Option<Arrived> + Send + 'static) {
+        let (arrived, ctx) = (self.arrived.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if let Some(what) = ask() {
+                arrived.lock().unwrap_or_else(|e| e.into_inner()).push(what);
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Takes themes that were chosen, pasted or dropped, and puts them on.
+    fn take_themes(&mut self, ctx: &egui::Context) {
+        let mut all = std::mem::take(&mut *self.arrived.lock().unwrap_or_else(|e| e.into_inner()));
+        if self.window.open && PAGES.get(self.window.section).is_some_and(|p| matches!(p, Page::Host(p) if p.handle == APPEARANCE)) {
+            let pasting = std::mem::take(&mut self.pasting);
+            ctx.input_mut(|i| {
+                all.extend(i.raw.dropped_files.drain(..).map(|f| Arrived::of(f.path())));
+                i.events.retain(|e| match e {
+                    egui::Event::Paste(text) if pasting || themes::is_theme(text) => {
+                        all.push(Arrived::Theme(text.clone()));
+                        false
+                    }
+                    _ => true,
+                });
+            });
+        }
+        for what in all {
+            let text = match what {
+                Arrived::Theme(text) => text,
+                Arrived::Said(said) => {
+                    self.ask = Some(Ask::Tell(said));
+                    continue;
+                }
+            };
+            match themes::read(&text).and_then(|theme| theme_files::add(&mut self.now.imported, theme)) {
+                Ok(id) => prefs_appearance_themes::choose(self, self.night, &id),
+                Err(why) => self.ask = Some(Ask::Tell(Err(format!("This theme cannot be imported. {why}")))),
+            }
+        }
+    }
+
     /// Opens it where the assistant is set up.
     pub fn show_assistant(&mut self, s: &Status) {
         self.open_page(s, ASSISTANT);
@@ -620,6 +751,7 @@ impl Prefs {
             sidebar_footer: None,
             above_page: None,
         };
+        self.take_themes(ctx);
         let pages = if self.chat.there { PAGES } else { &PAGES[..PAGES.len() - 1] };
         self.window.section = self.window.section.min(pages.len() - 1);
         prefs_window::show(ctx, self, pages, &options, |_| ());
@@ -666,6 +798,9 @@ impl Prefs {
         if let Some(last) = &self.last {
             now.insert("last".into(), json!(last));
         }
+        if self.now.reopen && self.tabs.as_array().is_some_and(|t| !t.is_empty()) {
+            now.insert("tabs".into(), self.tabs.clone());
+        }
         let now = Value::Object(now);
         if now == self.kept || self.kept.is_null() && now == json!({}) {
             return None;
@@ -677,7 +812,7 @@ impl Prefs {
     /// The name of the theme to have on now.
     fn theme(&self, ctx: &egui::Context) -> String {
         let dark = AppearanceHost::system_dark(self, ctx);
-        prefs_appearance_themes::active_id(&self.now.look, &[], dark).to_string()
+        prefs_appearance_themes::active_id(&self.now.look, &self.now.imported, dark).to_string()
     }
 
     /// Puts the theme and the size on that are set.
@@ -685,14 +820,15 @@ impl Prefs {
         let look = &self.now.look;
         prefs_appearance::apply_ui_scale(ctx, look.ui_scale);
         let id = self.theme(ctx);
-        let now = (id, AppearanceSettings { ui_scale: 1.0, ..look.clone() }, self.now.options.clone(), self.now.view);
+        let now = (id, AppearanceSettings { ui_scale: 1.0, ..look.clone() }, self.now.options.clone(), self.now.imported.clone(), self.now.view, (self.now.view == 3).then_some(self.now.behind));
         if self.worn.as_ref() == Some(&now) {
             return;
         }
-        let dark = themes::wear(&now.0, now.2.get(&now.0));
+        let dark = themes::wear(&now.0, &now.3, now.2.get(&now.0));
         // Windows tells of its own change only to a window that follows it.
         prefs_appearance_themes::sync_window_theme(ctx, look.follows_system(), dark, &mut self.framed);
-        solidcraft_theme::set_viewport_dark([None, Some(true), Some(false)][self.now.view]);
+        solidcraft_theme::set_viewport_dark([None, Some(true), Some(false), Some(themes::is_dark(self.now.behind))][self.now.view]);
+        solidcraft_theme::set_viewport_background(now.5.map(ViewBackground::flat));
         solidcraft_theme::set_vision(look.color_vision);
         solidcraft_theme::apply(ctx);
         self.worn = Some(now);
@@ -731,7 +867,10 @@ impl Prefs {
 pub fn paper() -> [[f32; 3]; 5] {
     let t = solidcraft_theme::Tokens::view();
     let [scanner, lost] = [egui::Color32::from_rgb(110, 171, 235), egui::Color32::from_rgb(255, 107, 94)].map(themes::in_view);
-    [t.viewport_top, t.grid, t.grid_major, scanner, lost].map(|c| [c.r(), c.g(), c.b()].map(|v| f32::from(v) / 255.0))
+    // No theme's lines are made for a colour of one's own.
+    let own = solidcraft_theme::viewport_background().is_some();
+    let [fine, coarse] = [(t.grid, 1.25), (t.grid_major, 1.7)].map(|(line, enough)| if own { themes::readable(t.viewport_top, t.viewport_top, enough) } else { line });
+    [t.viewport_top, fine, coarse, scanner, lost].map(|c| [c.r(), c.g(), c.b()].map(|v| f32::from(v) / 255.0))
 }
 
 #[cfg(test)]
@@ -912,8 +1051,6 @@ mod tests {
         }
         // It came down to the last rows.
         assert!(seen.iter().any(|w| w == "Show the table's grid"), "{seen:?}");
-        // Nothing is offered that does nothing here.
-        assert!(!seen.iter().any(|w| w.starts_with("Import")), "{seen:?}");
         assert!(lost.is_empty(), "{} words vanish:\n{}", lost.len(), lost.join("\n"));
     }
 
@@ -940,6 +1077,58 @@ mod tests {
                 assert!(!drawn.shapes.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_theme_from_a_file_is_put_on_kept_and_taken_away() {
+        crate::look::install();
+        let ctx = egui::Context::default();
+        crate::look::fonts(&ctx);
+        let mut p = Prefs::default();
+        p.read(Value::Null);
+        p.follow(&fresh());
+        p.toggle(&fresh());
+        p.window.section = 1;
+        let text = themes::write("nord", &[]).1.replace("\"Nord\"", "\"Mine\"");
+        let mut ask = None;
+        for event in [egui::Event::Paste(text), egui::Event::Paste("{ \"format\": \"solidcraft-theme/1\" }".into())] {
+            let _drawn = ctx.run_ui(egui::RawInput { events: vec![event], ..Default::default() }, |ui| ask = p.show(&ui.ctx().clone()).1);
+        }
+        assert!(matches!(ask, Some(Ask::Tell(Err(_)))), "{ask:?}");
+        let id = p.now.look.theme.clone();
+        assert_eq!(p.now.imported.iter().map(|t| (t.id.as_str(), t.name.as_str())).collect::<Vec<_>>(), [(id.as_str(), "Mine")]);
+        prefs_window::press(&mut p, PAGES, prefs_window::Button::Ok).unwrap();
+        let _drawn = ctx.run_ui(Default::default(), |ui| _ = p.show(&ui.ctx().clone()));
+        let kept = p.to_keep().unwrap().clone();
+        let mut p = Prefs::default();
+        p.read(kept);
+        p.follow(&fresh());
+        p.wear(&ctx);
+        assert_eq!(solidcraft_theme::Tokens::get().panel, egui::Color32::from_rgb(0x2e, 0x34, 0x40));
+        let _drawn = ctx.run_ui(Default::default(), |ui| p.theme_action(ui, ThemeAction::Remove, Some(id.clone())));
+        assert!(p.now.imported.is_empty() && p.now.look == AppearanceSettings::default());
+    }
+
+    #[test]
+    fn a_colour_of_ones_own_is_behind_the_model() {
+        crate::look::install();
+        let ctx = egui::Context::default();
+        let mut p = Prefs::default();
+        p.read(json!({ "view": 3, "behind": [10, 20, 30] }));
+        p.follow(&fresh());
+        for behind in [[10, 20, 30], [255, 255, 255], [128, 128, 128], [200, 40, 40], [0, 90, 255]] {
+            p.now.behind = behind;
+            p.wear(&ctx);
+            let [ground, lines @ ..] = paper().map(|c| c.map(|v| (v * 255.0).round() as u8)).map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
+            assert_eq!(ground, egui::Color32::from_rgb(behind[0], behind[1], behind[2]));
+            for (line, enough) in lines.iter().zip([1.2, 1.6, 2.9, 2.9]) {
+                assert!(solidcraft_theme::contrast_ratio(*line, ground) >= enough, "{line:?} on {behind:?}");
+            }
+        }
+        assert_eq!(p.to_keep().unwrap()["behind"], json!([0, 90, 255]));
+        p.now.view = 0;
+        p.wear(&ctx);
+        assert_eq!(solidcraft_theme::viewport_background(), None);
     }
 
     #[test]

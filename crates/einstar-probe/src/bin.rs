@@ -137,7 +137,9 @@ mod tests {
         assert!(!dir.join("a scan").exists() && std::fs::read(place.join("inner/frames.bin")).unwrap() == b"all of it");
         // The note beside it says where it goes when it is brought back.
         let note = std::fs::read(place.with_file_name(place.file_name().unwrap().to_str().unwrap().replacen("$R", "$I", 1))).unwrap();
-        let home: Vec<u8> = dir.join("a scan").to_str().unwrap().encode_utf16().flat_map(u16::to_le_bytes).collect();
+        // In full, as the folder for temporary files may be given in its short form, such as RUNNER~1.
+        let home = dir.canonicalize().unwrap().join("a scan");
+        let home: Vec<u8> = home.to_str().unwrap().trim_start_matches(r"\\?\").encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert!(note.windows(home.len()).any(|w| w == home), "{}", String::from_utf8_lossy(&note));
         forget(&place);
         assert!(put(&dir.join("nothing")).is_err());

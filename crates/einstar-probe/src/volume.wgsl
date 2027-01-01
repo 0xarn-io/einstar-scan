@@ -31,6 +31,8 @@ struct Params {
     /// Bricks there is room for now; when making the grid coarser, bricks there were and
     /// how many are left.
     room: vec4<u32>,
+    /// Times a place in grid space, and the last added: no bricks are taken for what gives 0 or less.
+    above: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -230,6 +232,9 @@ fn around(id: vec2<u32>, taking: bool) {
     let ray = vec3((vec2<f32>(id) - params.lens.yz) / params.lens.x, 1.0);
     let turn = transpose(mat3x3(params.pose[0].xyz, params.pose[1].xyz, params.pose[2].xyz));
     let at = turn * (ray * d - params.pose[3].xyz) / spacing();
+    if dot(params.above.xyz, at * spacing()) + params.above.w <= 0.0 {
+        return;
+    }
     let way = turn * normalize(ray);
     if !taking && (any(at < vec3(0.0)) || any(at >= vec3(f32(N)))) {
         atomicAdd(&store.outside, 1u);
@@ -581,15 +586,24 @@ fn cast_rays(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let p = start + way * (low + (high - low) * at_low.x / max(at_low.x - at_high.x, 1e-6));
     var normal: vec3<f32>;
+    // Over less than a millimetre the direction is mostly noise. The first of `tiles` asks for
+    // smooth ones.
+    let apart = select(1.0, max(1.0, 1.0 / spacing()), params.tiles.x != 0u);
     for (var k = 0; k < 3; k++) {
         var d = vec3(0.0);
-        d[k] = 1.0;
-        let up = sample(p + d);
-        let down = sample(p - d);
+        d[k] = apart;
+        var up = sample(p + d);
+        var down = sample(p - d);
+        if up.y == 0.0 || down.y == 0.0 {
+            // At the edge of the model only what is closest is known.
+            d[k] = 1.0;
+            up = sample(p + d);
+            down = sample(p - d);
+        }
         if up.y == 0.0 || down.y == 0.0 {
             return;
         }
-        normal[k] = up.x - down.x;
+        normal[k] = (up.x - down.x) / d[k];
     }
     if dot(normal, way) >= 0.0 {
         return;

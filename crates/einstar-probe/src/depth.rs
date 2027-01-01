@@ -1271,7 +1271,6 @@ mod tests {
         assert!(share > 0.3 && median < 0.1, "{share} matched, median {median} mm");
     }
 
-    /// Needs a separate graphics card; without one it only says so.
     #[test]
     fn graphics_card_agrees_with_processor() {
         let left = camera(-80.0, -11.0, 650.0);
@@ -1285,10 +1284,7 @@ mod tests {
 
     fn compare_engines(calib: &Calibration, ir0: &[u8], ir1: &[u8]) {
         let live = Live::new(calib.clone()).unwrap();
-        let Some(gpu) = &live.gpu else {
-            println!("not compared: {}", live.engine);
-            return;
-        };
+        let gpu = live.gpu.as_ref().unwrap_or_else(|| panic!("not compared: {}", live.engine));
         let (left, right) = live.matcher.rectify(ir0, ir1);
         for _ in 0..2 {
             live.matcher.run_on(gpu, &left, &right).unwrap();

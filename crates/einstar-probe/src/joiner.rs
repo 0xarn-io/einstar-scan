@@ -21,7 +21,7 @@ use crate::finish::Finish;
 use crate::frames::{self, Frame, Notes, Recorder, Recording};
 use crate::gpu::Card;
 use crate::history::History;
-use crate::live::{Job, Shared, DEPTH};
+use crate::live::{self, Job, Shared, DEPTH};
 use crate::make::{self, Made, Make};
 use crate::markers::Ticked;
 use crate::marks;
@@ -55,20 +55,25 @@ const PICTURE_LATEST: Duration = Duration::from_millis(120);
 #[derive(Clone)]
 pub enum Task {
     Open(PathBuf),
-    /// Make a scan of an EXStar project and open it.
-    Import(PathBuf),
+    /// Make a scan of an EXStar project and open it. One with several scans becomes a project
+    /// with as many, or also one scan when they are wanted together.
+    Import(PathBuf, bool),
     /// Make one scan of two saved ones of the same object and open it.
     Join(PathBuf, PathBuf, both::Place),
     /// The same for the scan that is open, which stays open until there is the new one. Asks
     /// for help when it is not sure how they fit. With what was told, and how both stood then.
     Add(PathBuf, PathBuf, Option<(both::Place, [Pose; 2])>),
+    /// Finds where the second scan lies in its project, against that one of the first ones it fits
+    /// best. Asks as `Add` does when it is not sure.
+    Put(Vec<PathBuf>, PathBuf, Option<(both::Place, [Pose; 2])>),
     /// Opens the scan that was just made of two: this one, what to say then, and the one to go
     /// back to if that is stopped.
     Made(PathBuf, String, PathBuf),
     /// Show the model EXStar made of a project. There are no frames to it.
     Show(PathBuf),
-    /// Save the scan as an EXStar project in this new folder.
-    Export(PathBuf),
+    /// Save the scan as an EXStar project in this new folder, or all scans of its project that
+    /// were put in place.
+    Export(PathBuf, bool),
     /// Better places for all frames, then a new model with this spacing.
     Refine(f64),
     /// Forget the last frames, as many as given.
@@ -82,7 +87,7 @@ pub enum Task {
 impl Task {
     /// Leaves the scan there was for another one.
     pub fn opens(&self) -> bool {
-        matches!(self, Task::Open(_) | Task::Import(_) | Task::Join(..) | Task::Made(..) | Task::Show(_))
+        matches!(self, Task::Open(_) | Task::Import(..) | Task::Join(..) | Task::Made(..) | Task::Show(_))
     }
 }
 
@@ -191,6 +196,25 @@ struct Joiner {
     seen: Option<Vec<(Sticker, bool)>>,
     /// What was last said about the room there is.
     told: Option<String>,
+}
+
+/// Saves the scans of the project this one is in that were put in place, as one project of EXStar.
+fn export_all(scan: &mut Scan, dir: &Path, calib: &crate::calibration::Calibration, out: &Path, progress: refine::Progress) -> Result<String, String> {
+    let project = dir.parent().ok_or("This scan is in no project")?;
+    let called = |folder: &str| project::title(&project.join(folder)).unwrap_or_else(|| folder.into());
+    let places = project::places(project);
+    // In the order of the project.
+    let (placed, left): (Vec<_>, Vec<_>) = project::scans_in(project).into_iter().map(|e| (places.iter().find(|p| p.0 == e.folder).map(|p| p.1.pose), e.folder)).partition(|s| s.0.is_some());
+    if placed.len() < 2 {
+        return Err("Fewer than two scans of this project were put in place. Use Put in Place first, or save a scan by itself".into());
+    }
+    let all: Vec<_> = placed.into_iter().filter_map(|(pose, folder)| Some((project.join(&folder), called(&folder), pose?))).collect();
+    let (file, _) = exstar::export_each(scan, &all, calib, out, progress)?;
+    let mut said = format!("{} scans saved for EXStar: {}", all.len(), file.display());
+    if !left.is_empty() {
+        said += &format!(". Not put in place, and so left out: {}", left.iter().map(|s| called(&s.1)).collect::<Vec<_>>().join(", "));
+    }
+    Ok(said)
 }
 
 /// What to say when two scans became one.
@@ -306,7 +330,7 @@ impl Joiner {
         let now = scan.spacing();
         let joined = step.problem.is_none();
         let place = joined.then(|| scan.level.after(&step.pose));
-        let (frames, table, run) = (scan.frames, scan.table, scan.run);
+        let (frames, table, run, short) = (scan.frames, scan.table, scan.run, scan.short());
         let seen = picture.as_ref().filter(|_| !markers.none()).map(|_| scan.seen.iter().map(|s| (*s, scan.board.knows(joined.then_some(&step.pose), s))).collect());
         self.seen = seen;
         self.grown |= joined;
@@ -329,9 +353,16 @@ impl Joiner {
                 self.stop_saving(shared, &e);
             }
         }
-        if let Some(before) = self.notes.spacing.filter(|before| *before != now) {
-            self.notes.wanted.get_or_insert(before);
+        let before = self.notes.spacing.filter(|before| *before != now);
+        if let Some(before) = before {
+            if short {
+                self.notes.wanted.get_or_insert(before);
+            }
             self.notes.spacing = Some(now);
+        }
+        let further = joined && self.notes.wanted.is_some();
+        if before.is_some() || further && !self.notes.further {
+            self.notes.further |= further;
             let saved = match &self.recorder {
                 Some(recorder) if !self.unsaved => self.notes.save(&recorder.dir),
                 _ => Ok(()),
@@ -576,9 +607,10 @@ impl Joiner {
             let s = shared.lock();
             !s.joining.cancel && !s.quit
         };
+        // Only the end of the program stops these. Then what was chosen last can still be saved.
         let mut always = |what: &'static str, share: f64| {
             shared.update(|s| s.joining.job = Some(Job { what, share }));
-            true
+            !shared.lock().quit
         };
         progress("Reading the scan", 0.0);
         self.joined_last = false;
@@ -602,15 +634,24 @@ impl Joiner {
         if let Task::Add(first, second, told) = &task {
             return self.put_together(shared, start, [first, second], told.as_ref(), &mut progress).map(|()| None);
         }
+        if let Task::Put(against, scan, told) = &task {
+            return self.put_in_place(shared, start, against, scan, told.as_ref(), &mut progress).map(|()| None);
+        }
         self.scan(1.0)?;
         // What to say once the new scan is open.
         let mut made = None;
         let task = match task {
-            Task::Import(file) => {
+            Task::Import(file, together) => {
                 // The one that was open makes way first, as below.
                 self.close();
                 let markers = shared.lock().markers.clone();
-                let (dir, report) = exstar::import(&exstar::locate(&file)?, &self.place(shared), false, &markers, &mut progress)?;
+                let file = exstar::locate(&file)?;
+                if !together && exstar_files::Group::open(&file)?.scans.len() > 1 {
+                    let (dir, said) = self.bring_all(shared, &file, &markers, &mut progress)?;
+                    shared.update(|s| (s.listed, s.message) = (s.listed + 1, Some(said)));
+                    return self.run(shared, start, Task::Open(dir));
+                }
+                let (dir, report) = exstar::import(&file, &self.place(shared), false, &markers, &mut progress)?;
                 self.made = Some(dir.clone());
                 if let Some(problem) = report["problems"][0].as_str() {
                     shared.update(|s| s.message = Some(format!("Not all of the project could be read: {problem}")));
@@ -620,6 +661,10 @@ impl Joiner {
             Task::Join(first, second, place) => {
                 let before = self.recorder.as_ref().map(|r| r.dir.clone());
                 self.close();
+                let place = match project::between(&first, &second) {
+                    Some(lies) if matches!(place, both::Place::Found) => both::Place::Own(lies),
+                    _ => place,
+                };
                 match both::join(&first, &second, &place, &self.place(shared), &mut progress) {
                     Ok((dir, told)) => {
                         (self.made, self.back_to) = (Some(dir.clone()), before);
@@ -738,18 +783,21 @@ impl Joiner {
         let recording = Recording::open(&recorder.dir)?;
         let scan = self.scan.as_mut().expect("made above");
         let spacing = scan.spacing();
-        if let Task::Export(out) = &task {
+        if let Task::Export(out, all) = &task {
             let calib = shared.lock().desk.store.as_ref().map(|s| s.current().clone()).ok_or(exstar::NO_CALIBRATION)?;
             exstar::free(out)?;
             let (range, dir) = (scan.range, recorder.dir.clone());
-            let done = exstar::export(scan, &dir, &calib, out, &mut progress).map(|(file, _)| format!("Saved for EXStar: {}", file.display()));
+            let done = match all {
+                false => exstar::export(scan, &dir, &calib, out, &mut progress).map(|(file, _)| format!("Saved for EXStar: {}", file.display())),
+                true => export_all(scan, &dir, &calib, out, &mut progress),
+            };
             // Making it took the model's place on the graphics card.
             let wanted = { let s = shared.lock(); s.joining.start == start && !s.quit };
             if wanted {
                 scan.range = range;
                 refine::rebuild(scan, &recording, &mut self.notes, spacing, &mut always)
                     .map_err(|e| format!("{}. Then the scan was closed ({e}); it can be opened again as it was", done.as_ref().unwrap_or_else(|e| e)))
-                    .inspect_err(|_| self.close())?;
+                    .inspect_err(|_| if !shared.lock().quit { self.close() })?;
                 // Everything may stand elsewhere in the grid now, as new frames will.
                 if let Err(e) = self.notes.save(&dir) {
                     self.stop_saving(shared, &e);
@@ -774,7 +822,7 @@ impl Joiner {
                 notes.dropped.extend((from..recording.len()).filter(|i| !notes.dropped.contains(i)).collect::<Vec<_>>());
                 refine::rebuild(scan, &recording, &mut notes, spacing, &mut progress).map(|()| None)
             }
-            Task::Open(_) | Task::Import(_) | Task::Join(..) | Task::Add(..) | Task::Made(..) | Task::Show(_) | Task::Export(_) | Task::Mesh(_) | Task::Compare(_) => unreachable!("handled above"),
+            Task::Open(_) | Task::Import(..) | Task::Join(..) | Task::Add(..) | Task::Put(..) | Task::Made(..) | Task::Show(_) | Task::Export(..) | Task::Mesh(_) | Task::Compare(_) => unreachable!("handled above"),
         };
         match done {
             Ok(report) => {
@@ -791,6 +839,9 @@ impl Joiner {
                 if wanted {
                     (scan.range, scan.markers) = (range, markers);
                     if refine::rebuild(scan, &recording, &mut self.notes, spacing, &mut always).is_err() {
+                        if shared.lock().quit {
+                            return Err(e);
+                        }
                         self.close();
                         return Err(format!("{e}. The scan was closed; it can be opened again as it was"));
                     }
@@ -840,20 +891,10 @@ impl Joiner {
 
     /// Makes one scan of two and has it opened, or shows what someone has to tell for that.
     fn put_together(&mut self, shared: &Shared, start: u64, [first, second]: [&Path; 2], told: Option<&(both::Place, [Pose; 2])>, progress: refine::Progress) -> Result<(), String> {
-        // What was cut or ticked last belongs to the scan, which may be left for the new one.
-        let chosen = { let s = shared.lock(); (s.joining.start == start && self.start == start).then(|| (s.joining.finish.clone(), s.joining.markers.clone())) };
-        if let Some((finish, markers)) = chosen {
-            if finish != self.finish {
-                self.follow(finish.clone());
-                shared.update(|s| if s.joining.start == start { s.joining.kept = finish });
-            }
-            self.look_for(&markers);
-        }
-        // One of them may be the scan that is open.
-        if let Some(r) = &self.recorder {
-            r.settle();
-        }
-        let done = both::add(first, second, told, &self.place(shared), progress);
+        self.write_down(shared, start);
+        // Where it lies may be known from putting it in place.
+        let lies = project::between(first, second).filter(|_| told.is_none()).map(|p| (both::Place::Own(p), [Pose::default(); 2]));
+        let done = both::add(first, second, told.or(lies.as_ref()), &self.place(shared), progress);
         let (mut problem, mut unwanted) = (None, None);
         shared.update(|s| {
             let j = &mut s.joining;
@@ -883,13 +924,132 @@ impl Joiner {
         problem.map_or(Ok(()), Err)
     }
 
+    /// What was done last in the scan that is open is on disk then, for what reads it there.
+    fn write_down(&mut self, shared: &Shared, start: u64) {
+        // What was cut or ticked last belongs to the scan, which may be left for the new one.
+        let chosen = { let s = shared.lock(); (s.joining.start == start && self.start == start).then(|| (s.joining.finish.clone(), s.joining.markers.clone())) };
+        if let Some((finish, markers)) = chosen {
+            if finish != self.finish {
+                self.follow(finish.clone());
+                shared.update(|s| if s.joining.start == start { s.joining.kept = finish });
+            }
+            self.look_for(&markers);
+        }
+        // One of them may be the scan that is open.
+        if let Some(r) = &self.recorder {
+            r.settle();
+        }
+    }
+
+    /// Brings in each scan of an EXStar project as a scan of its own, lying as it does there:
+    /// into the open project, or into a new one. Returns the first of them, and what to say.
+    fn bring_all(&self, shared: &Shared, file: &Path, markers: &Ticked, progress: refine::Progress) -> Result<(PathBuf, String), String> {
+        let open = shared.lock().joining.project.clone().map(|p| self.scans.join(p));
+        let dir = match &open {
+            Some(dir) => dir.clone(),
+            None => project::create(&self.scans, &exstar::name(file))?,
+        };
+        let (made, report) = exstar::import_each(file, &dir, false, markers, progress).inspect_err(|_| {
+            if open.is_none() {
+                project::abandon(&dir);
+            }
+        })?;
+        let _one = project::alone();
+        // Where others lie already nobody knows how these lie to them.
+        let fresh = project::places(&dir).is_empty();
+        for (scan, title, pose) in &made {
+            let folder = scan.file_name().unwrap_or_default().to_string_lossy();
+            project::enter(&dir, scan);
+            project::entitle(scan, title)?;
+            if fresh {
+                project::lay(&dir, &folder, Some(&project::Lies { pose: *pose, how: "exstar".into(), to: None, overlap: 0.0, apart: 0.0 }))?;
+            }
+        }
+        let mut said = match made.len() {
+            1 => "One scan was brought in".to_string(),
+            n if fresh => format!("{n} scans were brought in. They lie together as in EXStar"),
+            n => format!("{n} scans were brought in. Use Put in Place for them, as others lie in this project already"),
+        };
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+        let left: Vec<_> = report["left_out"].as_array().into_iter().flatten().map(|l| format!("\u{201c}{}\u{201d} ({})", text(&l["name"]), text(&l["why"]))).collect();
+        if !left.is_empty() {
+            said += &format!(". Left out: {}", left.join(", "));
+        }
+        if let Some(problem) = report["scans"].as_array().into_iter().flatten().find_map(|s| s["problems"][0].as_str()) {
+            said += &format!(". Not all of the project could be read: {problem}");
+        }
+        Ok((made[0].0.clone(), said))
+    }
+
+    /// Finds where a scan lies in its project and writes that down, or shows what someone has to
+    /// tell for that. Nothing in the scans changes.
+    fn put_in_place(&mut self, shared: &Shared, start: u64, against: &[PathBuf], scan: &Path, told: Option<&(both::Place, [Pose; 2])>, progress: refine::Progress) -> Result<(), String> {
+        self.write_down(shared, start);
+        let (mut best, mut unsure, mut trouble): (Option<(&PathBuf, both::Placed)>, Option<Box<both::Adding>>, _) = (None, None, None);
+        for first in against {
+            match both::place(first, scan, told, progress) {
+                Ok(both::Laid::Sure(p)) if best.as_ref().is_none_or(|(_, b)| b.overlap < p.overlap) => best = Some((first, p)),
+                Ok(both::Laid::Sure(_)) => {}
+                Ok(both::Laid::Unsure(adding)) => _ = unsure.get_or_insert(adding),
+                Err(e) if e == STOPPED => return Err(e),
+                Err(e) => _ = trouble.get_or_insert(e),
+            }
+        }
+        let wanted = |s: &live::State| s.joining.start == start && !s.joining.cancel && !s.quit;
+        if !wanted(&shared.lock()) {
+            return Err(STOPPED.into());
+        }
+        let Some((first, placed)) = best else {
+            let mut problem = None;
+            shared.update(|s| match (unsure, &mut s.joining.adding) {
+                (Some(mut adding), _) => {
+                    adding.putting = true;
+                    s.joining.adding = Some(*adding);
+                }
+                // Something else can be told then.
+                (None, Some(adding)) => adding.why = trouble.take().unwrap_or_default(),
+                (None, None) => problem = trouble.take(),
+            });
+            return problem.map_or(Ok(()), Err);
+        };
+        let (Some(dir), [Some(one), Some(name)]) = (scan.parent(), [first.as_path(), scan].map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))) else { return Err("This scan is in no project".into()) };
+        {
+            let _one = project::alone();
+            let base = match project::places(dir).into_iter().find(|p| p.0 == one) {
+                Some((_, lies)) => lies.pose,
+                // The others go by this one from now on.
+                None => {
+                    let stands = Notes::load(first)?.level.map(|l| l.0).unwrap_or_default();
+                    project::lay(dir, &one, Some(&project::Lies { pose: stands, how: "first".into(), to: None, overlap: 1.0, apart: 0.0 }))?;
+                    stands
+                }
+            };
+            project::lay(dir, &name, Some(&project::Lies { pose: base.after(&placed.pose), how: placed.how.into(), to: Some(one.clone()), overlap: placed.overlap, apart: placed.apart }))?;
+        }
+        let called = |d: &Path, n: &str| project::title(d).unwrap_or_else(|| n.into());
+        let by = match placed.how {
+            "tags" => "by its tags",
+            "stickers" => "by its stickers",
+            "shape" => "by its shape",
+            _ => "as you said",
+        };
+        let said = format!("Put in place against \u{201c}{}\u{201d} {by}. Where they meet they lie {:.2} mm apart", called(first, &one), placed.apart);
+        shared.update(|s| {
+            s.joining.adding = None;
+            s.listed += 1;
+            s.message = Some(said);
+        });
+        Ok(())
+    }
+
     /// Does one task and shows how it went.
     fn work(&mut self, shared: &Shared, start: u64, task: Task) {
         // Making a mesh leaves the points and their model alone.
-        let (opening, aside) = (task.opens(), matches!(task, Task::Mesh(_) | Task::Add(..) | Task::Compare(_)));
-        let same = aside || matches!(task, Task::Export(_));
+        let (opening, aside) = (task.opens(), matches!(task, Task::Mesh(_) | Task::Add(..) | Task::Put(..) | Task::Compare(_)));
+        let same = aside || matches!(task, Task::Export(..));
         let failed = match task {
             Task::Join(..) | Task::Add(..) => "Could not make one scan of the two",
+            Task::Put(..) => "Could not put the scan in place",
             _ if opening => "Could not open the scan",
             _ => "That did not work",
         };
@@ -924,6 +1084,7 @@ impl Joiner {
             (s.joining.frames, s.joining.spacing, s.joining.table, s.joining.saved) = (frames, spacing, table, saved);
             s.joining.opening = false;
             s.joining.asked += u64::from(!aside);
+            s.listed += u64::from(!same);
             self.asked = s.joining.asked;
             if opening && result.is_ok() && frames > 0 {
                 s.joining.next_spacing = wanted;
@@ -1143,9 +1304,9 @@ mod tests {
     }
 
     impl Rig {
-        /// None without a graphics card.
+        /// Always gives one: without a graphics card, opening it ends the test.
         fn new(name: &str) -> Option<Self> {
-            let card = Card::open().inspect_err(|e| println!("not tested: {e}")).ok()?;
+            let card = Card::open().ok()?;
             let scans = std::env::temp_dir().join(format!("einstar-joiner-{name}-{}", std::process::id()));
             let (build, work) = std::sync::mpsc::sync_channel(1);
             let shared = Shared::new();
@@ -1455,8 +1616,12 @@ mod tests {
         let dir = rig.folder();
         assert_eq!((rig.work(Task::Mesh(plain())), state(&rig).1), (None, true));
         let first = rig.shared.lock().joining.made.clone().unwrap();
-        println!("{} corners, {} triangles, {:?}, {:.2} s", first.model.corners, first.model.triangles, first.apart, first.seconds);
+        let points = rig.joiner.scan.as_mut().unwrap().corners().unwrap().len();
+        println!("{} of {points} corners, {} triangles, {:?}, {:.2} s", first.model.corners, first.model.triangles, first.apart, first.seconds);
+        // Nearly every point is a corner. A few, here 494 of 209034, are only in triangles that lay back to back with a
+        // filling, which a mesh has not. The surface beside them is in a cube that touches theirs.
         assert!(first.model.triangles > 1000 && first.model.spacing == 1.0 && first.apart.most < 1e-6 && first.apart.worst < 2.0);
+        assert!(points >= first.model.corners && (points - first.model.corners) * 200 < points);
         assert!(rig.shared.lock().joining.drawn(true).is_some_and(|m| m.version == first.model.version));
         // A cut puts it out of date, and taking that back does not.
         let mut view = [0.0; 16];
@@ -1548,6 +1713,45 @@ mod tests {
     }
 
     #[test]
+    fn ending_the_program_while_the_old_model_comes_back_keeps_the_cuts() {
+        let Some(mut rig) = Rig::new("quit-back") else { return };
+        rig.scan(0..90);
+        let (dir, all) = (rig.folder(), rig.joiner.scan.as_ref().unwrap().frames);
+        let mut view = [0.0; 16];
+        (view[0], view[5], view[10], view[15]) = (0.01, 0.01, 0.01, 1.0);
+        let cut = crate::finish::Cut::new(&view, &[-0.5, -0.5, 0.5, -0.5, 0.5, 0.5]).unwrap();
+        // A refining that is cancelled at once never gets to building; the way back does.
+        rig.cancel(true);
+        let (joiner, shared) = (&mut rig.joiner, &rig.shared);
+        let start = shared.lock().joining.start;
+        let ended = std::thread::scope(|scope| {
+            let someone = scope.spawn(move || {
+                let until = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < until {
+                    let mut s = shared.lock();
+                    if s.joining.job.as_ref().is_some_and(|j| j.what == "Building the model") {
+                        s.joining.finish.cuts.push(cut);
+                        s.quit = true;
+                        return true;
+                    }
+                    drop(s);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                false
+            });
+            joiner.work(shared, start, Task::Refine(1.0));
+            someone.join().unwrap()
+        });
+        assert!(ended);
+        let built = rig.joiner.scan.as_ref().unwrap().frames;
+        println!("{built} of {all} frames were built when it ended");
+        assert!(built < all);
+        rig.joiner.catch_up(&rig.shared);
+        let notes = Notes::load(&dir).unwrap();
+        assert_eq!((Finish::from_json(&notes.finish).cuts.len(), notes.spacing), (1, Some(1.0)));
+    }
+
+    #[test]
     fn cancelled_refining_after_another_range_changes_nothing() {
         let Some(mut rig) = Rig::new("range") else { return };
         rig.scan(0..20);
@@ -1572,7 +1776,7 @@ mod tests {
         crate::scan::tests::coarsen(rig.joiner.scan.as_mut().unwrap());
         assert!(rig.scan(20..25) > 3);
         let notes = Notes::load(&dir).unwrap();
-        assert_eq!((notes.spacing, notes.wanted, rig.shared.lock().joining.spacing), (Some(2.0), Some(1.0), 2.0));
+        assert_eq!((notes.spacing, notes.wanted, notes.further, rig.shared.lock().joining.spacing), (Some(2.0), Some(1.0), true, 2.0));
         rig.cancel(true);
         rig.work(Task::Refine(2.0));
         rig.cancel(false);
@@ -1584,6 +1788,17 @@ mod tests {
         assert_eq!((notes.spacing, notes.wanted), (Some(1.0), None));
         let s = rig.shared.lock();
         assert_eq!((s.joining.spacing, s.joining.next_spacing), (1.0, 1.0));
+    }
+
+    #[test]
+    fn a_scan_too_big_for_the_card_is_not_tried_finer_each_time() {
+        let Some(mut rig) = Rig::new("big") else { return };
+        rig.scan(0..20);
+        let dir = rig.folder();
+        crate::scan::tests::too_big(rig.joiner.scan.as_mut().unwrap());
+        assert!(rig.scan(20..25) > 3);
+        let notes = Notes::load(&dir).unwrap();
+        assert_eq!((notes.spacing, notes.wanted, notes.further), (Some(2.0), None, false));
     }
 
     #[test]
@@ -1607,7 +1822,7 @@ mod tests {
         assert!(rig.scan(20..25) > 3);
         rig.shared.lock().desk.store = Some(calibrate::Store::open(&rig.joiner.scans, "T1", exstar::tests::scanner()).0);
         let folder = rig.joiner.scans.join("Mine");
-        assert!(rig.work(Task::Export(folder)).is_some_and(|m| m.starts_with("Saved for EXStar")));
+        assert!(rig.work(Task::Export(folder, false)).is_some_and(|m| m.starts_with("Saved for EXStar")));
         assert!(rig.scan(25..45) > 15);
         let (frames, off) = rig.reopened(&dir, 0.0);
         assert!(frames > 40 && off < 0.001, "{frames} frames, {off} off");
@@ -1635,6 +1850,42 @@ mod tests {
             rig.reopened(&dir, 0.0)
         };
         assert!(frames == 20 && off < 0.001, "{frames} frames, {off} off");
+    }
+
+    #[test]
+    fn scans_of_a_project_are_put_in_place() {
+        let Some(mut rig) = Rig::new("place") else { return };
+        let scans = rig.joiner.scans.clone();
+        std::fs::remove_dir_all(&scans).ok();
+        rig.shared.lock().joining.on = false;
+        let before = |d: &Path| std::fs::read(d.join(frames::NOTES)).unwrap();
+        let p = project::create(&scans, "P").unwrap();
+        let [a, b] = both::tests::two(&p, "thing");
+        let was = [before(&a), before(&b)];
+        let said = rig.work(Task::Put(vec![a.clone()], b.clone(), None)).unwrap();
+        assert!(said.contains("first") && said.contains("by its shape"), "{said}");
+        let lies = |p: &Path| { let all = project::places(p); ["first", "second"].map(|n| all.iter().find(|l| l.0 == n).unwrap().1.clone()) };
+        let [one, two] = lies(&p);
+        assert!(one.how == "first" && two.how == "shape" && two.to.as_deref() == Some("first"));
+        assert!(both::tests::off(&one.pose.inverse().after(&two.pose), 30.0, 46.0) < 0.5);
+        assert!([before(&a), before(&b)] == was && frames::list(&p).len() == 2, "nothing in the scans changes");
+        let known = project::between(&a, &b).unwrap();
+        assert!(known.distance(&one.pose.inverse().after(&two.pose)).0 < 1e-6 && project::between(&a, &scans.join("second")).is_none());
+        // The other way round it lies in the same place, as what is there stays there.
+        project::lay(&p, "first", None).unwrap();
+        rig.work(Task::Put(vec![b], a, None)).unwrap();
+        let [again, still] = lies(&p);
+        assert!(still.how == "shape" && both::tests::off(&again.pose.inverse().after(&still.pose), 30.0, 46.0) < 0.5 && again.to.as_deref() == Some("second"));
+
+        // Where it is not sure someone is asked, and nothing is written before the answer.
+        let q = project::create(&scans, "Q").unwrap();
+        let [a, b] = both::tests::two(&q, "brick");
+        rig.work(Task::Put(vec![a.clone()], b.clone(), None));
+        let (way, levels) = { let s = rig.shared.lock(); let asked = s.joining.adding.as_ref().unwrap(); assert!(asked.putting && asked.ways.len() > 1); (asked.ways[0].0, asked.levels) };
+        assert!(project::places(&q).is_empty());
+        let said = rig.work(Task::Put(vec![a], b, Some((both::Place::At(way), levels)))).unwrap();
+        assert!(said.contains("as you said") && rig.shared.lock().joining.adding.is_none() && lies(&q)[1].how == "chosen", "{said}");
+        std::fs::remove_dir_all(&scans).unwrap();
     }
 
     #[test]
@@ -1860,22 +2111,64 @@ mod tests {
         let Some(mut rig) = Rig::new("exstar") else { return };
         rig.scan(0..20);
         let folder = rig.joiner.scans.join("Mine");
-        assert!(rig.work(Task::Export(folder.clone())).is_some_and(|m| m.contains("Connect the scanner")));
+        assert!(rig.work(Task::Export(folder.clone(), false)).is_some_and(|m| m.contains("Connect the scanner")));
         rig.shared.lock().desk.store = Some(calibrate::Store::open(&rig.joiner.scans, "T1", exstar::tests::scanner()).0);
-        assert!(rig.work(Task::Export(folder.clone())).is_some_and(|m| m.starts_with("Saved for EXStar")));
-        assert!(rig.work(Task::Export(folder.clone())).is_some_and(|m| m.contains("this name already")));
+        assert!(rig.work(Task::Export(folder.clone(), false)).is_some_and(|m| m.starts_with("Saved for EXStar")));
+        assert!(rig.work(Task::Export(folder.clone(), false)).is_some_and(|m| m.contains("this name already")));
         assert_eq!(rig.scan(20..30), 9);
         let first = rig.folder();
 
         let file = exstar::locate(&folder).unwrap();
         rig.shared.lock().joining.start = 1;
         assert!(rig.work(Task::Show(file.clone())).is_some_and(|m| m.contains("not made a finished model")));
-        assert_eq!(rig.work(Task::Import(file)), None);
+        assert_eq!(rig.work(Task::Import(file, false)), None);
         assert!(rig.folder() != first && rig.shared.lock().joining.frames == 20);
         assert_eq!(rig.scan(20..30), 9);
         let dir = rig.folder();
         let (frames, off) = rig.reopened(&dir, 0.0);
         assert!(frames == 29 && off < 0.001, "{frames} frames, {off} off");
+    }
+
+    #[test]
+    fn a_project_goes_to_exstar_and_comes_back() {
+        let Some(mut rig) = Rig::new("group") else { return };
+        let scans = rig.joiner.scans.clone();
+        rig.shared.lock().joining.on = false;
+        rig.shared.lock().desk.store = Some(calibrate::Store::open(&scans, "T1", exstar::tests::scanner()).0);
+        let p = project::create(&scans, "P").unwrap();
+        let [a, b] = both::tests::two(&p, "thing");
+        project::entitle(&a, "Left side").unwrap();
+        rig.work(Task::Open(a.clone()));
+        let out = scans.join("Theirs");
+        let said = rig.work(Task::Export(out.clone(), true)).unwrap();
+        assert!(said.contains("Put in Place first") && !out.exists(), "{said}");
+        rig.work(Task::Put(vec![a.clone()], b.clone(), None));
+        let lies = project::between(&a, &b).unwrap();
+        let said = rig.work(Task::Export(out.clone(), true)).unwrap();
+        assert!(said.starts_with("2 scans saved for EXStar"), "{said}");
+
+        // Into a project of its own, as none is open.
+        rig.shared.lock().joining.project = None;
+        let said = rig.work(Task::Import(out.clone(), false)).unwrap();
+        assert!(said.starts_with("2 scans were brought in. They lie together as in EXStar"), "{said}");
+        let first = rig.folder();
+        let q = first.parent().unwrap().to_path_buf();
+        let all = project::scans_in(&q);
+        assert!(q != p && q.parent() == Some(&*scans) && all.len() == 2 && rig.shared.lock().joining.frames > 0);
+        // In EXStar a scan stands where its first frame was taken, so what is compared is the
+        // way between the same frames.
+        let frame = |d: &Path| Recording::open(d).unwrap().poses(&Notes::load(d).unwrap()).into_iter().flatten().next().unwrap();
+        let way = |one: &Path, two: &Path, lies: Pose| frame(one).inverse().after(&lies).after(&frame(two));
+        let (c, d) = (q.join(&all[0].folder), q.join(&all[1].folder));
+        let (mm, degrees) = way(&a, &b, lies).distance(&way(&c, &d, project::between(&c, &d).unwrap()));
+        assert!(mm < 0.1 && degrees < 0.05, "{mm} mm, {degrees} degrees");
+        // Into the open one, where scans lie already; and as one scan.
+        let said = rig.work(Task::Import(out.clone(), false)).unwrap();
+        assert!(said.contains("Use Put in Place") && project::scans_in(&q).len() == 4 && project::places(&q).len() == 2, "{said}");
+        rig.work(Task::Import(out, true));
+        assert_eq!(project::scans_in(&q).len(), 5);
+        rig.joiner.close();
+        std::fs::remove_dir_all(&scans).unwrap();
     }
 
     /// `EXSTAR_PROJECT` is a project EXStar recorded. Opens it, takes its second half back and
@@ -1885,7 +2178,7 @@ mod tests {
     fn a_project_of_exstar_goes_on() {
         let file = exstar::locate(std::path::Path::new(&std::env::var("EXSTAR_PROJECT").unwrap())).unwrap();
         let mut rig = Rig::new("goes-on").expect("a graphics card");
-        assert_eq!(rig.work(Task::Import(file)), None);
+        assert_eq!(rig.work(Task::Import(file, false)), None);
         let dir = rig.folder();
         let recording = Recording::open(&dir).unwrap();
         let theirs = Notes::load(&dir).unwrap().poses;

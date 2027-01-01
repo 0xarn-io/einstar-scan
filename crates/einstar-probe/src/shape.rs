@@ -542,6 +542,25 @@ impl<'a> Pair<'a> {
         self.closely(self.different(fits, 60), a.side.max(b.side) / 2.0)
     }
 
+    /// The share of what one of them shows that the other one saw to be empty there, whichever
+    /// is more.
+    pub fn clash(&self, pose: &Pose) -> f64 {
+        let ([a, b], back) = (&self.rooms, pose.inverse());
+        let share = |from: &Room, to: &Room, pose: &Pose| {
+            let empty = from.samples.iter().filter(|s| matches!(to.meets(pose.apply(s.at), mul(&pose.r, s.facing)), Meets::Nothing)).count();
+            empty as f64 / from.samples.len().max(1) as f64
+        };
+        share(b, a, pose).max(share(a, b, &back))
+    }
+
+    /// How they lie together just there, without moving anything.
+    pub fn there(&self, pose: Pose) -> Fit {
+        let [a, b] = &self.rooms;
+        let (x, y) = rayon::join(|| Skin::new(self.things[0], FINE), || Skin::new(self.things[1], FINE));
+        let (tight, near, apart) = closeness(&x, &y, &pose, 1.0);
+        Fit { tight, near, apart, ..compare(a, b, &pose, 1) }
+    }
+
     /// What becomes of a place that is known to about `off` mm.
     pub fn at(&self, pose: Pose, off: f64) -> Option<Fit> {
         self.closely(vec![Fit { pose, against: 0.0, apart: 0.0, tight: 0.0, near: 0.0, hold: 0.0 }], off.max(FINE)).pop()

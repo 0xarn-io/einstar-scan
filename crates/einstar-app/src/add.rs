@@ -11,7 +11,7 @@ use crate::status::{day, scan_title, size, Adding};
 use crate::window::list_row;
 
 /// So many places are needed on each.
-const NEEDED: usize = 3;
+pub const NEEDED: usize = 3;
 /// More do not make it better.
 pub const MOST: usize = 8;
 
@@ -78,7 +78,7 @@ pub fn panel(ui: &mut Ui, adding: &Adding, places: &Places, shown: bool) -> Opti
     };
     if adding.points {
         let mut look = adding.look;
-        ui_kit::row(ui, "Show", |ui| ui_kit::segmented(ui, &mut look, &["This", "Other"], Segments::default()));
+        ui_kit::row(ui, "Show", |ui| ui_kit::segmented(ui, &mut look, if adding.putting { &["Grey", "Blue"] } else { &["This", "Other"] }, Segments::default()));
         if look != adding.look {
             press = Some(Press::Look(["this", "other"][look.min(1)]));
         }
@@ -109,7 +109,7 @@ pub fn panel(ui: &mut Ui, adding: &Adding, places: &Places, shown: bool) -> Opti
         ui_kit::value_row(ui, "Overlap", &way.overlap.map_or("–".into(), |v| format!("{:.0} %", v * 100.0))).backing_on_hover_text("So much of the smaller scan lies on the other");
         ui_kit::value_row(ui, "Apart", &way.apart.map_or("–".into(), |v| format!("{v:.2} mm"))).backing_on_hover_text("How far the two are from each other where they lie on each other");
     }
-    ui_kit::status_line(ui, &format!("Grey is this scan, blue is {}.", day(&adding.other)), StatusTone::Dim);
+    ui_kit::status_line(ui, &format!("Grey is {}, blue is {}.", if adding.putting { day(&adding.first) } else { "this scan".into() }, day(&adding.other)), StatusTone::Dim);
     ui.add_space(t.space_6);
     if button(ui, "right way", "This one is right", shown && !adding.ways.is_empty(), ui_kit::Button::Primary) {
         press = Some(Press::Way(adding.look));

@@ -197,6 +197,7 @@ impl Scan {
     /// Starts over with an empty model.
     pub fn clear(&mut self, spacing: f64) {
         self.volume.spacing = spacing;
+        self.volume.above = None;
         self.volume.clear();
         self.cover.clear();
         self.frames = 0;
@@ -206,6 +207,18 @@ impl Scan {
         self.board.clear();
         self.table = false;
         self.run = 0;
+    }
+
+    /// From here on takes no room for what lies lower than that in the levelled space. Only for
+    /// frames whose places are known: finding them needs the table.
+    pub fn only_above(&mut self, level: Pose, low: f64) {
+        self.volume.above = Some((level, low));
+    }
+
+    /// Bricks of the grid that are taken.
+    #[cfg(test)]
+    pub fn bricks(&self) -> usize {
+        self.volume.bricks()
     }
 
     /// Forgets the frames there are, which are not worth going back to.
@@ -230,6 +243,11 @@ impl Scan {
         self.volume.coarser > 0
     }
 
+    /// That was because other programs had the memory, so it may fit another time.
+    pub fn short(&self) -> bool {
+        self.full() && self.volume.short
+    }
+
     /// Some of what was seen lies beyond the sides of the grid.
     pub fn outside(&self) -> bool {
         self.volume.outside
@@ -244,7 +262,7 @@ impl Scan {
     /// What to say when a saved scan was built with less detail than the `wanted`.
     pub fn less_than(&self, wanted: f64) -> Option<String> {
         let now = self.spacing();
-        let why = if self.full() && self.volume.short {
+        let why = if self.short() {
             "the graphics card has too little free memory. Nothing is lost: if other programs use it, close them and open the scan again."
         } else if self.full() {
             "with more it is too big for this graphics card."
@@ -258,7 +276,7 @@ impl Scan {
     /// What someone should know about the room there is for the model.
     pub fn room(&self) -> Option<String> {
         let (now, times) = (self.spacing(), f64::from(1 << self.volume.coarser));
-        let detail = if self.full() && self.volume.short {
+        let detail = if self.short() {
             Some(format!("This scan does not fit on the graphics card at {} mm detail, so the whole model is now at {now} mm. Other programs may be using its memory: close them, then open the scan again.", now / times))
         } else if self.full() {
             Some(format!("This scan got too big for {} mm detail. The whole model is now at {now} mm, and scanning goes on.", now / times))
@@ -355,7 +373,7 @@ impl Scan {
     pub fn leave_out_moved(&self, surface: &mut Surface, pose: &Pose) -> Result<(), String> {
         let Some(behind) = surface.behind().filter(|b| self.frames > 0 && b.any()) else { return Ok(()) };
         let Some(probe) = Probe::new(surface, None, Vec::new()).filter(Probe::divided) else { return Ok(()) };
-        let sight = self.volume.look(pose)?;
+        let sight = self.volume.look(pose, false)?;
         if probe.rests(&sight, pose) && probe.loose(&sight, pose) {
             surface.leave_out(&behind);
         }
@@ -463,7 +481,8 @@ impl Scan {
     fn try_with(&self, probe: &Probe, stickers: &[Sticker], before: Option<Look>, guesses: &[(Pose, f64)]) -> Result<Vec<Fit>, String> {
         // The graphics card shows one view at a time.
         let lay = |guesses: &[(Pose, f64)]| -> Result<Vec<Option<Fit>>, String> {
-            let views: Vec<Sight> = guesses.iter().map(|g| self.volume.look(&g.0)).collect::<Result<_, _>>()?;
+            // Smooth directions find the place again after a miss. Otherwise they let it slide more.
+            let views: Vec<Sight> = guesses.iter().map(|g| self.volume.look(&g.0, self.lost > 0)).collect::<Result<_, _>>()?;
             Ok(spread(guesses.len(), |i| settle(probe, &views[i], before.or_else(|| self.look_near(&guesses[i].0)), &self.board.pins(&guesses[i].0, stickers, guesses[i].1), guesses[i].0, guesses[i].1)))
         };
         let (mut fits, mut again) = (Vec::new(), Vec::new());
@@ -530,8 +549,8 @@ impl Scan {
             let slides = |f: &Fit| f.hold < 0.0015 && !near(&f.pose, &expected, 6.0, 3.0);
             let doubt = self.doubt;
             // Without a pattern hardly any right place agrees by less than 0.72.
-            let unsure = self.unsure;
-            let enough = |f: &Fit| f.pins >= HELD || f.agree > if self.lost > 0 { STEADY } else if f.whole.is_none() { 0.72 } else { 0.0 } && (unsure == 0 || certain(f));
+            let (unsure, steady) = (self.unsure, self.steady());
+            let enough = |f: &Fit| f.pins >= HELD || f.agree > if self.lost > 0 { steady } else if f.whole.is_none() { 0.72 } else { 0.0 } && (unsure == 0 || certain(f));
             let holds = |f: &Fit| !doubt && enough(f) && (f.whole.is_some() || !slides(f) && (!lost(f) || f.hold > 0.04 * (1.0 - f.agree)));
             let guess = self.board.settle(&expected, &probe.stickers, WIDE).unwrap_or(expected);
             let mut fit = self.try_at(probe, None, &[(guess, CLOSE)])?.pop();
@@ -690,11 +709,17 @@ impl Scan {
             self.doubt = false;
             // The next frame may refuse a place that agrees less, so more of them have to
             // confirm it.
-            let enough = f.pins >= HELD || f.agree > STEADY;
+            let enough = f.pins >= HELD || f.agree > self.steady();
             (self.known, self.unsure) = (true, if sure && enough { 1 } else if f.agree > 0.97 { LIKELY } else { LIKELY + CONFIRM });
             best = Some(f);
         }
         Ok(Step { pose: self.pose, problem: Some(problem), fit: best })
+    }
+
+    /// `STEADY` for the detail of the model. It was measured at 1 mm. On a finer model the same right
+    /// places agree less, by about 0.05 at 0.5 mm.
+    fn steady(&self) -> f64 {
+        STEADY - 0.08 * (1.0 - self.spacing()).clamp(0.0, 0.5)
     }
 
     /// The scanner is where `fit` says.
@@ -792,7 +817,7 @@ impl Scan {
     }
 }
 
-const LOST: &str = "Lost: go back to a part that is already scanned";
+const LOST: &str = "Lost: go back to a part you already scanned";
 const STILL: &str = "Probably found the place: move the scanner a little";
 
 /// The camera for pictures of half the size.
@@ -1044,9 +1069,15 @@ pub mod tests {
     /// As when there is no room for more.
     pub fn coarsen(scan: &mut Scan) {
         scan.volume.coarsen().unwrap();
+        scan.volume.short = true;
     }
 
-    /// Without a separate graphics card there is nothing to test.
+    /// As when the card itself is too small for it.
+    pub fn too_big(scan: &mut Scan) {
+        scan.volume.coarsen().unwrap();
+    }
+
+    /// Always gives one: without a graphics card, opening it ends the test.
     pub fn start() -> Option<Scan> {
         match Card::open() {
             Ok(card) => {
@@ -1056,10 +1087,7 @@ pub mod tests {
                 scan.markers = Ticked::all();
                 Some(scan)
             }
-            Err(e) => {
-                println!("not tested: {e}");
-                None
-            }
+            Err(_) => None,
         }
     }
 

@@ -60,6 +60,27 @@ impl Meter {
     pub fn free(&self) -> Option<u64> {
         let mut memory = Memory::default();
         // SAFETY: the device is one the library gave, and it may be asked from any thread.
-        (unsafe { (self.read)(self.device as Device, &mut memory) } == 0).then_some(memory.free)
+        (unsafe { (self.read)(self.device as Device, &mut memory) } == 0).then_some(memory).and_then(|m| m.left())
+    }
+}
+
+impl Memory {
+    /// What is free, if the numbers can be right: used and free make up the whole card. Nothing free
+    /// for ever would keep the model small.
+    fn left(&self) -> Option<u64> {
+        let sum = self.used.checked_add(self.free)?;
+        (self.total > 0 && sum <= self.total && sum >= self.total / 2).then_some(self.free)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_that_cannot_be_right_do_not_count() {
+        let left = |total, free, used| Memory { total, free, used }.left();
+        assert_eq!((left(16000, 4000, 11600), left(16000, 0, 15900)), (Some(4000), Some(0)));
+        assert_eq!([left(0, 0, 0), left(16000, 0, 0), left(16000, 9000, 9000), left(16000, u64::MAX, 1)], [None; 4]);
     }
 }

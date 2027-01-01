@@ -1,5 +1,42 @@
 # Changes
 
+## 0.6.1 (2 January 2027)
+
+- After "Lost", a scan with 0.5 mm detail finds its place again about as soon as one with 1 mm.
+- Inspection has a tab Compare with a card: choose a model of how the thing should be, and the scan shows in colours how far off
+  it is, with the numbers and the scale beside it. Where the program is not sure how the model lies, it asks which way is
+  right, or for the same places on both. The report (PDF) is saved from there.
+- For agents: `window.view` turns your own view to a side or a spot of the model, so that the assistant can show you
+  what it means. It is refused while you scan. `calibration.sheet` saves the printed calibration board.
+- What Find Gaps says is in plainer words, and when none is found it says why what you still see open is not marked.
+- A colour of your own behind the model: Preferences, Appearance, 3D view. The grid and the lines in the view stay
+  visible on it.
+- Themes from files: import one that SolidCraft saved, by choosing it, dropping it on the page or with Ctrl+V; export
+  any theme as a file, and remove imported ones with a right click on them.
+- The icons show in the two 1-bit themes.
+- A scan that reaches beyond the sides of its grid keeps its detail, also after it was opened once with too little
+  free memory on the graphics card.
+- Closing the program while it goes back to the old model, after a cancelled Refine or an export for EXStar, no
+  longer loses what was cut away meanwhile.
+- When another program fills the graphics card for a moment only, the model keeps its detail.
+- Making a mesh without the table needs much less memory on the graphics card, so a fine mesh of a larger object fits.
+- Going back and forth between the points and the mesh is quicker.
+- Find Gaps marks only gaps in the object that the scanner never really looked into, each with a line along its own
+  edge instead of a large circle. Openings the object has itself, and places that stay empty although they were
+  scanned often, are left alone; so are loose scraps, gaps so small that Mesh closes them, and the edges of your
+  cuts.
+- Places seen from too far away, at a slant or briefly are no longer marked. The colours
+  under Scan quality show them.
+- For agents: `scan.advice` gives the `edge` of each gap and no longer a `kind`.
+- Assistant: "Attach view" is grey while there is no model to take a picture of, and says so.
+- Several projects can be open, each in a tab at the top. Choosing a tab opens it with the scan that was open in it last;
+  closing one deletes nothing. With "Open the last scan again" the tabs are there again after a restart.
+- Put in Place finds where a scan lies in its project, by numbered tags, stickers or its shape, so that all of them are
+  seen together as one. Where it is not sure it asks, as Add Scan does. Nothing in the scans changes.
+- An EXStar project with several scans opens as a project with as many, which lie together as they do in EXStar. Until now
+  they became one scan. The other way, Save for EXStar in the menu of a project saves all its scans that are in place.
+- The other scans of a project are shown beside the open one. The eye at the end of a row hides one.
+
 ## 0.6.0 (1 January 2027)
 
 - The toolbar works like SolidCraft's. The large button at its left shows the workspace and opens the list of the three,

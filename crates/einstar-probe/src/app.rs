@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::commands::{self, Env};
 use crate::gpu::Card;
 use crate::live::{self, Shared};
+use crate::others::Lay;
 use crate::parts::Model;
 use crate::{chat, frames, front, log, server, sheet};
 
@@ -147,6 +148,23 @@ impl Host for Program {
     fn problems(&self) -> Value {
         let editing = self.shared.lock().joining.editing.clone();
         editing.problems()
+    }
+
+    fn keeps(&self, epoch: u64) -> bool {
+        let j = &self.shared.lock().joining;
+        // While scanning or during a long job the room is needed.
+        let both = [j.model.as_ref(), j.made.as_ref().filter(|_| j.fits).map(|m| &m.model)];
+        !j.on && !j.busy() && both.into_iter().flatten().any(|m| m.epoch == epoch)
+    }
+
+    fn others(&self) -> Vec<(Arc<dyn Mesh>, einstar_app::Lay)> {
+        let s = self.shared.lock();
+        let lay = |name: &str| match s.others.lies.iter().find(|l| l.0 == name).map(|l| &l.1) {
+            None => einstar_app::Lay::Alone,
+            Some(Lay::On(p)) => einstar_app::Lay::On(p.columns().map(f64::from)),
+            Some(Lay::In(p)) => einstar_app::Lay::In(p.columns().map(f64::from)),
+        };
+        s.others.shown.iter().map(|o| (o.model.clone() as Arc<dyn Mesh>, lay(&o.name))).collect()
     }
 
     fn scans(&self) -> (PathBuf, Vec<(String, u64)>) {
