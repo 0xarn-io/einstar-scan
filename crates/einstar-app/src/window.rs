@@ -288,7 +288,7 @@ impl Window {
             self.start = Some(status.scan.start);
             // What is drawn while another scan is added has colours of its own, and places to press.
             let asked = status.scan.adding.as_ref();
-            self.view.tinted = asked.is_some_and(|a| !a.points);
+            self.view.tinted = asked.is_some();
             if asked.is_some_and(|a| a.points) != (self.view.tool == Some(Tool::Match)) {
                 self.view.pick_up(asked.filter(|a| a.points).map(|_| Tool::Match));
             }
@@ -298,7 +298,8 @@ impl Window {
             if asked.is_none() && (was.is_some() || name(&status) != name(&self.status)) {
                 (self.adding, self.places) = (None, Places::default());
             }
-            if asked.is_some() && asked.map(|a| &a.other) != was.map(|a| &a.other) {
+            // Nor do places count for another pair of scans.
+            if asked.is_some() && (asked.map(|a| &a.other) != was.map(|a| &a.other) || status.scan.start != self.status.scan.start) {
                 self.places = Places::default();
             }
             // The two scans stand in spaces of their own; the ways are all in the same one.
@@ -374,6 +375,9 @@ impl Window {
             }
         }
         let have = self.shown_version();
+        if have.is_some() && have == self.status.scan.model.map(|m| m.version) {
+            self.view.arrived(now);
+        }
         match self.status.scan.model.filter(|m| m.corners > 0) {
             None if have.is_some() => self.set_model(None, now),
             // The loader finds that there is none and lets go of the last one.
@@ -509,6 +513,7 @@ impl Window {
                 (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
             }
             "add" => {
+                self.big = None;
                 self.adding = if self.adding.is_some() { None } else { Some(self.host.scans().1) };
                 (self.chooser, self.ticking, self.calibrating, self.making) = (None, false, false, false);
             }
@@ -867,10 +872,14 @@ impl Window {
         self.status.scan.adding.as_ref().is_some_and(|a| a.points)
     }
 
+    /// The model the state tells of is the one on the screen.
+    fn up_to_date(&self) -> bool {
+        self.view.shown() && self.shown_version() == self.status.scan.model.map(|m| m.version)
+    }
+
     /// Which scan's places are marked now, once it is the one on the screen: 0 for this one.
     fn marked(&self) -> Option<usize> {
-        let drawn = self.shown_version().is_some() && self.shown_version() == self.status.scan.model.map(|m| m.version);
-        self.status.scan.adding.as_ref().filter(|a| a.points && drawn).map(|a| a.look.min(1))
+        self.status.scan.adding.as_ref().filter(|a| a.points && self.up_to_date()).map(|a| a.look.min(1))
     }
 
     /// The card that adds another scan.
@@ -880,25 +889,29 @@ impl Window {
         let (asked, job) = (self.status.scan.adding.clone(), self.status.scan.job.is_some());
         if let (Some(at), Some(k)) = (self.view.pressed.take(), self.marked()) {
             let places = &mut self.places[k];
-            // A double click is one place.
-            let again = places.last().is_some_and(|p| crate::camera::length(crate::camera::add(*p, at, -1.0)) < 1.0);
+            // A double click is one place, also when it meets two dots next to each other.
+            let again = places.last().is_some_and(|p| crate::camera::length(crate::camera::add(*p, at, -1.0)) < 3.0);
             if !job && !again && places.len() < add::MOST {
                 places.push(at);
+                // The marks were drawn before this card.
+                ui.ctx().request_repaint();
             }
         }
+        let shown = self.up_to_date();
         let ready = !job && (asked.is_some() || self.status.can(Do::Add));
         let this = self.status.scan.saved.as_ref().map(|s| s.0.as_str());
         left_card(ui, bounds, ["add", "Add another scan", "add"], (&mut self.settings_width, &mut self.settings_height), |ui| {
             // Esc does not throw away what was pressed.
             back = if asked.is_some() { ui_kit::text_button(ui, "‹ Leave it", true).clicked() } else { back_button(ui) };
             press = ui.add_enabled_ui(ready, |ui| match (&asked, &self.adding) {
-                (Some(a), _) => add::panel(ui, a, &self.places),
+                (Some(a), _) => add::panel(ui, a, &self.places, shown),
                 (None, Some(scans)) => add::choose(ui, scans, this),
                 _ => None,
             }).inner;
         });
         if back {
-            press = asked.is_some().then_some(Add::Stop);
+            // Also when it is still being looked how they fit.
+            press = (asked.is_some() || job).then_some(Add::Stop);
             self.adding = None;
         }
         match press {
@@ -910,7 +923,10 @@ impl Window {
             Some(Add::LookWay(k)) => self.send(now, "/add/look", &k.to_string()),
             Some(Add::Way(k)) => self.send(now, "/add/way", &k.to_string()),
             Some(Add::Points) => self.send_with(now, "/add/points", "", json!({ "points": add::pairs(&self.places) }).to_string().as_bytes()),
-            Some(Add::Undo) => drop(self.places[asked.map_or(0, |a| a.look.min(1))].pop()),
+            Some(Add::Undo) => {
+                self.places[asked.map_or(0, |a| a.look.min(1))].pop();
+                ui.ctx().request_repaint();
+            }
             Some(Add::Stop) => self.send(now, "/add/stop", ""),
             None => {}
         }
@@ -1844,6 +1860,9 @@ impl App for Window {
         }
         self.title_bar(ui, Rect::from_min_max(whole.min, pos2(whole.right(), top)));
         self.ribbon(ui, ribbon);
+        if self.desk.busy() {
+            self.view.pressed = None;
+        }
         match () {
             () if self.desk.busy() => self.calibration(ui, cards),
             () if self.adding.is_some() || self.status.scan.adding.is_some() => self.add(ui, cards),

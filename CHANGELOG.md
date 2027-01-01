@@ -1,5 +1,10 @@
 # Changes
 
+## 0.4.3 (1 January 2027)
+
+- Adding another scan: a place counts only on the scan that is on the screen, a mark shows at once, and the
+  ways can be confirmed only when the one chosen is drawn. Leaving also stops the search for how they fit.
+
 ## 0.4.2 (1 January 2027)
 
 - 3MF files leave out triangles that lie back to back where holes were filled, and saving as ASC no longer

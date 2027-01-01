@@ -27,6 +27,8 @@ struct Grip {
     /// What the view turns about, or what stays under the pointer.
     point: V3,
     pan: bool,
+    /// It was a drag, wherever it ends.
+    far: bool,
 }
 
 /// An outline drawn around what should go.
@@ -46,6 +48,10 @@ pub struct View {
     pub ends: Vec<V3>,
     /// A place of the model that was pressed with `Match` in hand, until it is taken.
     pub pressed: Option<V3>,
+    /// The picture on the screen still shows the model before.
+    undrawn: bool,
+    /// The model the state tells of is put in full view once it is there, whatever was done to the camera since.
+    fresh: bool,
     /// The model has colours that tell its parts apart.
     pub tinted: bool,
     /// Looks from where the scanner is.
@@ -87,6 +93,8 @@ impl View {
             ends: Vec::new(),
             pressed: None,
             tinted: false,
+            undrawn: false,
+            fresh: false,
             held: false,
             joining: false,
             place: None,
@@ -158,12 +166,22 @@ impl View {
         self.go(self.framed((self.camera.yaw, self.camera.pitch)), now, 0.35);
     }
 
-    /// Something else is drawn from now on: what is being pressed does not count on it, and the
-    /// next model is put in full view.
+    /// Something else is drawn from now on: what is being pressed does not count on it, and it is
+    /// put in full view.
     pub fn changed(&mut self) {
         self.hold(false);
-        (self.auto, self.moving) = (true, None);
+        self.fresh = true;
         self.drop_press();
+    }
+
+    /// The model the state tells of is here.
+    pub fn arrived(&mut self, now: f64) {
+        if std::mem::take(&mut self.fresh) {
+            (self.auto, self.moving) = (true, None);
+            if !self.held {
+                self.go(self.start(), now, 0.5);
+            }
+        }
     }
 
     /// Forgets a press that was meant for another model.
@@ -265,7 +283,7 @@ impl View {
             self.drop_press();
         }
         self.model = model;
-        self.dirty = true;
+        (self.dirty, self.undrawn) = (true, true);
         // Keeps everything in view while the user leaves the camera alone.
         if self.model.is_some() && self.auto && self.moving.is_none() && !self.held {
             self.go(self.start(), now, 0.5);
@@ -303,6 +321,11 @@ impl View {
     }
 
     /// The point of the scene under the pointer.
+    /// The model there is now is the one on the screen.
+    pub fn shown(&self) -> bool {
+        self.model.is_some() && !self.undrawn
+    }
+
     fn pick(&self, p: Pos2, scene: &Scene) -> Option<V3> {
         let (camera, size) = (self.drawn.as_ref()?, scene.picture()?.1);
         let at = [f64::from((p.x - self.rect.left()) / self.rect.width()) * f64::from(size[0]), f64::from((p.y - self.rect.top()) / self.rect.height()) * f64::from(size[1])];
@@ -339,9 +362,10 @@ impl View {
             if self.tool == Some(Tool::Cut) && button == PointerButton::Primary && !shift {
                 self.outline = vec![at];
             } else {
-                let touched = self.pick(at, scene);
+                // A place counts only for the model it was pressed on.
+                let touched = self.pick(at, scene).filter(|_| self.tool != Some(Tool::Match) || !self.undrawn);
                 let point = touched.or(self.extent().map(|e| e.0)).unwrap_or(self.camera.target);
-                self.grip = Some(Grip { button, from: at, last: at, touched, point, pan: button == PointerButton::Middle || shift });
+                self.grip = Some(Grip { button, from: at, last: at, touched, point, pan: button == PointerButton::Middle || shift, far: false });
             }
         }
         if !self.outline.is_empty() {
@@ -362,11 +386,12 @@ impl View {
                     self.camera.orbit(f64::from(d.x) * 0.008, f64::from(d.y) * 0.008, grip.point);
                 }
                 grip.last = at;
+                grip.far |= grip.from.distance(at) >= 4.0;
                 self.dirty = true;
             }
             if pointer.button_down(grip.button) {
                 self.grip = Some(grip);
-            } else if matches!(self.tool, Some(Tool::Measure | Tool::Match)) && !grip.pan && grip.button == PointerButton::Primary && grip.from.distance(at) < 4.0 && let Some(point) = grip.touched {
+            } else if matches!(self.tool, Some(Tool::Measure | Tool::Match)) && !grip.pan && grip.button == PointerButton::Primary && !grip.far && let Some(point) = grip.touched {
                 // A press that did not turn the view marks a point.
                 if self.tool == Some(Tool::Match) {
                     self.pressed = Some(point);
@@ -483,7 +508,7 @@ impl View {
             });
             self.enough = enough;
             self.drawn = Some(self.camera);
-            self.dirty = more;
+            (self.dirty, self.undrawn) = (more, false);
         }
         // Without a model there is nothing to draw finer.
         more || coarse && !scan.0 && self.model.is_some()

@@ -64,8 +64,8 @@ pub fn choose(ui: &mut Ui, scans: &[(String, u64)], this: Option<&str>) -> Optio
     press
 }
 
-/// What the program asks.
-pub fn panel(ui: &mut Ui, adding: &Adding, places: &Places) -> Option<Press> {
+/// What the program asks. `shown`: what it asks about is on the screen already.
+pub fn panel(ui: &mut Ui, adding: &Adding, places: &Places, shown: bool) -> Option<Press> {
     let t = Tokens::get();
     let mut press = None;
     if let Some(why) = &adding.why {
@@ -89,7 +89,7 @@ pub fn panel(ui: &mut Ui, adding: &Adding, places: &Places) -> Option<Press> {
         if button(ui, "fit places", "Put them together", missing.is_none(), ui_kit::Button::Primary) {
             press = Some(Press::Points);
         }
-        if button(ui, "undo place", "Take the last place back", !places[adding.look.min(1)].is_empty(), ui_kit::Button::Normal) {
+        if button(ui, "undo place", "Take the last place back", shown && !places[adding.look.min(1)].is_empty(), ui_kit::Button::Normal) {
             press = Some(Press::Undo);
         }
         if !adding.ways.is_empty() && button(ui, "to ways", "Back to the ways it fits", true, ui_kit::Button::Normal) {
@@ -111,7 +111,7 @@ pub fn panel(ui: &mut Ui, adding: &Adding, places: &Places) -> Option<Press> {
     }
     ui_kit::status_line(ui, &format!("Grey is this scan, blue is {}.", day(&adding.other)), StatusTone::Dim);
     ui.add_space(t.space_6);
-    if button(ui, "right way", "This one is right", !adding.ways.is_empty(), ui_kit::Button::Primary) {
+    if button(ui, "right way", "This one is right", shown && !adding.ways.is_empty(), ui_kit::Button::Primary) {
         press = Some(Press::Way(adding.look));
     }
     if button(ui, "by hand", "Not right: mark places by hand", true, ui_kit::Button::Normal) {

@@ -804,7 +804,7 @@ mod tests {
         scene.model = Some(model.clone());
         let mut view = crate::view::View::new();
         view.join(true);
-        view.set_model(Some(model), 0.0);
+        view.set_model(Some(model.clone()), 0.0);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
         let ctx = egui::Context::default();
         let mut time = 0.0;
@@ -831,6 +831,28 @@ mod tests {
         }
         let apart = view.distance_between().expect("two points");
         assert!(length(crate::camera::add(apart, [80.0, 60.0, 0.0], -1.0)) < 1.5, "{apart:?}");
+
+        // Places on two scans: one counts only for the model that was on the screen.
+        view.pick_up(Some(crate::view::Tool::Match));
+        let at = view.on_screen([60.0, 60.0, 50.0]).unwrap();
+        let moved = |x: f32| egui::Event::PointerMoved(at + egui::vec2(x, 0.0));
+        let click = || vec![moved(0.0), button(at, true), button(at, false)];
+        frame(&mut view, click());
+        assert!(view.pressed.take().is_some() && view.shown());
+        view.set_model(Some(model.clone()), 100.0);
+        assert!(!view.shown());
+        frame(&mut view, click());
+        assert!(view.pressed.take().is_none() && view.shown(), "the picture was still that of the model before");
+        // Held down while the model changes.
+        frame(&mut view, vec![moved(0.0), button(at, true)]);
+        view.set_model(Some(model), 100.0);
+        frame(&mut view, vec![button(at, false)]);
+        assert!(view.pressed.take().is_none());
+        // A drag that ends where it began turned the view.
+        frame(&mut view, vec![moved(0.0), button(at, true)]);
+        frame(&mut view, vec![moved(30.0)]);
+        frame(&mut view, vec![moved(0.0), button(at, false)]);
+        assert!(view.pressed.take().is_none());
     }
 
     /// Run by hand: how long the card takes for 7 million corners on a big screen.
