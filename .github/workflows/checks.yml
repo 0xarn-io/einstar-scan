@@ -1,0 +1,48 @@
+# Builds the program on a fresh Windows and runs the tests that need neither scanner nor graphics card.
+# For every push to main and every version's tag. Free on GitHub's own machines while the repository is public.
+name: Checks
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# On main, what is newer ends what still runs. A tag has a run of its own.
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default 1.99.1
+      # Keeps what the packages were built to, so that only our own code is built each time. Tags read what main kept.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build, and run the tests that need no graphics card
+        shell: powershell
+        run: ./tools/checks.ps1
+      - name: The program says which version it is
+        if: github.ref_type == 'tag'
+        shell: powershell
+        run: |
+          $says = ./target/release/einstar-probe.exe --version
+          if ($says -ne "einstar-probe $($env:GITHUB_REF_NAME.Substring(1))") { throw "The tag is $env:GITHUB_REF_NAME, but the program says '$says'." }
