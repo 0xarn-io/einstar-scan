@@ -231,6 +231,8 @@ pub struct Scene {
     /// How it was last seen.
     camera: Option<Camera>,
     pub hidden: Hidden,
+    /// The same for what the scanner sees now.
+    pub hidden_now: Hidden,
 }
 
 impl Scene {
@@ -335,6 +337,7 @@ impl Scene {
             model: None,
             camera: None,
             hidden: Hidden::default(),
+            hidden_now: Hidden::default(),
         }
     }
 
@@ -492,12 +495,14 @@ impl Scene {
         self.queue.submit([commands.finish()]);
         self.camera = Some(*look.camera);
         self.hidden.drawn();
+        self.hidden_now.drawn();
     }
 
     /// Finds out which stickers and tags are behind something. True while that takes.
-    pub fn look_at_marks(&mut self) -> bool {
-        let (Some(t), Some(camera), Some(model)) = (&self.targets, &self.camera, &self.model) else { return false };
-        self.hidden.update(&self.device, &self.queue, &t.found, camera, &model.spots)
+    pub fn look_at_marks(&mut self, now: &[Spot]) -> bool {
+        let (Some(t), Some(camera)) = (&self.targets, &self.camera) else { return false };
+        let known = self.model.as_ref().map_or(&[][..], |m| &m.spots);
+        self.hidden.update(&self.device, &self.queue, &t.found, camera, known) | self.hidden_now.update(&self.device, &self.queue, &t.found, camera, now)
     }
 
     fn describe(&self, look: &Look) -> Vec<f32> {
@@ -772,15 +777,18 @@ mod tests {
         let sticker = |z: f64| Spot { at: vec![[100.0, 100.0, z]], facing: [0.0, 0.0, 1.0], radius: 5.0, id: None, known: true };
         let tag = |z: f64| Spot { at: vec![[90.0, 90.0, z], [110.0, 90.0, z], [110.0, 110.0, z], [90.0, 110.0, z]], facing: [0.0, 0.0, 1.0], radius: 0.0, id: Some(1), known: true };
         model.spots = vec![sticker(50.0), sticker(20.0), tag(50.0), tag(20.0)];
+        // Seen a moment later, not quite in the same places and in another order.
+        let now = [tag(19.0), sticker(51.0), sticker(21.0)];
         scene.model = Some(Arc::new(model));
         let mut look = |pitch: f64| {
             let camera = Camera::framed((0.3, pitch), [100.0, 100.0, 50.0], 80.0, 1.6);
             scene.draw(&Look { camera: &camera, colours: Colours::Plain, size: [640, 400], live: None, marking: false, grid: false, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
             let started = std::time::Instant::now();
-            while scene.look_at_marks() {
+            while scene.look_at_marks(&now) {
                 assert!(started.elapsed().as_secs() < 5, "no answer");
                 std::thread::sleep(Duration::from_millis(1));
             }
+            assert_eq!([sticker(50.0), sticker(20.0), tag(20.0)].map(|s| scene.hidden_now.near(&s)), [false, pitch > 0.0, pitch > 0.0]);
             [0, 1, 2, 3].map(|k| scene.hidden.is(k))
         };
         assert_eq!(look(0.9), [false, true, false, true], "from above");

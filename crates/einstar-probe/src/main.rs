@@ -104,6 +104,7 @@ mod joiner;
 mod landmarks;
 mod guide;
 mod live;
+mod log;
 mod markers;
 mod marks;
 mod mcp;
@@ -715,7 +716,15 @@ fn main() {
             live::quit();
         });
     }
-    if opts.app { app::run(move || work(&opts)) } else { work(&opts) }
+    if opts.live && !opts.headless {
+        log::begin(&opts.scans);
+    }
+    if opts.app {
+        app::run(move || work(&opts));
+    } else {
+        work(&opts);
+        log::note("it has ended");
+    }
 }
 
 /// The scanner did not start. The window opens all the same, says why and offers to try again;
@@ -724,7 +733,7 @@ fn without(why: &str, opts: &Options) -> Result<Value, String> {
     if !app::waiting() {
         return Err(why.into());
     }
-    eprintln!("the scanner did not start: {why}");
+    log::note(&format!("the scanner did not start: {why}"));
     let why = format!("The scanner did not start: {why}. Press Connect to try again. If its lights are on, unplug it.");
     live::run(&mut live::Absent(Some(why)), None, opts.port, &opts.scans)
 }
@@ -746,7 +755,7 @@ fn work(opts: &Options) {
             println!("{v:#}");
         }
         Err(e) => {
-            eprintln!("{e}");
+            log::note(&e);
             app::failed(&e);
             std::process::exit(1);
         }

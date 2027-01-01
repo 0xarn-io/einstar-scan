@@ -5,11 +5,13 @@
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 
-use crate::camera::{place, Camera, V3};
+use crate::camera::{add, length, place, Camera, V3};
 use crate::pictures::Spot;
 
 /// So many points of each are looked at.
 const POINTS: usize = 5;
+/// What the scanner sees is found anew with every picture; within so many mm it is the same.
+const SAME: f64 = 5.0;
 /// What is only this much closer, in mm, is the surface that they are on.
 const NEAR: f64 = 5.0;
 
@@ -24,10 +26,13 @@ pub struct Hidden {
     /// The picture has changed since the last question.
     stale: bool,
     now: Vec<bool>,
+    /// Where those are.
+    places: Vec<V3>,
 }
 
 struct Asked {
     camera: Camera,
+    places: Vec<V3>,
     /// How far away each point is; None for those outside of the picture.
     far: Vec<Option<f64>>,
     state: Arc<AtomicU8>,
@@ -40,6 +45,12 @@ impl Hidden {
 
     pub fn is(&self, spot: usize) -> bool {
         self.now.get(spot) == Some(&true)
+    }
+
+    /// The same for one that is about there, as the answer can be about the picture before.
+    pub fn near(&self, spot: &Spot) -> bool {
+        let off = |p: &V3| length(add(*p, spot.at[0], -1.0));
+        self.places.iter().zip(&self.now).any(|(p, hidden)| *hidden && off(p) < SAME)
     }
 
     /// Takes an answer that has come and asks anew if the picture is another. True while one is
@@ -59,7 +70,7 @@ impl Hidden {
                 }
                 buffer.unmap();
             }
-            self.asked = None;
+            self.places = self.asked.take().map_or(Vec::new(), |a| a.places);
         }
         if !std::mem::take(&mut self.stale) || spots.is_empty() {
             return false;
@@ -93,7 +104,7 @@ impl Hidden {
         let answer = state.clone();
         buffer.map_async(wgpu::MapMode::Read, .., move |result| answer.store(if result.is_ok() { DONE } else { FAILED }, Relaxed));
         self.buffer = Some(buffer);
-        self.asked = Some(Asked { camera: *camera, far, state });
+        self.asked = Some(Asked { camera: *camera, places: spots.iter().map(|s| s.at[0]).collect(), far, state });
         true
     }
 }

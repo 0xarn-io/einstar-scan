@@ -545,9 +545,7 @@ pub fn catch_exit() {
             2 => "the console it was started from was closed",
             _ => "Windows signs out or shuts down",
         };
-        use std::io::Write;
-        // The console may be gone already.
-        writeln!(std::io::stderr(), "the program ends: {what}").ok();
+        crate::log::note(&format!("the program ends: {what}"));
         // Windows ends the process when this returns after a closed window.
         let started = Instant::now();
         while !FINISHED.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(5) {

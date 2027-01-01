@@ -843,6 +843,7 @@ fn calibrating(env: &Env, what: &str, with: &str) -> Answer {
 
 fn state_schema() -> Value {
     at_least(json!({
+        "version": typed("string", "Of the program"),
         "phase": typed("string", "off, starting, on, stopping, or unknown when the lights may still be on"),
         "scanner": typed("boolean", "There is something to scan with"),
         "watched": typed("boolean", "Someone watches, without which the lights cannot be on"),

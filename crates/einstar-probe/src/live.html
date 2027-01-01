@@ -16,6 +16,7 @@
   body { display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
   header, .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
   h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  h1 small { font-size: 12px; font-weight: 400; opacity: .6; }
   .group { display: flex; align-items: center; gap: 6px; }
   .tool { padding: 6px 13px; border: 1px solid var(--line); border-radius: 4px; background: var(--space); color: inherit; font: inherit; text-decoration: none; white-space: nowrap; cursor: pointer; }
   .tool:hover { border-color: var(--dim); }
@@ -108,7 +109,7 @@
 </head>
 <body>
 <header>
-  <h1>Einstar live view</h1>
+  <h1>Einstar live view <small id="version"></small></h1>
   <div class="group"><button class="tool first" id="toggle" disabled>Start</button><button class="tool first" id="scan" disabled>Scan</button><button class="tool" id="fresh" disabled>New scan</button></div>
   <span id="lights" role="status">Connecting</span>
   <label><input type="checkbox" role="switch" id="color" checked disabled>Colour light</label>
@@ -1209,6 +1210,7 @@ function showState(s) {
   $("exposure").textContent = phase === "on" ? (s.ir_exposure_us / 1000).toFixed(1) + " ms" + (s.brightness ? ` (${s.brightness > 0 ? "+" : "−"}${Math.abs(s.brightness)})` : "") : "–";
   $("engine").textContent = s.depth_on.replace(/^NVIDIA GeForce |^AMD Radeon |^Intel\(R\) /, "").replace(/ \(.*/, "");
   $("engine").title = s.depth_on;
+  $("version").textContent = s.version;
   ORDER.forEach((name, i) => { views[name].rate.textContent = phase === "on" && s.fps[i] ? s.fps[i].toFixed(1) + " fps" : ""; });
   if (!s.color) views.color.rate.textContent = "off";
   $("gauge").hidden = phase !== "on" || !depth;

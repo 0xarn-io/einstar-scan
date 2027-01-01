@@ -98,8 +98,9 @@ pub trait Host: Send + Sync {
     fn tag_sheet(&self, size_mm: f64, first: u64, path: &Path) -> Result<(), String>;
     /// The window has taken over the graphics card's error messages; take them back.
     fn window_opened(&self);
-    /// The window closes: the lights must go off.
-    fn closing(&self);
+    /// The window closes: the lights must go off. `asked` says how it was told
+    /// to; None if it ends with the program.
+    fn closing(&self, asked: Option<&str>);
     /// A page or an agent used the program a moment ago.
     fn shared(&self) -> bool;
     /// Nobody looks at the window, so it must not keep the lights on.

@@ -1,21 +1,20 @@
 //! The program's own window: `--app`. It shows and does the same as the web page, which stays
 //! there too. The window needs the program's first thread, so the rest runs on another one.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use einstar_app::{complain, Gpu, Host, Marker, Mesh, Next, Piece, Raw};
+use einstar_app::{Gpu, Host, Marker, Mesh, Next, Piece, Raw};
 use serde_json::{json, Value};
 
 use crate::commands::{self, Env};
 use crate::gpu::Card;
 use crate::live::{self, Shared};
 use crate::parts::Model;
-use crate::{frames, server, sheet};
+use crate::{frames, log, server, sheet};
 
 /// Where the live view goes when a window is waiting for it.
 static WAITING: Mutex<Option<Sender<Program>>> = Mutex::new(None);
@@ -132,11 +131,13 @@ impl Host for Program {
         }
     }
 
-    fn closing(&self) {
+    fn closing(&self, asked: Option<&str>) {
         AGAIN.store(false, Ordering::SeqCst);
         live::quit();
-        // Whoever started the program may no longer listen.
-        writeln!(std::io::stderr(), "the program ends: its window was closed").ok();
+        // Tells a person from another program that closed it.
+        let how = asked.map_or(" with the program".into(), |how| format!(" {how}"));
+        let hand = log::untouched().map_or(String::new(), |s| format!("; keyboard and mouse were last used {s} s before"));
+        log::note(&format!("the program ends: its window was closed{how}{hand}"));
     }
 
     fn shared(&self) -> bool {
@@ -170,6 +171,12 @@ pub fn failed(why: &str) {
     if WAITING.lock().unwrap().is_some() {
         complain(why);
     }
+}
+
+/// Tells the user, and keeps it.
+fn complain(what: &str) {
+    log::note(what);
+    einstar_app::complain(what);
 }
 
 /// Says what the user must know when the program ends.
@@ -219,6 +226,7 @@ pub fn run(work: impl FnOnce() + Send + 'static) {
                 complain(&format!("The program could not start again: {e}"));
             }
         }
+        log::note("it has ended");
         std::process::exit(i32::from(done.is_err()));
     });
     if let Ok(program) = program.recv() {
@@ -227,7 +235,7 @@ pub fn run(work: impl FnOnce() + Send + 'static) {
             card.device.set_device_lost_callback(|why, what| {
                 LOST.store(true, Ordering::SeqCst);
                 live::quit();
-                writeln!(std::io::stderr(), "the graphics card stopped working: {why:?} {what}").ok();
+                log::note(&format!("the graphics card stopped working: {why:?} {what}"));
             });
         }
         let gpu = program.card.as_ref().map(|c| Gpu { instance: c.instance.clone(), adapter: c.adapter.clone(), device: c.device.clone(), queue: c.queue.clone() });

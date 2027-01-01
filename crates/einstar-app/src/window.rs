@@ -56,7 +56,7 @@ pub fn run(host: Arc<dyn Host>, gpu: Option<Gpu>) -> Result<(), String> {
     }
     let options = RunOptions {
         viewport: window_chrome::viewport(NAME, "einstar-scan", true).with_icon(look::icon()),
-        event_loop_builder: None,
+        event_loop_builder: Some(Box::new(watch)),
         wgpu,
         renderer: Default::default(),
         transparent: false,
@@ -66,6 +66,35 @@ pub fn run(host: Arc<dyn Host>, gpu: Option<Gpu>) -> Result<(), String> {
     };
     runner::run(options, move |created| Box::new(Window::new(host, created))).map_err(|e| e.to_string())
 }
+
+/// Keeps which of Windows' messages may close the window next. Who sent it is not in there.
+#[cfg(windows)]
+fn watch<T: 'static>(events: &mut winit::event_loop::EventLoopBuilder<T>) {
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    /// How Windows' MSG begins.
+    #[repr(C)]
+    struct Message {
+        window: usize,
+        number: u32,
+        word: usize,
+    }
+    events.with_msg_hook(|message| {
+        // SAFETY: winit hands over a MSG that lives as long as this call.
+        let message = unsafe { &*message.cast::<Message>() };
+        match (message.number, message.word & 0xfff0) {
+            (0x10, _) => *SENDER.lock().unwrap() = Some("by another program"),
+            (0x112, 0xf060) => *SENDER.lock().unwrap() = Some("from the taskbar or by another program"),
+            _ => {}
+        }
+        false
+    });
+}
+
+#[cfg(not(windows))]
+fn watch<T: 'static>(_: &mut winit::event_loop::EventLoopBuilder<T>) {}
+
+/// Where the last request to close came from, when a message tells.
+static SENDER: Mutex<Option<&str>> = Mutex::new(None);
 
 /// The drawing of the 3D view as the window's own renderer knows it.
 struct Drawing {
@@ -122,6 +151,8 @@ struct Window {
     marks: Vec<Mark>,
     /// The same in the scanner's space, and where the scanner was in the model's.
     spots: (Vec<Spot>, Option<M4>),
+    /// How it was told to close.
+    told: Option<String>,
     /// All kinds of stickers and tags there are.
     markers: Vec<Marker>,
     /// The list of them is open.
@@ -187,6 +218,7 @@ impl Window {
             chooser: None,
             marks: Vec::new(),
             spots: (Vec::new(), None),
+            told: None,
             ticking: false,
             sheet: None,
             first_tag: 0,
@@ -536,6 +568,9 @@ impl Window {
             }
         });
         if let Some(action) = action {
+            if action == window_chrome::WindowAction::Close {
+                *SENDER.lock().unwrap() = Some("with its own button");
+            }
             action.send(ui.ctx());
         }
         if let Some(id) = chosen {
@@ -1105,6 +1140,11 @@ impl Window {
     /// Asks before the window closes, if something ends with it.
     fn leaving(&mut self, ctx: &egui::Context, now: f64) {
         let (wanted, down) = ctx.input(|i| (i.viewport().close_requested(), i.viewport().minimized == Some(true)));
+        if wanted && !self.ending {
+            let from = SENDER.lock().unwrap().take().unwrap_or("with Alt+F4 or by a message sent straight to it");
+            let front = if ctx.input(|i| i.viewport().focused == Some(true)) { "in front" } else { "not in front" };
+            self.told = Some(format!("{from}, {front}"));
+        }
         if wanted && !self.ending && !self.stake().is_empty() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             // The question must be seen.
@@ -1150,11 +1190,11 @@ impl Window {
                 }
                 self.send(now, "/stop", "");
                 self.host.away(true);
-                (self.away, self.asking) = (Some(now), None);
+                (self.away, self.asking, self.told) = (Some(now), None, None);
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
-            ui_kit::Action::Cancel => self.asking = None,
-            ui_kit::Action::None if closed => self.asking = None,
+            ui_kit::Action::Cancel => (self.asking, self.told) = (None, None),
+            ui_kit::Action::None if closed => (self.asking, self.told) = (None, None),
             ui_kit::Action::None => {}
         }
     }
@@ -1210,13 +1250,8 @@ impl Window {
             }
             self.spot(p, spot);
         }
-        // What the scanner sees now lies on what is shown of that. On a model, those it knows are
-        // drawn already.
-        let joining = self.view.joining;
-        if let Some(to) = if joining { self.spots.1 } else { Some(UPRIGHT) } {
-            for spot in self.spots.0.iter().filter(|s| !joining || !s.known).map(|s| s.moved(&to)).filter(|s| dot(s.facing, axes.back) > 0.0) {
-                self.spot(p, &spot);
-            }
+        for spot in live_spots(&self.spots, self.view.joining).iter().filter(|s| dot(s.facing, axes.back) > 0.0 && !scene.hidden_now.near(s)) {
+            self.spot(p, spot);
         }
         if self.view.outline.len() > 1 {
             p.add(Shape::closed_line(self.view.outline.clone(), Stroke::new(2.0, blue)));
@@ -1265,11 +1300,12 @@ impl Window {
         let most = d.render.device.limits().max_texture_dimension_2d;
         let size = [rect.width(), rect.height()].map(|v| ((v * ppp).round() as u32).clamp(1, most));
         let scan = (self.status.scan.on, self.status.scan.range);
+        let live = &live_spots(&self.spots, self.view.joining);
         if self.times.is_some() {
             // Drawn without a pause, to see how fast it is.
             self.view.dirty = true;
         }
-        if self.view.draw(&mut d.scene, size, now, self.status.phase == "on", scan) | d.scene.look_at_marks() || self.times.is_some() {
+        if self.view.draw(&mut d.scene, size, now, self.status.phase == "on", scan) | d.scene.look_at_marks(live) || self.times.is_some() {
             ui.ctx().request_repaint();
         }
         if let Some((view, now)) = d.scene.picture() {
@@ -1360,6 +1396,13 @@ fn left_card(ui: &mut Ui, bounds: Rect, [id, title, icon]: [&'static str; 3], (w
 fn soft_line(p: &egui::Painter, points: Vec<Pos2>, color: Color32, shade: f32) {
     p.add(Shape::closed_line(points.clone(), Stroke::new(3.0, Color32::from_black_alpha((50.0 * shade) as u8))));
     p.add(Shape::closed_line(points, Stroke::new(1.25, color)));
+}
+
+/// What the scanner sees now, where it is in the space shown. On a model, those the scan knows are
+/// drawn already.
+fn live_spots((spots, place): &(Vec<Spot>, Option<M4>), joining: bool) -> Vec<Spot> {
+    let to = if joining { *place } else { Some(UPRIGHT) };
+    to.map_or(Vec::new(), |to| spots.iter().filter(|s| !joining || !s.known).map(|s| s.moved(&to)).collect())
 }
 
 /// Those the scan knows are bright.
@@ -1513,7 +1556,7 @@ fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 impl App for Window {
     fn on_exit(&mut self) {
-        self.host.closing();
+        self.host.closing(self.told.as_deref());
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {

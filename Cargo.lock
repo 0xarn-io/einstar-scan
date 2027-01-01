@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "einstar-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytemuck",
  "egui",
@@ -882,11 +882,12 @@ dependencies = [
  "solidcraft-ui-text",
  "solidcraft-window-gpu",
  "wgpu",
+ "winit",
 ]
 
 [[package]]
 name = "einstar-probe"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ash",
  "einstar-app",
