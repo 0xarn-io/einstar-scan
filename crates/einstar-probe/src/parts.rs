@@ -87,7 +87,7 @@ pub struct Model {
     /// What it is made from, also to tell whether it is up to date; see `Joining::ready`.
     tiles: Tiles,
     pub finish: Finish,
-    table: bool,
+    pub table: bool,
     pub frames: usize,
     pub asked: u64,
     pub markers: Ticked,

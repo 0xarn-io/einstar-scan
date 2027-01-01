@@ -222,6 +222,16 @@ pub fn set_color<T: BulkOrInterrupt>(link: &mut Link<T>, on: bool) -> Result<(),
     set(link, &SET_TRIGGER, &[if on { 0x11 } else { 0x01 }])
 }
 
+/// Time between two images in microseconds: as fast as it goes, and with the scanner lying
+/// around, when the lights shall flash less.
+const PERIOD: u32 = 90_000;
+const SLOW: u32 = 200_000;
+
+/// Takes fewer images, or as many as usual again. Works while streaming.
+pub fn set_slow<T: BulkOrInterrupt>(link: &mut Link<T>, slow: bool) -> Result<(), String> {
+    set(link, &SET_PERIOD, &if slow { SLOW } else { PERIOD }.to_be_bytes())
+}
+
 pub fn start<T: BulkOrInterrupt>(link: &mut Link<T>, ir_exposure: u32, color: bool) -> Result<(), String> {
     set_camera(link, 0, ir_exposure, 105)?;
     set_camera(link, 1, ir_exposure, 105)?;
@@ -229,9 +239,9 @@ pub fn start<T: BulkOrInterrupt>(link: &mut Link<T>, ir_exposure: u32, color: bo
     // Infrared floodlight off: it only lowers the contrast of the projected dots.
     set(link, &SET_STROBE, &[0, 0, 0])?;
     set(link, &SET_LASER, &[100])?; // speckle projector, percent
-    set(link, &SET_PERIOD, &200_000u32.to_be_bytes())?;
+    set_slow(link, true)?;
     set_color(link, color)?;
-    set(link, &SET_PERIOD, &90_000u32.to_be_bytes())
+    set_slow(link, false)
 }
 
 /// Lights for the calibration board: the infrared floodlight and the white one instead of the
@@ -243,80 +253,139 @@ pub fn start_board<T: BulkOrInterrupt>(link: &mut Link<T>) -> Result<(), String>
     set(link, &SET_LASER, &[0])?;
     let level = 1000u16.to_be_bytes();
     set(link, &SET_STROBE, &[0, level[0], level[1]])?;
-    set(link, &SET_PERIOD, &200_000u32.to_be_bytes())?;
+    set_slow(link, true)?;
     set_color(link, true)?;
-    set(link, &SET_PERIOD, &90_000u32.to_be_bytes())
+    set_slow(link, false)
 }
 
 pub const BOARD_EXPOSURE: u32 = 1500;
 
-/// How bright the dots are in an infrared image, judged by 32x32 patches: a patch's
-/// level is the one only 5% of its pixels exceed.
-#[derive(Clone, Copy, Debug)]
-struct DotLevel {
-    /// The sixth brightest patch, so that a small white object counts in a dark view
-    /// and a glint does not.
-    bright: u8,
-    /// The level the brightest 15% of patches reach.
-    broad: u8,
-}
+/// How much above black a 32x32 patch of an infrared image is, at the dots and between them:
+/// the level only 5% of its pixels exceed, and the one half of them do.
+type Patch = [f32; 2];
 
-fn dot_level(data: &[u8]) -> DotLevel {
+/// What an image shows without any light.
+const BLACK: f32 = 14.0;
+/// Below this a patch is as good as black, and its level is mere noise.
+const NOISE: f32 = 2.0;
+/// Above the first a patch begins to be washed out, and above the second it is all white. That
+/// the dots themselves clip does no harm.
+const WASHED: [f32; 2] = [176.0, 236.0];
+/// From here on, in microseconds, a moving hand blurs the dots.
+const BLURS: f32 = 2000.0;
+/// So much more of the image has to become useful for twice the exposure beyond that.
+const BLUR: f32 = 0.05;
+/// So much more of the image has to become useful for any change, as each costs a few frames.
+const WORTH: f32 = 0.01;
+/// So much of the image may be washed out when someone wishes for more light.
+const WASTE: f32 = 0.1;
+/// With so much more or less of the image white, it is another view.
+const SWING: f32 = 0.05;
+
+fn patches(data: &[u8]) -> Vec<Patch> {
     const PATCH: usize = 32;
-    let mut levels = Vec::with_capacity(WIDTH * HEIGHT / PATCH / PATCH);
+    let mut found = Vec::with_capacity(WIDTH * HEIGHT / PATCH / PATCH);
     for top in (0..HEIGHT).step_by(PATCH) {
         for left in (0..WIDTH).step_by(PATCH) {
             let mut histogram = [0u16; 256];
             for y in top..top + PATCH {
                 data[y * WIDTH + left..][..PATCH].iter().for_each(|&v| histogram[v as usize] += 1);
             }
-            let mut above = 0;
-            let level = (0..256).rev().find(|&v| {
-                above += histogram[v] as usize;
-                above * 20 >= PATCH * PATCH
-            });
-            levels.push(level.unwrap_or(0) as u8);
+            let brightest = |parts: usize| {
+                let mut above = 0;
+                let level = (0..256).rev().find(|&v| {
+                    above += histogram[v] as usize;
+                    above * parts >= PATCH * PATCH
+                });
+                level.unwrap_or(0) as f32 - BLACK
+            };
+            found.push([brightest(20), brightest(2)]);
         }
     }
-    levels.sort_unstable_by(|a, b| b.cmp(a));
-    DotLevel { bright: levels[5], broad: levels[levels.len() * 15 / 100] }
+    found
 }
 
-/// Next infrared exposure to try, or `None` if it is good already. The brightest
-/// patches should be just below clipping, unless that leaves most of the view too dark:
-/// then something is reflecting the projector, and is allowed to clip.
-/// Sensor response is linear above a dark level of 14. `wish` is how much brighter than
-/// that someone wants it.
-fn next_exposure(level: DotLevel, exposure: u32, wish: f64) -> Option<u32> {
-    let aim = |target: f64| 14.0 + (target - 14.0) * wish;
-    let reach = |[from, target, to]: [f64; 3], level: u8| {
-        let level = f64::from(level);
-        if (from..=to).contains(&level) { 1.0 } else { (target - 14.0) / (level - 14.0).max(4.0) }
+/// The share of a patch that gives depth, had it `times` as much light. Measured with one view
+/// at six exposures: a little light is enough, and more does not help.
+fn useful([dots, between]: Patch, times: f32) -> f32 {
+    const GIVES: [[f32; 2]; 4] = [[2.0, 0.0], [5.0, 0.55], [12.0, 0.87], [40.0, 1.0]];
+    if dots < NOISE {
+        return 0.0;
+    }
+    let light = dots * times;
+    let gives = match GIVES.iter().position(|g| light < g[0]) {
+        Some(0) => 0.0,
+        Some(i) => {
+            let ([a, low], [b, high]) = (GIVES[i - 1], GIVES[i]);
+            low + (high - low) * (light - a) / (b - a)
+        }
+        None => 1.0,
     };
-    // Wishing for more light alone does not make the brightest patches clip; the dark rest
-    // of the view may ask for it.
-    let bright = if level.bright >= 250 { 0.5 } else { reach([aim(160.0).min(200.0), aim(190.0).min(220.0), aim(220.0).min(240.0)], level.bright) };
-    let broad = reach([aim(50.0), aim(60.0), aim(75.0)], level.broad);
-    let next = (f64::from(exposure) * bright.max(broad)).round().clamp(100.0, 8000.0) as u32;
-    (next != exposure).then_some(next)
+    let washed = (between * times - WASHED[0]) / (WASHED[1] - WASHED[0]);
+    gives * (1.0 - 2.0 * washed.clamp(0.0, 1.0))
+}
+
+/// Next infrared exposure to try, or `None` if it is good already: the one with which most of
+/// the image gives depth. Something shiny may clip then, and need not leave the rest dark.
+/// Sensor response is linear. `wish` is how much brighter than that someone wants it.
+fn next_exposure(levels: &[Patch], exposure: u32, wish: f64, vain: bool) -> Option<u32> {
+    // Black all over says only that it is too dark, and not by how much.
+    let seen = levels.iter().filter(|p| p[0] >= NOISE).count();
+    if (seen as f32) < levels.len() as f32 * WORTH && f64::from(exposure) < f64::from(BLURS) * wish * 0.94 {
+        return Some((f64::from(BLURS) * wish).clamp(100.0, 8000.0) as u32);
+    }
+    // What it would be without the wish.
+    let (now, wish) = (exposure as f32, wish as f32);
+    let usual = now / wish;
+    let worth = |times: f32| {
+        let all: f32 = levels.iter().filter(|p| !vain || p[1] < WASHED[1]).map(|&p| useful(p, times / wish)).sum();
+        all / levels.len().max(1) as f32 - BLUR * (usual * times / BLURS).log2().max(0.0)
+    };
+    let (mut best, mut most) = (1.0, worth(1.0) + WORTH);
+    for times in (-8..=8).map(|i| 2f32.powf(i as f32 / 4.0)).filter(|t| (100.0..=8000.0).contains(&(usual * t))) {
+        let worth = worth(times);
+        if worth > most {
+            (best, most) = (times, worth);
+        }
+    }
+    let next = (now * best).min(now * room(levels).max(best / wish)).round().clamp(100.0, 8000.0);
+    // Smaller steps are not worth it.
+    (!(0.94..=1.06).contains(&(next / now))).then_some(next as u32)
+}
+
+/// How many times the light there may be before too much is washed out.
+fn room(levels: &[Patch]) -> f32 {
+    let mut between: Vec<f32> = levels.iter().map(|p| p[1].max(1.0)).collect();
+    let last = between.len().saturating_sub(1);
+    let few = (between.len() as f32 * WASTE) as usize;
+    match between.is_empty() {
+        true => f32::INFINITY,
+        false => WASHED[0] / *between.select_nth_unstable_by(last - few, f32::total_cmp).1,
+    }
 }
 
 /// Follows the scene's brightness from the infrared frames as they arrive.
 pub struct AutoExposure {
     pub exposure: u32,
     pub changes: Vec<u32>,
-    levels: [Option<(u32, DotLevel)>; 2],
+    levels: [Option<(u32, Vec<Patch>)>; 2],
     /// Frames up to this id may still have the previous exposure.
     settled_after: u32,
     /// The latest frame there was.
     seen: u32,
     /// How much brighter than usual the images should be; see `want`.
     wish: f64,
+    /// The last change was to less light.
+    less: bool,
+    /// Less light did not help what is white, however bright that is really. This share of
+    /// the image was white then; while it stays about so, it is not tried again, or the
+    /// exposure would swing for ever.
+    vain: Option<f32>,
 }
 
 impl AutoExposure {
     pub fn new(exposure: u32) -> Self {
-        AutoExposure { exposure, changes: vec![exposure], levels: [None; 2], settled_after: 0, seen: 0, wish: 1.0 }
+        AutoExposure { exposure, changes: vec![exposure], levels: [None, None], settled_after: 0, seen: 0, wish: 1.0, less: false, vain: None }
     }
 
     /// Makes the images `wish` times as bright as usual: at once, so that it shows, and then
@@ -328,10 +397,9 @@ impl AutoExposure {
         }
         let mut times = wish / self.wish;
         self.wish = wish;
-        if let [Some((_, a)), Some((_, b))] = self.levels {
-            let most = |aim: f64, level: u8| (aim - 14.0) / (f64::from(level) - 14.0).max(4.0);
-            let room = most(235.0, a.bright.max(b.bright)).max(most(14.0 + 61.0 * wish, a.broad.max(b.broad)));
-            times = times.min(room.max(1.0));
+        (self.less, self.vain) = (false, None);
+        if let [Some((_, a)), Some((_, b))] = &self.levels {
+            times = times.min(f64::from(room(a).min(room(b)).max(1.0)));
         }
         let next = (f64::from(self.exposure) * times).round().clamp(100.0, 8000.0) as u32;
         (next != self.exposure).then(|| self.change(next))
@@ -339,10 +407,9 @@ impl AutoExposure {
 
     fn change(&mut self, next: u32) -> u32 {
         // Until new ones come, the levels are what they should become.
-        let times = f64::from(next) / f64::from(self.exposure);
-        let scaled = |v: u8| (14.0 + (f64::from(v) - 14.0) * times).clamp(0.0, 255.0) as u8;
-        for (_, level) in self.levels.iter_mut().flatten() {
-            *level = DotLevel { bright: scaled(level.bright), broad: scaled(level.broad) };
+        let times = next as f32 / self.exposure as f32;
+        for (_, levels) in self.levels.iter_mut().flatten() {
+            levels.iter_mut().flatten().for_each(|v| *v *= times);
         }
         self.settled_after = self.seen + 2;
         self.exposure = next;
@@ -355,13 +422,21 @@ impl AutoExposure {
         if f.camera > 1 || f.id <= self.settled_after {
             return None;
         }
-        self.levels[f.camera as usize] = Some((f.id, dot_level(&f.data)));
-        let [Some(a), Some(b)] = self.levels else { return None };
+        self.levels[f.camera as usize] = Some((f.id, patches(&f.data)));
+        let [Some(a), Some(b)] = &self.levels else { return None };
         if a.0 != b.0 {
             return None;
         }
-        let level = DotLevel { bright: a.1.bright.max(b.1.bright), broad: a.1.broad.max(b.1.broad) };
-        let next = next_exposure(level, self.exposure, self.wish)?;
+        let levels = [&a.1[..], &b.1[..]].concat();
+        let white = levels.iter().filter(|p| p[1] >= WASHED[1]).count() as f32 / levels.len() as f32;
+        // Not known yet right after going back to more light.
+        self.vain = self.vain.map(|v| if v.is_nan() { white } else { v }).filter(|v| (white - v).abs() < SWING);
+        let next = next_exposure(&levels, self.exposure, self.wish, self.vain.is_some())?;
+        let less = next < self.exposure;
+        if !less && (self.less || self.vain.is_some()) {
+            self.vain = Some(f32::NAN);
+        }
+        self.less = less;
         Some(self.change(next))
     }
 }
@@ -590,18 +665,39 @@ mod tests {
         Frame { camera, id, timestamp: 0, data }
     }
 
+    /// How useful the desk and the object of `scene` are on average.
+    fn use_of(exposure: u32, times: f64) -> [f32; 2] {
+        let all = patches(&scene(0, 0, exposure, times).data);
+        // Patches that are all desk, and all object.
+        [all[0], all[14 * WIDTH / 32 + 20]].map(|p| useful(p, 1.0))
+    }
+
     #[test]
-    fn exposure_follows_a_small_white_object() {
+    fn exposure_suits_a_white_object_and_the_dark_desk_under_it() {
         for start in [200, 2000, 8000] {
             let mut auto = AutoExposure::new(start);
-            for id in 1..=10 {
+            for id in 1..=20 {
                 for camera in 0..2 {
                     auto.update(&scene(camera, id, auto.exposure, 4.0));
                 }
             }
-            let level = dot_level(&scene(0, 0, auto.exposure, 4.0).data).bright;
-            assert!((160..=220).contains(&level), "from {start}: {:?}, level {level}", auto.changes);
+            let found = use_of(auto.exposure, 4.0);
+            assert!(found.iter().all(|u| *u > 0.85), "from {start}: {:?}, {found:?}", auto.changes);
+            assert!(auto.changes.len() < 6, "does not settle: {:?}", auto.changes);
         }
+    }
+
+    /// Where more light gives nothing, a moving hand should not blur the dots.
+    #[test]
+    fn exposure_stays_short_when_there_is_nothing_to_gain() {
+        let bright = vec![[200.0, 60.0]; 100];
+        assert_eq!(next_exposure(&bright, 2000, 1.0, false), None);
+        assert!(next_exposure(&bright, 8000, 1.0, false).is_some_and(|e| (1900..=2100).contains(&e)));
+        // A black view says nothing about how much would help, but it must not stay dark.
+        assert_eq!(next_exposure(&vec![[1.0, 0.0]; 100], 2000, 1.0, false), None);
+        assert_eq!(next_exposure(&vec![[1.0, 0.0]; 100], 300, 1.0, false), Some(2000));
+        // All white: less, and at once.
+        assert!(next_exposure(&vec![[241.0, 241.0]; 100], 4000, 1.0, false).is_some_and(|e| e < 3000));
     }
 
     #[test]
@@ -642,8 +738,8 @@ mod tests {
             for camera in 0..2 {
                 auto.update(&white(camera, id, used[2]));
             }
-            let level = dot_level(&white(0, id, auto.exposure).data).bright;
-            assert!(id < 20 || (155..250).contains(&level), "frame {id}: level {level}, {:?}", auto.changes);
+            let found = useful(patches(&white(0, id, auto.exposure).data)[0], 1.0);
+            assert!(id < 20 || found > 0.9, "frame {id}: {found}, {:?}", auto.changes);
         }
         let before = auto.changes.iter().rposition(|&e| e < auto.exposure).unwrap();
         assert!(auto.changes[before..].is_sorted(), "{:?}", auto.changes);
@@ -659,9 +755,35 @@ mod tests {
                     auto.update(&scene(camera, id, auto.exposure, 50.0));
                 }
             }
-            let level = dot_level(&scene(0, 0, auto.exposure, 50.0).data).broad;
-            assert!((50..=75).contains(&level), "from {start}: {:?}, level {level}", auto.changes);
+            let [desk, _] = use_of(auto.exposure, 50.0);
+            assert!(desk > 0.85, "from {start}: {:?}, {desk}", auto.changes);
             assert!(auto.changes.len() < 8, "does not settle: {:?}", auto.changes);
+        }
+    }
+
+    /// Shiny metal before a dark desk: less light does not help it, and more is needed for the
+    /// desk.
+    #[test]
+    fn exposure_does_not_swing_between_a_shiny_thing_and_a_dark_desk() {
+        for (share, times) in [(4, 50.0), (6, 50.0), (10, 50.0), (10, 300.0), (16, 300.0), (30, 300.0)] {
+            for start in [300, 1000, 2000, 8000] {
+                let mut auto = AutoExposure::new(start);
+                // The camera shows a new exposure two frames late.
+                let mut used = [start; 3];
+                for id in 1..=60 {
+                    for camera in 0..2 {
+                        let mut f = scene(camera, id, used[0], 1.0);
+                        let rows = HEIGHT * share / 100 / 32 * 32 + 32;
+                        f.data[..rows * WIDTH].copy_from_slice(&scene(camera, id, (f64::from(used[0]) * times) as u32, 1.0).data[..rows * WIDTH]);
+                        auto.update(&f);
+                    }
+                    used = [used[1], used[2], auto.exposure];
+                    if id == 40 {
+                        auto.changes.push(0);
+                    }
+                }
+                assert!(auto.changes.last() == Some(&0) && auto.changes.len() < 14, "{share} % {times} times as bright, from {start}: {:?}", auto.changes);
+            }
         }
     }
 

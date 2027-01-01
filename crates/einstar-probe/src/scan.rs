@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::calibration::{mul, Calibration, Camera, Vec3};
 use crate::capture::{self, HEIGHT, WIDTH};
+use crate::cover::Cover;
 use crate::depth::{self, rotation, Live};
 use crate::frames::{Notes, Recording};
 use crate::gpu::Card;
@@ -58,7 +59,7 @@ const HELD: usize = 3;
 /// Views compared per frame when the way is lost; with more places they take turns.
 const VIEWS: usize = 96;
 /// A scan that has fewer frames than this starts over after being lost for as many.
-const EARLY: usize = 10;
+pub const EARLY: usize = 10;
 /// How far apart surfaces may be at first, in mm: near the predicted place, and anywhere.
 const CLOSE: f64 = 8.0;
 const WIDE: f64 = 25.0;
@@ -135,6 +136,10 @@ pub struct Scan {
     pub seen: Vec<Sticker>,
     /// The first frame showed something flat to stand on, now at height 0.
     pub table: bool,
+    /// How often and how well each place was seen.
+    pub cover: Cover,
+    /// The share of what the last frame in the model pointed at that was seen often and well.
+    pub done: f64,
     /// Counts how often the scan started over by itself.
     pub run: u32,
     /// Only what lies between these distances from the scanner is used, in mm.
@@ -165,6 +170,8 @@ impl Scan {
             board: Board::default(),
             seen: Vec::new(),
             table: false,
+            cover: Cover::default(),
+            done: 0.0,
             run: 0,
             range: RANGE,
             markers: Ticked::default(),
@@ -187,6 +194,8 @@ impl Scan {
     pub fn clear(&mut self, spacing: f64) {
         self.volume.spacing = spacing;
         self.volume.clear();
+        self.cover.clear();
+        self.done = 0.0;
         self.frames = 0;
         self.look_away();
         self.lost = 0;
@@ -194,6 +203,13 @@ impl Scan {
         self.board.clear();
         self.table = false;
         self.run = 0;
+    }
+
+    /// Forgets the frames there are, which are not worth going back to.
+    pub fn start_over(&mut self) {
+        let run = self.run + 1;
+        self.clear(self.spacing());
+        self.run = run;
     }
 
     /// A better `level` and `table`, by what the whole model shows, which the first picture
@@ -269,9 +285,7 @@ impl Scan {
         // Lost this early there is nothing worth going back to: the scan was probably started
         // before the scanner was picked up.
         if self.frames < EARLY && self.lost >= EARLY && self.unsure == 0 {
-            let run = self.run + 1;
-            self.clear(self.spacing());
-            self.run = run;
+            self.start_over();
         }
         let step = if self.frames == 0 {
             // The first image puts its middle in the middle of the grid.
@@ -362,6 +376,7 @@ impl Scan {
         });
         let picture = balanced.as_ref().map(|rgb| Picture { size: PICTURE, rgb, camera: &self.camera });
         self.volume.blend(&self.pose, &surface.depth, &surface.facing, picture.as_ref())?;
+        self.done = self.cover.add(surface, &self.pose);
         self.frames += 1;
         Ok(())
     }

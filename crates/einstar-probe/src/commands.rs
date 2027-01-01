@@ -240,7 +240,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "state.wait",
         label: "Wait",
-        doc: "Waits, without asking again and again, until the scan is ready, has so many joined frames, or the lights are on or off. Tells early when that cannot happen any more or when the scanner got lost.",
+        doc: "Waits, without asking again and again, until the scan is ready, has so many joined frames, or the lights are on or off. Tells early when that cannot happen any more or when the scanner got lost or lies still.",
         mark: Mark::Reads,
         takes: || {
             object(
@@ -388,6 +388,18 @@ pub const COMMANDS: &[Command] = &[
             }
             (s.joining.range, s.usual.range) = ([near, far], [near, far]);
             Ok(json!({ "near_mm": near, "far_mm": far }))
+        }),
+    },
+    Command {
+        id: "scan.sounds",
+        label: "Sounds",
+        doc: "Short quiet tones from this computer while scanning, for eyes that are on the object: lost, found again, too near, too far, and this area is done. The light on the scanner shows the same. The choice is kept.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "on": { "type": "boolean" } }), &["on"]),
+        gives: || at_least(json!({ "on": { "type": "boolean" } })),
+        run: Run::Quick(|s, _, p| {
+            s.sounds = p["on"] == true;
+            Ok(json!({ "on": s.sounds }))
         }),
     },
     Command {
@@ -564,6 +576,24 @@ pub const COMMANDS: &[Command] = &[
             }
             queue(s, Task::Export(path_of(p)), "saving for EXStar", false)
         }),
+    },
+    Command {
+        id: "scan.advice",
+        label: "What to scan again",
+        doc: "Where another pass would help: holes, and places seen only from far away, at a slant or briefly, the one most worth it first. Looked for while the scan is paused or the scanner lies still; the line for the person is also in the state. Waits some seconds for it after a pause.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: || {
+            at_least(json!({
+                "advice": typed("string", "What to do, for the person who scans; also that too little was seen so far, or that what the scanner pointed at most was seen well"),
+                "version": typed("integer", "The model it is about"),
+                "spots": { "type": "array", "items": at_least(json!({
+                    "at": numbers(3, "x, y, z in mm"), "facing": numbers(3, "Away from the surface, to where the scanner should be"), "radius_mm": typed("number", "About how far it reaches"),
+                    "kind": typed("string", "hole, far, slant or brief"), "side": typed("string", "Of the object, as seen from where the scanner was last: side facing the scanner, side away from the scanner, side to the scanner's left or right, top or underside"),
+                })) },
+            }))
+        },
+        run: Run::Slow(advice),
     },
     Command {
         id: "scan.back",
@@ -952,6 +982,7 @@ fn calibrating(env: &Env, what: &str, with: &str) -> Answer {
 fn state_schema() -> Value {
     at_least(json!({
         "version": typed("string", "Of the program"),
+        "sounds": typed("boolean", "Tones tell how the scan goes"),
         "process": typed("integer", "Number Windows knows the program by"),
         "phase": typed("string", "off, starting, on, stopping, or unknown when the lights may still be on"),
         "scanner": typed("boolean", "There is something to scan with"),
@@ -962,6 +993,9 @@ fn state_schema() -> Value {
         "scan": at_least(json!({
             "on": typed("boolean", "Frames are being joined"), "frames": typed("integer", "Joined so far"),
             "problem": { "type": ["string", "null"], "description": "Why the last frame was not joined" },
+            "resting": typed("boolean", "The scanner lies still, so the scan waits by itself with less light, and goes on when the scanner is picked up"),
+            "hint": { "type": ["object", "null"], "description": "What the person who scans should know now, also told with sounds and the light on the scanner: its name is lost, near, far or done, and say has the words for it" },
+            "thin": { "type": ["object", "null"], "description": "Where another pass would help, while scanning waits; as scan.advice gives it" },
             "job": { "type": ["object", "null"], "description": "Work on the saved scan, and the share done" },
             "saved": { "type": ["object", "null"], "description": "Name and size on disk" },
             "make": { "type": ["object", "null"], "description": "What the window offers for the next mesh: the settings of the last one, or the usual ones. Null where none can be made" },
@@ -1052,7 +1086,7 @@ fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
         alone(s)?;
     }
     let j = &mut s.joining;
-    (j.on, j.problem, j.cancel) = (false, None, false);
+    (j.on, j.still, j.hint, j.problem, j.cancel) = (false, false, None, None, false);
     if opening {
         j.forget();
         j.opening = true;
@@ -1114,10 +1148,11 @@ fn wait(env: &Env, p: &Value) -> Answer {
     }
     let first = s.joining.start;
     let mut was_on = s.joining.on;
-    let mut lost: Option<Instant> = None;
+    let (mut lost, mut still): (Option<Instant>, Option<Instant>) = (None, None);
     let (done, why) = loop {
         let j = &s.joining;
         lost = if j.on && j.problem.is_some() { lost.or_else(|| Some(Instant::now())) } else { None };
+        still = if j.resting() { still.or_else(|| Some(Instant::now())) } else { None };
         let over = match what {
             "ready" if j.ready() => Some((true, "ready".to_string())),
             "lights_on" if s.phase == "on" => Some((true, "the lights are on".into())),
@@ -1128,6 +1163,7 @@ fn wait(env: &Env, p: &Value) -> Answer {
             "frames" if j.start != first => Some((false, "another scan was begun".into())),
             "frames" if was_on && !j.on => Some((false, "scanning stopped".into())),
             "frames" if lost.is_some_and(|t| t.elapsed() > LOST) => Some((false, format!("the scanner does not find its place: {}", j.problem.as_deref().unwrap_or_default()))),
+            "frames" if still.is_some_and(|t| t.elapsed() > LOST) => Some((false, "the scanner lies still, so scanning waits until someone picks it up".into())),
             _ => None,
         };
         if let Some(over) = over {
@@ -1144,6 +1180,31 @@ fn wait(env: &Env, p: &Value) -> Answer {
         s = env.shared.wait(s, left.min(Duration::from_millis(500)));
     };
     Ok(json!({ "done": done, "why": why, "waited_s": (begun.elapsed().as_secs_f64() * 10.0).round() / 10.0, "state": state(&s) }))
+}
+
+/// It is looked for once the model is ready, so whoever waited for that comes a little early.
+fn advice(env: &Env, _: &Value) -> Answer {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut s = env.shared.lock();
+    loop {
+        alone(&s)?;
+        let j = &s.joining;
+        if j.on && !j.still {
+            return no(Kind::Conflict, "This is looked for when scanning waits", "scan.pause first");
+        }
+        if j.frames == 0 {
+            return no(Kind::Conflict, "Nothing was scanned yet", "scan.start, or scan.open for a saved scan");
+        }
+        // Not that of the model before.
+        if let Some(thin) = j.thin.as_ref().filter(|t| j.model.as_ref().is_some_and(|m| m.version == t.version)) {
+            return Ok(thin.json());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || s.quit {
+            return no(Kind::Conflict, "It is still being looked for. Try again in a moment", "state.wait for ready first");
+        }
+        s = env.shared.wait(s, left.min(Duration::from_millis(500)));
+    }
 }
 
 /// The model for a file of this kind, or the one that is shown; the name of its scan, and
@@ -1886,6 +1947,7 @@ mod tests {
             ("scan.fit", json!({ "name": "side a", "other": "side b" }), vec![json!({ "name": "one" }), json!({ "name": "one", "other": "one" })]),
             ("state.wait", json!({ "for": "ready", "timeout_s": 1 }), vec![json!({}), json!({ "for": "rain" }), json!({ "for": "ready", "timeout_s": 1e9 })]),
             ("scanner.brightness", json!({ "steps": -2 }), vec![json!({}), json!({ "steps": 4 }), json!({ "steps": 1.5 }), json!({ "steps": "1" })]),
+            ("scan.sounds", json!({ "on": false }), vec![json!({}), json!({ "on": 1 })]),
             ("scanner.color_light", json!({ "on": true }), vec![json!({}), json!({ "on": "yes" })]),
             ("scan.detail", json!({ "mm": 0.5 }), vec![json!({}), json!({ "mm": 0.1 }), json!({ "mm": null })]),
             ("scan.range", json!({ "near_mm": 200, "far_mm": 600 }), vec![json!({ "near_mm": 200 }), json!({ "near_mm": 0, "far_mm": 5000 }), json!({ "near_mm": 600, "far_mm": 200 })]),
@@ -1901,6 +1963,7 @@ mod tests {
             ("model.mesh", json!({ "detail_mm": 0.5, "holes": "all", "smooth": "off", "triangles": null, "within_mm": 0.05, "closed": true }), vec![json!({ "detail_mm": 9 }), json!({ "holes": "some" }), json!({ "smooth": "more" }), json!({ "triangles": 5 }), json!({ "within_mm": 0 }), json!({ "closed": 1 }), json!({ "shine": 1 })]),
             ("scan.refine", json!({}), vec![json!({ "x": 1 })]),
             ("scan.cancel", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.advice", json!({}), vec![json!({ "x": 1 })]),
             ("scan.back", json!({ "frames": 1 }), vec![json!({}), json!({ "frames": 0 }), json!({ "frames": -1 })]),
             ("exstar.save", json!({ "path": folder.join("new") }), vec![json!({}), json!({ "path": "new" }), json!({ "path": "//server/share/new" }), json!({ "path": folder.join("nul") })]),
             ("exstar.show", json!({ "path": theirs }), vec![json!({}), json!({ "path": "theirs" })]),
@@ -1959,6 +2022,11 @@ mod tests {
             }
             if matches!(id, "scan.open" | "scan.join" | "exstar.open" | "exstar.show") {
                 rig.shared.lock().joining.tasks.clear();
+            }
+            if id == "scan.advice" {
+                let mut s = rig.shared.lock();
+                let version = s.joining.model.as_ref().expect("there is one").version;
+                s.joining.thin = Some(Arc::new(crate::thin::Thin { version, ..crate::thin::tests::example() }));
             }
             if id == "calibration.finish" {
                 calibrate::tests::enough(&mut rig.shared.lock());
@@ -2351,6 +2419,10 @@ mod tests {
             assert_eq!(waiting.join().unwrap()["why"], "scanning stopped");
         });
         rig.shared.lock().joining.on = true;
+        rig.shared.lock().joining.still = true;
+        let lies = wait(json!({ "for": "frames", "frames": 9 }));
+        assert!(lies["why"].as_str().unwrap().contains("picks it up") && lies["waited_s"].as_f64().unwrap() < 6.0, "{lies}");
+        rig.shared.lock().joining.still = false;
         rig.shared.lock().joining.problem = Some("Lost".into());
         let lost = wait(json!({ "for": "frames", "frames": 9 }));
         assert!(lost["why"].as_str().unwrap().contains("Lost") && lost["waited_s"].as_f64().unwrap() < 6.0, "{lost}");

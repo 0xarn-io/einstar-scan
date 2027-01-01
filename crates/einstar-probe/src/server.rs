@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::coach::Hint;
 use crate::commands::{self, Env, Kind, Refusal};
 use crate::export;
 use crate::live::{Shared, State, DEPTH, VIEWS};
@@ -32,6 +33,7 @@ pub fn state_json(s: &State) -> Value {
         "message": s.message,
         "ir_exposure_us": s.exposure,
         "brightness": s.brightness,
+        "sounds": s.sounds,
         "tilt_deg": s.tilt_deg,
         "depth_on": s.engine,
         // What was seen long ago is not in view.
@@ -41,6 +43,9 @@ pub fn state_json(s: &State) -> Value {
             "on": j.on,
             "frames": j.frames,
             "problem": j.problem,
+            "resting": j.resting(),
+            "hint": j.hint.map(Hint::json),
+            "thin": j.thin.as_ref().map(|t| t.json()),
             "spacing_mm": j.spacing,
             "next_spacing_mm": j.next_spacing,
             "range_mm": j.range,
@@ -406,6 +411,7 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
         }
         "/brightness" => ("scanner.brightness", json!({ "steps": query.parse::<i64>().ok() })),
         "/color" => ("scanner.color_light", json!({ "on": query == "on" })),
+        "/sounds" => ("scan.sounds", json!({ "on": query == "on" })),
         "/stop" => ("scanner.stop", json!({})),
         "/calibrate/check" => {
             watched();

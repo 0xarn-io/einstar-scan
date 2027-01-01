@@ -91,6 +91,9 @@
 //! Protocol constants follow the public notes in hardparking/libeinstar
 //! (docs/PROTOCOL.md, BSD-3-Clause).
 
+// The state the page and agents read has grown past what the json! macro takes by default.
+#![recursion_limit = "256"]
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -107,8 +110,10 @@ mod calibration;
 mod check;
 mod capture;
 mod client;
+mod coach;
 mod closed;
 mod commands;
+mod cover;
 mod depth;
 mod export;
 mod exstar;
@@ -131,6 +136,7 @@ mod parts;
 mod picture;
 mod planes;
 mod refine;
+mod rest;
 mod same;
 mod scan;
 mod smooth;
@@ -141,6 +147,7 @@ mod solve;
 mod stickers;
 mod tags;
 mod texture;
+mod thin;
 mod thing;
 mod track;
 mod upright;

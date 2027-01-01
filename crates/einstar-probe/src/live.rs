@@ -20,6 +20,8 @@ use serde_json::{json, Value};
 use crate::calibrate;
 use crate::calibration::Calibration;
 use crate::capture::{self, AutoExposure, Before, Frame, Signal, HEIGHT, WIDTH};
+use crate::coach::{self, Hint};
+use crate::cover::Cover;
 use crate::finish::Finish;
 use crate::gpu::Card;
 use crate::joiner::{self, Task};
@@ -29,6 +31,7 @@ use crate::marks::Count;
 use crate::parts::{Model, ASIDE};
 use crate::both::Adding;
 use crate::refine::Report;
+use crate::thin::{self, Thin};
 use crate::{depth, scan, server, Link};
 
 /// Without a request for images for this long, the lights go off.
@@ -43,6 +46,9 @@ pub const VIEWS: [&str; 4] = ["right", "left", "color", "depth"];
 const COLOR: usize = 2;
 pub const DEPTH: usize = 3;
 
+/// A scanner that lies still for this long goes off.
+const LEFT: Duration = Duration::from_secs(300);
+const FORGOTTEN: &str = "The scanner lay still for five minutes, so its lights are off. Press Scan to go on.";
 const UNWATCHED: &str = "Lights turned off because no page was watching.";
 
 /// Ctrl+C or a closed console was seen.
@@ -93,6 +99,14 @@ pub struct Joining {
     pub until: Option<usize>,
     /// Why the last frame was not added.
     pub problem: Option<String>,
+    /// The scanner lies still; see `resting`.
+    pub still: bool,
+    /// What someone who scans should know now.
+    pub hint: Option<Hint>,
+    /// How well each place was seen, as of when scanning last waited.
+    pub cover: Option<Arc<Cover>>,
+    /// What another pass could do, while scanning waits.
+    pub thin: Option<Arc<Thin>>,
     /// Spacing of the model there is, and for the next one.
     pub spacing: f64,
     pub next_spacing: f64,
@@ -139,6 +153,11 @@ pub struct Joining {
 }
 
 impl Joining {
+    /// Scanning waits by itself until someone picks the scanner up.
+    pub fn resting(&self) -> bool {
+        self.on && self.still
+    }
+
     /// The mesh shows the scan as it is now.
     pub fn mesh_current(&self) -> bool {
         self.fits && self.made.as_ref().is_some_and(|m| m.cut_as(&self.finish))
@@ -164,6 +183,8 @@ impl Joining {
     /// Leaves the scan there was, for a new one or another one. Its frames stay on disk.
     pub fn forget(&mut self) {
         self.start += 1;
+        (self.still, self.hint) = (false, None);
+        (self.cover, self.thin) = (None, None);
         self.frames = 0;
         self.problem = None;
         self.table = false;
@@ -231,6 +252,8 @@ pub struct State {
     /// Why the last session ended, when it was not the Stop button, and other news.
     pub message: Option<String>,
     pub exposure: u32,
+    /// Tells with sounds how the scan goes.
+    pub sounds: bool,
     /// How many steps brighter than usual the infrared images should be; see `BRIGHTNESS`.
     pub brightness: i32,
     pub tilt_deg: Option<[f64; 3]>,
@@ -290,6 +313,7 @@ impl State {
 
     pub fn pause(&mut self) {
         self.joining.on = false;
+        (self.joining.still, self.joining.hint) = (false, None);
         self.joining.problem = None;
     }
 
@@ -320,11 +344,13 @@ impl State {
     }
 
     /// What the light on the scanner should show: green while frames find their place, red
-    /// when they do not, blue when not scanning.
-    fn signal(&self) -> Signal {
+    /// when they do not, blue when not scanning and for a moment when an area is done. Too near
+    /// or too far it goes to and fro between red and green.
+    pub fn signal(&self) -> Signal {
         match &self.joining {
             _ if self.desk.guiding() => self.desk.signal(),
-            j if !j.on => Signal::Blue,
+            j if !j.on || j.still || j.hint == Some(Hint::Done) => Signal::Blue,
+            j if matches!(j.hint, Some(Hint::Near | Hint::Far)) => if coach::blink() { Signal::Green } else { Signal::Red },
             j if j.problem.is_some() => Signal::Red,
             _ => Signal::Green,
         }
@@ -358,6 +384,7 @@ impl Shared {
             markers: Ticked::default(),
             // Points while scanning; a mesh is made of them afterwards.
             usual: Usual { spacing: 1.0, range: scan::RANGE, points: true },
+            sounds: false,
             engine: String::new(),
             session: 0,
             viewer_seen: None,
@@ -370,6 +397,10 @@ impl Shared {
                 frames: 0,
                 until: None,
                 problem: None,
+                still: false,
+                hint: None,
+                cover: None,
+                thin: None,
                 spacing: 1.0,
                 next_spacing: 1.0,
                 range: scan::RANGE,
@@ -567,6 +598,7 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
     let session = shared.lock().session;
     let mut reason = Some("The scanner stopped sending images.".to_string());
     let mut last_frame = Instant::now();
+    let mut lies: Option<Instant> = None;
     let mut held: [Option<Frame>; 2] = [None, None];
     capture::pump(images, |frame| {
         if let Some(frame) = frame {
@@ -590,9 +622,9 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
             }
         }
         handle.tend(link, true, shared);
-        let (wanted, unwatched, color_wanted, brightness) = {
+        let (wanted, unwatched, color_wanted, brightness, resting) = {
             let s = shared.lock();
-            (s.wanted && !s.desk.waiting(), s.unwatched(), s.color, s.brightness)
+            (s.wanted && !s.desk.waiting(), s.unwatched(), s.color && !s.joining.resting(), s.brightness, s.joining.resting())
         };
         // Before anything else, so that no light goes on at the end.
         if !wanted || QUIT.load(Ordering::SeqCst) {
@@ -603,13 +635,37 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
             reason = Some(UNWATCHED.into());
             return false;
         }
+        if lies.is_some_and(|t| t.elapsed() > LEFT) {
+            reason = Some(FORGOTTEN.into());
+            return false;
+        }
+        if resting != lies.is_some() {
+            match capture::set_slow(link, resting) {
+                // Going slower is not needed, but it must not stay slow: that is tried again.
+                Err(e) if !resting => {
+                    crate::log::note(&e);
+                    lies = Some(Instant::now());
+                }
+                result => {
+                    lies = resting.then(Instant::now);
+                    if let Err(e) = result {
+                        crate::log::note(&e);
+                    }
+                }
+            }
+        }
         if let Some(next) = auto.want(wish(brightness)).filter(|_| !board) {
             expose(link, shared, next);
         }
         if color != color_wanted {
             color = color_wanted;
             let result = capture::set_color(link, color);
-            shared.update(|s| s.message = result.err().map(|e| format!("Colour light: {e}")));
+            // It switches by itself when the scanner is put down; that must not wipe a message
+            // about something else.
+            shared.update(|s| match result {
+                Ok(()) => drop(s.message.take_if(|m| m.starts_with("Colour light: "))),
+                Err(e) => s.message = Some(format!("Colour light: {e}")),
+            });
         }
         last_frame.elapsed() < STREAM_TIMEOUT
     });
@@ -670,6 +726,11 @@ pub trait Source {
         true
     }
 
+    /// Whether someone holds it in the hand.
+    fn held(&self) -> bool {
+        false
+    }
+
     /// Tells one scanner from another.
     fn name(&mut self) -> String {
         "recording".into()
@@ -709,6 +770,10 @@ impl<'a, T: BulkOrInterrupt> Scanner<'a, T> {
 }
 
 impl<T: BulkOrInterrupt> Source for Scanner<'_, T> {
+    fn held(&self) -> bool {
+        true
+    }
+
     fn name(&mut self) -> String {
         self.link.serial().unwrap_or_default()
     }
@@ -815,7 +880,7 @@ fn spawn(shared: &Arc<Shared>, name: &'static str, work: impl FnOnce(&Shared) + 
             shared.update(|s| {
                 s.wanted = false;
                 s.scanner = false;
-                s.joining.on = false;
+                s.pause();
                 s.desk.stop();
                 s.joining.job = None;
                 s.joining.unavailable = Some(format!("the {name} part of the program failed"));
@@ -862,6 +927,8 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
         state.joining.unavailable = card.as_ref().err().cloned();
         (state.desk.store, state.message) = (store, news.flatten().or_else(|| source.trouble()));
         state.markers = Ticked::load(&scans);
+        // The eyes are on the object then. A recording plays the same again and again.
+        state.sounds = coach::load(&scans).unwrap_or(source.held());
         state.joining.markers = state.markers.clone();
     }
     crate::app::show(&shared, card.as_ref().ok(), &scans);
@@ -870,6 +937,7 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
     let depth_ended = spawn(&shared, "depth", move |shared| joiner::depth_loop(shared, live, card, folder, build));
     spawn(&shared, "model", move |shared| joiner::build_loop(shared, &work));
     spawn(&shared, "calibration", calibrate::work_loop);
+    spawn(&shared, "advice", thin::work_loop);
     let server_shared = shared.clone();
     std::thread::spawn(move || server::run(&server_shared, &scans, &listener));
     eprintln!("live view: http://127.0.0.1:{port}  (Ctrl+C to quit)");
@@ -924,8 +992,7 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
             s.session += 1;
             s.pair = None;
             s.pictures.clear();
-            s.joining.on = false;
-            s.joining.problem = None;
+            s.pause();
             s.phase = if lights_off { "off" } else { "unknown" };
             s.message = match errors.first() {
                 Some(e) => Some(format!("Could not confirm that everything is off: {e}")),

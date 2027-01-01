@@ -13,6 +13,9 @@ Version: see [CHANGELOG.md](CHANGELOG.md), or run `einstar-probe --version`.
 
 - **Scan.** Live pictures and depth, and a 3D model that grows as you move. The buttons and the light on
   the scanner work, too. Start, pause and go on, also with a saved scan.
+- **Guide you** without looking at the screen: short sounds and the scanner's light tell when it is lost, too
+  near or too far, and when an area is done. Put the scanner down and the scan waits. After a pause the model
+  shows where another pass would help.
 - **Keep its place.** It follows the shape of the object, and round stickers or printed numbered tags where
   shape is not enough. It can print the tags itself; a ready sheet is [docs/tags-20mm.pdf](docs/tags-20mm.pdf).
 - **Improve.** Refine finds better places for all frames together and builds the model again, with
@@ -88,7 +91,8 @@ Every scan is saved while you make it, in a folder of its own in `scans`, named 
 - `scan.json` holds what was decided afterwards: better places, cuts, holes, frames taken back.
 - `mesh.bin` is the mesh last made of it. It can be made again at any time, and a copy of a scan starts without.
 
-Calibrations made here are files in the same folder (`calibration-....json`). Models saved without a file name
+Calibrations made here are files in the same folder (`calibration-....json`), and so is the choice of sounds
+(`sounds.json`). Models saved without a file name
 go into `exports` beside it. `program.log` says when the program started and ended. No command deletes a scan. Git leaves out `scans`, `captures` and `target`.
 
 ## What it does to the scanner

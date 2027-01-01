@@ -71,12 +71,15 @@ References, read them when you get there with `skill_reference {"file": ...}`:
    length give `"frames": 300`: it pauses by itself when the scan has that many.
 6. **Watch.** `wait {"for": "frames", "frames": 50}`, then 100, and so on; a scan gets about 5 to 10
    frames a second. It ends early when the scanner is lost: tell the person to go back to a place that was
-   already scanned and hold still a moment. Every 100 frames or so take
+   already scanned and hold still a moment. It also ends early when the scanner lies still for some seconds
+   (`resting`): scanning then waits by itself and goes on when the person picks the scanner up, so tell them and
+   wait for frames again. `hint` under `scan` in the state says what the person should know now, such as too near
+   or too far. Every 100 frames or so take
    `screenshot {"of": "model", "show": "seen"}`: red is little seen, and gaps are missing. Say where to
    go in the person's words ("the side towards you, lower down"), not in coordinates.
-7. **Pause**: `scan.pause`, then `wait {"for": "ready"}` and judge it (`references/judging.md`). If
-   something is missing, `scan.start` goes on with the same scan. After a bump or when someone's hand got
-   in, `scan.back` takes the last frames out.
+7. **Pause**: `scan.pause`, then `wait {"for": "ready"}`, ask `scan.advice` which places need another pass,
+   and judge it (`references/judging.md`). If something is missing, `scan.start` goes on with the same scan.
+   After a bump or when someone's hand got in, `scan.back` takes the last frames out.
 8. **Stop** the lights: `scanner.stop`, then `wait {"for": "lights_off"}`.
 
 To scan the other side, pause, start a new scan, have the object turned over and scan again. Some of the

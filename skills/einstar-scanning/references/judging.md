@@ -2,6 +2,13 @@
 
 Pause and `wait {"for": "ready"}` first; otherwise you judge an old model (`ready: false` in the answers).
 
+## Where to go again: `scan.advice`
+
+After a pause it tells which places were seen only from far away, at a slant or briefly, and where holes are, the
+one most worth it first. Tell the person in your own words where to go and how to hold the scanner, then
+`scan.start`. The sides are as seen from where the scanner was last. For something on a table it also says when a
+whole side was never seen; otherwise it cannot know of that, so look at the pictures, too.
+
 ## Numbers: `model.check`
 
 Compare with what ordinary scans give, not with a perfect one. Three real scans of 700 to 1,180 frames, a

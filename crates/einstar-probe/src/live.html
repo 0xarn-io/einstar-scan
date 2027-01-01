@@ -113,6 +113,7 @@
   <div class="group"><button class="tool first" id="toggle" disabled>Start</button><button class="tool first" id="scan" disabled>Scan</button><button class="tool" id="fresh" disabled>New scan</button></div>
   <span id="lights" role="status">Connecting</span>
   <label><input type="checkbox" role="switch" id="color" checked disabled>Colour light</label>
+  <label title="Short tones while scanning: lost, found again, too near, too far, area done"><input type="checkbox" role="switch" id="sounds">Sounds</label>
   <dl>
     <div><dt>Distance</dt><dd id="distance">–</dd></div>
     <div><dt>Depth found</dt><dd id="found">–</dd></div>
@@ -1202,6 +1203,7 @@ function showState(s) {
   $("message").textContent = performance.now() < refusal.until ? refusal.text : s.message || "";
   $("color").disabled = false;
   $("color").checked = s.color;
+  $("sounds").checked = s.sounds;
   if (!s.color) colors.length = 0;
   views.color.el.classList.toggle("off", !s.color);
   const count = (n, one) => n + " " + one + (n === 1 ? "" : "s"), { seen } = s;
@@ -1270,10 +1272,12 @@ function showScan(scan) {
   const refined = r ? "Refined · surfaces " + r.apart_mm.toFixed(2) + " mm apart, before " + r.apart_before_mm.toFixed(2) + (r.found ? " · " + r.found + " lost frames found" : "") : null;
   $("progress").textContent = lost ? scan.problem
     : busy ? ""
+    : scan.resting ? "Waiting · pick up the scanner to go on" + saved + (scan.thin && scan.thin.advice ? " · " + scan.thin.advice : "")
     : scan.on && !some ? "Point the scanner at the object"
+    : scan.on && scan.hint && scan.hint.name !== "lost" ? scan.hint.say
     : scan.on ? "Scanning · " + scan.frames + " frames joined" + saved + later
     : shown ? "The finished model of an EXStar project"
-    : some ? (refined || "Paused · " + scan.frames + " frames joined" + saved) + later : "";
+    : some ? (refined || "Paused · " + scan.frames + " frames joined" + saved) + later + (scan.thin && scan.thin.advice ? " · " + scan.thin.advice : "") : "";
   followModel(scan);
 }
 
@@ -1293,6 +1297,7 @@ const send = async (what, more) => {
   } catch { /* the loop below reports it */ }
 };
 $("color").addEventListener("change", e => send("/color?" + (e.target.checked ? "on" : "off")));
+$("sounds").addEventListener("change", e => send("/sounds?" + (e.target.checked ? "on" : "off")));
 $("scan").addEventListener("click", e => send("/scan?" + (e.target.classList.contains("on") ? "off" : "on")));
 $("fresh").addEventListener("click", () => send("/scan?new"));
 $("result").addEventListener("change", e => send("/result?" + e.target.value));

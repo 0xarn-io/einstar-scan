@@ -316,12 +316,12 @@ pub fn ears(points: &[Vec3], around: f64, surface: impl Fn(usize) -> Vec3, mut m
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::collections::HashMap;
 
     /// Corners and triangles of a ball with a few triangles missing.
-    fn ball(leave_out: impl Fn(Vec3) -> bool) -> Mesh {
+    pub fn ball(leave_out: impl Fn(Vec3) -> bool) -> Mesh {
         let (rings, sides) = (24u32, 48u32);
         let at = |v: Vec3| {
             let q = v.map(|x| ((x * 20.0 + 40.0) * 32.0).round() as u32);

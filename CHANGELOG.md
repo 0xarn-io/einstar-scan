@@ -1,5 +1,22 @@
 # Changes
 
+## 0.5.2 (1 January 2027)
+
+- Put the scanner down while scanning and the scan waits by itself after four seconds, with less light. Pick it
+  up and it goes on. After five minutes the lights go off. A small object on a turntable that stood still is not
+  noticed when it turns again: pause and press Scan.
+- Short, quiet sounds tell without looking at the screen: lost, found again, too near, too far, and "this area is
+  done". They start on; Preferences switches them off. The light on the scanner goes along:
+  green joining, red lost, red and green by turns too near or too far, blue an area is done or the scan waits.
+- After a pause the model shows where it is thin or has holes, with one line on what to do, such as "The side facing
+  the scanner was seen only from far away: go over it from 30 to 45 cm". For something on a table it also says when
+  a whole side was never seen.
+- The automatic exposure chooses what gives depth on most of the picture. In dark views that
+  should find 45 to 50 % more depth than before (estimated from pictures of one such view); in ordinary ones it
+  is about the same.
+- For agents: `scan.advice`, `scan.sounds`, and `resting`, `hint` and `thin` in the state. Waiting for frames ends after some
+  seconds when the scanner lies still, and says so.
+
 ## 0.5.1 (1 January 2027)
 
 - Every picture taken while scanning with colour is kept. Before, often a quarter of the frames or more lost theirs, and
