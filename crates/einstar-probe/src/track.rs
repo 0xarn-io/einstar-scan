@@ -86,6 +86,9 @@ pub fn dot(a: Vec3, b: Vec3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// Squares of this many pixels tell what lies behind.
+const CELL: usize = 4;
+
 /// Noise is measured in squares of this many pixels.
 const PATCH: usize = 24;
 
@@ -172,6 +175,27 @@ pub struct Surface {
     pub normals: Vec<[f32; 3]>,
 }
 
+/// The parts of a depth image that show something else than what the scanner is aimed at,
+/// further away. It may move by itself; often it is the person who scans.
+pub struct Behind {
+    size: (usize, usize),
+    lens: [f64; 3],
+    parts: Vec<bool>,
+}
+
+impl Behind {
+    fn at(&self, p: &Vec3) -> usize {
+        let [f, cx, cy] = self.lens;
+        let at = |v: f64, c: f64, all: usize| ((v / p[2] * f + c).round().max(0.0) as usize / CELL).min(all - 1);
+        at(p[1], cy, self.size.1) * self.size.0 + at(p[0], cx, self.size.0)
+    }
+
+    /// Whether a point of that image is part of it.
+    pub fn holds(&self, p: &Vec3) -> bool {
+        self.parts[self.at(p)]
+    }
+}
+
 impl Surface {
     /// `depth` is in tenths of a millimetre, 0 where unknown; what lies outside of
     /// `range`, in millimetres, is left out.
@@ -248,6 +272,47 @@ impl Surface {
         let [f, cx, cy] = self.lens;
         let z = f64::from(self.depth[i]);
         Some([((i % w) as f64 - cx) * z / f, ((i / w) as f64 - cy) * z / f, z])
+    }
+
+    /// What lies behind the thing the scanner is aimed at, cut off from it by a step in
+    /// depth. None when there is nothing in the middle.
+    pub fn behind(&self) -> Option<Behind> {
+        let middle = self.middle()?;
+        let size = (self.size.0.div_ceil(CELL), self.size.1.div_ceil(CELL));
+        let mut behind = Behind { size, lens: self.lens, parts: Vec::new() };
+        let (w, h) = size;
+        let start = behind.at(&middle);
+        let depth = |i: usize| if i == start { middle[2] as f32 } else { self.depth[(i / w * self.size.0 + i % w) * CELL] };
+        let mut with = vec![false; w * h];
+        with[start] = true;
+        let mut next = vec![start];
+        while let Some(i) = next.pop() {
+            let (x, y) = ((i % w) as i32, (i / w) as i32);
+            // Also across single squares that are unknown.
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (2, 0), (-2, 0), (0, 2), (0, -2)] {
+                let (u, v) = (x + dx, y + dy);
+                if u < 0 || v < 0 || u >= w as i32 || v >= h as i32 {
+                    continue;
+                }
+                let j = v as usize * w + u as usize;
+                if !with[j] && depth(j) > 0.0 && (depth(j) - depth(i)).abs() < 0.03 * depth(i) {
+                    with[j] = true;
+                    next.push(j);
+                }
+            }
+        }
+        behind.parts = (0..w * h).map(|i| !with[i] && f64::from(depth(i)) > 1.15 * middle[2]).collect();
+        Some(behind)
+    }
+
+    /// Forgets all that.
+    pub fn leave_out(&mut self, behind: &Behind) {
+        let w = self.size.0;
+        for (i, facing) in self.facing.iter_mut().enumerate() {
+            if behind.parts[i / w / CELL * behind.size.0 + i % w / CELL] {
+                *facing = 0.0;
+            }
+        }
     }
 
     /// Turns this view so that the largest flat part, such as a table, lies level at height
@@ -363,6 +428,8 @@ pub struct Probe<'a> {
     pub middle: Vec3,
     /// Turns are measured at this distance from the middle, so they compare with shifts.
     reach: f64,
+    /// The same without what lies far behind, and only that, when there is enough of both.
+    parts: Option<Box<(Probe<'a>, Probe<'a>)>>,
 }
 
 /// Point, normal and trust.
@@ -390,7 +457,31 @@ impl<'a> Probe<'a> {
                 })
                 .collect()
         });
-        Some(Probe { surface, stickers, size: surface.size, lens: surface.lens, coarse: surface.samples(8), fine, all, marks, middle, reach })
+        let mut probe = Probe { surface, stickers, size: surface.size, lens: surface.lens, coarse: surface.samples(8), fine, all, marks, middle, reach, parts: None };
+        if let Some(behind) = surface.behind() {
+            let (near, far) = probe.split(&behind);
+            if near.fine.len() >= 500 && far.fine.len() >= 100 {
+                probe.parts = Some(Box::new((near, far)));
+            }
+        }
+        Some(probe)
+    }
+}
+
+impl<'a> Probe<'a> {
+    /// What the scanner is aimed at, and what lies behind that.
+    pub fn split(&self, behind: &Behind) -> (Probe<'a>, Probe<'a>) {
+        let part = |near: bool| {
+            let keep = |p: &Vec3| behind.holds(p) != near;
+            let some = |all: &[Sample]| -> Vec<Sample> { all.iter().filter(|s| keep(&s.0)).copied().collect() };
+            let fine = some(&self.fine);
+            let n = fine.len().max(1) as f64;
+            let middle: Vec3 = std::array::from_fn(|k| fine.iter().map(|s| s.0[k]).sum::<f64>() / n);
+            let reach = (fine.iter().map(|s| (0..3).map(|k| (s.0[k] - middle[k]).powi(2)).sum::<f64>()).sum::<f64>() / n).sqrt().max(1.0);
+            let marks = self.marks.iter().map(|m| m.iter().filter(|m| keep(&m.p)).copied().collect()).collect();
+            Probe { surface: self.surface, stickers: self.stickers.clone(), size: self.size, lens: self.lens, coarse: some(&self.coarse), fine, all: some(&self.all), marks, middle, reach, parts: None }
+        };
+        (part(true), part(false))
     }
 }
 
@@ -440,6 +531,8 @@ pub struct Fit {
     pub photo: bool,
     /// It is where the movement so far led to.
     pub sure_place: bool,
+    /// What lies far behind was left out, and it does not go with this place: it moved.
+    pub loose: bool,
 }
 
 type Six = [f64; 6];
@@ -697,6 +790,33 @@ fn follow(probe: &Probe, s: &Sums, pattern: Option<&Pattern>, pins: &[Pin], gate
     Some(step.iter().map(|v| v * v).sum::<f64>().sqrt())
 }
 
+/// Like `align`, but what lies far behind only counts when it goes with the rest. Often it
+/// is the person who scans, and they move.
+pub fn settle(probe: &Probe, sight: &Sight, look: Option<Look>, pins: &[Pin], start: Pose, gate: f64) -> Option<Fit> {
+    let Some((near, far)) = probe.parts.as_deref() else { return align(probe, sight, look, pins, start, gate) };
+    let lies = |part: &Probe, f: &Fit| compare(part, &part.fine, sight, &f.pose, 2.0);
+    // Both at once, because the second is needed often and a frame has little time.
+    let (mut fit, all) = rayon::join(|| align(near, sight, look, pins, start, gate), || align(probe, sight, look, pins, start, gate));
+    // Without what lies behind it may hold by nothing, or hardly any of it may be known.
+    let little = |f: &Fit| f.matched * 4 < f.samples;
+    if fit.is_none_or(|f| f.hold < 0.01 || f.agree < 0.9 || little(&f)) {
+        // What lies behind has not moved when everything goes together. It is needed where
+        // that holds much better or tells much more.
+        let still = |f: &Fit, a: &Fit| {
+            let (thing, before, behind) = (lies(near, a), lies(near, f), lies(far, a));
+            (f.hold < 0.3 * a.hold || little(f)) && behind.covered * 5 > far.fine.len() * 2 && behind.agree() > 0.8 && thing.covered * 5 > before.covered * 4 && thing.agree() > before.agree() - 0.02
+        };
+        let worse = |f: &Fit, a: &Fit| lies(near, f).agree() < lies(near, a).agree() - 0.02;
+        fit = fit.filter(|f| f.hold > 0.001 && all.is_none_or(|a| !worse(f, &a) && !still(f, &a)));
+        if fit.is_none() {
+            return all;
+        }
+    }
+    let p = fit?;
+    let behind = lies(far, &p);
+    Some(Fit { loose: behind.covered * 4 > far.fine.len() && behind.agree() < 0.7, ..p })
+}
+
 /// Moves `start` until the image lies on what `sight` shows. Only surfaces up to `gate`
 /// millimetres apart are compared at first; a wide gate finds more and mistakes more. An
 /// earlier `look` at the same part makes the patterns count too, and `pins` tells which
@@ -769,6 +889,7 @@ pub fn align(probe: &Probe, sight: &Sight, look: Option<Look>, pins: &[Pin], sta
         whole: seen.map(|p| p.whole),
         photo: !probe.marks.is_empty(),
         sure_place: false,
+        loose: false,
     })
 }
 

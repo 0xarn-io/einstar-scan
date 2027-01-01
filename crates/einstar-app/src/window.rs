@@ -529,7 +529,11 @@ impl Window {
                 _ => t.icon.gamma_multiply(0.6),
             };
             let at = ui.painter().text(content.right_center() - vec2(t.space_16, 0.0), Align2::RIGHT_CENTER, self.status.lights(), font, t.app_bar_text);
-            ui.painter().circle_filled(at.left_center() - vec2(t.space_10, 0.0), 4.0, color);
+            let dot = at.left_center() - vec2(t.space_10, 0.0);
+            ui.painter().circle_filled(dot, 4.0, color);
+            if !self.status.version.is_empty() {
+                ui.painter().text(dot - vec2(t.space_16, 0.0), Align2::RIGHT_CENTER, format!("v{}", self.status.version), FontId::proportional(t.font_small), t.text_dim);
+            }
         });
         if let Some(action) = action {
             action.send(ui.ctx());

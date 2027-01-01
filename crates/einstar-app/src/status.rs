@@ -14,6 +14,8 @@ pub const TAKE_BACK: u64 = 33;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub scanner: bool,
+    /// Of the program.
+    pub version: String,
     pub phase: String,
     pub color: bool,
     pub message: Option<String>,
@@ -96,6 +98,7 @@ impl Status {
         let s = &v["scan"];
         Status {
             scanner: yes(&v["scanner"]),
+            version: text(&v["version"]).unwrap_or_default(),
             phase: text(&v["phase"]).unwrap_or_default(),
             color: yes(&v["color"]),
             message: text(&v["message"]),

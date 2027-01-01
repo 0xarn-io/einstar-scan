@@ -65,6 +65,8 @@ pub fn spread<T: Send>(n: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
     all.into_iter().map(|a| a.1).collect()
 }
 
+type Sample = ([f32; 3], [f32; 3], f32);
+
 /// A frame ready to be compared with others.
 struct View {
     frame: usize,
@@ -74,8 +76,12 @@ struct View {
     depth: Vec<u16>,
     /// Direction of the surface at every `COARSE`th pixel; all 0 where it is unknown.
     normals: Vec<[i8; 3]>,
-    /// Point, direction and trust.
-    samples: Vec<([f32; 3], [f32; 3], f32)>,
+    /// Point, direction and trust. What lies far behind comes last, after `near` others.
+    samples: Vec<Sample>,
+    near: usize,
+    /// The middle of the near part, from the scanner, and how far that part reaches.
+    middle: Vec3,
+    reach: f64,
     stickers: Vec<Sticker>,
 }
 
@@ -86,7 +92,14 @@ impl View {
             let i = k / w.div_ceil(COARSE) * COARSE * w + k % w.div_ceil(COARSE) * COARSE;
             if surface.facing[i] > 0.15 { surface.normals[i].map(|v| (v * 127.0).round() as i8) } else { [0; 3] }
         });
-        let samples = surface.samples(SAMPLE).into_iter().map(|(p, n, trust)| (p.map(|v| v as f32), n.map(|v| v as f32), trust as f32));
+        let behind = surface.behind();
+        let (mut samples, behind): (Vec<_>, Vec<_>) = surface.samples(SAMPLE).into_iter().partition(|s| !behind.as_ref().is_some_and(|b| b.holds(&s.0)));
+        let near = samples.len();
+        let share = 1.0 / near.max(1) as f64;
+        let middle: Vec3 = std::array::from_fn(|k| samples.iter().map(|s| s.0[k]).sum::<f64>() * share);
+        let reach = (samples.iter().map(|s| (0..3).map(|k| (s.0[k] - middle[k]).powi(2)).sum::<f64>()).sum::<f64>() * share).sqrt().max(1.0);
+        samples.extend(behind);
+        let samples = samples.into_iter().map(|(p, n, trust)| (p.map(|v| v as f32), n.map(|v| v as f32), trust as f32));
         View {
             frame,
             pose,
@@ -95,8 +108,16 @@ impl View {
             depth: surface.depth.iter().map(|z| (z * 10.0).round() as u16).collect(),
             normals: normals.collect(),
             samples: samples.collect(),
+            near,
+            middle,
+            reach,
             stickers,
         }
+    }
+
+    /// Without what lies behind, unless hardly anything else is there.
+    fn main(&self) -> &[Sample] {
+        &self.samples[..if self.near >= 300 { self.near } else { self.samples.len() }]
     }
 
     /// The surface this frame saw in the direction of `q`, and which way it faces.
@@ -149,7 +170,34 @@ struct Meeting {
 /// Compares two frames both ways, so that what one way pulls aside at edges the other way
 /// pulls back.
 fn meet_both(a: &View, b: &View, pivot: Vec3, gate: f64) -> Meeting {
-    let (mut m, back) = (meet(a, b, pivot, gate, 1), meet(b, a, pivot, gate, 1));
+    let near = meet_parts(a, b, pivot, gate, (&a.samples[..a.near], &b.samples[..b.near]));
+    if firm(&near, a, pivot) > 0.005 {
+        return near;
+    }
+    // Too little to go by, so what lies behind has to help, even if it may have moved.
+    meet_parts(a, b, pivot, gate, (&a.samples, &b.samples))
+}
+
+/// How firmly the shape holds the near part of `a`, 0 to 1, as `hold` in `Fit`: turns are
+/// about the middle of that part and measured at its own size.
+fn firm(m: &Meeting, a: &View, pivot: Vec3) -> f64 {
+    let middle = a.pose.apply(a.middle);
+    let aside: Vec3 = std::array::from_fn(|k| (pivot[k] - middle[k]) / a.reach);
+    let mut by = [[0.0; 6]; 6];
+    for k in 0..3 {
+        (by[k][k], by[k + 3][k + 3]) = (REACH / a.reach, 1.0);
+        let unit = std::array::from_fn(|i| f64::from(u8::from(i == k)));
+        let turn = cross(aside, unit);
+        (0..3).for_each(|i| by[i][k + 3] = turn[i]);
+    }
+    let weight = m.weight.max(1e-9);
+    let half: Block = std::array::from_fn(|i| std::array::from_fn(|j| (0..6).map(|k| by[i][k] * m.a[k][j]).sum::<f64>() / weight));
+    let moved: Block = std::array::from_fn(|i| std::array::from_fn(|j| (0..6).map(|k| half[i][k] * by[j][k]).sum()));
+    inverted(&moved).map_or(0.0, |a| 1.0 / (0..6).map(|k| a[k][k]).fold(1e-9, f64::max))
+}
+
+fn meet_parts(a: &View, b: &View, pivot: Vec3, gate: f64, of: (&[Sample], &[Sample])) -> Meeting {
+    let (mut m, back) = (meet(a, b, pivot, gate, of.0.iter()), meet(b, a, pivot, gate, of.1.iter()));
     for r in 0..6 {
         (0..6).for_each(|c| m.a[r][c] += back.a[r][c]);
         m.b[r] -= back.b[r];
@@ -161,11 +209,11 @@ fn meet_both(a: &View, b: &View, pivot: Vec3, gate: f64) -> Meeting {
     m
 }
 
-/// Compares every `step`th sample of `a` with what `b` saw. Moves are about `pivot`.
-fn meet(a: &View, b: &View, pivot: Vec3, gate: f64, step: usize) -> Meeting {
+/// Compares samples of `a` with what `b` saw. Moves are about `pivot`.
+fn meet<'a>(a: &View, b: &View, pivot: Vec3, gate: f64, samples: impl Iterator<Item = &'a Sample>) -> Meeting {
     let mut m = Meeting::default();
     let into = b.pose.inverse().after(&a.pose);
-    for (p, normal, trust) in a.samples.iter().step_by(step) {
+    for (p, normal, trust) in samples {
         let q = into.apply(p.map(f64::from));
         let Some((hit, facing)) = b.hit(q) else { continue };
         let d: Vec3 = std::array::from_fn(|k| hit[k] - q[k]);
@@ -246,9 +294,9 @@ fn pairs(views: &[View], gate: f64) -> Vec<(usize, usize)> {
             if dot(facing(a), facing(b)) < 0.3 {
                 continue;
             }
-            let m = meet(a, b, [0.0; 3], gate, ROUGH);
+            let m = meet(a, b, [0.0; 3], gate, a.main().iter().step_by(ROUGH));
             // Few samples make for a lucky score.
-            let share = m.matched / a.samples.iter().step_by(ROUGH).map(|s| f64::from(s.2)).sum::<f64>().max(1e-9);
+            let share = m.matched / a.main().iter().step_by(ROUGH).map(|s| f64::from(s.2)).sum::<f64>().max(1e-9);
             let best = &mut best[j * PARTS / n];
             if m.matched > 0.4 * m.covered && share > best.0 {
                 *best = (share, j);
@@ -341,7 +389,7 @@ fn moves(n: usize, meetings: &[(usize, usize, Meeting)]) -> Vec<Six> {
 
 /// How far surfaces lie apart on average, in mm, and how much of them lies together.
 fn judge(views: &[View], pairs: &[(usize, usize)]) -> (f64, f64) {
-    let all = spread(pairs.len(), |k| meet(&views[pairs[k].0], &views[pairs[k].1], [0.0; 3], APART, 1));
+    let all = spread(pairs.len(), |k| meet(&views[pairs[k].0], &views[pairs[k].1], [0.0; 3], APART, views[pairs[k].0].main().iter()));
     let sum = |f: fn(&Meeting) -> f64| all.iter().map(f).sum::<f64>();
     let covered = sum(|m| m.covered).max(1e-9);
     (sum(|m| m.apart) / covered, sum(|m| m.matched) / covered)
@@ -643,7 +691,7 @@ mod tests {
     use super::*;
     use crate::depth::rotation;
     use crate::frames::Frame;
-    use crate::scan::tests::{photograph, place, scene, start, LENS};
+    use crate::scan::tests::{photograph, place, scene, start, with_someone_behind, LENS};
 
     /// Once around the simulated table, with places that drift away as they do in a long
     /// scan, and a stretch in the middle where the way was lost.
@@ -695,6 +743,32 @@ mod tests {
         assert_eq!(refine(&mut scan, &recording, &mut notes, 1.0, &mut |_, _| false).unwrap_err(), STOPPED);
         assert!(notes.spacing == kept.spacing && notes.poses[5].unwrap().t == kept.poses[5].unwrap().t);
         std::fs::remove_dir_all(&scans).unwrap();
+    }
+
+    #[test]
+    fn someone_moving_behind_the_object_does_not_bend_the_scan() {
+        let Some(mut scan) = start() else { return };
+        let scans = std::env::temp_dir().join(format!("einstar-behind-{}", std::process::id()));
+        let recorder = Recorder::create(&scans).unwrap();
+        let camera = crate::calibration::Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
+        let truth: Vec<Pose> = (0..40).map(|i| place(f64::from(i) * 1.5)).collect();
+        for (i, at) in truth.iter().enumerate() {
+            let share = i as f64 / 40.0;
+            let drifted = Pose { r: rotation([0.006 * share, -0.005 * share, 0.01 * share]), t: [2.5 * share, -1.5 * share, 2.0 * share] }.after(at);
+            let depth = with_someone_behind(at, i as u32);
+            recorder.keep(Frame { id: i as u32, run: 0, pose: Some(drifted), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth, color: None }).unwrap();
+        }
+        let dir = recorder.dir.clone();
+        drop(recorder);
+        let recording = Recording::open(&dir).unwrap();
+        let mut notes = Notes::default();
+        refine(&mut scan, &recording, &mut notes, 1.0, &mut |_, _| true).unwrap();
+        let first = notes.poses[0].unwrap().after(&truth[0].inverse());
+        let off = notes.poses.iter().zip(&truth).map(|(p, t)| p.map_or(99.0, |p| first.after(t).distance(&p).0)).fold(0.0f64, f64::max);
+        drop(recording);
+        std::fs::remove_dir_all(&scans).unwrap();
+        println!("places off by at most {off:.2} mm");
+        assert!(off < 0.5, "{off} mm off");
     }
 
     /// Frames of a bare table that slid along it, which only its stickers can tell.
