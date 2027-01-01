@@ -90,10 +90,12 @@ impl Remote {
             }
         };
         let lost = |e: std::io::Error| error("unreachable", format!("the live view did not answer ({e}). It may have done it or not; read the state before trying again"));
+        // Looking at the state alone does not count as using the viewer.
+        let method = if path == "/state" { "GET" } else { "POST" };
         let talk = |out: &mut TcpStream| -> std::io::Result<(u16, Vec<u8>)> {
             out.set_nodelay(true)?;
             out.set_read_timeout(Some(patience))?;
-            write!(out, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", self.port, body.len())?;
+            write!(out, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", self.port, body.len())?;
             let bad = || std::io::Error::other("not a live view");
             let mut input = BufReader::new(out);
             let mut line = String::new();
@@ -117,6 +119,14 @@ impl Remote {
         };
         talk(&mut out).map_err(lost)
     }
+}
+
+/// The process of the live view that runs on a port, if one does.
+pub fn process(port: u16) -> Option<u32> {
+    let remote = Remote { port, stays: false, starting: None, watching: Mutex::default() };
+    let (_, body) = remote.send("/state", "", Duration::from_secs(2)).ok()?;
+    let answer: Value = serde_json::from_slice(&body).ok()?;
+    answer["process"].as_u64()?.try_into().ok()
 }
 
 /// The commands a request would run, and whether they were confirmed.

@@ -14,7 +14,7 @@ use crate::commands::{self, Env};
 use crate::gpu::Card;
 use crate::live::{self, Shared};
 use crate::parts::Model;
-use crate::{frames, log, server, sheet};
+use crate::{frames, front, log, server, sheet};
 
 /// Where the live view goes when a window is waiting for it.
 static WAITING: Mutex<Option<Sender<Program>>> = Mutex::new(None);
@@ -207,7 +207,11 @@ pub fn error(report: &Value) -> Option<&str> {
 }
 
 /// Runs the program with a window. Closing the window ends the program, once the lights are off.
-pub fn run(work: impl FnOnce() + Send + 'static) {
+pub fn run(port: u16, work: impl FnOnce() + Send + 'static) {
+    let Some(only) = front::only(port) else {
+        log::note("it runs already; its window comes to the front");
+        return front::show(port).unwrap_or_else(|e| complain(&e));
+    };
     let (window, program) = channel();
     *WAITING.lock().unwrap() = Some(window);
     let working = std::thread::spawn(move || {
@@ -221,6 +225,7 @@ pub fn run(work: impl FnOnce() + Send + 'static) {
         let _read = SPEAKING.lock();
         let _whole = einstar_app::settle();
         if AGAIN.load(Ordering::SeqCst) {
+            drop(only);
             let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn());
             if let Err(e) = started {
                 complain(&format!("The program could not start again: {e}"));

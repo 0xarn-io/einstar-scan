@@ -210,7 +210,7 @@ impl State {
 
     /// Starts joining frames, if that is possible, with the scanner if it is off.
     pub fn scan(&mut self) {
-        if self.joining.unavailable.is_none() && self.scanner && !self.desk.looking() {
+        if self.joining.unavailable.is_none() && self.scanner && !self.desk.looking() && !self.desk.working() {
             // There is no going on with a model of EXStar.
             if self.joining.shown() {
                 self.begin();
@@ -249,7 +249,7 @@ impl State {
         }
         let busy = self.joining.job.is_some() || !self.joining.tasks.is_empty();
         match (button, how) {
-            (1, 1) if !self.wanted => self.wanted = self.scanner,
+            (1, 1) if !self.wanted => self.wanted = self.scanner && !self.desk.working(),
             (1, 1) if self.joining.on => self.pause(),
             (1, 1) if !busy => self.scan(),
             (1, 3) => self.wanted = false,
@@ -417,6 +417,12 @@ fn expose<T: BulkOrInterrupt>(link: &mut Link<T>, shared: &Shared, exposure: u32
     });
 }
 
+/// The presses that count. Holding the middle button turns everything off, and that holds
+/// however long ago it was.
+fn counting(how: [u8; 3], recent: bool) -> [u8; 3] {
+    if recent { how } else { [0, if how[1] == 3 { 3 } else { 0 }, 0] }
+}
+
 /// The buttons and the light on the scanner itself.
 #[derive(Default)]
 struct Handle {
@@ -437,7 +443,8 @@ impl Handle {
         let recent = self.read.replace(Instant::now()).is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         let signal = match pressed {
             Ok(how) => {
-                if recent && how != [0; 3] {
+                let how = counting(how, recent);
+                if how != [0; 3] {
                     shared.update(|s| how.iter().enumerate().for_each(|(button, &how)| s.press(running, button, how)));
                 }
                 shared.lock().signal()
@@ -509,16 +516,9 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
         handle.tend(link, true, shared);
         let (wanted, unwatched, color_wanted, brightness) = {
             let s = shared.lock();
-            (s.wanted, s.unwatched(), s.color, s.brightness)
+            (s.wanted && !s.desk.waiting(), s.unwatched(), s.color, s.brightness)
         };
-        if let Some(next) = auto.want(wish(brightness)).filter(|_| !board) {
-            expose(link, shared, next);
-        }
-        if color != color_wanted {
-            color = color_wanted;
-            let result = capture::set_color(link, color);
-            shared.update(|s| s.message = result.err().map(|e| format!("Colour light: {e}")));
-        }
+        // Before anything else, so that no light goes on at the end.
         if !wanted || QUIT.load(Ordering::SeqCst) {
             reason = None;
             return false;
@@ -526,6 +526,14 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
         if unwatched {
             reason = Some(UNWATCHED.into());
             return false;
+        }
+        if let Some(next) = auto.want(wish(brightness)).filter(|_| !board) {
+            expose(link, shared, next);
+        }
+        if color != color_wanted {
+            color = color_wanted;
+            let result = capture::set_color(link, color);
+            shared.update(|s| s.message = result.err().map(|e| format!("Colour light: {e}")));
         }
         last_frame.elapsed() < STREAM_TIMEOUT
     });
@@ -678,7 +686,7 @@ impl Source for Replay {
             let started = Instant::now();
             let (wanted, unwatched, color) = {
                 let s = shared.lock();
-                (s.wanted, s.unwatched(), s.color)
+                (s.wanted && !s.desk.waiting(), s.unwatched(), s.color)
             };
             if !wanted || QUIT.load(Ordering::SeqCst) {
                 return None;
@@ -809,8 +817,13 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
                 continue;
             }
         }
-        sessions += 1;
+        let mut begun = false;
         shared.update(|s| {
+            // Stop can have been pressed in between.
+            if !s.wanted {
+                return;
+            }
+            begun = true;
             s.phase = "starting";
             s.message = None;
             s.desk.started();
@@ -818,6 +831,10 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
             s.tilt_deg = None;
             s.views.iter_mut().for_each(|v| v.times.clear());
         });
+        if !begun {
+            continue;
+        }
+        sessions += 1;
         // Whatever happens in there, the lights go off below.
         let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.play(&shared)));
         let reason = played.unwrap_or_else(|_| Some("The scanner part of the program failed. If it happens again, start the program again.".into()));
@@ -825,7 +842,9 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
         (errors, lights_off) = source.rest();
         tried = Instant::now();
         shared.update(|s| {
-            s.wanted = false;
+            // The guide goes on with its own light, unless Stop was pressed, nobody
+            // watches any more or something is wrong.
+            s.wanted &= s.desk.waiting() && lights_off && errors.is_empty() && reason.is_none() && !s.unwatched();
             s.session += 1;
             s.pair = None;
             s.pictures.clear();
@@ -913,6 +932,13 @@ mod tests {
         s.press(false, 1, 1);
         s.press(false, 2, 1);
         assert_eq!((s.wanted, s.brightness), (false, -3));
+    }
+
+    #[test]
+    fn an_old_press_can_only_turn_things_off() {
+        assert_eq!(counting([1, 1, 2], true), [1, 1, 2]);
+        assert_eq!(counting([1, 1, 2], false), [0; 3]);
+        assert_eq!(counting([1, 3, 0], false), [0, 3, 0]);
     }
 
     #[test]

@@ -844,6 +844,7 @@ fn calibrating(env: &Env, what: &str, with: &str) -> Answer {
 fn state_schema() -> Value {
     at_least(json!({
         "version": typed("string", "Of the program"),
+        "process": typed("integer", "Number Windows knows the program by"),
         "phase": typed("string", "off, starting, on, stopping, or unknown when the lights may still be on"),
         "scanner": typed("boolean", "There is something to scan with"),
         "watched": typed("boolean", "Someone watches, without which the lights cannot be on"),
@@ -885,6 +886,9 @@ fn light(s: &State) -> Result<(), Refusal> {
     }
     if s.desk.looking() {
         return no(Kind::Conflict, "The scanner is taking pictures for its calibration. Stop that first", "calibration.stop ends that");
+    }
+    if s.desk.working() {
+        return no(Kind::Conflict, "The calibration is being worked out. Try again when it is done", "calibration.read with wait_s tells when");
     }
     if s.unwatched() {
         return no(Kind::Conflict, "The lights are only on while someone watches. Open the live view first", "An agent connected with --mcp or --shell counts as watching, too");
@@ -986,7 +990,8 @@ fn wait(env: &Env, p: &Value) -> Answer {
             "ready" if j.ready() => Some((true, "ready".to_string())),
             "lights_on" if s.phase == "on" => Some((true, "the lights are on".into())),
             "lights_on" if !s.wanted => Some((false, "the scanner is not meant to run; scanner.start switches it on".into())),
-            "lights_off" if s.phase == "off" => Some((true, "the lights are off".into())),
+            // For another light they go off and on again.
+            "lights_off" if s.phase == "off" && !s.wanted => Some((true, "the lights are off".into())),
             "frames" if j.frames >= wanted => Some((true, format!("{} frames are joined", j.frames))),
             "frames" if j.start != first => Some((false, "another scan was begun".into())),
             "frames" if was_on && !j.on => Some((false, "scanning stopped".into())),
@@ -1812,6 +1817,24 @@ mod tests {
         rig.shared.lock().viewer_seen = Some(Instant::now());
         rig.shared.lock().scanner = false;
         assert_eq!(rig.run("scan.start", json!({}), true).unwrap_err().why, "No scanner is connected");
+    }
+
+    /// The pictures are taken, and the lights would only be in the way.
+    #[test]
+    fn lights_stay_off_while_a_calibration_is_worked_out() {
+        let rig = Rig::new("working");
+        rig.run("calibration.guide", json!({ "with": "board" }), true).unwrap();
+        calibrate::tests::enough(&mut rig.shared.lock());
+        rig.run("calibration.finish", json!({}), false).unwrap();
+        for id in ["scanner.start", "scan.start"] {
+            assert!(rig.run(id, json!({}), true).unwrap_err().why.contains("worked out"), "{id}");
+        }
+        let mut s = rig.shared.lock();
+        s.scan();
+        assert!(s.desk.working() && !s.wanted && !s.joining.on);
+        drop(s);
+        rig.run("calibration.stop", json!({}), false).unwrap();
+        rig.run("scanner.start", json!({}), true).unwrap();
     }
 
     #[test]

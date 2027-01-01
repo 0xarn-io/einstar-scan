@@ -9,6 +9,7 @@ mod hidden;
 mod look;
 mod pictures;
 mod scene;
+mod sign;
 mod status;
 mod stickers;
 mod view;
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 pub use pictures::Raw;
+pub use window::NAME;
 
 /// What the program tells the window.
 pub struct Next {

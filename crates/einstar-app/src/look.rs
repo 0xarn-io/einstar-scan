@@ -159,23 +159,7 @@ pub fn mark(p: &Painter, c: Pos2, size: f32, color: Color32) {
 /// The same sign for the taskbar.
 pub fn icon() -> egui::IconData {
     const SIDE: usize = 64;
-    let color = [80u8, 152, 220];
-    let near = |p: egui::Vec2, a: egui::Vec2, b: egui::Vec2| {
-        let t = ((p - a).dot(b - a) / (b - a).length_sq()).clamp(0.0, 1.0);
-        (p - a - (b - a) * t).length()
-    };
-    let round: Vec<_> = (0..6).map(|k| k as f32 * PI / 3.0 + PI / 6.0).map(|a| vec2(a.cos(), a.sin()) * 16.0).collect();
-    let rgba = (0..SIDE * SIDE)
-        .flat_map(|i| {
-            let p = vec2((i % SIDE) as f32 - 31.5, (i / SIDE) as f32 - 31.5);
-            let corner = p.abs();
-            let frame = near(corner, vec2(27.0, 27.0), vec2(12.0, 27.0)).min(near(corner, vec2(27.0, 27.0), vec2(27.0, 12.0)));
-            let body = (0..6).map(|k| near(p, round[k], round[(k + 1) % 6])).fold(f32::MAX, f32::min);
-            let ink = (3.5 - frame.min(body)).clamp(0.0, 1.0);
-            [color[0], color[1], color[2], (ink * 255.0) as u8]
-        })
-        .collect();
-    egui::IconData { rgba, width: SIDE as u32, height: SIDE as u32 }
+    egui::IconData { rgba: crate::sign::rgba(SIDE), width: SIDE as u32, height: SIDE as u32 }
 }
 
 static GLYPHS: glyphs::Glyphs = glyphs::Glyphs {

@@ -218,6 +218,16 @@ impl Desk {
         matches!(self.step, Step::Look | Step::Guide)
     }
 
+    /// The pictures are there, and what they say is being worked out.
+    pub fn working(&self) -> bool {
+        matches!(self.step, Step::Work(_))
+    }
+
+    /// The scanner has to go off and on again, for the light the guide needs.
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
+
     /// The scanner should have its light for the board.
     pub fn guiding(&self) -> bool {
         self.step == Step::Guide
@@ -405,7 +415,7 @@ pub fn act(shared: &Shared, what: &str, query: &str) -> Option<Result<(), String
                 if what == "board" {
                     let target = if query == "printed" { solve::printed() } else { solve::dotted() };
                     s.desk.guide = s.desk.store.as_ref().map(|store| Guide::new(store.current(), target));
-                    (s.desk.waiting, s.wanted) = (s.phase == "on", s.phase == "off");
+                    s.desk.waiting = s.phase == "on";
                 }
             }
         }),
@@ -473,11 +483,8 @@ fn next(shared: &Shared) -> Option<(Work, u64)> {
         if s.quit {
             return None;
         }
-        if s.desk.waiting && s.phase == "off" {
-            (s.desk.waiting, s.wanted) = (false, true);
-        }
         // The scanner was stopped before there were enough pictures.
-        if s.desk.looking() && !s.desk.waiting && !s.wanted && s.phase == "off" {
+        if s.desk.looking() && !s.wanted && s.phase == "off" {
             let enough = s.desk.guide.as_ref().map_or(s.desk.shots.len() >= FEWEST, |g| g.shots.len() >= guide::ENOUGH);
             if enough {
                 s.desk.step = Step::Work(0.0);
@@ -671,10 +678,14 @@ pub mod tests {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             };
-            assert!(!shared.lock().wanted && shared.lock().desk.guiding());
+            assert!(shared.lock().desk.waiting() && shared.lock().desk.guiding());
             assert!(act(&shared, "use", "factory").unwrap().is_err());
             assert!(act(&shared, "check", "").unwrap().is_err() && act(&shared, "finish", "").unwrap().is_err());
-            shared.update(|s| s.phase = "off");
+            // Stopped in that moment: it does not come on again.
+            shared.update(|s| (s.phase, s.wanted) = ("off", false));
+            is(&|s| s.desk.step == Step::Idle && !s.wanted && !s.desk.waiting());
+            act(&shared, "board", "").unwrap().unwrap();
+            assert!(!shared.lock().desk.waiting());
             is(&|s| s.wanted && s.color && s.desk.guiding());
             shared.update(|s| s.phase = "on");
 

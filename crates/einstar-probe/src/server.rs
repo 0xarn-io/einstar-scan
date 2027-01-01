@@ -22,6 +22,7 @@ pub fn state_json(s: &State) -> Value {
     let round = |v: f64| (v * 1000.0).round() / 1000.0;
     json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "process": std::process::id(),
         "seq": s.seq,
         "scanner": s.scanner,
         "phase": s.phase,

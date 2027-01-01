@@ -57,6 +57,7 @@
 //!                            unless given; without a scanner those can still be opened.
 //!                            --replay plays a capture instead of using the scanner, and
 //!                            needs --calibration
+//!   einstar-probe --app      the same in a window of its own, with the same options
 //!   einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png]
 //!                            run one command in the live view that is running, and print
 //!                            the answer as JSON. --with also takes JSON, or - to read it.
@@ -72,6 +73,7 @@
 //!                            scans or --replay. The scanner itself needs --live, which
 //!                            goes on and turns the lights off when an agent is killed
 //!   einstar-probe --json     print one JSON document instead of text
+//!   einstar-probe --version  print which version this is
 //!
 //! Without --capture or --live only the getters in `QUERIES` are sent. Those two change
 //! volatile settings only. Flash can only be read, never written, and
@@ -99,6 +101,7 @@ mod depth;
 mod exstar;
 mod finish;
 mod frames;
+mod front;
 mod gpu;
 mod joiner;
 mod landmarks;
@@ -546,6 +549,7 @@ struct Options {
     /// In one of its own.
     headless: bool,
     commands: bool,
+    version: bool,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -583,6 +587,7 @@ fn parse_args() -> Result<Options, String> {
         job: None,
         headless: false,
         commands: false,
+        version: false,
     };
     let (mut with, mut confirm, mut out, mut port_given) = (Vec::new(), false, None, false);
     let mut args = std::env::args().skip(1);
@@ -646,6 +651,7 @@ fn parse_args() -> Result<Options, String> {
             "--out" => out = Some(args.next().ok_or("--out needs a file, or a new folder")?),
             "--headless" => o.headless = true,
             "--commands" => o.commands = true,
+            "--version" => o.version = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -698,9 +704,13 @@ fn parse_args() -> Result<Options, String> {
 
 fn main() {
     let mut opts = parse_args().unwrap_or_else(|e| {
-        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --match SCAN OTHER\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands");
+        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --match SCAN OTHER\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
         std::process::exit(2);
     });
+    if opts.version {
+        println!("einstar-probe {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if opts.commands {
         println!("{:#}", commands::COMMANDS.iter().map(commands::Command::describe).collect::<Value>());
         return;
@@ -720,7 +730,7 @@ fn main() {
         log::begin(&opts.scans);
     }
     if opts.app {
-        app::run(move || work(&opts));
+        app::run(opts.port, move || work(&opts));
     } else {
         work(&opts);
         log::note("it has ended");

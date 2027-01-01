@@ -19,8 +19,8 @@ References, read them when you get there with `skill_reference {"file": ...}`:
 
 ## Safety
 
-1. **Lights.** `scanner.start`, `scan.start` and `scanner.color_light` (on) switch on bright white
-   light and infrared light. Tell the person before: "I am switching the lights on; do not look into
+1. **Lights.** `scanner.start`, `scan.start`, `scanner.color_light` (on), `calibration.check` and
+   `calibration.guide` switch on bright white light and infrared light. Tell the person before: "I am switching the lights on; do not look into
    the scanner, and keep it pointed at the object." Then give `confirm: true`. Nobody should look
    into the front of the scanner, and it should not point at faces or animals.
 2. **Lights off when done.** Call `scanner.stop` as soon as scanning is over, and check that the
@@ -102,9 +102,9 @@ stuck to the object itself show in both, `scan.match` tells how the two lie to e
 - Join two scans, or scans of both sides of an object, into one.
 - Make a solid with exact faces (STEP), or repair a mesh beyond filling holes.
 - Undo `scan.refine` or `scan.back`; hence the copy.
-- Calibrate the scanner. If straight things come out bent or known measures are off by the same share
-  everywhere, tell the person; do not correct for it by scaling.
-- Open or change projects of other scanning programs.
+- Correct a measure by scaling. If straight things come out bent or known measures are off by the same share
+  everywhere, tell the person and offer `calibration.check`.
+- Open projects of scanning programs other than EXStar, or change one: `exstar.save` always makes a new one.
 
 ## Report
 
