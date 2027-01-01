@@ -127,7 +127,9 @@ pub fn panel(ui: &mut Ui, s: &mut Settings, mesh: Option<&Mesh>, spacing: f64, r
     let pressed = ui.add_enabled_ui(ready && job.is_none(), |ui| ui_kit::button_at(ui, "make mesh", rect, &label, if done { Button::Normal } else { Button::Primary }).clicked()).inner;
     if let Some(share) = job {
         let bar = Rect::from_min_max(rect.left_bottom() - vec2(0.0, 3.0), rect.max);
-        ui.painter().rect_filled(bar.with_max_x(bar.left() + bar.width() * share.clamp(0.0, 1.0) as f32), 1.5, t.form_primary);
+        // The button is off meanwhile, and half as strong.
+        let button = solidcraft_theme::composite(if done { t.control_fill } else { t.form_primary_fill }.gamma_multiply(0.5), t.panel);
+        ui.painter().rect_filled(bar.with_max_x(bar.left() + bar.width() * share.clamp(0.0, 1.0) as f32), 1.5, crate::themes::readable(t.form_primary, button, 2.5));
     }
     if let Some(m) = mesh {
         ui.add_space(t.space_6);

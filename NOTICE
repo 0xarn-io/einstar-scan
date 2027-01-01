@@ -9,7 +9,8 @@ LICENSE-APACHE. That holds for everything but these parts, which are by others, 
 SolidCraft (https://github.com/tangency-labs/solidcraft)
   Copyright (c) 2026 SolidCraft contributors. MIT OR Apache-2.0.
   vendor/solidcraft: see README.md, LICENSE-MIT, LICENSE-APACHE and NOTICE there.
-  SolidCraft's name, logo, app icon and icon artwork are under a licence of their
+  crates/einstar-app/themes: its theme files. Some carry palettes by others, named in vendor/solidcraft/README.md.
+  SolidCraft's name (but for the theme "SolidCraft 95"), logo, app icon and icon artwork are under a licence of their
   own and are not used here.
 
 solidcore (part of SolidCraft)

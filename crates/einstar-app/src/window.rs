@@ -12,7 +12,6 @@ use solidcraft_theme::{AccentRamp, TabAccent, Tokens};
 use solidcraft_ui_kit::app_bar::{self, Control};
 use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::ribbon::{self, ButtonSize};
-use solidcraft_ui_kit::view_compass::{self, Compass, Drag, ViewAction, ViewAxes};
 use solidcraft_ui_kit::window_chrome::{self, TitleBar};
 use solidcraft_ui_kit::{self as ui_kit, toast, BackingTooltipExt as _, Container, Item, Menu, Panel, Segments, Slider, StatusTone, Surface, WorkspaceOptions, SHELL_GAP};
 use solidcraft_window_gpu::runner::{self, App, Created, Frame, RunOptions};
@@ -26,6 +25,9 @@ use crate::add::{self, Places, Press as Add};
 use crate::status::{day, scan_title, size, Adding, Do, Status, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
 use crate::view::{Tool, View};
 use crate::prefs::{self, Prefs};
+use crate::body::Body;
+use crate::navigator::{self, Act, Corner, Navigator};
+use crate::themes::{in_view, readable};
 use crate::{look, make, stickers, Gpu, Host, Marker};
 
 pub const NAME: &str = "Einstar Scan";
@@ -37,8 +39,6 @@ const KNOWN_STICKER: Color32 = Color32::from_rgb(196, 168, 255);
 const BAR: f32 = app_bar::HEIGHT;
 const RIBBON: f32 = ribbon::GROUP_HEIGHT + 2.0 * ribbon::CARD_INSET;
 const STRIP: f32 = 34.0;
-/// The compass's circle, and the room it takes.
-const COMPASS: f32 = 49.5;
 const PICTURES: [(usize, &str); 4] = [(DEPTH, "Depth"), (COLOR, "Colour"), (LEFT, "Left infrared"), (RIGHT, "Right infrared")];
 /// What surfaces can be coloured by.
 const COLOURS: [(Colours, &str, &str); 4] =
@@ -165,7 +165,7 @@ struct Window {
     /// What to say about a file that was written; None when that was given up.
     files: (Sender<Result<Option<String>, String>>, Receiver<Result<Option<String>, String>>),
     saving: bool,
-    compass: Drag,
+    navigator: Navigator,
     /// The card for calibrations is open in place of the settings.
     calibrating: bool,
     /// The card for the mesh is open in place of the settings, and what was chosen on it.
@@ -238,7 +238,7 @@ impl Window {
             first_tag: 0,
             files: channel(),
             saving: false,
-            compass: Drag::default(),
+            navigator: Navigator::default(),
             calibrating: false,
             making: false,
             adding: None,
@@ -611,6 +611,7 @@ impl Window {
             "to exstar" => (can(Do::ToExstar) && !self.saving, "Saves the scan with all its frames as a new EXStar project"),
             "calibrate" => (true, "Checks how exactly the scanner measures, and helps to calibrate it"),
             "save" => self.command(self.prefs.save_as()),
+            "save menu" => (can(Do::Save) && !self.saving, "Saves the points or the model as a file: choose the kind"),
             "ply" | "obj" => (can(Do::Save) && !self.saving, "Saves the model as a file, with its colours"),
             "asc" => (can(Do::Save) && !self.saving, "Saves the points as plain text, one in each line"),
             "stl" if self.status.scan.points && !can(Do::SaveStl) => (false, if self.status.scan.make.is_some() { "STL holds triangles; press Mesh first" } else { "STL holds triangles; choose Surface for it" }),
@@ -628,7 +629,7 @@ impl Window {
         ui.painter().rect_filled(bar, 0.0, t.app_bar);
         let mut chosen = None;
         let action = TitleBar { caption_buttons: true, ..Default::default() }.show(ui, bar, |ui, content| {
-            let mut x = app_bar::paint_brand(ui.painter(), content, &|p, at| look::mark(p, at, 17.0, t.form_primary), Some(NAME)) + t.space_12;
+            let mut x = app_bar::paint_brand(ui.painter(), content, &|p, at| look::mark(p, at, 17.0, readable(t.form_primary, t.app_bar, 3.0)), Some(NAME)) + t.space_12;
             let item = |ui: &mut Ui, x: &mut f32, id: &str, control: Control, tip: &str| {
                 let size = app_bar::control_size(ui.ctx(), control);
                 let rect = Rect::from_min_size(pos2(*x, bar.center().y - size.y / 2.0), size);
@@ -682,10 +683,10 @@ impl Window {
             }
             let at = ui.painter().text(pos2(end, content.center().y), Align2::RIGHT_CENTER, self.status.lights(), font.clone(), t.app_bar_text);
             let dot = at.left_center() - vec2(t.space_10, 0.0);
-            ui.painter().circle_filled(dot, 4.0, color);
+            ui.painter().circle_filled(dot, 4.0, readable(color, t.app_bar, 3.0));
             let mut end = dot.x - t.space_16;
             if !self.status.version.is_empty() {
-                end = ui.painter().text(pos2(end, dot.y), Align2::RIGHT_CENTER, format!("v{}", self.status.version), FontId::proportional(t.font_small), t.text_dim).left() - t.space_16;
+                end = ui.painter().text(pos2(end, dot.y), Align2::RIGHT_CENTER, format!("v{}", self.status.version), FontId::proportional(t.font_small), readable(t.text_dim, t.app_bar, 4.5)).left() - t.space_16;
             }
             if let Some((name, _)) = self.status.scan.saved.as_ref().filter(|_| end - x > 60.0) {
                 let laid = ui.painter().layout_job(one_line(&day(name), font, t.app_bar_text, end - x));
@@ -728,6 +729,20 @@ impl Window {
             app_paints: false,
             covers: &[],
         };
+        let saves: Vec<Item> = {
+            let more = self.status.scan.saves.is_some();
+            let kinds = [
+                ("ply", "PLY, with colours…", true),
+                ("asc", "ASC, points as text…", true),
+                ("stl", "STL, for 3D printing…", true),
+                ("obj", "OBJ…", true),
+                ("3mf", "3MF, for 3D printers…", more),
+                ("glb", "GLB with photos…", more),
+                ("photos", "OBJ with photos…", more),
+                ("to exstar", "A project for EXStar…", true),
+            ];
+            kinds.into_iter().filter(|k| k.2).map(|(id, label, _)| Item::action(id, label, "save").on_if(self.command(id).0)).collect()
+        };
         let row = ribbon::Row {
             groups: vec![
                 group("Scanner", "lamp", vec![button("start", if !s.scanner { "Connect" } else if running { "Stop" } else { "Start" }, if running { "stop" } else { "lamp" }, false), button("calibrate", "Calibrate", "target", self.calibrating)]),
@@ -754,11 +769,8 @@ impl Window {
                         button("measure", "Measure", "measure", self.view.tool == Some(Tool::Measure)),
                     ]).collect(),
                 ),
-                group("Save", "export", {
-                    let more = s.scan.saves.is_some();
-                    let kinds = [("ply", "PLY", true), ("stl", "STL", true), ("3mf", "3MF", more), ("obj", "OBJ", true), ("glb", "GLB", more), ("asc", "ASC", true), ("to exstar", "EXStar", true)];
-                    kinds.into_iter().filter(|k| k.2).map(|(id, label, _)| button(id, label, "export", false)).collect()
-                }),
+                // One button that opens the kinds of file; a row of seven alike was too much.
+                group("Save", "export", vec![button("save menu", "Save", "export", false)]),
             ],
             labels: true,
             small_icons: false,
@@ -787,8 +799,12 @@ impl Window {
             },
         };
         let out = card(ui, "ribbon", rect, Surface::Chrome, |ui| ribbon::show(ui, &row, rect.shrink(ribbon::CARD_INSET), &mut |_| None));
+        let mut kind = None;
         for drawn in out.buttons {
             if let Some(id) = row.groups.get(drawn.group).and_then(|g| g.buttons.get(drawn.index)).map(|b| b.id) {
+                if id == "save menu" {
+                    kind = Menu::button_items(&drawn.response, &saves).map(|i| i.id).or(kind);
+                }
                 let tip = match (id, &self.status.scan.unavailable) {
                     ("scan", Some(why)) => format!("Scanning needs a graphics card: {why}"),
                     _ => self.command(id).1.to_string(),
@@ -797,6 +813,9 @@ impl Window {
             }
         }
         drop(row);
+        if let Some(kind) = kind {
+            self.act(&ui.ctx().clone(), &kind);
+        }
         for action in out.actions {
             if let ribbon::Action::Run { id, .. } = action {
                 self.act(&ui.ctx().clone(), &id);
@@ -1048,7 +1067,7 @@ impl Window {
         let t = Tokens::get();
         let (rect, response) = ui.allocate_exact_size(vec2(width, (width * 0.8).round()), Sense::click());
         let p = ui.painter();
-        p.rect_filled(rect, t.radius_sm, Color32::BLACK);
+        p.rect_filled(rect, t.radius_sm, if self.images[k].is_some() { Color32::BLACK } else { t.field });
         let on = self.status.shows(k);
         match &self.images[k] {
             Some(image) => {
@@ -1067,7 +1086,7 @@ impl Window {
                     true if !on => "Colour light off",
                     true => "No picture yet",
                 };
-                p.text(rect.center(), Align2::CENTER_CENTER, why, FontId::proportional(t.font_small), t.text_dim);
+                p.text(rect.center(), Align2::CENTER_CENTER, why, FontId::proportional(t.font_small), readable(t.text_dim, t.field, 4.5));
             }
         }
         let rate = match (on, self.status.fps[k]) {
@@ -1083,7 +1102,7 @@ impl Window {
                 p.galley(place.min, laid, Color32::WHITE);
             }
         }
-        let edge = if self.big == Some(k) || response.hovered() { t.form_primary } else { t.border };
+        let edge = if self.big == Some(k) || response.hovered() { readable(t.form_primary, t.panel, 2.5) } else { t.border };
         p.rect_stroke(rect, t.radius_sm, Stroke::new(1.0, edge), StrokeKind::Inside);
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
@@ -1151,13 +1170,15 @@ impl Window {
             return;
         }
         let width = room.width().clamp(120.0, 360.0);
-        // In the middle, but beside the compass when it gets narrow.
-        let x = room.center().x + ((2.0 * COMPASS + 2.0 * SHELL_GAP) / 2.0).min((room.width() - width) / 2.0).max(0.0);
+        // In the middle of the view, but beside what stands in its corner when it gets narrow.
+        let aside = ((room.width() - width) / 2.0).max(0.0);
+        let x = room.center().x + (self.view.free.center().x - room.center().x).clamp(-aside, aside);
         let rect = Rect::from_center_size(pos2(x, room.top() + 24.0), vec2(width, 48.0));
         let p = ui.painter();
+        let clear = |color| readable(color, t.overlay, 4.5);
         // With the lights off there is no distance to tell.
         let mut below = if found.is_some() { rect.bottom() + 8.0 } else { rect.top() };
-        if let Some((next, color)) = said {
+        if let Some((next, color)) = said.map(|(next, color)| (next, clear(color))) {
             // Seen from where one stands with the scanner.
             let widest = 2.0 * (rect.center().x - room.left()).min(room.right() - rect.center().x) - 28.0;
             let mut job = egui::text::LayoutJob::simple(next, ui_kit::type_face::semibold(t.font_title), color, widest.clamp(120.0, 520.0));
@@ -1172,7 +1193,7 @@ impl Window {
         // Programs without a list do not look for any.
         let seen = if self.markers.is_empty() || self.calibrating { String::new() } else { self.status.in_view() };
         if !seen.is_empty() {
-            let color = if self.status.seen.is_some() { t.text } else { t.warning };
+            let color = clear(if self.status.seen.is_some() { t.text } else { t.warning });
             let laid = p.layout_no_wrap(seen, FontId::proportional(t.font_label), color);
             let card = Rect::from_center_size(pos2(rect.center().x, below + 13.0), vec2(laid.size().x + 24.0, 26.0));
             p.rect(card, t.radius_lg, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
@@ -1193,28 +1214,33 @@ impl Window {
         }
     }
 
+    /// What stands in the corner of the 3D view, and what is pressed on it.
     fn compass(&mut self, ui: &mut Ui, centre: Pos2, now: f64) {
-        let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| p.distance(centre) <= COMPASS + 24.0 && !Menu::any_open(ui.ctx()));
-        let free = hover.is_some() && ui.ctx().layer_id_at(hover.unwrap_or_default()).is_none_or(|l| l == ui.layer_id());
-        let turned = view_compass::orbit(ui, &mut self.compass, free, |p| p.distance(centre) <= COMPASS);
-        if let Some(step) = turned.step {
-            self.view.turn(step.dx, step.dy, now);
+        let (set, axes) = (self.prefs.navigator().clone(), self.view.camera.axes());
+        let free = !Menu::any_open(ui.ctx());
+        match self.navigator.show(ui, &set, axes, centre, free) {
+            Some(Act::Drag(dx, dy)) => self.view.turn(dx, dy, now),
+            Some(Act::Axis(direction)) => self.view.snap(direction, set.fit, now),
+            Some(Act::Side(direction)) => self.view.face(direction, set.fit, now),
+            Some(Act::Turn(turn)) => self.view.turn_by(turn, set.fit, now),
+            Some(Act::Home) => self.view.home(now),
+            Some(Act::Solid(solid)) => self.prefs.navigator().solid = solid,
+            Some(Act::Corner(corner)) => self.prefs.navigator().corner = corner,
+            Some(Act::UseScan) => self.use_scan(now),
+            Some(Act::Preferences) => self.prefs.open_page(&self.status, "prefs:page:Navigation"),
+            None => {}
         }
-        let a = self.view.camera.axes();
-        let shown = Compass {
-            clip: ui.clip_rect(),
-            centre,
-            axes: ViewAxes { right: a.right, up: a.up, back: a.back },
-            hover: hover.filter(|_| free),
-            orbiting: turned.orbiting,
-            snap_hint: false,
-            home_label: "Home view".into(),
-            turn_around_label: None,
-        };
-        match view_compass::show(ui, &shown) {
-            Some(ViewAction::Snap { direction, .. }) => self.view.snap(direction, now),
-            Some(ViewAction::Home) => self.view.home(now),
-            _ => {}
+    }
+
+    /// Keeps a small copy of the scan that is open, to stand in the corner.
+    fn use_scan(&mut self, now: f64) {
+        let made = self.host.model().ok_or_else(|| "Open a scan first".to_string()).and_then(|m| Body::of_scan(&*m));
+        match made {
+            Ok(body) => {
+                let set = self.prefs.navigator();
+                (set.body, set.scan, set.solid) = (Some(Arc::new(body)), true, true);
+            }
+            Err(why) => self.notice = Some((why, now + 8.0, true)),
         }
     }
 
@@ -1305,9 +1331,9 @@ impl Window {
             let lost = self.status.lost();
             let (text, color) = match self.status.progress() {
                 text if text.is_empty() => (if self.desk.busy() { "Calibrating" } else { "Ready" }.to_string(), t.text_dim),
-                text => (text, if lost { t.error } else { t.text }),
+                text => (text, if lost { readable(t.error, t.panel, 4.5) } else { t.text }),
             };
-            let dot = if lost { t.error } else if self.status.scan.on && !self.status.scan.resting { t.agent_ok } else { t.icon.gamma_multiply(0.5) };
+            let dot = if lost { readable(t.error, t.panel, 3.0) } else if self.status.scan.on && !self.status.scan.resting { readable(t.agent_ok, t.panel, 3.0) } else { t.icon.gamma_multiply(0.5) };
             ui.painter().circle_filled(room.left_center() + vec2(5.0, 0.0), 4.0, dot);
             ui.painter().with_clip_rect(room).text(room.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, text, ui_kit::type_face::medium(t.font_label), color);
         });
@@ -1376,6 +1402,7 @@ impl Window {
         match ask {
             Some(prefs::Ask::Folder) => show_folder(&self.host.scans().0),
             Some(prefs::Ask::Calibrate) if !self.calibrating => self.act(ctx, "calibrate"),
+            Some(prefs::Ask::UseScan) => self.use_scan(now),
             _ => {}
         }
         self.prefs.wear(ctx);
@@ -1387,6 +1414,7 @@ impl Window {
             (self.view.grid, self.view.dirty) = (self.prefs.grid(), true);
         }
         self.view.wheel = self.prefs.wheel();
+        self.view.glide = self.prefs.navigator().time();
         // The last scan, as soon as nothing else is open.
         let mut last = None;
         if self.prefs.started() && self.status.scan.unavailable.is_none() && self.command("open").0 {
@@ -1571,7 +1599,9 @@ impl Window {
 
     /// What is drawn around and measured, over the picture.
     fn marks(&self, ui: &Ui) {
-        let (p, blue) = (ui.painter(), Color32::from_rgb(110, 172, 235));
+        let (p, blue) = (ui.painter(), in_view(Color32::from_rgb(110, 172, 235)));
+        // These lines cross the model and what is behind it: they have some of the ground beside them.
+        let beside = Stroke::new(5.0, Tokens::view().viewport_top.gamma_multiply(0.6));
         let axes = self.view.camera.axes();
         let Some(scene) = self.drawing.as_ref().map(|d| &d.scene) else { return };
         // Stickers say nothing about how two scans fit, and may belong to the other one.
@@ -1592,10 +1622,12 @@ impl Window {
             }
         }
         if self.view.outline.len() > 1 {
+            p.add(Shape::closed_line(self.view.outline.clone(), beside));
             p.add(Shape::closed_line(self.view.outline.clone(), Stroke::new(2.0, blue)));
         }
         let at: Vec<Pos2> = self.view.ends.iter().filter_map(|e| self.view.on_screen(*e)).collect();
         if let ([a, b], Some(d)) = (&at[..], self.view.distance_between()) {
+            p.line_segment([*a, *b], beside);
             p.line_segment([*a, *b], Stroke::new(2.0, blue));
             let t = Tokens::get();
             let far = p.layout_no_wrap(format!("{:.2} mm", crate::camera::length(d)), ui_kit::type_face::semibold(t.font_title), t.text);
@@ -1609,7 +1641,7 @@ impl Window {
         for (k, place) in self.marked().iter().flat_map(|&k| &self.places[k]).enumerate() {
             if let Some(at) = self.view.on_screen(*place) {
                 p.circle(at, 10.0, blue, Stroke::new(1.5, Color32::WHITE));
-                p.text(at, Align2::CENTER_CENTER, k + 1, ui_kit::type_face::semibold(Tokens::get().font_label), Color32::from_rgb(20, 28, 40));
+                p.text(at, Align2::CENTER_CENTER, k + 1, ui_kit::type_face::semibold(Tokens::get().font_label), readable(Color32::from_rgb(20, 28, 40), blue, 4.5));
             }
         }
         for a in at {
@@ -1639,7 +1671,7 @@ impl Window {
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, "The 3D view needs a graphics card", FontId::proportional(16.0), Tokens::get().text);
             return;
         };
-        let on_compass = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| p.distance(compass) <= COMPASS + 24.0);
+        let on_compass = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| self.prefs.navigator().covers(compass, p));
         let outline = self.view.handle(&response, rect, &d.scene, on_compass || Menu::any_open(ui.ctx()));
         if self.view.tool.is_some() {
             response.on_hover_cursor(egui::CursorIcon::Crosshair);
@@ -1680,7 +1712,7 @@ impl Window {
     }
 
     fn big_picture(&mut self, ui: &mut Ui, k: usize, rect: Rect, free: Rect) {
-        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(24, 27, 33));
+        ui.painter().rect_filled(rect, 0.0, Tokens::view().viewport_top);
         let width = free.width().min(free.height() / 0.8).max(50.0).floor();
         let place = Rect::from_center_size(free.center(), vec2(width, width * 0.8));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place));
@@ -1849,7 +1881,10 @@ fn tag(p: &egui::Painter, corners: &[Pos2], id: Option<u64>, color: Color32) {
         let laid = p.layout_no_wrap(id.to_string(), ui_kit::type_face::medium(font), white);
         let place = anchor.anchor_size(at, laid.size());
         if side <= 30.0 {
-            p.rect_filled(place.expand2(vec2(7.0, 3.0)), 7.0, Tokens::get().overlay.gamma_multiply(near));
+            let t = Tokens::get();
+            p.rect_filled(place.expand2(vec2(7.0, 3.0)), 7.0, t.overlay.gamma_multiply(near));
+            p.galley_with_override_text_color(place.min, laid, t.text.gamma_multiply(near));
+            return;
         }
         p.galley(place.min, laid, white);
     }
@@ -1975,7 +2010,11 @@ impl App for Window {
         let cards = Rect::from_min_max(pos2(space.left(), ribbon.bottom() + SHELL_GAP), pos2(space.right(), space.bottom() - STRIP - SHELL_GAP));
         // What the cards leave free.
         let free = Rect::from_min_max(cards.min + vec2(self.settings_width + 2.0 * SHELL_GAP, 0.0), cards.max - vec2(self.pictures_width + 2.0 * SHELL_GAP, SHELL_GAP));
-        let compass = pos2(free.right() - COMPASS - SHELL_GAP, free.top() + COMPASS + SHELL_GAP);
+        let set = self.prefs.navigator();
+        let (corner, half) = (set.corner, set.half());
+        // At the bottom it stands above the bar there when there is no room beside that.
+        let low = if free.width() < 640.0 && matches!(corner, Corner::BottomLeft | Corner::BottomRight) { 44.0 } else { 0.0 };
+        let compass = set.place(Rect::from_min_max(free.min, free.max - vec2(0.0, low)), SHELL_GAP);
 
         let guided = self.calibrating && self.desk.guide.is_some();
         self.view.free = free;
@@ -1993,10 +2032,15 @@ impl App for Window {
             }
         }
         if !guided {
-            // Beside the compass, or under it when that is too narrow.
-            let beside = Rect::from_min_max(free.min, pos2(compass.x - COMPASS - 2.0 * SHELL_GAP, free.bottom()));
-            let under = Rect::from_min_max(pos2(free.left(), compass.y + COMPASS + SHELL_GAP), free.max);
-            self.gauge(ui, if beside.width() < 200.0 { under } else { beside });
+            // Beside what stands in the corner, or under it when that is too narrow.
+            let (left, right) = (compass.x - half - 2.0 * SHELL_GAP, compass.x + half + 2.0 * SHELL_GAP);
+            let beside = match corner {
+                Corner::TopLeft => Rect::from_min_max(pos2(right, free.top()), free.max),
+                Corner::TopRight => Rect::from_min_max(free.min, pos2(left, free.bottom())),
+                Corner::BottomLeft | Corner::BottomRight => free,
+            };
+            let under = Rect::from_min_max(pos2(free.left(), compass.y + half + SHELL_GAP), free.max);
+            self.gauge(ui, if beside.width() < 200.0 && beside != free { under } else { beside });
         }
         self.title_bar(ui, Rect::from_min_max(whole.min, pos2(whole.right(), top)));
         self.ribbon(ui, ribbon);
@@ -2024,6 +2068,7 @@ impl App for Window {
         self.keys(&ctx);
         self.leaving(&ctx, now);
         window_chrome::resize_zones(ui);
+        navigator::settle(&ctx);
     }
 }
 

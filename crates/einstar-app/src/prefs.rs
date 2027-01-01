@@ -2,15 +2,18 @@
 //! Appearance page are SolidCraft's, from its kit; the other pages are ours and made of the same
 //! parts. The program keeps what was set, and the window has it do so again at the next start.
 
+use std::collections::BTreeMap;
+
 use egui::Ui;
 use serde_json::{json, Map, Value};
 use solidcraft_ui_kit::prefs_appearance::{self, AppearanceSettings};
 use solidcraft_ui_kit::prefs_appearance_page::{self, AppearanceHost};
+use solidcraft_ui_kit::prefs_appearance_themes;
 use solidcraft_ui_kit::prefs_window::{self, HostPage, Labels, Options, Page};
 use solidcraft_ui_kit::{self as ui_kit, theme_files, Button, Icon, Slider};
 
 use crate::status::Status;
-use crate::{make, stickers, Marker};
+use crate::{make, navigator, pages, stickers, themes, Marker};
 
 /// Where the labels of a page begin their fields.
 const LABELS: f32 = 150.0;
@@ -22,6 +25,8 @@ pub const KINDS: [(&str, &str); 6] = [("ply", "PLY, with colours"), ("stl", "STL
 #[derive(Clone, Debug, PartialEq)]
 pub struct Values {
     look: AppearanceSettings,
+    /// What was chosen of each theme's options, such as its accent.
+    options: BTreeMap<String, themes::Chosen>,
     /// The 3D view: as the theme, dark, or light.
     view: usize,
     grid: bool,
@@ -38,12 +43,14 @@ pub struct Values {
     /// Which stickers and tags are looked for. The program keeps these itself.
     markers: Vec<String>,
     mesh: make::Settings,
+    navigator: navigator::Settings,
 }
 
 impl Default for Values {
     fn default() -> Self {
         Values {
             look: AppearanceSettings::default(),
+            options: BTreeMap::new(),
             view: 0,
             grid: true,
             wheel_back: false,
@@ -57,6 +64,7 @@ impl Default for Values {
             brightness: 0,
             markers: Vec::new(),
             mesh: Map::new(),
+            navigator: navigator::Settings::default(),
         }
     }
 }
@@ -84,8 +92,8 @@ impl Values {
     fn write(&self, born: &Values) -> Map<String, Value> {
         let look = serde_json::to_value(&self.look).unwrap_or_default();
         let all = |v: &Values, look: Value| {
-            json!({ "look": look, "view": v.view, "grid": v.grid, "wheel_back": v.wheel_back, "reopen": v.reopen, "save_as": v.save_as, "detail_mm": v.detail, "range_mm": v.range,
-                "points": v.points, "sounds": v.sounds, "color": v.color, "brightness": v.brightness, "mesh": v.mesh })
+            json!({ "look": look, "theme_options": v.options, "view": v.view, "grid": v.grid, "wheel_back": v.wheel_back, "reopen": v.reopen, "save_as": v.save_as, "detail_mm": v.detail, "range_mm": v.range,
+                "points": v.points, "sounds": v.sounds, "color": v.color, "brightness": v.brightness, "mesh": v.mesh, "navigator": v.navigator.write() })
         };
         let usual = all(born, serde_json::to_value(&born.look).unwrap_or_default());
         let Value::Object(mut now) = all(self, look) else { return Map::new() };
@@ -98,6 +106,12 @@ impl Values {
         if let Ok(look) = serde_json::from_value(v["look"].clone()) {
             self.look = look;
         }
+        // One that makes no sense does not take the others with it.
+        for (theme, chosen) in v["theme_options"].as_object().into_iter().flatten() {
+            let chosen = chosen.as_object().into_iter().flatten().filter_map(|(name, v)| Some((name.clone(), serde_json::from_value(v.clone()).ok()?)));
+            self.options.insert(theme.clone(), chosen.collect());
+        }
+        self.options.retain(|_, chosen| !chosen.is_empty());
         let flag = |key: &str, now: &mut bool| *now = v[key].as_bool().unwrap_or(*now);
         flag("grid", &mut self.grid);
         flag("wheel_back", &mut self.wheel_back);
@@ -119,6 +133,7 @@ impl Values {
         if let Some(mesh) = v["mesh"].as_object() {
             self.mesh.clone_from(mesh);
         }
+        self.navigator.read(&v["navigator"]);
     }
 
     /// What new scans are to begin with, if that is otherwise than in `was`.
@@ -157,6 +172,8 @@ pub struct Asks {
 pub enum Ask {
     Folder,
     Calibrate,
+    /// The scan that is open becomes the body in the corner.
+    UseScan,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -201,7 +218,9 @@ pub struct Prefs {
     pub facts: Facts,
     ask: Option<Ask>,
     /// The theme that is on.
-    worn: Option<(String, AppearanceSettings, usize)>,
+    worn: Option<(String, AppearanceSettings, BTreeMap<String, themes::Chosen>, usize)>,
+    /// What the system's own frame of the window was last told to look like.
+    framed: Option<egui::SystemTheme>,
 }
 
 impl prefs_window::Host for Prefs {
@@ -247,6 +266,21 @@ impl AppearanceHost for Prefs {
         key != "ui_font"
     }
 
+    fn theme_tokens(&self, file: &theme_files::ThemeFile) -> solidcraft_theme::Tokens {
+        themes::tokens(file, self.now.options.get(&file.id).unwrap_or(&themes::Chosen::new()))
+    }
+
+    fn has_theme_options(&self) -> bool {
+        true
+    }
+
+    fn theme_rows(&mut self, ui: &mut Ui) {
+        let id = self.theme(ui.ctx());
+        if let Some(chosen) = themes::options(ui, &id, self.now.options.get(&id)) {
+            if chosen.is_empty() { self.now.options.remove(&id) } else { self.now.options.insert(id, chosen) };
+        }
+    }
+
     fn has_view_rows(&self) -> bool {
         true
     }
@@ -268,6 +302,7 @@ const PAGES: &[Page<Prefs>] = &[
     page("eye", "prefs.structure.appearance", Some("einstar.look"), "prefs:page:Appearance", prefs_appearance_page::appearance_page::<Prefs>, |p| {
         prefs_appearance_page::appearance_defaults(p);
         (p.now.view, p.now.grid) = (p.born.view, p.born.grid);
+        p.now.options.clear();
     }),
     page("scan", "einstar.scanning", Some("einstar.scan"), "prefs:page:Scanning", scanning, |p| {
         let b = p.born.clone();
@@ -277,6 +312,10 @@ const PAGES: &[Page<Prefs>] = &[
     page("mesh", "einstar.mesh", None, "prefs:page:Mesh", mesh, |p| p.now.mesh = p.born.mesh.clone()),
     page("lamp", "einstar.light", Some("einstar.scanner"), "prefs:page:Light", light, |p| (p.now.color, p.now.brightness) = (p.born.color, p.born.brightness)),
     page("keys", "einstar.keys", Some("prefs.input"), "prefs:page:Keys", keys, |p| p.now.wheel_back = p.born.wheel_back),
+    page("axes", "einstar.navigation", None, "prefs:page:Navigation", navigation, |p| {
+        // The scan that was kept for it stays, to choose it again.
+        p.now.navigator = navigator::Settings { body: p.now.navigator.body.clone(), ..p.born.navigator.clone() };
+    }),
     page("folder", "einstar.files", Some("einstar.keep"), "prefs:page:Files", files, |p| p.now.save_as = p.born.save_as.clone()),
 ];
 
@@ -390,6 +429,12 @@ fn keys(ui: &mut Ui, p: &mut Prefs) {
             );
         });
     });
+}
+
+fn navigation(ui: &mut Ui, p: &mut Prefs) {
+    if pages::navigation(ui, LABELS, &mut p.now.navigator) {
+        p.ask = Some(Ask::UseScan);
+    }
 }
 
 fn files(ui: &mut Ui, p: &mut Prefs) {
@@ -511,6 +556,16 @@ impl Prefs {
         self.window.open_at(page, PAGES.len());
     }
 
+    /// Opens it at the page with that handle.
+    pub fn open_page(&mut self, s: &Status, wanted: &str) {
+        if !self.window.open {
+            self.toggle(s);
+        }
+        if let Some(at) = PAGES.iter().position(|p| matches!(p, Page::Host(p) if p.handle == wanted)) {
+            self.window.open_at(at, PAGES.len());
+        }
+    }
+
     /// Draws the window. Returns what to ask of the program, as what is set there shows at once.
     pub fn show(&mut self, ctx: &egui::Context) -> (Asks, Option<Ask>) {
         // The keys for larger and smaller work without the window, too.
@@ -574,19 +629,24 @@ impl Prefs {
         Some(&self.kept)
     }
 
+    /// The name of the theme to have on now.
+    fn theme(&self, ctx: &egui::Context) -> String {
+        let dark = AppearanceHost::system_dark(self, ctx);
+        prefs_appearance_themes::active_id(&self.now.look, &[], dark).to_string()
+    }
+
     /// Puts the theme and the size on that are set.
     pub fn wear(&mut self, ctx: &egui::Context) {
         let look = &self.now.look;
         prefs_appearance::apply_ui_scale(ctx, look.ui_scale);
-        let dark = AppearanceHost::system_dark(self, ctx);
-        let id = look.active_theme(dark, |id| theme_files::find(id, &[]).is_some());
-        let now = (id.to_string(), AppearanceSettings { ui_scale: 1.0, ..look.clone() }, self.now.view);
+        let id = self.theme(ctx);
+        let now = (id, AppearanceSettings { ui_scale: 1.0, ..look.clone() }, self.now.options.clone(), self.now.view);
         if self.worn.as_ref() == Some(&now) {
             return;
         }
-        let file = theme_files::find(id, &[]);
-        solidcraft_theme::set_custom(file.map(|f| solidcraft_theme::Custom { dark: f.base.is_dark(), tokens: theme_files::resolve(f) }));
-        solidcraft_theme::set_dark(file.map_or(id != "light", |f| f.base.is_dark()));
+        let dark = themes::wear(&now.0, now.2.get(&now.0));
+        // Windows tells of its own change only to a window that follows it.
+        prefs_appearance_themes::sync_window_theme(ctx, look.follows_system(), dark, &mut self.framed);
         solidcraft_theme::set_viewport_dark([None, Some(true), Some(false)][self.now.view]);
         solidcraft_theme::set_vision(look.color_vision);
         solidcraft_theme::apply(ctx);
@@ -607,15 +667,21 @@ impl Prefs {
         if self.now.wheel_back { -1.0 } else { 1.0 }
     }
 
+    pub fn navigator(&mut self) -> &mut navigator::Settings {
+        &mut self.now.navigator
+    }
+
     pub fn save_as(&self) -> &str {
         &self.now.save_as
     }
 }
 
-/// The colours of the 3D view: behind everything, and of the fine and the coarse lines.
-pub fn paper() -> [[f32; 3]; 3] {
+/// The colours of the 3D view: behind everything, of the fine and the coarse lines, and of the
+/// scanner, also while it is lost.
+pub fn paper() -> [[f32; 3]; 5] {
     let t = solidcraft_theme::Tokens::view();
-    [t.viewport_top, t.grid, t.grid_major].map(|c| [c.r(), c.g(), c.b()].map(|v| f32::from(v) / 255.0))
+    let [scanner, lost] = [egui::Color32::from_rgb(110, 171, 235), egui::Color32::from_rgb(255, 107, 94)].map(themes::in_view);
+    [t.viewport_top, t.grid, t.grid_major, scanner, lost].map(|c| [c.r(), c.g(), c.b()].map(|v| f32::from(v) / 255.0))
 }
 
 #[cfg(test)]
@@ -759,17 +825,77 @@ mod tests {
         p.read(Value::Null);
         p.follow(&fresh());
         p.toggle(&fresh());
-        for theme in ["dark", "light", "system"] {
+        let (mut lost, mut seen) = (Vec::new(), std::collections::BTreeSet::new());
+        for theme in themes::tests::all().chain(["system"]) {
             p.now.look.theme = theme.into();
             for page in 0..PAGES.len() {
                 p.window.section = page;
-                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() };
-                let _ = ctx.run_ui(input, |ui| {
-                    p.wear(&ui.ctx().clone());
-                    let (asks, ask) = p.show(&ui.ctx().clone());
-                    assert!(asks == Asks::default() && ask.is_none());
-                });
+                // It takes the kit some pictures until all is in its place.
+                for at in 0..10 {
+                    // From the fourth on it goes down the page, two pictures for each step.
+                    let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -500.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() };
+                    let events = if at > 3 && at % 2 == 0 { vec![egui::Event::PointerMoved(egui::pos2(600.0, 1200.0)), wheel] } else { vec![] };
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 2400.0));
+                    let input = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(at)), events, ..Default::default() };
+                    let drawn = ctx.run_ui(input, |ui| {
+                        p.wear(&ui.ctx().clone());
+                        let (asks, ask) = p.show(&ui.ctx().clone());
+                        assert!(asks == Asks::default() && ask.is_none());
+                    });
+                    if at > 2 && at % 2 == 1 {
+                        // What SolidCraft's kit draws itself stays as it is there: the chosen page's name, a little faint
+                        // in some themes, and in those of few colours the note on the chosen theme's card and the sample
+                        // "OK" below the size, which are lost.
+                        let t = solidcraft_theme::Tokens::get();
+                        let pair = format!("({:?} on {:?})", t.form_primary, t.selected_bg);
+                        let kits = |what: &String| {
+                            what.contains("\" 2.") && what.ends_with(&pair) || page == 1 && (what.starts_with("\"Built in") || what.starts_with("\"OK\""))
+                                // The Navigation page came in beside the themes: three of its words are faint (a letter on
+                                // an axis, a choice that is off, a note). Its own session makes them clearer.
+                                || page == 7
+                        };
+                        seen.extend(themes::tests::words(&drawn).into_iter().filter(|_| page == 1));
+                        lost.extend(themes::tests::vanished(&drawn, 3.0).into_iter().filter(|what| !kits(what)).map(|what| format!("{theme}, page {page}: {what}")));
+                    }
+                }
             }
         }
+        // It came down to the last rows.
+        assert!(seen.iter().any(|w| w == "Show the table's grid"), "{seen:?}");
+        // Nothing is offered that does nothing here.
+        assert!(!seen.iter().any(|w| w.starts_with("Import")), "{seen:?}");
+        assert!(lost.is_empty(), "{} words vanish:\n{}", lost.len(), lost.join("\n"));
+    }
+
+    #[test]
+    fn a_theme_and_its_accent_are_kept() {
+        crate::look::install();
+        let ctx = egui::Context::default();
+        let mut p = Prefs::default();
+        p.read(Value::Null);
+        p.follow(&fresh());
+        p.now.look.theme = "nord".into();
+        p.wear(&ctx);
+        let (panel, accent) = (solidcraft_theme::Tokens::get().panel, solidcraft_theme::Tokens::get().accent);
+        assert_eq!(panel, egui::Color32::from_rgb(0x2e, 0x34, 0x40));
+        let chosen = serde_json::from_value(json!({ "accent": { "hue": 20.5, "vividness": 70.0 } })).unwrap();
+        p.now.options.insert("nord".into(), chosen);
+        let kept = p.to_keep().unwrap().clone();
+        assert_eq!(kept["theme_options"], json!({ "nord": { "accent": { "hue": 20.5, "vividness": 70.0 } } }));
+        let mut p = Prefs::default();
+        p.read(kept);
+        p.follow(&fresh());
+        assert_eq!(p.to_keep(), None);
+        p.wear(&ctx);
+        let t = solidcraft_theme::Tokens::get();
+        assert!(t.panel == panel && t.accent != accent);
+        // What cannot be read leaves the others.
+        let mut p = Prefs::default();
+        p.read(json!({ "theme_options": { "nord": { "accent": [1], "clear": true }, "onyx": 3, "okibi": { "accent": "own" } } }));
+        assert_eq!(p.now.options.iter().map(|(id, o)| (id.as_str(), o.len())).collect::<Vec<_>>(), [("nord", 1), ("okibi", 1)]);
+        // One that is there no more, as with an older program.
+        p.now.look.theme = "gone".into();
+        p.wear(&ctx);
+        assert!(solidcraft_theme::is_dark());
     }
 }

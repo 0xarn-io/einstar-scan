@@ -6,7 +6,7 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, S
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::{self as ui_kit, type_face, BackingTooltipExt as _, StatusTone};
 
-use crate::Marker;
+use crate::{themes::readable, Marker};
 
 /// The first tags of the family 36h11, row by row from the top left, the highest bit first; 1 is white.
 const PATTERNS: [u64; 7] = [0xd5d628584, 0xd97f18b49, 0xdd280910e, 0xe479e9c98, 0xebcbca822, 0xf31dab3ac, 0x056a5d085];
@@ -77,10 +77,10 @@ fn tile(ui: &mut Ui, kind: &Marker, on: bool, pattern: usize, room: Vec2) -> Res
     p.rect_filled(paper, t.radius_md, fill);
     picture(p, paper.center(), &kind.id, POINTS_PER_MM, pattern);
     if on {
-        p.rect_stroke(paper, t.radius_md, Stroke::new(2.0, t.form_primary), StrokeKind::Outside);
+        p.rect_stroke(paper, t.radius_md, Stroke::new(2.0, readable(t.form_primary, t.dialog_body, 2.5)), StrokeKind::Outside);
         let at = paper.right_top() + vec2(-3.0, 3.0);
         p.circle(at, 8.5, t.form_primary_fill, Stroke::new(1.5, Color32::WHITE));
-        p.line(vec![at + vec2(-3.6, 0.2), at + vec2(-1.0, 2.8), at + vec2(3.8, -2.6)], Stroke::new(1.8, Color32::WHITE));
+        p.line(vec![at + vec2(-3.6, 0.2), at + vec2(-1.0, 2.8), at + vec2(3.8, -2.6)], Stroke::new(1.8, readable(Color32::WHITE, t.form_primary_fill, 3.0)));
     }
     if response.has_focus() {
         p.rect_stroke(paper.expand(3.0), t.radius_md, Stroke::new(1.5, t.text), StrokeKind::Outside);
@@ -169,7 +169,7 @@ pub fn chosen(ui: &mut Ui, kinds: &[Marker], ticked: &[String]) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Look for: {names}")));
     let p = ui.painter().with_clip_rect(rect);
-    p.rect(rect, t.control_radius, if response.hovered() { t.hover } else { t.dialog_body }, Stroke::new(1.0, if response.has_focus() { t.form_primary } else { t.dialog_border }), StrokeKind::Inside);
+    p.rect(rect, t.control_radius, if response.hovered() { t.hover } else { t.dialog_body }, Stroke::new(1.0, if response.has_focus() { readable(t.form_primary, t.dialog_body, 2.5) } else { t.dialog_border }), StrokeKind::Inside);
     let font = FontId::proportional(t.font_label);
     let mut x = rect.left() + 8.0;
     if on.is_empty() {

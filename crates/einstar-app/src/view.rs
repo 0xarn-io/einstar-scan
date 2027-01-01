@@ -82,6 +82,8 @@ pub struct View {
     pub grid: bool,
     /// The table it stands for is known; else it lies under all of the model.
     pub table: bool,
+    /// How long it takes to go to a view that was chosen, in seconds.
+    pub glide: f64,
     /// Which way the wheel zooms, 1 or −1.
     pub wheel: f64,
     rect: Rect,
@@ -118,6 +120,7 @@ impl View {
             dirty: true,
             grid: true,
             table: false,
+            glide: 0.35,
             wheel: 1.0,
             rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
             free: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
@@ -164,20 +167,28 @@ impl View {
     }
 
     fn go(&mut self, to: Camera, now: f64, time: f64) {
-        self.moving = Some(Move::new(self.camera, to, now, time));
+        self.pass(Move::new(self.camera, to, now, time), time);
+    }
+
+    fn pass(&mut self, way: Move, time: f64) {
+        if time > 0.0 {
+            self.moving = Some(way);
+        } else {
+            (self.camera, self.moving) = (way.end(), None);
+        }
         self.dirty = true;
     }
 
     pub fn home(&mut self, now: f64) {
         self.hold(false);
         self.auto = true;
-        self.go(self.start(), now, 0.35);
+        self.go(self.start(), now, self.glide);
     }
 
     pub fn fit(&mut self, now: f64) {
         self.hold(false);
         self.auto = true;
-        self.go(self.framed((self.camera.yaw, self.camera.pitch)), now, 0.35);
+        self.go(Camera { roll: self.camera.roll, ..self.framed((self.camera.yaw, self.camera.pitch)) }, now, self.glide);
     }
 
     /// Something else is drawn from now on: what is being pressed does not count on it, and it is
@@ -204,10 +215,47 @@ impl View {
         (self.grip, self.pressed) = (None, None);
     }
 
-    pub fn snap(&mut self, direction: V3, now: f64) {
+    /// Looks along an axis, seen from the end that `direction` points to. `fit` shows everything.
+    pub fn snap(&mut self, direction: V3, fit: bool, now: f64) {
         self.hold(false);
         let (yaw, pitch) = along_axis(direction);
-        self.go(Camera { yaw, pitch, ..self.camera }, now, 0.35);
+        let to = if fit { self.framed((yaw, pitch)) } else { Camera { yaw, pitch, roll: 0.0, ..self.camera } };
+        self.go(to, now, self.glide);
+    }
+
+    /// Looks straight at a side.
+    pub fn face(&mut self, direction: V3, fit: bool, now: f64) {
+        self.leave(now, fit, |from| from.from_side(direction));
+    }
+
+    /// Turns the view as a whole about the picture's right, its up and towards the viewer. Presses
+    /// that come quickly add up.
+    pub fn turn_by(&mut self, turn: V3, fit: bool, now: f64) {
+        self.leave(now, fit, |from| {
+            let mut to = *from;
+            match turn {
+                // A small step to the side keeps a level view level.
+                [0.0, side, 0.0] if from.roll == 0.0 && side.abs() < 1.0 => to.yaw -= side,
+                _ => to.turn_in_view(turn, from.target),
+            }
+            to
+        });
+    }
+
+    /// Goes to a view that is made from the one there is, or the one it is on the way to.
+    fn leave(&mut self, now: f64, fit: bool, make: impl Fn(&Camera) -> Camera) {
+        let end = self.moving.as_ref().map(|m| (m.end(), m.turns()));
+        self.taken(now);
+        let to = make(&end.map_or(self.camera, |e| e.0));
+        if fit || end.is_some_and(|e| !e.1) {
+            // It also goes elsewhere, so there is no point that could stay.
+            let to = if fit { Camera { roll: to.roll, ..self.framed((to.yaw, to.pitch)) } } else { to };
+            return self.go(to, now, self.glide);
+        }
+        // About the middle of what there is to see, which stays where it is in the picture.
+        let pivot = self.extent().map_or(self.camera.target, |e| e.0);
+        let to = self.camera.turned_to(&to, pivot);
+        self.pass(Move::round(self.camera, to, pivot, now, self.glide), self.glide);
     }
 
     /// Turns the view about the middle of what there is to see, by a drag of so many points.
@@ -321,7 +369,7 @@ impl View {
                 if first && self.auto {
                     self.camera = self.start();
                 } else if self.auto && self.moving.is_none() {
-                    self.camera = self.framed((self.camera.yaw, self.camera.pitch));
+                    self.camera = Camera { roll: self.camera.roll, ..self.framed((self.camera.yaw, self.camera.pitch)) };
                 } else if self.grip.is_none() {
                     self.camera.target = add(self.camera.target, turn(&UPRIGHT, add(middle, before, -1.0)), 1.0);
                 }
@@ -566,6 +614,17 @@ mod tests {
         assert!(v.tool.is_none() && v.ends.is_empty());
         v.pick_up(Some(Tool::Cut));
         assert!(!v.held);
+    }
+
+    #[test]
+    fn a_small_step_keeps_the_view_level_and_a_lean_stays_when_all_is_shown() {
+        let mut v = View::new();
+        v.glide = 0.0;
+        v.turn_by([0.0, 0.157, 0.0], false, 0.0);
+        assert!(v.camera.roll == 0.0 && (v.camera.yaw - (View::new().camera.yaw - 0.157)).abs() < 1e-9, "{:?}", v.camera);
+        v.camera.roll = 0.3;
+        v.fit(1.0);
+        assert!((v.camera.roll - 0.3).abs() < 1e-9, "{:?}", v.camera);
     }
 
     #[test]

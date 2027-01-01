@@ -9,6 +9,7 @@ use solidcraft_ui_kit::{self as ui_kit, type_face, Button, StatusTone};
 
 use crate::camera::{add, cross, dot, unit, V3};
 use crate::status::day;
+use crate::themes::{in_view, readable};
 
 const ORANGE: Color32 = Color32::from_rgb(255, 180, 84);
 const GREEN: Color32 = Color32::from_rgb(127, 220, 154);
@@ -275,7 +276,7 @@ pub fn panel(ui: &mut Ui, desk: &Desk, saving: bool) -> Option<Press> {
     };
     ui.horizontal_top(|ui| {
         let (dot, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
-        ui.painter().circle_filled(dot.center(), 5.0, color);
+        ui.painter().circle_filled(dot.center(), 5.0, readable(color, t.panel, 3.0));
         ui.add(egui::Label::new(RichText::new(title).font(type_face::semibold(t.font_heading)).color(t.text)).wrap());
     });
     ui_kit::status_line(ui, text, StatusTone::Dim);
@@ -293,7 +294,7 @@ pub fn panel(ui: &mut Ui, desk: &Desk, saving: bool) -> Option<Press> {
             (0.0, share)
         };
         let [from, to] = [from, to].map(|k| bar.left() + bar.width() * k.clamp(0.0, 1.0) as f32);
-        ui.painter().rect_filled(Rect::from_x_y_ranges(from..=to, bar.y_range()), 2.5, t.form_primary);
+        ui.painter().rect_filled(Rect::from_x_y_ranges(from..=to, bar.y_range()), 2.5, readable(t.form_primary, t.border, 2.0));
     }
     for [name, value, what] in found.iter().flat_map(|f| &f.numbers) {
         ui.add_space(4.0);
@@ -342,13 +343,13 @@ pub fn panel(ui: &mut Ui, desk: &Desk, saving: bool) -> Option<Press> {
         let mut line = |ui: &mut Ui, name: &str, about: &str, used: bool, fits: bool, does: Press| {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
             let p = ui.painter().with_clip_rect(rect);
-            p.rect_stroke(rect, t.radius_md, Stroke::new(1.0, if used { t.form_primary } else { t.border }), StrokeKind::Inside);
+            p.rect_stroke(rect, t.radius_md, Stroke::new(1.0, if used { readable(t.form_primary, t.panel, 2.5) } else { t.border }), StrokeKind::Inside);
             p.text(rect.left_top() + vec2(8.0, 5.0), Align2::LEFT_TOP, name, FontId::proportional(t.font_label), t.text);
             p.text(rect.left_top() + vec2(8.0, 23.0), Align2::LEFT_TOP, about, FontId::proportional(t.font_small), t.text_dim);
             let end = Rect::from_min_max(pos2(rect.right() - 54.0, rect.top() + 7.0), rect.max - vec2(7.0, 7.0));
             if used {
                 p.rect_filled(end, 0.0, t.panel);
-                p.text(end.right_center(), Align2::RIGHT_CENTER, "In use", type_face::medium(t.font_small), t.form_primary);
+                p.text(end.right_center(), Align2::RIGHT_CENTER, "In use", type_face::medium(t.font_small), readable(t.form_primary, t.panel, 4.5));
             } else if fits && ui_kit::button_at(ui, name, end, "Use", Button::Normal).clicked() {
                 press = Some(does);
             }
@@ -459,7 +460,7 @@ fn shadow(p: &Painter, look: &Look, [x, y]: [f64; 2], size: f64, strength: f32) 
 impl Room {
     /// Draws it all, leaves room for the words above, and turns with the mouse.
     pub fn show(&mut self, ui: &mut Ui, whole: Rect, free: Rect, g: &Guide, now: f64) {
-        let t = Tokens::get();
+        let t = Tokens::view();
         let response = ui.interact(whole, egui::Id::unique("room round the board"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
         if response.dragged() {
             let by = response.drag_delta();
@@ -467,7 +468,7 @@ impl Room {
             self.tip = (self.tip + f64::from(by.y) * 0.006).clamp(0.1, 1.5);
         }
         let p = ui.painter().with_clip_rect(whole);
-        p.rect_filled(whole, 0.0, Color32::from_rgb(46, 52, 64));
+        p.rect_filled(whole, 0.0, t.viewport_top);
         if let Some((at, axes)) = g.scanner {
             let k = 1.0 - (-13.0 * f64::from(ui.input(|i| i.stable_dt)).min(0.1)).exp();
             self.scanner = Some(match self.scanner {
@@ -479,7 +480,7 @@ impl Room {
         }
 
         // The words are read from where one stands with the scanner.
-        let hint = p.layout(g.hint.clone(), type_face::semibold(32.0), if g.hold { GREEN } else { t.text }, (free.width() - 40.0).max(100.0));
+        let hint = p.layout(g.hint.clone(), type_face::semibold(32.0), if g.hold { in_view(GREEN) } else { t.text }, (free.width() - 40.0).max(100.0));
         let below = free.top() + 16.0 + hint.size().y;
         let look = Look::new(self.turn.unwrap_or(0.0), self.tip, Rect::from_min_max(pos2(free.left(), below), free.max));
         let seen = g.scanner.is_some() && self.scanner.is_some();
@@ -532,7 +533,7 @@ impl Room {
             }
             let aways = || g.places.iter().filter(|o| o.toward == place.toward).map(|o| o.away);
             let ends = [aways().fold(f64::MAX, f64::min), aways().fold(0.0, f64::max)].map(|d| look.see(scaled(place.toward, d)));
-            p.line_segment(ends, Stroke::new(1.0, Color32::from_rgba_unmultiplied(163, 171, 186, 56)));
+            p.line_segment(ends, Stroke::new(1.0, in_view(Tokens::view().text_dim).gamma_multiply(0.3)));
         }
         self.since.resize(g.places.len(), None);
         let goal = g.here.or_else(|| g.places.iter().position(|q| q.next)).filter(|k| *k < g.places.len());
@@ -554,7 +555,7 @@ impl Room {
             let size = (look.zoom / deep) as f32;
             if !place.done {
                 self.since[i] = None;
-                p.circle_filled(at, 4.0 * size, Color32::from_rgb(120, 130, 146));
+                p.circle_filled(at, 4.0 * size, in_view(Color32::from_rgb(120, 130, 146)));
                 continue;
             }
             // A tick lands with a little swing when its picture has just been taken.
@@ -569,13 +570,14 @@ impl Room {
             let (long, way) = ((b - a).length(), (b - a).normalized());
             if long > 26.0 {
                 let mut on = ((now * 36.0) % 12.0) as f32;
+                let orange = in_view(ORANGE);
                 // Never endless, however wrong a place is.
                 while on < long.min(4000.0) - 15.0 {
-                    p.circle_filled(a + way * on, 2.0, ORANGE);
+                    p.circle_filled(a + way * on, 2.0, orange);
                     on += 12.0;
                 }
                 let (tail, side) = (b - way * 15.0, Vec2::new(-way.y, way.x) * 9.0);
-                p.add(Shape::convex_polygon(vec![b, tail + side, tail - side], ORANGE, Stroke::NONE));
+                p.add(Shape::convex_polygon(vec![b, tail + side, tail - side], orange, Stroke::NONE));
             }
         }
     }
@@ -588,7 +590,7 @@ impl Room {
         // Where it was last seen, while the board is out of view.
         let faded = |c: Color32| if seen { c } else { c.gamma_multiply(0.3) };
         if let Some(hit) = self.hit().filter(|_| seen) {
-            p.line_segment([look.see(at), look.see(hit)], Stroke::new(2.0, Color32::from_white_alpha(60)));
+            p.line_segment([look.see(at), look.see(hit)], Stroke::new(2.0, Tokens::view().text.gamma_multiply(0.24)));
         }
         let round = |z: f64, share: f64| -> Vec<V3> {
             (0..SIDES)
@@ -643,7 +645,7 @@ impl Room {
 
 /// Exactly the space in which a picture counts, as one solid.
 fn space(p: &Painter, look: &Look, g: &Guide, place: &Place) {
-    let color = if g.hold { GREEN } else { ORANGE };
+    let color = in_view(if g.hold { GREEN } else { ORANGE });
     let wide = g.limits[0].to_radians().tan();
     let a = unit(cross(place.toward, [0.0, 1.0, 0.0]));
     let b = cross(place.toward, a);

@@ -1,5 +1,19 @@
 # Changes
 
+## 0.5.6 (1 January 2027)
+
+- The corner of the 3D view shows the axes or a solid with a side to press for each view, arrows to turn it a quarter
+  and a Home button. The solid is a cube with Front, Top and the others on its sides, or your own scan in small. A
+  right click on it, or the new page Navigation in Preferences, chooses what it shows and in which corner.
+- The view can lean and go over the top, by the arrows. Home makes it level again.
+- Scrolling away as far as it goes no longer makes the scan slide out of the picture.
+- Refine shows how far it is while it matches the tags in the pictures, can be stopped there, and does it faster.
+- All of SolidCraft's themes: 27 with Dark and Light, under Preferences, Appearance. One for day and one for night
+  that change with Windows, an accent colour of your own for each theme, and how clear the cards are in Onyx. The
+  whole window follows, also the calibration page and what is drawn on the model; where a colour would be lost on a
+  theme's background it gets lighter or darker.
+- One Save button in the bar in place of the row of seven: it opens the kinds of file to choose from.
+
 ## 0.5.5 (1 January 2027)
 
 - Gaps and places that need another pass are looked for only when you press Find Gaps. Before, every pause and every

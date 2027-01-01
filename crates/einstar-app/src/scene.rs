@@ -208,8 +208,9 @@ pub struct Look<'a> {
 }
 
 pub struct Scene {
-    /// The colours behind everything, and of the fine and the coarse lines of the grid.
-    pub paper: [[f32; 3]; 3],
+    /// The colours behind everything, of the fine and the coarse lines of the grid, and of the
+    /// scanner, also while it is lost.
+    pub paper: [[f32; 3]; 5],
     device: wgpu::Device,
     queue: wgpu::Queue,
     numbers: wgpu::Buffer,
@@ -330,7 +331,7 @@ impl Scene {
             }),
             device: device.clone(),
             queue: queue.clone(),
-            paper: [[46.0, 52.0, 64.0], [59.0, 65.0, 76.0], [82.0, 89.0, 102.0]].map(|c| c.map(|v| v / 255.0)),
+            paper: [[46.0, 52.0, 64.0], [59.0, 65.0, 76.0], [82.0, 89.0, 102.0], [110.0, 171.0, 235.0], [255.0, 107.0, 94.0]].map(|c| c.map(|v| v / 255.0)),
             numbers,
             bound,
             live_layout,
@@ -528,10 +529,8 @@ impl Scene {
         let (level, spacing) = self.model.as_ref().map_or((crate::camera::UPRIGHT, 1.0), |m| (m.level, m.spacing));
         // Without a colour picture the live surface has no camera colour.
         let mode = if self.model.is_none() && (look.colours == Colours::Quality || look.colours == Colours::Camera && !colored) { Colours::Plain } else { look.colours };
-        let line = match look.scanner {
-            Some((_, true)) => [1.0, 0.42, 0.37, 0.0],
-            _ => [0.43, 0.67, 0.92, 0.0],
-        };
+        let lost = matches!(look.scanner, Some((_, true)));
+        let line = self.paper[if lost { 4 } else { 3 }].map(f64::from);
         let reach = if c.held.is_some() { c.distance } else { 60.0 };
         let [fine, coarse] = [1, 2].map(|k| self.paper[k].map(f64::from));
         let vectors: [[f64; 4]; 12] = [
@@ -544,7 +543,7 @@ impl Scene {
             [k.distortion[4], k.size[0], k.size[1], reach],
             [f64::from(look.size[0]), f64::from(look.size[1]), spacing * 0.7 * f64::from(look.size[1]) / 2.0 / sy, spacing],
             [sx, sy, near, far],
-            line,
+            [line[0], line[1], line[2], 0.0],
             [fine[0], fine[1], fine[2], look.floor],
             [coarse[0], coarse[1], coarse[2], 1.0],
         ];

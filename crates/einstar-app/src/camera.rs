@@ -23,6 +23,11 @@ pub fn unit(a: V3) -> V3 {
     let l = length(a);
     if l > 0.0 { a.map(|v| v / l) } else { a }
 }
+/// A direction turned about an axis of length 1, counterclockwise as seen from its end.
+fn about(axis: V3, angle: f64, v: V3) -> V3 {
+    let (sin, cos) = angle.sin_cos();
+    add(add(v.map(|c| c * cos), cross(axis, v), sin), axis, dot(axis, v) * (1.0 - cos))
+}
 fn mix(a: V3, b: V3, k: f64) -> V3 {
     [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * k)
 }
@@ -59,6 +64,27 @@ pub struct Axes {
     pub back: V3,
 }
 
+impl Axes {
+    fn turned(&self, axis: V3, angle: f64) -> Axes {
+        Axes { right: about(axis, angle, self.right), up: about(axis, angle, self.up), back: about(axis, angle, self.back) }
+    }
+
+    /// The axis and the angle that turn these into others, the short way.
+    fn way(&self, to: &Axes) -> (V3, f64) {
+        let pairs = [(self.right, to.right), (self.up, to.up), (self.back, to.back)];
+        // The turn as a table: row i, column j.
+        let m = |i: usize, j: usize| pairs.iter().map(|(a, b)| b[i] * a[j]).sum::<f64>();
+        let sine = [m(2, 1) - m(1, 2), m(0, 2) - m(2, 0), m(1, 0) - m(0, 1)];
+        let angle = (length(sine) / 2.0).atan2((m(0, 0) + m(1, 1) + m(2, 2) - 1.0) / 2.0);
+        if PI - angle > 1e-3 {
+            return (unit(sine), angle);
+        }
+        // Half a turn: the axis is the only thing that stays, and `sine` is nothing.
+        let k = (0..3).max_by(|a, b| m(*a, *a).total_cmp(&m(*b, *b))).unwrap_or(0);
+        (unit([0, 1, 2].map(|i| m(i, k) + m(k, i) + if i == k { 2.0 } else { 0.0 })), angle)
+    }
+}
+
 /// The view from the scanner itself, which can also lean sideways.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Held {
@@ -72,6 +98,8 @@ pub struct Camera {
     pub target: V3,
     pub yaw: f64,
     pub pitch: f64,
+    /// How far the view leans sideways. Only the arrows round the navigator and a 3D mouse lean it.
+    pub roll: f64,
     pub distance: f64,
     pub held: Option<Held>,
 }
@@ -92,7 +120,7 @@ pub struct Sight<'a> {
 
 impl Camera {
     pub fn new() -> Self {
-        Camera { target: [0.0, 300.0, 0.0], yaw: HOME.0, pitch: HOME.1, distance: 600.0, held: None }
+        Camera { target: [0.0, 300.0, 0.0], yaw: HOME.0, pitch: HOME.1, roll: 0.0, distance: 600.0, held: None }
     }
 
     pub fn axes(&self) -> Axes {
@@ -101,7 +129,67 @@ impl Camera {
         }
         let ((sy, cy), (sp, cp)) = (self.yaw.sin_cos(), self.pitch.sin_cos());
         let (right, back) = ([cy, -sy, 0.0], [-sy * cp, -cy * cp, sp]);
-        Axes { right, up: cross(back, right), back }
+        let level = Axes { right, up: cross(back, right), back };
+        if self.roll == 0.0 { level } else { level.turned(back, self.roll) }
+    }
+
+    /// Looks along these axes.
+    fn set_axes(&mut self, a: &Axes) {
+        let b = a.back;
+        self.pitch = b[2].clamp(-1.0, 1.0).asin();
+        // Straight from above or below, the way the picture stands is all there is to tell the yaw.
+        self.yaw = if b[2].abs() > 1.0 - 1e-9 { (-a.right[1]).atan2(a.right[0]) } else { (-b[0]).atan2(-b[1]) };
+        self.roll = 0.0;
+        let level = self.axes();
+        let roll = dot(a.right, level.up).atan2(dot(a.right, level.right));
+        self.roll = if roll.abs() < 1e-9 { 0.0 } else { roll };
+    }
+
+    /// Turns with everything seen about a point, which stays where it is in the picture. `turn` is
+    /// about the picture's right, its up and towards the viewer, and may go over the top.
+    pub fn turn_in_view(&mut self, turn: V3, pivot: V3) {
+        let (angle, a) = (length(turn), self.axes());
+        if !(angle > 1e-12 && angle.is_finite()) {
+            return;
+        }
+        let axis = unit(add(add(a.right.map(|v| v * turn[0]), a.up, turn[1]), a.back, turn[2]));
+        self.turn_about(axis, angle, pivot);
+    }
+
+    /// The same about an axis of the world.
+    pub fn turn_about(&mut self, axis: V3, angle: f64, pivot: V3) {
+        let now = self.axes().turned(axis, angle);
+        self.target = add(pivot, about(axis, angle, add(self.target, pivot, -1.0)), 1.0);
+        self.set_axes(&now);
+    }
+
+    /// Stands as another one does, with a point staying where it is in the picture.
+    pub fn turned_to(&self, other: &Camera, pivot: V3) -> Self {
+        let (axis, angle) = self.axes().way(&other.axes());
+        Camera { yaw: other.yaw, pitch: other.pitch, roll: other.roll, held: None, target: add(pivot, about(axis, angle, add(self.target, pivot, -1.0)), 1.0), ..*self }
+    }
+
+    /// Looks from where a direction points to, turning the short way. Level if it was level, and
+    /// along an axis of the world always square to it.
+    pub fn from_side(&self, direction: V3) -> Self {
+        let back = unit(direction);
+        let along = back.iter().filter(|c| c.abs() > 1e-6).count() == 1;
+        let (now, mut to) = (self.axes(), *self);
+        to.held = None;
+        if self.roll == 0.0 && back[2].abs() < 1.0 - 1e-6 {
+            (to.yaw, to.pitch) = ((-back[0]).atan2(-back[1]), back[2].asin().clamp(-TOP, TOP));
+            return to;
+        }
+        let axis = cross(now.back, back);
+        let angle = length(axis).atan2(dot(now.back, back));
+        let axis = if length(axis) > 1e-9 { unit(axis) } else { now.up };
+        let mut right = about(axis, angle, now.right);
+        if along {
+            let k = (0..3).max_by(|a, b| right[*a].abs().total_cmp(&right[*b].abs())).unwrap_or(0);
+            right = std::array::from_fn(|i| if i == k { right[k].signum() } else { 0.0 });
+        }
+        to.set_axes(&Axes { right, up: cross(back, right), back });
+        to
     }
 
     pub fn eye(&self) -> V3 {
@@ -146,8 +234,11 @@ impl Camera {
         (drawn > 0.0).then(|| n * f / (n + drawn * (f - n)))
     }
 
-    /// Turns by angles about a point, which stays where it is in the picture.
+    /// Turns by angles about a point, which stays where it is in the picture. A view that leans
+    /// keeps leaning, and still turns the way the pointer goes.
     pub fn orbit(&mut self, dyaw: f64, dpitch: f64, about: V3) {
+        let (sin, cos) = self.roll.sin_cos();
+        let (dyaw, dpitch) = (dyaw * cos + dpitch * sin, dpitch * cos - dyaw * sin);
         let (from, a) = (add(about, self.target, -1.0), self.axes());
         let keep = [dot(from, a.right), dot(from, a.up), dot(from, a.back)];
         self.yaw += dyaw;
@@ -167,6 +258,8 @@ impl Camera {
 
     /// Comes closer to a point, or goes away from it.
     pub fn zoom(&mut self, factor: f64, anchor: V3) {
+        // No farther away than it may go, or what is seen would slide out of the picture there.
+        let factor = factor.min(DISTANCE.end() / self.distance);
         self.target = add(anchor, add(self.target, anchor, -1.0), factor);
         self.distance *= factor;
         // Very close, move ahead instead of shrinking the view to nothing.
@@ -180,7 +273,7 @@ impl Camera {
 
     /// Looks at a ball so that all of it is in the picture.
     pub fn framed((yaw, pitch): (f64, f64), middle: V3, radius: f64, aspect: f64) -> Self {
-        Camera { target: middle, yaw, pitch, distance: radius / (FOV / 2.0).sin() * (1.0 / aspect).max(1.0) * 0.95, held: None }
+        Camera { target: middle, yaw, pitch, roll: 0.0, distance: radius / (FOV / 2.0).sin() * (1.0 / aspect).max(1.0) * 0.95, held: None }
     }
 
     /// Leaves the scanner's view, staying where it was but upright.
@@ -188,6 +281,7 @@ impl Camera {
         if let Some(h) = self.held.take() {
             let b = h.axes.back;
             (self.yaw, self.pitch) = ((-b[0]).atan2(-b[1]), b[2].clamp(-1.0, 1.0).asin().clamp(-TOP, TOP));
+            self.roll = 0.0;
             self.distance *= h.half[0].max(h.half[1]) / (FOV / 2.0).tan();
         }
     }
@@ -220,7 +314,7 @@ impl Camera {
         let over = (1.0 - along * along).sqrt();
         let half = [(along * w + over * h) / 2.0 / s.f, (over * w + along * h) / 2.0 / s.f];
         let axes = Axes { right, up: cross(b, right), back: b };
-        *self = Camera { target: add(e, b, -distance), distance, held: Some(Held { axes, half }), yaw: 0.0, pitch: 0.0 };
+        *self = Camera { target: add(e, b, -distance), distance, held: Some(Held { axes, half }), yaw: 0.0, pitch: 0.0, roll: 0.0 };
         length(add(eye, e, -1.0)) > 0.1 || dot(b, back) < 0.999_999
     }
 }
@@ -231,34 +325,64 @@ pub struct Move {
     to: Camera,
     start: f64,
     time: f64,
+    /// A view that leans, or goes over the top, is turned as a whole: about what and how far.
+    whole: Option<(V3, f64)>,
+    /// The point that stays where it is in the picture meanwhile.
+    pivot: Option<V3>,
 }
 
 impl Move {
     pub fn new(from: Camera, to: Camera, now: f64, time: f64) -> Self {
         // Turn the short way round.
         let turns = ((to.yaw - from.yaw) / (2.0 * PI)).round();
-        Move { from: Camera { yaw: from.yaw + turns * 2.0 * PI, ..from }, to, start: now, time }
+        let whole = (from.roll != 0.0 || to.roll != 0.0).then(|| from.axes().way(&to.axes()));
+        Move { from: Camera { yaw: from.yaw + turns * 2.0 * PI, ..from }, to, start: now, time, whole, pivot: None }
+    }
+
+    /// The same, turning all the way about one point.
+    pub fn round(from: Camera, to: Camera, pivot: V3, now: f64, time: f64) -> Self {
+        Move { whole: Some(from.axes().way(&to.axes())), pivot: Some(pivot), ..Move::new(from, to, now, time) }
+    }
+
+    /// It turns about one point all the way.
+    pub fn turns(&self) -> bool {
+        self.pivot.is_some()
+    }
+
+    /// Where it ends.
+    pub fn end(&self) -> Camera {
+        self.to
     }
 
     /// Where it is now, and whether it has arrived.
     pub fn at(&self, now: f64) -> (Camera, bool) {
         let t = ((now - self.start) / self.time).clamp(0.0, 1.0);
         let (k, a, b) = (t * t * (3.0 - 2.0 * t), &self.from, &self.to);
-        let camera = Camera {
+        if t >= 1.0 {
+            return (*b, true);
+        }
+        let mut camera = Camera {
             target: mix(a.target, b.target, k),
             yaw: a.yaw + (b.yaw - a.yaw) * k,
             pitch: a.pitch + (b.pitch - a.pitch) * k,
+            roll: 0.0,
             distance: a.distance * (b.distance / a.distance).powf(k),
             held: None,
         };
-        (camera, t >= 1.0)
+        if let Some((axis, angle)) = self.whole {
+            camera.set_axes(&a.axes().turned(axis, angle * k));
+            if let Some(pivot) = self.pivot {
+                camera.target = add(pivot, about(axis, angle * k, add(a.target, pivot, -1.0)), 1.0);
+            }
+        }
+        (camera, false)
     }
 }
 
-/// Yaw and pitch that look along an axis, seen from the end that `direction` points to.
+/// Yaw and pitch that look along an axis, or from a corner, seen from the end that `direction` points to.
 pub fn along_axis(direction: V3) -> (f64, f64) {
     let [x, y, z] = direction;
-    if z.abs() > 0.5 { (0.0, TOP * z.signum()) } else { ((-x).atan2(-y), 0.0) }
+    if x.hypot(y) < 1e-6 { (0.0, TOP * z.signum()) } else { ((-x).atan2(-y), unit(direction)[2].asin()) }
 }
 
 #[cfg(test)]
@@ -276,7 +400,7 @@ mod tests {
 
     #[test]
     fn a_point_in_the_picture_is_found_again() {
-        let c = Camera { target: [10.0, -20.0, 30.0], yaw: 0.7, pitch: 0.4, distance: 250.0, held: None };
+        let c = Camera { target: [10.0, -20.0, 30.0], yaw: 0.7, pitch: 0.4, roll: 0.3, distance: 250.0, held: None };
         let p = c.along([0.3, -0.6], 180.0, 1.5);
         let s = on_screen(&c, p, 1.5);
         near(&s[..2], &[0.3, -0.6]);
@@ -313,6 +437,94 @@ mod tests {
             let (yaw, pitch) = along_axis(d);
             assert!(dot(Camera { yaw, pitch, ..Camera::new() }.axes().back, d) > 0.999, "{d:?}");
         }
+    }
+
+    fn same(a: &Axes, b: &Axes) {
+        for (a, b) in [(a.right, b.right), (a.up, b.up), (a.back, b.back)] {
+            near(&a, &b);
+        }
+    }
+
+    #[test]
+    fn four_quarter_turns_come_back_over_the_top() {
+        let pivot = [30.0, -10.0, 5.0];
+        for turn in [[-PI / 2.0, 0.0, 0.0], [PI / 2.0, 0.0, 0.0], [0.0, PI / 2.0, 0.0], [0.0, 0.0, -PI / 2.0]] {
+            let start = Camera::new();
+            let mut c = start;
+            let seen = on_screen(&c, pivot, 1.3);
+            for k in 1..=4 {
+                let before = c.axes();
+                c.turn_in_view(turn, pivot);
+                near(&on_screen(&c, pivot, 1.3), &seen);
+                assert!(length(add(c.axes().right, before.right, -1.0)) + length(add(c.axes().up, before.up, -1.0)) > 1.0, "{turn:?} {k}");
+            }
+            same(&c.axes(), &start.axes());
+            near(&c.target, &start.target);
+        }
+        // Upwards means that more is seen from above.
+        let mut c = Camera { pitch: 0.1, ..Camera::new() };
+        c.turn_in_view([-0.3, 0.0, 0.0], pivot);
+        near(&[c.pitch, c.roll], &[0.4, 0.0]);
+    }
+
+    #[test]
+    fn a_leaning_view_turns_the_way_the_pointer_goes() {
+        // Exactly when looked at from the side. From above a step sideways counts less, as it
+        // does in a level view.
+        for (pitch, most) in [(0.0, 0.01), (Camera::new().pitch, 0.1)] {
+            let leaning = Camera { roll: 1.2, pitch, ..Camera::new() };
+            // What lies nearer than the middle moves with the pointer.
+            let p = leaning.along([0.0, 0.0], 400.0, 1.0);
+            let after = |dyaw, dpitch| {
+                let mut c = leaning;
+                c.orbit(dyaw, dpitch, c.target);
+                on_screen(&c, p, 1.0)
+            };
+            let [x, y, _] = after(0.001, 0.0);
+            assert!(x > 0.0 && y.abs() < x * most, "{pitch}: {x} {y}");
+            let [x, y, _] = after(0.0, 0.001);
+            assert!(y < 0.0 && x.abs() < -y * most, "{pitch}: {x} {y}");
+        }
+    }
+
+    #[test]
+    fn a_side_is_looked_at_squarely() {
+        for roll in [0.0, 0.7, -2.5] {
+            let c = Camera { roll, ..Camera::new() };
+            for d in [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]] {
+                let a = c.from_side(d).axes();
+                assert!(dot(a.back, d) > 0.999_999, "{d:?} {roll}");
+                assert!(a.right.iter().any(|v| v.abs() > 0.999_999), "{d:?} {roll} {a:?}");
+                near(&cross(a.back, a.right), &a.up);
+            }
+            let d = unit([1.0, 2.0, 2.0]);
+            assert!(dot(c.from_side(d).axes().back, d) > 0.999_999);
+        }
+        assert_eq!(Camera::new().from_side([1.0, 2.0, 2.0]).roll, 0.0);
+    }
+
+    #[test]
+    fn a_move_arrives_and_keeps_its_pivot() {
+        let (from, pivot) = (Camera::new(), [40.0, 20.0, 60.0]);
+        for turn in [[0.0, PI, 0.0], [-PI / 2.0, 0.0, 0.0], [0.0, 0.0, PI / 2.0], [0.0, 0.15, 0.0]] {
+            let mut to = from;
+            to.turn_in_view(turn, pivot);
+            let m = Move::round(from, to, pivot, 0.0, 1.0);
+            let seen = on_screen(&from, pivot, 1.3);
+            same(&m.at(0.0).0.axes(), &from.axes());
+            for k in 0..=20 {
+                let (c, arrived) = m.at(f64::from(k) / 20.0);
+                near(&on_screen(&c, pivot, 1.3), &seen);
+                assert_eq!(arrived, k == 20);
+            }
+            same(&m.at(0.999_999_9).0.axes(), &to.axes());
+            assert_eq!(m.at(1.0).0, to);
+        }
+        // From a leaning view home: no jump at either end.
+        let lean = Camera { roll: 2.0, pitch: -0.3, ..from };
+        let m = Move::new(lean, from, 0.0, 1.0);
+        same(&m.at(0.0).0.axes(), &lean.axes());
+        same(&m.at(0.999_999_9).0.axes(), &from.axes());
     }
 
     #[test]

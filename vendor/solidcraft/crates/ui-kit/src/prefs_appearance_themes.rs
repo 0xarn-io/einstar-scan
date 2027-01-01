@@ -490,7 +490,7 @@ fn picker_contents<H: AppearanceHost + ?Sized>(host: &mut H, ui: &mut Ui) {
                 let value = Some(index == 1);
                 high = if state.high == value { None } else { value };
             }
-            if crate::theme_segments(
+            if offered && crate::theme_segments(
                 ui,
                 "imported",
                 &[ThemeSegment::new(tr_by_id("prefs.picker.imported"), Glyph::None, Some(state.count(&entries, "imported", true)))],

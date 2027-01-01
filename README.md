@@ -135,7 +135,8 @@ Tests: `cargo test --release`. They need a graphics card, but no scanner. They t
 ## Licences of what it builds on
 
 - **SolidCraft** (window, theme, camera, how the assistant talks to agents), egui: MIT or Apache-2.0; winit: Apache-2.0. See
-  [vendor/solidcraft/README.md](vendor/solidcraft/README.md) and its `NOTICE`. SolidCraft's name, logo and
+  [vendor/solidcraft/README.md](vendor/solidcraft/README.md) and its `NOTICE`. SolidCraft's themes come with it;
+  the palettes some carry are by others, all named there. Its name (but for the theme "SolidCraft 95"), logo and
   icons are not covered and not used here.
 - **libeinstar**: its notes on how the scanner talks over USB. BSD-3-Clause, see
   [LICENSE-libeinstar](crates/einstar-probe/LICENSE-libeinstar).

@@ -2,6 +2,7 @@
 //! program it belongs to is behind [`Host`]; this crate knows nothing of scanners.
 
 mod add;
+mod body;
 mod calibrate;
 mod camera;
 mod compass;
@@ -9,12 +10,15 @@ mod follow;
 mod hidden;
 mod look;
 mod make;
+mod navigator;
+mod pages;
 mod pictures;
 mod prefs;
 mod scene;
 mod sign;
 mod status;
 mod stickers;
+mod themes;
 mod view;
 mod window;
 

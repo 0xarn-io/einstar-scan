@@ -540,9 +540,15 @@ fn settle(scan: &Scan, recording: &Recording, poses: &mut [Option<Pose>], from: 
     let mut board = Board::default();
     views.iter().for_each(|v| board.learn(&v.pose, &v.stickers));
     let known = board.known();
-    for v in &mut views {
-        if let Some((flat, camera)) = v.flat.take() {
-            v.stickers.extend(rays::stickers(&known, &flat, &camera));
+    let all = views.len();
+    for (n, part) in views.chunks_mut(2 * cores()).enumerate() {
+        if !progress("Matching the tags", (n * 2 * cores()) as f64 / all as f64) {
+            return Err(STOPPED.into());
+        }
+        let more = spread(part.len(), |k| part[k].flat.as_ref().map_or_else(Vec::new, |(flat, camera)| rays::stickers(&known, flat, camera)));
+        for (v, stickers) in part.iter_mut().zip(more) {
+            v.stickers.extend(stickers);
+            v.flat = None;
         }
     }
     let result = improve(&mut views, from, &mut |share| progress("Refining", share))?;
