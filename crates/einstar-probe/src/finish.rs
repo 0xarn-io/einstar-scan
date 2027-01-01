@@ -148,7 +148,7 @@ impl Finish {
         if self.points {
             return Mesh { corners, triangles: Vec::new() };
         }
-        let mut mesh = Mesh::new(corners);
+        let mut mesh = Mesh::new(corners, spacing);
         if let Some(most) = self.holes.most() {
             fill(&mut mesh, spacing, most);
         }
@@ -223,9 +223,12 @@ pub fn rims(open: &[(u32, u32)]) -> Vec<Vec<u32>> {
     rims
 }
 
-/// The same mesh with its holes closed, those up to `most` mm around.
+/// The same mesh with its holes closed, those up to `most` mm around. Where the filling lies
+/// back to back on triangles there were, both go: nothing is in between.
 pub fn filled(mut mesh: Mesh, spacing: f64, most: f64) -> Mesh {
     fill(&mut mesh, spacing, most);
+    mesh.triangles = crate::export::without_doubles(&mesh.triangles);
+    mesh.drop_unused();
     mesh
 }
 
@@ -319,6 +322,18 @@ pub fn ears(points: &[Vec3], around: f64, surface: impl Fn(usize) -> Vec3, mut m
 pub mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_filling_back_to_back_on_the_surface_goes_with_it() {
+        // A tetrahedron without its floor, and a flap of one triangle on one of its edges.
+        let at = |x: u32, y: u32, z: u32| [x * 32 | (y * 32) << 16, z * 32, 0, 0];
+        let corners = vec![at(10, 10, 10), at(30, 10, 10), at(10, 30, 10), at(10, 10, 30), at(40, 40, 40), at(42, 40, 40), at(40, 42, 40)];
+        let mesh = Mesh { corners, triangles: vec![[0, 1, 3], [1, 2, 3], [2, 0, 3], [4, 5, 6]] };
+        let whole = filled(mesh, 1.0, f64::INFINITY);
+        // The filling of the flap is its other side, so it is gone with its corners.
+        assert_eq!((whole.corners.len(), whole.triangles.len()), (4, 4));
+        assert!(open_edges(&whole).is_empty());
+    }
 
     /// Corners and triangles of a ball with a few triangles missing.
     pub fn ball(leave_out: impl Fn(Vec3) -> bool) -> Mesh {

@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use crate::depth::cores;
 use crate::finish::{patches, unmatched, Finish};
 use crate::markers::Ticked;
-use crate::mesh::{position, root, Mesh, SMALLEST_PIECE};
+use crate::mesh::{position, root, smallest_piece, Mesh};
 use crate::stickers::Sticker;
 use crate::track::Pose;
 use crate::volume::{cube, cube_id, tile_of, Corner, Tiles, TILE, TILES};
@@ -598,7 +598,7 @@ impl Parts {
                     tile.shown.clear();
                 }
             });
-            redone = judge(&mut work, &again);
+            redone = judge(&mut work, &again, smallest_piece(self.spacing));
             for tile in work.values() {
                 for (size, _) in tile.size.iter().zip(&tile.shown).filter(|s| *s.1) {
                     (triangles, corners) = (triangles + size[0] as usize, corners + size[1] as usize);
@@ -738,7 +738,7 @@ impl Parts {
 
 /// Finds out which loose pieces are too small to show, across all tiles. Returns the tiles
 /// for which that is news, and those of `again`.
-fn judge(tiles: &mut BTreeMap<u32, Tile>, again: &[u32]) -> Vec<u32> {
+fn judge(tiles: &mut BTreeMap<u32, Tile>, again: &[u32], least: u32) -> Vec<u32> {
     let mut first = HashMap::with_capacity(tiles.len());
     let mut count = 0;
     for (number, tile) in tiles.iter() {
@@ -767,7 +767,7 @@ fn judge(tiles: &mut BTreeMap<u32, Tile>, again: &[u32]) -> Vec<u32> {
     }
     let mut redone = again.to_vec();
     for (number, tile) in tiles.iter_mut() {
-        let shown: Vec<bool> = (first[number]..).take(tile.size.len()).map(|i| size[root(&mut parent, i) as usize] >= SMALLEST_PIECE).collect();
+        let shown: Vec<bool> = (first[number]..).take(tile.size.len()).map(|i| size[root(&mut parent, i) as usize] >= least).collect();
         if tile.shown != shown {
             tile.shown = shown;
             redone.push(*number);

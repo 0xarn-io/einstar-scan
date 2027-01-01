@@ -4,8 +4,11 @@ use crate::calibration::{mul, Vec3};
 use crate::track::Pose;
 use crate::volume::{steps, Corner, GRID, PARTS};
 
-/// Loose pieces with fewer triangles than this are noise.
-pub const SMALLEST_PIECE: u32 = 400;
+/// Loose pieces with fewer triangles than this are noise: about a third of a square centimetre with
+/// fine detail, and never fewer than 400.
+pub fn smallest_piece(spacing: f64) -> u32 {
+    (100.0 / (spacing * spacing)).clamp(400.0, 1e6) as u32
+}
 
 /// The corners alone, without triangles, are the point cloud.
 #[derive(Default)]
@@ -30,7 +33,7 @@ pub fn root(parent: &mut [u32], mut i: u32) -> u32 {
 
 impl Mesh {
     /// Joins the corners of the four cubes around every grid edge the surface crosses.
-    pub fn new(corners: Vec<Corner>) -> Self {
+    pub fn new(corners: Vec<Corner>, spacing: f64) -> Self {
         const NONE: u32 = u32::MAX;
         // Corner numbers sorted by layer, by counting.
         let mut start = vec![0usize; GRID + 1];
@@ -96,11 +99,11 @@ impl Mesh {
             }
         }
         let mut mesh = Mesh { corners, triangles };
-        mesh.drop_small_pieces();
+        mesh.drop_small_pieces(smallest_piece(spacing));
         mesh
     }
 
-    fn drop_small_pieces(&mut self) {
+    fn drop_small_pieces(&mut self, least: u32) {
         let mut parent: Vec<u32> = (0..self.corners.len() as u32).collect();
         for t in &self.triangles {
             let a = root(&mut parent, t[0]);
@@ -113,9 +116,13 @@ impl Mesh {
         for t in &self.triangles {
             size[root(&mut parent, t[0]) as usize] += 1;
         }
-        self.triangles.retain(|t| size[root(&mut parent, t[0]) as usize] >= SMALLEST_PIECE);
-        // Leave out corners nothing uses any more. The others stay in order: how holes are
-        // filled depends on it.
+        self.triangles.retain(|t| size[root(&mut parent, t[0]) as usize] >= least);
+        self.drop_unused();
+    }
+
+    /// Leaves out corners nothing uses any more. The others stay in order: how holes are filled
+    /// depends on it.
+    pub fn drop_unused(&mut self) {
         let mut number = vec![0u32; self.corners.len()];
         self.triangles.iter().flatten().for_each(|&c| number[c as usize] = 1);
         let mut kept = 0;

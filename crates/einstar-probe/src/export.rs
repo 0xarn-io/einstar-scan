@@ -208,7 +208,7 @@ pub struct Sound {
 /// Without triangles that are flat, and without those that lie back to back on another one,
 /// together with that: filling holes folds the skin there, and nothing is in between. What was
 /// closed stays closed.
-fn without_doubles(triangles: &[[u32; 3]]) -> Vec<[u32; 3]> {
+pub fn without_doubles(triangles: &[[u32; 3]]) -> Vec<[u32; 3]> {
     // Each from its lowest point on, so that only the way round is left to tell them apart.
     let mut order: Vec<([u32; 3], bool, u32)> = triangles
         .par_iter()
@@ -615,11 +615,11 @@ pub fn run(dir: &Path, out: &Path, photos: bool) -> Result<Value, String> {
     let recording = Recording::open(dir)?;
     let mut notes = Notes::load(dir)?;
     let card = Card::open().map_err(|e| format!("this needs a graphics card: {e}"))?;
-    let spacing = notes.spacing.unwrap_or(1.0);
+    let spacing = notes.detail();
     let mut scan = Scan::new(&card, spacing)?;
     scan.range = notes.range.unwrap_or(RANGE);
     let mut progress = |_: &'static str, _: f64| true;
-    refine::rebuild(&mut scan, &recording, &mut notes, spacing, &mut progress)?;
+    refine::restore(&mut scan, &recording, &mut notes, &mut progress)?;
     let (spacing, level) = (scan.spacing(), scan.level);
     let finish = Finish::from_json(&notes.finish);
     // A picture needs a surface.

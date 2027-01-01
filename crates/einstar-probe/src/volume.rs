@@ -27,7 +27,7 @@ pub const PARTS: usize = 32;
 const CHUNKS: [usize; 2] = [1 << 18, 1 << 17];
 /// Most pools.
 const POOLS: usize = 8;
-/// So many bytes are taken without asking how much memory other programs left.
+/// So many bytes are taken with half of `SPARE` left, and also when nothing tells how much there is.
 const FIRST: usize = 2 << 30;
 /// Memory that has to stay free for the screen and other programs when another one is added.
 const SPARE: u64 = 1 << 30;
@@ -98,6 +98,8 @@ pub struct Volume {
     pub spacing: f64,
     /// How often there was no room left and the grid was made coarser.
     pub coarser: u32,
+    /// That was because the card had no more memory to give, not because the model is too big.
+    pub short: bool,
     /// Something was beyond the sides of the grid.
     pub outside: bool,
     /// The surface as last fetched, how many tiles had changed then, whether some of those
@@ -209,6 +211,7 @@ impl Volume {
             lens: [1.0, 0.0, 0.0],
             spacing,
             coarser: 0,
+            short: false,
             outside: false,
             tiles: Tiles::new(),
             changed: 0,
@@ -244,7 +247,7 @@ impl Volume {
     }
 
     pub fn clear(&mut self) {
-        (self.coarser, self.outside, self.used) = (0, false, 0);
+        (self.coarser, self.short, self.outside, self.used) = (0, false, false, 0);
         self.tiles.clear();
         let first = FIRST / (self.chunk * 4096);
         if self.pools.len() > first {
@@ -271,7 +274,10 @@ impl Volume {
 
     /// Whether another pool can be added without taking memory other programs need.
     fn can_grow(&self) -> bool {
-        self.pools.len() < self.most && (self.room() * 4096 < FIRST || self.card.free().is_some_and(|free| free > (self.chunk * 4096) as u64 + SPARE))
+        self.pools.len() < self.most && self.card.allows((self.chunk * 4096) as u64) && {
+            let first = self.room() * 4096 < FIRST;
+            self.card.free().map_or(first, |free| free > (self.chunk * 4096) as u64 + if first { SPARE / 2 } else { SPARE })
+        }
     }
 
     /// There is little room left and no way to get more.
@@ -396,6 +402,10 @@ impl Volume {
             // Those that got no room are counted too.
             self.card.queue.write_buffer(&self.store, 4, &(self.used as u32).to_le_bytes());
             if blocks > BLOCKS || !self.grow() {
+                self.short = blocks <= BLOCKS && self.pools.len() < self.most;
+                if let Some(most) = self.card.most.filter(|_| self.short) {
+                    eprintln!("The model gets coarser than {} mm: this program may take {} MB of the graphics card.", self.spacing, most >> 20);
+                }
                 self.coarsen()?;
             }
         };
@@ -607,6 +617,25 @@ mod tests {
     }
 
     #[test]
+    fn gets_coarser_instead_of_passing_the_limit() {
+        let Ok(mut card) = Card::open() else { return };
+        let (whole, ..) = turned(&card, 0.5, 1 << 18, 1);
+        let small = (whole.used / 6).next_power_of_two();
+        drop(whole);
+        card.wait().unwrap();
+        let Some((_, taken)) = card.memory() else { return };
+        // Room for the tables and two or three of the pools.
+        let tables = (CORNERS * 28 + (TILES.pow(3) + BLOCKS * 512) * 4) as u64;
+        card.most = Some(taken + tables + (small * 4096 * 3) as u64);
+        let (held, corners, _) = turned(&card, 0.5, small, 8);
+        println!("{} pools of {} MB, {} mm", held.pools.len(), small * 4096 >> 20, held.spacing);
+        assert!(held.coarser > 0 && held.pools.len() < 8 && !corners.is_empty());
+        // Small buffers come out of bigger blocks.
+        let (_, used) = card.memory().unwrap();
+        assert!(used < card.most.unwrap() + (256 << 20), "{} MB", used >> 20);
+    }
+
+    #[test]
     fn grows_and_then_gets_coarser() {
         let Ok(card) = Card::open() else { return };
         let (whole, corners, _) = turned(&card, 0.5, 1 << 18, 1);
@@ -616,6 +645,8 @@ mod tests {
         let (grown, same, _) = turned(&card, 0.5, small, 8);
         println!("{} bricks in {} pools", grown.used, grown.pools.len());
         assert!(grown.coarser == 0 && grown.pools.len() > 2 && grown.used == whole.used && same == corners);
+        // Together they would take more of the card than a test may.
+        drop((whole, grown));
         // With too few it goes on with 1 mm, and is as good as with 1 mm from the start.
         let (coarser, less, off) = turned(&card, 0.5, small, 2);
         let (_, right, best) = turned(&card, 1.0, 1 << 18, 1);

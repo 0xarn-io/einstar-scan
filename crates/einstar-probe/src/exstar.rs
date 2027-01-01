@@ -502,10 +502,12 @@ pub fn export(scan: &mut Scan, dir: &Path, calib: &Calibration, out: &Path, prog
     let mut notes = Notes::load(dir)?;
     scan.range = notes.range.unwrap_or(RANGE);
     // As fine as EXStar's own cloud, or as large as the scan needs it.
-    let spacing = notes.spacing.unwrap_or(1.0);
-    let coarse = spacing.max(1.0);
+    let spacing = notes.detail();
+    let coarse = notes.spacing.unwrap_or(1.0).max(1.0);
     // Placed in the grid as before, a frame at a time, so that nothing falls out of it.
     refine::rebuild(scan, &recording, &mut notes, coarse, progress)?;
+    // It may have had to be coarser.
+    let coarse = scan.spacing();
     let corners = scan.corners()?;
     let placed: Vec<(usize, Pose)> = notes.poses.iter().enumerate().filter_map(|(i, p)| Some((i, (*p)?))).collect();
     let (first, start) = *placed.first().ok_or("this scan has no frames with a place")?;

@@ -72,6 +72,10 @@ const BEGUN: f64 = 0.6;
 const LITTLE: &str = "Too little was seen well so far: go over all of it once more";
 /// Around that there is often a room, of which nobody knows whether it matters.
 const WELL: &str = "What you pointed at most was seen well";
+/// Whatever was seen well from there, a scan has not begun before the scanner was moved this far,
+/// in mm.
+const MOVED: f64 = 100.0;
+const ONCE: &str = "It was seen from one place only so far: move the scanner around it";
 const FAILED: &str = "Which places need another pass could not be found out";
 /// So many cells that belong together are worth a word: about 3 cm across.
 const PATCH: usize = 14;
@@ -257,8 +261,13 @@ pub fn find(cover: &Cover, model: &Model) -> Thin {
             spots.push((3.0 * std::f64::consts::PI * radius * radius, Spot { at, facing, radius, kind: Kind::Hole, side: side(facing, ahead) }));
         }
     }
-    if spots.is_empty() && unseen.is_none() && share(|c| c.well >= ENOUGH) < BEGUN {
-        return little;
+    if spots.is_empty() && unseen.is_none() {
+        if share(|c| c.well >= ENOUGH) < BEGUN {
+            return little;
+        }
+        if cover.moved < MOVED {
+            return Thin { instead: Some(ONCE), ..little };
+        }
     }
     spots.sort_by(|a, b| b.0.total_cmp(&a.0));
     Thin { version: model.version, spots: spots.into_iter().take(MOST).map(|s| s.1).collect(), instead: None, unseen: unseen.map(|k| ROUND[k]) }
@@ -381,5 +390,20 @@ pub mod tests {
         // Once it was seen often enough there is more to say: here most is at a slant.
         assert!(said[..usize::from(ENOUGH) - 1].iter().all(|l| *l) && !said.last().unwrap(), "{said:?}");
         assert_eq!(find(&cover, &model).spots[0].kind, Kind::Slant);
+    }
+
+    #[test]
+    fn one_view_is_no_scan_however_well_it_was_seen() {
+        // Something flat, 300 mm away, looked at squarely.
+        let surface = Surface::new(&vec![3000; Live::SIZE.0 * Live::SIZE.1], Live::SIZE, LENS, crate::scan::RANGE, 2);
+        let model = Model::finished(crate::mesh::Mesh { corners: Vec::new(), triangles: Vec::new() }, 1.0, Pose::default(), 1);
+        let mut cover = Cover::default();
+        let mut looks = |x: f64| {
+            (0..3 * ENOUGH).for_each(|_| { cover.add(&surface, &Pose { t: [x, 0.0, 0.0], ..Pose::default() }); });
+            find(&cover, &model).advice()
+        };
+        // A hand that holds it still trembles.
+        assert_eq!([looks(0.0), looks(8.0)], [ONCE, ONCE]);
+        assert_eq!(looks(150.0), WELL);
     }
 }

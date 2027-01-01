@@ -328,8 +328,10 @@ fn write(one: &Side, other: &Side, fit: &Pose, scans: &Path, progress: Progress)
     let bounds = spots.fold([[f64::INFINITY, f64::NEG_INFINITY]; 3], |m, p| std::array::from_fn(|k| [m[k][0].min(p[k]), m[k][1].max(p[k])]));
     let side = bounds.iter().map(|b| b[1] - b[0]).fold(0.0, f64::max) * 1.05 + 20.0;
     let steps = (GRID - 1) as f64;
-    let finest = sides.iter().map(|s| s.notes.spacing.unwrap_or(1.0)).fold(f64::INFINITY, f64::min);
-    let spacing = finest.max((side / steps * 10.0).ceil() / 10.0);
+    let finest = |of: fn(&Notes) -> f64| sides.iter().map(|s| of(&s.notes)).fold(f64::INFINITY, f64::min).max((side / steps * 10.0).ceil() / 10.0);
+    let spacing = finest(|n| n.spacing.unwrap_or(1.0));
+    // Opening it tries this first, as with each of the two.
+    let wanted = Some(finest(Notes::detail)).filter(|w| *w < spacing);
     let middle = Pose { t: std::array::from_fn(|k| (spacing * steps - bounds[k][0] - bounds[k][1]) / 2.0), ..Pose::default() };
 
     let all: Vec<(usize, usize, Pose)> = (0..2).flat_map(|k| halves[k].poses.iter().enumerate().filter_map(move |(i, p)| Some((k, i, (*p)?)))).collect();
@@ -354,7 +356,7 @@ fn write(one: &Side, other: &Side, fit: &Pose, scans: &Path, progress: Progress)
             None => exstar::stand(recording, &poses)?.0,
         };
         let [a, b] = [range(one), range(other)];
-        Ok(Notes { spacing: Some(spacing), range: Some([a[0].min(b[0]), a[1].max(b[1])]), level: Some((level, false)), markers: Some(markers), poses, ..Notes::default() })
+        Ok(Notes { spacing: Some(spacing), wanted, range: Some([a[0].min(b[0]), a[1].max(b[1])]), level: Some((level, false)), markers: Some(markers), poses, ..Notes::default() })
     };
     let dir = frames::write(scans, &format!("{} joined", frames::time_name()), all.len(), make, notes, &mut |share| progress("Writing the scan", share))?;
     Ok((dir, [before, after], frames))

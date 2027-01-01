@@ -107,6 +107,9 @@ pub struct Joining {
     pub cover: Option<Arc<Cover>>,
     /// What another pass could do, while scanning waits.
     pub thin: Option<Arc<Thin>>,
+    /// What was chosen about the scan that was left, and its start. It may have been chosen during
+    /// a long job, and then is not in its folder yet.
+    pub left: Option<(u64, Finish, Ticked)>,
     /// Spacing of the model there is, and for the next one.
     pub spacing: f64,
     pub next_spacing: f64,
@@ -182,6 +185,10 @@ impl Joining {
 
     /// Leaves the scan there was, for a new one or another one. Its frames stay on disk.
     pub fn forget(&mut self) {
+        // Of several in a row, only the first had a scan.
+        if self.saved.is_some() && self.left.is_none() {
+            self.left = Some((self.start, self.finish.clone(), self.markers.clone()));
+        }
         self.start += 1;
         (self.still, self.hint) = (false, None);
         (self.cover, self.thin) = (None, None);
@@ -403,6 +410,7 @@ impl Shared {
                 thin: None,
                 spacing: 1.0,
                 next_spacing: 1.0,
+                left: None,
                 range: scan::RANGE,
                 markers: Ticked::default(),
                 table: false,

@@ -125,7 +125,8 @@ go into `exports` beside it. `program.log` says when the program started and end
 | `docs` | The page about agents, and the sheet of tags |
 | `vendor/solidcraft` | Parts of SolidCraft, egui and winit |
 
-Tests: `cargo test --release`. They need a graphics card, but no scanner.
+Tests: `cargo test --release`. They need a graphics card, but no scanner. They take about 3 GB of its memory at most.
+`EINSTAR_CARD_MB` sets that limit, also for `--track`, `--refine` and the viewer; at it the model gets coarser.
 
 ## Licences of what it builds on
 

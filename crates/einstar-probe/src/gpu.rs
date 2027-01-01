@@ -3,12 +3,19 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::room::Meter;
+
 /// Marks pixels without a match on the card, where NaN is not reliable.
 const NONE: f32 = -1e6;
 /// How long the card may take before it counts as stuck. A game can keep it busy for a while.
 const PATIENCE: Duration = Duration::from_secs(15);
 /// Distance between parameter sets in their buffer; every card accepts this alignment.
 const SLOT: usize = 256;
+/// Names the most of the card's memory this program may take, in MB. For tests and other runs beside
+/// the scanning; without it only what other programs need is left alone.
+pub const LIMIT: &str = "EINSTAR_CARD_MB";
+/// The limit for tests when none is named.
+const TESTS: Option<u64> = if cfg!(test) { Some(3072 << 20) } else { None };
 /// Directions the matching paths run in.
 const PATHS: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (-1, 1), (1, -1)];
 
@@ -33,13 +40,25 @@ pub struct Card {
     pub queue: wgpu::Queue,
     /// The first problem the driver reported outside a call that returns errors.
     problem: Arc<Mutex<Option<String>>>,
+    /// Most bytes of its memory this program may take; see `LIMIT`.
+    pub most: Option<u64>,
+    /// Tells how much all programs together left.
+    meter: Option<Arc<Meter>>,
     /// Results pass through this buffer on their way back.
     staging: Arc<Mutex<Option<wgpu::Buffer>>>,
+}
+
+fn limit(named: Option<String>) -> Result<Option<u64>, String> {
+    let Some(named) = named else { return Ok(TESTS) };
+    // A limit that is not understood must not count as none.
+    let mb: u64 = named.trim().parse().map_err(|_| format!("{LIMIT} is \"{named}\", and should be a number of MB"))?;
+    Ok(Some(mb << 20))
 }
 
 impl Card {
     /// Only separate graphics cards: built-in ones share the processor's slower memory.
     pub fn open() -> Result<Self, String> {
+        let most = limit(std::env::var(LIMIT).ok())?;
         // Loading the driver twice at the same moment can fail.
         static OPENING: Mutex<()> = Mutex::new(());
         let _one_at_a_time = OPENING.lock().unwrap();
@@ -55,19 +74,23 @@ impl Card {
         if info.device_type != wgpu::DeviceType::DiscreteGpu {
             return Err(format!("{} is not a separate graphics card", info.name));
         }
-        let most = adapter.limits();
+        let can = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: wgpu::Limits {
-                max_buffer_size: most.max_buffer_size,
-                max_storage_buffer_binding_size: most.max_storage_buffer_binding_size,
-                max_storage_buffers_per_shader_stage: most.max_storage_buffers_per_shader_stage.min(16),
+                max_buffer_size: can.max_buffer_size,
+                max_storage_buffer_binding_size: can.max_storage_buffer_binding_size,
+                max_storage_buffers_per_shader_stage: can.max_storage_buffers_per_shader_stage.min(16),
                 ..Default::default()
             },
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
-        let card = Card { name: info.name, instance, adapter, device, queue, problem: Default::default(), staging: Default::default() };
+        let meter = Meter::new(&info.device_pci_bus_id).map(Arc::new);
+        let card = Card { name: info.name, meter, instance, adapter, device, queue, problem: Default::default(), most, staging: Default::default() };
         card.listen(None);
+        if let Some(most) = card.most.filter(|_| card.memory().is_none()) {
+            eprintln!("The driver does not tell how much memory is taken, so the limit of {} MB may be passed.", most >> 20);
+        }
         Ok(card)
     }
 
@@ -98,14 +121,32 @@ impl Card {
         if size as u64 > limits.max_buffer_size.min(limits.max_storage_buffer_binding_size) {
             return None;
         }
+        if !self.allows(size as u64) {
+            return None;
+        }
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let buffer = self.buffer(size, usage);
         pollster::block_on(scope.pop()).is_none().then_some(buffer)
     }
 
+    /// Whether the program stays within its limit with so many more bytes.
+    pub fn allows(&self, more: u64) -> bool {
+        let Some(most) = self.most else { return true };
+        let fits = || self.memory().is_none_or(|(_, used)| used + more <= most);
+        // What was given back just now still counts until the card is done with it.
+        fits() || self.wait().is_ok() && fits()
+    }
+
     /// Bytes of the card's own memory this program can still take without other programs
     /// losing theirs, if the driver tells.
     pub fn free(&self) -> Option<u64> {
+        let granted = self.memory().map(|(all, used)| all.saturating_sub(used));
+        let left = self.meter.as_ref().and_then(|m| m.free());
+        granted.into_iter().chain(left).min()
+    }
+
+    /// Bytes of the card's own memory the driver grants this program, and those it has.
+    pub fn memory(&self) -> Option<(u64, u64)> {
         use ash::vk;
         // SAFETY: only asks about the card, while the device keeps the driver loaded.
         unsafe {
@@ -115,7 +156,7 @@ impl Card {
             device.shared_instance().raw_instance().get_physical_device_memory_properties2(device.raw_physical_device(), &mut memory);
             let heaps = memory.memory_properties;
             let own = (0..heaps.memory_heap_count as usize).filter(|&i| heaps.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
-            own.max_by_key(|&i| heaps.memory_heaps[i].size).map(|i| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
+            own.max_by_key(|&i| heaps.memory_heaps[i].size).map(|i| (budget.heap_budget[i], budget.heap_usage[i])).filter(|m| m.0 > 0)
         }
     }
 
@@ -375,4 +416,29 @@ pub fn floats(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
 
 pub fn bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::BufferUsages as Use;
+
+    #[test]
+    fn a_program_stays_below_its_limit() {
+        assert_eq!((limit(None), limit(Some(" 3000 ".into()))), (Ok(TESTS), Ok(Some(3000 << 20))));
+        assert!(limit(Some("3 GB".into())).is_err_and(|e| e.contains(LIMIT)));
+        let Ok(mut card) = Card::open() else { return };
+        let Some((all, used)) = card.memory() else { return println!("the driver does not tell") };
+        println!("the card: {} MB for this program, {} MB in use by it, {} MB free", all >> 20, used >> 20, card.free().unwrap() >> 20);
+        // What other programs have counts, too. They may give some back between the two questions.
+        let left = card.meter.as_ref().and_then(|m| m.free());
+        println!("{:?} MB not taken by any program", left.map(|l| l >> 20));
+        assert!(left.is_none_or(|l| l < all + used && card.free().unwrap() < l + (500 << 20)));
+        card.most = Some(used + (400 << 20));
+        let first = card.try_buffer(300 << 20, Use::STORAGE).expect("room for it");
+        assert!(card.try_buffer(300 << 20, Use::STORAGE).is_none());
+        // Given back, it can be taken again.
+        drop(first);
+        assert!(card.try_buffer(300 << 20, Use::STORAGE).is_some());
+    }
 }

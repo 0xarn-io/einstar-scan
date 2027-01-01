@@ -141,6 +141,9 @@ fn block(f: &Frame) -> Vec<u8> {
 pub struct Notes {
     /// Grid spacing in mm the model was last built with.
     pub spacing: Option<f64>,
+    /// The finer spacing that was wanted, when there was no room for it. It is tried again with
+    /// the next opening: other programs may have had the graphics card's memory.
+    pub wanted: Option<f64>,
     /// Distances from the scanner that are used, in mm.
     pub range: Option<[f64; 2]>,
     /// The kinds of stickers and tags that were looked for.
@@ -157,6 +160,11 @@ pub struct Notes {
 }
 
 impl Notes {
+    /// The spacing to build the model with.
+    pub fn detail(&self) -> f64 {
+        self.wanted.or(self.spacing).unwrap_or(1.0)
+    }
+
     /// Without a file there are none yet. A file that cannot be read is an error: taking it
     /// for empty would lose what it says with the next save.
     pub fn load(dir: &Path) -> Result<Self, String> {
@@ -169,6 +177,7 @@ impl Notes {
             let v: Value = serde_json::from_slice(&text).ok()?;
             Some(Notes {
                 spacing: v["spacing_mm"].as_f64().filter(|s| (0.1..=10.0).contains(s)),
+                wanted: v["wanted_mm"].as_f64().filter(|s| (0.1..=10.0).contains(s)),
                 range: numbers(&v["range_mm"]),
                 markers: Ticked::from_json(&v["markers"]),
                 level: pose_from(&v["level"]).map(|l| (l, v["table"] == true)),
@@ -182,7 +191,7 @@ impl Notes {
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         let v = json!({
-            "spacing_mm": self.spacing, "range_mm": self.range, "level": self.level.map(|l| pose_json(&l.0)),
+            "spacing_mm": self.spacing, "wanted_mm": self.wanted, "range_mm": self.range, "level": self.level.map(|l| pose_json(&l.0)),
             "table": self.level.is_some_and(|l| l.1), "poses": self.poses.iter().map(|p| p.as_ref().map(pose_json)).collect::<Vec<_>>(),
             "dropped": self.dropped, "finish": self.finish, "markers": self.markers.as_ref().map(Ticked::json),
         });
@@ -648,11 +657,11 @@ mod tests {
         // Only the last run counts, and what was taken back does not.
         let known = |notes: &Notes| r.poses(notes).iter().map(Option::is_some).collect::<Vec<_>>();
         assert_eq!(known(&Notes::default()), [false, true, false]);
-        let notes = Notes { spacing: Some(0.5), range: Some([200.0, 400.0]), level: Some((place, true)), poses: vec![None, Some(place), Some(place)], dropped: vec![1], finish: json!({ "a": 1 }), markers: Some(Ticked::all()) };
+        let notes = Notes { spacing: Some(0.5), wanted: Some(0.25), range: Some([200.0, 400.0]), level: Some((place, true)), poses: vec![None, Some(place), Some(place)], dropped: vec![1], finish: json!({ "a": 1 }), markers: Some(Ticked::all()) };
         notes.save(&dir).unwrap();
         assert!(Notes::load(&dir).is_ok() && Notes::load(&scans).unwrap().poses.is_empty());
         let notes = Notes::load(&dir).unwrap();
-        assert_eq!((known(&notes), notes.spacing, &notes.finish), (vec![false, false, true], Some(0.5), &json!({ "a": 1 })));
+        assert_eq!((known(&notes), notes.spacing, notes.detail(), &notes.finish), (vec![false, false, true], Some(0.5), 0.25, &json!({ "a": 1 })));
         assert_eq!(notes.markers, Some(Ticked::all()));
         assert_eq!((notes.range, notes.level.map(|l| (l.0.t, l.1))), (Some([200.0, 400.0]), Some((place.t, true))));
         assert!(!r.usable(0, &notes) && !r.usable(1, &notes) && r.usable(2, &notes));

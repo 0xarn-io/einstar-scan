@@ -232,19 +232,39 @@ impl Scan {
         self.volume.outside
     }
 
+    fn left_out(&self) -> Option<String> {
+        // Getting coarser makes the grid longer, but only away from its corner.
+        let times = f64::from(1 << self.volume.coarser);
+        self.volume.outside.then(|| format!("What is more than {:.0} m from where the scan began is left out.", self.volume.side() / times / 2000.0))
+    }
+
+    /// What to say when a saved scan was built with less detail than the `wanted`.
+    pub fn less_than(&self, wanted: f64) -> Option<String> {
+        let now = self.spacing();
+        let why = if self.full() && self.volume.short {
+            "the graphics card has too little free memory. Nothing is lost: if other programs use it, close them and open the scan again."
+        } else if self.full() {
+            "with more it is too big for this graphics card."
+        } else {
+            "with more it would not reach as far as this scan does."
+        };
+        let said = (now > wanted).then(|| format!("This scan was made with {wanted} mm detail and is open with {now} mm, because {why}"))?;
+        Some([Some(said), self.left_out()].into_iter().flatten().collect::<Vec<_>>().join(" "))
+    }
+
     /// What someone should know about the room there is for the model.
     pub fn room(&self) -> Option<String> {
         let (now, times) = (self.spacing(), f64::from(1 << self.volume.coarser));
-        // Getting coarser makes the grid longer, but only away from its corner.
-        let left_out = self.volume.outside.then(|| format!("What is more than {:.0} m from where the scan began is left out.", self.volume.side() / times / 2000.0));
-        let detail = if self.full() {
+        let detail = if self.full() && self.volume.short {
+            Some(format!("This scan does not fit on the graphics card at {} mm detail, so the whole model is now at {now} mm. Other programs may be using its memory: close them, then open the scan again.", now / times))
+        } else if self.full() {
             Some(format!("This scan got too big for {} mm detail. The whole model is now at {now} mm, and scanning goes on.", now / times))
         } else if self.volume.nearly_full() {
             Some(format!("This scan is getting too big for {now} mm detail. Once it is, it goes on at {} mm.", now * 2.0))
         } else {
             None
         };
-        let said: Vec<String> = detail.into_iter().chain(left_out).collect();
+        let said: Vec<String> = detail.into_iter().chain(self.left_out()).collect();
         (!said.is_empty()).then(|| said.join(" "))
     }
 
@@ -882,7 +902,7 @@ pub fn run(calib: &Calibration, dir: &Path, spacing: f64, points: bool, asc: boo
     }
     let started = Instant::now();
     let corners = scan.corners()?;
-    let mesh = if points { Mesh { corners, triangles: Vec::new() } } else { Mesh::new(corners) };
+    let mesh = if points { Mesh { corners, triangles: Vec::new() } } else { Mesh::new(corners, scan.spacing()) };
     let took = started.elapsed().as_secs_f64() * 1000.0;
     let file = dir.join("model.ply");
     std::fs::write(&file, mesh.ply(scan.spacing(), &scan.level)).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -902,7 +922,7 @@ pub fn track(dir: &Path, spacing: Option<f64>) -> Result<Value, String> {
     let recording = Recording::open(dir)?;
     let notes = Notes::load(dir)?;
     let card = Card::open().map_err(|e| format!("following a scan needs a graphics card: {e}"))?;
-    let mut scan = Scan::new(&card, spacing.or(notes.spacing).unwrap_or(1.0))?;
+    let mut scan = Scan::new(&card, spacing.unwrap_or(notes.detail()))?;
     scan.range = notes.range.unwrap_or(RANGE);
     scan.markers = notes.markers.clone().unwrap_or_else(Ticked::all);
     let mut frames = Vec::new();
@@ -1053,7 +1073,7 @@ pub mod tests {
             let (shift, turn) = from_table.after(&truth).distance(&step.pose);
             worst = (worst.0.max(shift), worst.1.max(turn));
         }
-        let mesh = Mesh::new(scan.corners().unwrap());
+        let mesh = Mesh::new(scan.corners().unwrap(), scan.spacing());
         let back = from_table.inverse();
         let points: Vec<Vec3> = mesh.positions(1.0).into_iter().map(|p| back.apply(p)).collect();
         let mut errors: Vec<f64> = points.iter().map(|p| scene(*p, true).abs()).collect();

@@ -57,8 +57,9 @@ pub fn blink() -> bool {
 }
 
 /// Closer than the first the scanner loses sight of things easily, and farther than the second
-/// depth is noisy. It takes the inner ones to count as good again, in mm.
-const NEAR: [f64; 2] = [230.0, 250.0];
+/// depth is noisy. It takes the inner ones to count as good again, in mm. In 15 saved scans 2 to 3 of
+/// 100 frames were lost from 200 to 230 mm, no more than farther away, but 11 below 200 and 60 beyond 700.
+const NEAR: [f64; 2] = [210.0, 225.0];
 const FAR: [f64; 2] = [700.0, 650.0];
 /// So long it has to last before it is told. One bad frame passes by itself.
 const LASTS: Duration = Duration::from_millis(600);
@@ -276,7 +277,7 @@ mod tests {
     fn near_and_far_do_not_flutter() {
         let (mut coach, mut now) = (Coach::default(), Instant::now());
         // To and fro across the edge.
-        let edge = (0..60).map(|i| (true, Some(if i % 16 < 8 { 225.0 } else { 235.0 }), 0.0));
+        let edge = (0..60).map(|i| (true, Some(if i % 16 < 8 { 205.0 } else { 215.0 }), 0.0));
         assert_eq!(tell(&mut coach, &mut now, edge), [Cue::Hint(Hint::Near)]);
         // Closer still nothing is seen at all, which is no other trouble.
         assert!(tell(&mut coach, &mut now, times(20, false, None, 0.0)).is_empty());
@@ -285,6 +286,13 @@ mod tests {
         assert_eq!(tell(&mut coach, &mut now, times(20, true, 750.0, 0.0)), [Cue::Hint(Hint::Far)]);
         // Far away and lost.
         assert_eq!(tell(&mut coach, &mut now, times(20, false, 400.0, 0.0)), [Cue::Hint(Hint::Lost)]);
+    }
+
+    /// The scanner put down on a desk sees it from 225 mm, and many good scans begin there.
+    #[test]
+    fn a_usual_distance_is_not_too_near() {
+        let (mut coach, mut now) = (Coach::default(), Instant::now());
+        assert!(tell(&mut coach, &mut now, times(60, true, 225.0, 0.0)).is_empty());
     }
 
     #[test]

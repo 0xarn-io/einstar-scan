@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::calibration::{mul, Vec3};
+use crate::finish::{length, minus};
 use crate::track::{Pose, Surface};
 
 /// How wide a cell is, in mm.
@@ -59,6 +60,9 @@ pub struct Cover {
     frame: u32,
     /// Where the last frame was taken from.
     pub last: Option<Pose>,
+    /// Where the scanner was first, and how far from there it has been, in mm.
+    first: Option<Vec3>,
+    pub moved: f64,
 }
 
 const SIDE: f64 = (1u64 << 20) as f64;
@@ -81,6 +85,7 @@ impl Cover {
     pub fn add(&mut self, surface: &Surface, pose: &Pose) -> f64 {
         self.frame += 1;
         self.last = Some(*pose);
+        self.moved = self.moved.max(length(minus(pose.t, *self.first.get_or_insert(pose.t))));
         let ((w, h), [f, cx, cy]) = (surface.size, surface.lens);
         let (mut all, mut done) = (0usize, 0usize);
         for y in (STEP / 2..h).step_by(STEP) {

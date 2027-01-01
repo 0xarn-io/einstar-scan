@@ -1,5 +1,19 @@
 # Changes
 
+## 0.5.3 (1 January 2027)
+
+- A scan opened while other programs fill the graphics card has less detail only until it is opened again. Before, it
+  stayed that way until Refine. The program says with what detail it opened, and why.
+- A model that grows leaves room on the graphics card for other programs. Before, it did not see what those had taken,
+  and could fill the card. With little room left it goes on with less detail, and says so.
+- What is cut away or hidden while a long job runs is kept, also when the program is closed before the job ends.
+- Meshes finer than 0.5 mm have fewer loose crumbs; no triangles lie back to back.
+- After a pause there is no praise any more for a scan that saw things from one place only: "It was seen from one
+  place only so far: move the scanner around it".
+- "Too near" is told from 21 cm, no longer from 23 cm. In the saved scans that distance did no harm.
+- For tests and for working on saved scans without the window: `EINSTAR_CARD_MB` limits how much memory of the
+  graphics card a program may take; at the limit the model gets coarser and says so. The window is not limited.
+
 ## 0.5.2 (1 January 2027)
 
 - Put the scanner down while scanning and the scan waits by itself after four seconds, with less light. Pick it

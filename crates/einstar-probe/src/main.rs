@@ -137,6 +137,7 @@ mod picture;
 mod planes;
 mod refine;
 mod rest;
+mod room;
 mod same;
 mod scan;
 mod smooth;

@@ -619,6 +619,18 @@ pub fn rebuild(scan: &mut Scan, recording: &Recording, notes: &mut Notes, spacin
     build(scan, recording, recording.poses(notes), notes, spacing, progress)
 }
 
+/// Builds the model again with the detail that was wanted for it. A scan that got coarser on the way
+/// may have gone on further out than the grid reaches with that detail; then it stays coarser.
+pub fn restore(scan: &mut Scan, recording: &Recording, notes: &mut Notes, progress: Progress) -> Result<(), String> {
+    let (before, wanted) = (notes.clone(), notes.detail());
+    rebuild(scan, recording, notes, wanted, progress)?;
+    if let Some(held) = before.spacing.filter(|held| *held > wanted && scan.outside()) {
+        *notes = Notes { wanted: None, ..before };
+        rebuild(scan, recording, notes, held, progress)?;
+    }
+    Ok(())
+}
+
 /// Builds the model from the frames that have a place, and puts those places in `notes`.
 fn build(scan: &mut Scan, recording: &Recording, mut poses: Vec<Option<Pose>>, notes: &mut Notes, spacing: f64, progress: Progress) -> Result<(), String> {
     scan.clear(spacing);
@@ -668,6 +680,11 @@ fn build(scan: &mut Scan, recording: &Recording, mut poses: Vec<Option<Pose>>, n
     notes.level = Some((scan.level, scan.table));
     notes.poses = poses;
     notes.spacing = Some(scan.spacing());
+    if scan.full() {
+        notes.wanted.get_or_insert(spacing);
+    } else {
+        notes.wanted.take_if(|w| *w >= spacing);
+    }
     notes.range = Some(scan.range);
     notes.markers = Some(scan.markers.clone());
     Ok(())
@@ -719,6 +736,7 @@ fn find_lost(scan: &mut Scan, recording: &Recording, poses: &mut [Option<Pose>],
 pub fn refine(scan: &mut Scan, recording: &Recording, notes: &mut Notes, spacing: f64, progress: Progress) -> Result<Report, String> {
     let mut poses = recording.poses(notes);
     let (before, after) = settle(scan, recording, &mut poses, f64::INFINITY, progress)?;
+    notes.wanted = None;
     build(scan, recording, poses, notes, spacing, progress)?;
     let mut poses = notes.poses.clone();
     let found = find_lost(scan, recording, &mut poses, notes, progress)?;
@@ -735,7 +753,7 @@ pub fn run(dir: &Path, spacing: Option<f64>, points: bool, asc: bool) -> Result<
     // Keeps other programs, such as the live view, from changing the scan meanwhile.
     let _held = Recorder::resume(&recording)?;
     let mut notes = Notes::load(dir)?;
-    let spacing = spacing.or(notes.spacing).unwrap_or(1.0);
+    let spacing = spacing.unwrap_or(notes.detail());
     let card = Card::open().map_err(|e| format!("refining needs a graphics card: {e}"))?;
     let mut scan = Scan::new(&card, spacing)?;
     scan.range = notes.range.unwrap_or(scan.range);
@@ -780,6 +798,28 @@ mod tests {
     use crate::depth::rotation;
     use crate::frames::Frame;
     use crate::scan::tests::{photograph, place, scene, start, with_someone_behind, LENS};
+
+    #[test]
+    fn a_scan_that_went_on_further_out_when_coarser_stays_so() {
+        let Some(mut scan) = start() else { return };
+        let scans = std::env::temp_dir().join(format!("einstar-restore-{}", std::process::id()));
+        let camera = crate::calibration::Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
+        for (far, spacing) in [(0.0, 0.25), (1700.0, 1.0)] {
+            let recorder = Recorder::create(&scans).unwrap();
+            for i in 0..4 {
+                let pose = Pose { t: [if i < 2 { 0.0 } else { far }, 0.0, 0.0], ..Pose::default() }.after(&place(0.0));
+                recorder.keep(Frame { id: i, run: 0, pose: Some(pose), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(&place(0.0), true, i), color: None }).unwrap();
+            }
+            let dir = recorder.dir.clone();
+            drop(recorder);
+            let recording = Recording::open(&dir).unwrap();
+            let mut notes = Notes { spacing: Some(1.0), wanted: Some(0.25), ..Notes::default() };
+            restore(&mut scan, &recording, &mut notes, &mut |_, _| true).unwrap();
+            assert_eq!((scan.spacing(), notes.spacing, notes.wanted, scan.frames, scan.outside()), (spacing, Some(spacing), None, 4, false));
+            assert_eq!(scan.less_than(0.25).is_some_and(|m| m.contains("0.25 mm") && m.contains("reach as far")), far > 0.0);
+        }
+        let _ = std::fs::remove_dir_all(&scans);
+    }
 
     /// Once around the simulated table, with places that drift away as they do in a long
     /// scan, and a stretch in the middle where the way was lost.
