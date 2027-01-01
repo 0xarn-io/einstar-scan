@@ -53,6 +53,59 @@ fn choice(ui: &mut Ui, label: &str, at: &mut usize, names: &[&str], tip: &str) -
     *at != before && *at < names.len()
 }
 
+/// The settings, as far as the program has them.
+pub fn choices(ui: &mut Ui, s: &mut Settings, spacing: f64) {
+    if let Some(now) = s.get("detail_mm").map(Value::as_f64) {
+        let all = details(spacing);
+        let names = all.map(|d| d.to_string());
+        let own = |d: f64| (d - spacing).abs() < 1e-6;
+        let mut at = all.iter().position(|d| now.map_or(own(*d), |n| *d == n)).unwrap_or(usize::MAX);
+        let tip = format!("The scan has {spacing} mm. Another detail joins all frames again, which takes longer");
+        if choice(ui, "Detail, mm", &mut at, &names.each_ref().map(String::as_str), &tip) {
+            s.insert("detail_mm".into(), if own(all[at]) { Value::Null } else { json!(all[at]) });
+        }
+    }
+    let closed = s.get("closed").is_some_and(|v| v == true);
+    for (key, label, values, names, tip) in [
+        ("holes", "Holes", HOLES, ["Keep", "Small", "All"], "Which holes of the surface are filled. Small ones are up to 40 mm around"),
+        ("smooth", "Smoothing", SMOOTH, ["Off", "Light", "More"], "Takes out the roughness of the scan. Fine shapes get softer, too"),
+    ] {
+        let Some(now) = s.get(key).and_then(Value::as_str) else { continue };
+        // What is closed has no holes left.
+        let every = key == "holes" && closed;
+        let mut at = if every { 2 } else { values.iter().position(|v| *v == now).unwrap_or(usize::MAX) };
+        ui.add_enabled_ui(!every, |ui| {
+            if choice(ui, label, &mut at, &names, tip) {
+                s.insert(key.into(), json!(values[at]));
+            }
+        });
+    }
+    if s.contains_key("triangles") && s.contains_key("within_mm") {
+        let mut way = fewer(s);
+        if choice(ui, "Triangles", &mut way, &["All", "Limit", "Fewer"], "Limit: at most so many. Fewer: as few as keep the shape") {
+            set_fewer(s, way);
+        }
+        if way == 1 {
+            let mut thousands = s["triangles"].as_f64().unwrap_or(0.0) / 1000.0;
+            if ui_kit::row(ui, "At most", |ui| ui_kit::number_field(ui, &mut thousands, 1.0..=20_000.0, 10.0, " thousand")).changed() {
+                s.insert("triangles".into(), json!((thousands * 1000.0).round() as u64));
+            }
+        } else if way == 2 {
+            let mut within = s["within_mm"].as_f64().unwrap_or(NEAR);
+            let tip = "No place of the surface moves further than this";
+            if ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Within", |ui| ui_kit::number_field(ui, &mut within, 0.01..=2.0, 0.01, " mm"))).changed() {
+                s.insert("within_mm".into(), json!((within * 1000.0).round() / 1000.0));
+            }
+        }
+    }
+    if s.contains_key("closed") {
+        let mut closed = closed;
+        if ui_kit::checkbox(ui, "Closed, for 3D printing", &mut closed).backing_on_hover_text("Fills every hole, so that the mesh has an inside and an outside").changed() {
+            s.insert("closed".into(), json!(closed));
+        }
+    }
+}
+
 /// Shows the card. `ready`: a mesh can be made now; `job`: the share done of one that is being
 /// made. True if it is to be made with these settings.
 pub fn panel(ui: &mut Ui, s: &mut Settings, mesh: Option<&Mesh>, spacing: f64, ready: bool, job: Option<f64>) -> bool {
@@ -60,55 +113,7 @@ pub fn panel(ui: &mut Ui, s: &mut Settings, mesh: Option<&Mesh>, spacing: f64, r
     ui_kit::status_line(ui, "Makes one clean surface of all you scanned, to save or print.", StatusTone::Dim);
     ui.add_space(t.space_6);
     ui.add_enabled_ui(job.is_none(), |ui| {
-        if let Some(now) = s.get("detail_mm").map(Value::as_f64) {
-            let all = details(spacing);
-            let names = all.map(|d| d.to_string());
-            let own = |d: f64| (d - spacing).abs() < 1e-6;
-            let mut at = all.iter().position(|d| now.map_or(own(*d), |n| *d == n)).unwrap_or(usize::MAX);
-            let tip = format!("The scan has {spacing} mm. Another detail joins all frames again, which takes longer");
-            if choice(ui, "Detail, mm", &mut at, &names.each_ref().map(String::as_str), &tip) {
-                s.insert("detail_mm".into(), if own(all[at]) { Value::Null } else { json!(all[at]) });
-            }
-        }
-        let closed = s.get("closed").is_some_and(|v| v == true);
-        for (key, label, values, names, tip) in [
-            ("holes", "Holes", HOLES, ["Keep", "Small", "All"], "Which holes of the surface are filled. Small ones are up to 40 mm around"),
-            ("smooth", "Smoothing", SMOOTH, ["Off", "Light", "More"], "Takes out the roughness of the scan. Fine shapes get softer, too"),
-        ] {
-            let Some(now) = s.get(key).and_then(Value::as_str) else { continue };
-            // What is closed has no holes left.
-            let every = key == "holes" && closed;
-            let mut at = if every { 2 } else { values.iter().position(|v| *v == now).unwrap_or(usize::MAX) };
-            ui.add_enabled_ui(!every, |ui| {
-                if choice(ui, label, &mut at, &names, tip) {
-                    s.insert(key.into(), json!(values[at]));
-                }
-            });
-        }
-        if s.contains_key("triangles") && s.contains_key("within_mm") {
-            let mut way = fewer(s);
-            if choice(ui, "Triangles", &mut way, &["All", "Limit", "Fewer"], "Limit: at most so many. Fewer: as few as keep the shape") {
-                set_fewer(s, way);
-            }
-            if way == 1 {
-                let mut thousands = s["triangles"].as_f64().unwrap_or(0.0) / 1000.0;
-                if ui_kit::row(ui, "At most", |ui| ui_kit::number_field(ui, &mut thousands, 1.0..=20_000.0, 10.0, " thousand")).changed() {
-                    s.insert("triangles".into(), json!((thousands * 1000.0).round() as u64));
-                }
-            } else if way == 2 {
-                let mut within = s["within_mm"].as_f64().unwrap_or(NEAR);
-                let tip = "No place of the surface moves further than this";
-                if ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Within", |ui| ui_kit::number_field(ui, &mut within, 0.01..=2.0, 0.01, " mm"))).changed() {
-                    s.insert("within_mm".into(), json!((within * 1000.0).round() / 1000.0));
-                }
-            }
-        }
-        if s.contains_key("closed") {
-            let mut closed = closed;
-            if ui_kit::checkbox(ui, "Closed, for 3D printing", &mut closed).backing_on_hover_text("Fills every hole, so that the mesh has an inside and an outside").changed() {
-                s.insert("closed".into(), json!(closed));
-            }
-        }
+        choices(ui, s, spacing);
     });
     ui.add_space(t.space_6);
     // Made with these settings already, it need not be made again.

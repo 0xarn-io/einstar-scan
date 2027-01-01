@@ -1,0 +1,775 @@
+//! What the person set for good, and the Preferences window to do it in. The window and its
+//! Appearance page are SolidCraft's, from its kit; the other pages are ours and made of the same
+//! parts. The program keeps what was set, and the window has it do so again at the next start.
+
+use egui::Ui;
+use serde_json::{json, Map, Value};
+use solidcraft_ui_kit::prefs_appearance::{self, AppearanceSettings};
+use solidcraft_ui_kit::prefs_appearance_page::{self, AppearanceHost};
+use solidcraft_ui_kit::prefs_window::{self, HostPage, Labels, Options, Page};
+use solidcraft_ui_kit::{self as ui_kit, theme_files, Button, Icon, Slider};
+
+use crate::status::Status;
+use crate::{make, stickers, Marker};
+
+/// Where the labels of a page begin their fields.
+const LABELS: f32 = 150.0;
+const DETAILS: [f64; 3] = [0.5, 1.0, 2.0];
+/// What Ctrl+S can save, and its name.
+pub const KINDS: [(&str, &str); 6] = [("ply", "PLY, with colours"), ("stl", "STL, for 3D printing"), ("3mf", "3MF, for 3D printing"), ("obj", "OBJ, with colours"), ("glb", "GLB, with photos"), ("asc", "ASC, points as text")];
+
+/// Everything that can be set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Values {
+    look: AppearanceSettings,
+    /// The 3D view: as the theme, dark, or light.
+    view: usize,
+    grid: bool,
+    wheel_back: bool,
+    reopen: bool,
+    save_as: String,
+    /// These four are of new scans; an open one has its own.
+    detail: f64,
+    points: bool,
+    range: [f64; 2],
+    sounds: Option<bool>,
+    color: bool,
+    brightness: i64,
+    /// Which stickers and tags are looked for. The program keeps these itself.
+    markers: Vec<String>,
+    mesh: make::Settings,
+}
+
+impl Default for Values {
+    fn default() -> Self {
+        Values {
+            look: AppearanceSettings::default(),
+            view: 0,
+            grid: true,
+            wheel_back: false,
+            reopen: false,
+            save_as: "ply".into(),
+            detail: 1.0,
+            range: [0.0, 1000.0],
+            points: true,
+            sounds: None,
+            color: true,
+            brightness: 0,
+            markers: Vec::new(),
+            mesh: Map::new(),
+        }
+    }
+}
+
+impl Values {
+    /// What the program does now, whoever asked for it.
+    fn take(&mut self, s: &Status) {
+        (self.sounds, self.color, self.brightness) = (s.sounds, s.color, s.brightness);
+        (self.detail, self.range, self.points) = (s.scan.usual.detail, s.scan.usual.range, s.scan.usual.points);
+        self.markers.clone_from(&s.scan.usual.markers);
+    }
+
+    /// What the program did by itself, or for someone else, when the window was opened is no
+    /// wish of the person: unless it was changed there, it is as `before` again.
+    fn settle(mut self, [before, taken]: &[Values; 2]) -> Values {
+        macro_rules! settle {
+            ($($what:ident)*) => { $(if self.$what == taken.$what { self.$what.clone_from(&before.$what); })* };
+        }
+        settle!(sounds color brightness detail range points markers);
+        self
+    }
+
+    /// What is otherwise than in a program nothing was set in, so that better ways of a later
+    /// one still arrive.
+    fn write(&self, born: &Values) -> Map<String, Value> {
+        let look = serde_json::to_value(&self.look).unwrap_or_default();
+        let all = |v: &Values, look: Value| {
+            json!({ "look": look, "view": v.view, "grid": v.grid, "wheel_back": v.wheel_back, "reopen": v.reopen, "save_as": v.save_as, "detail_mm": v.detail, "range_mm": v.range,
+                "points": v.points, "sounds": v.sounds, "color": v.color, "brightness": v.brightness, "mesh": v.mesh })
+        };
+        let usual = all(born, serde_json::to_value(&born.look).unwrap_or_default());
+        let Value::Object(mut now) = all(self, look) else { return Map::new() };
+        now.retain(|key, v| usual[key] != *v);
+        now
+    }
+
+    /// Takes over what was written. What is not there, or makes no sense, stays as it is.
+    fn read(&mut self, v: &Value) {
+        if let Ok(look) = serde_json::from_value(v["look"].clone()) {
+            self.look = look;
+        }
+        let flag = |key: &str, now: &mut bool| *now = v[key].as_bool().unwrap_or(*now);
+        flag("grid", &mut self.grid);
+        flag("wheel_back", &mut self.wheel_back);
+        flag("reopen", &mut self.reopen);
+        flag("points", &mut self.points);
+        flag("color", &mut self.color);
+        if let Some(sounds) = &mut self.sounds {
+            flag("sounds", sounds);
+        }
+        self.view = v["view"].as_u64().filter(|n| *n < 3).map_or(self.view, |n| n as usize);
+        if let Some(kind) = v["save_as"].as_str().filter(|k| KINDS.iter().any(|kind| kind.0 == *k)) {
+            self.save_as = kind.into();
+        }
+        self.detail = v["detail_mm"].as_f64().unwrap_or(self.detail);
+        if let (Some(near), Some(far)) = (v["range_mm"][0].as_f64(), v["range_mm"][1].as_f64()) {
+            self.range = [near, far];
+        }
+        self.brightness = v["brightness"].as_i64().unwrap_or(self.brightness);
+        if let Some(mesh) = v["mesh"].as_object() {
+            self.mesh.clone_from(mesh);
+        }
+    }
+
+    /// What new scans are to begin with, if that is otherwise than in `was`.
+    fn usual(&self, was: &Values) -> Option<Value> {
+        let all = |v: &Values| json!({ "detail_mm": v.detail, "range_mm": v.range, "points": v.points, "markers": v.markers });
+        Some(all(self)).filter(|now| *now != all(was))
+    }
+
+    /// What to ask of the program to get here from `was`.
+    fn asks(&self, was: &Values) -> Vec<(&'static str, String)> {
+        let on = |on: bool| if on { "on" } else { "off" }.to_string();
+        let mut asks = Vec::new();
+        if let Some(sounds) = self.sounds.filter(|_| self.sounds != was.sounds) {
+            asks.push(("/sounds", on(sounds)));
+        }
+        if self.color != was.color {
+            asks.push(("/color", on(self.color)));
+        }
+        if self.brightness != was.brightness {
+            asks.push(("/brightness", self.brightness.to_string()));
+        }
+        asks
+    }
+}
+
+/// What to ask of the program.
+#[derive(Debug, Default, PartialEq)]
+pub struct Asks {
+    /// Addresses and what to send there.
+    pub sent: Vec<(&'static str, String)>,
+    pub usual: Option<Value>,
+}
+
+/// Something to do that is not a setting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ask {
+    Folder,
+    Calibrate,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Opening {
+    #[default]
+    No,
+    Asked,
+    Working,
+}
+
+/// What the pages tell besides the settings.
+#[derive(Default)]
+pub struct Facts {
+    pub markers: Vec<Marker>,
+    pub folder: String,
+    pub calibration: String,
+    /// The detail of the scan that is open.
+    pub spacing: f64,
+}
+
+#[derive(Default)]
+pub struct Prefs {
+    window: prefs_window::State<Values>,
+    pub now: Values,
+    /// As the program was before anything was set.
+    born: Values,
+    /// What the program was last asked for.
+    asked: Values,
+    /// What it was last given to keep.
+    kept: Value,
+    /// The name of the scan that was open last.
+    last: Option<String>,
+    /// The scan to open again, until that was asked for.
+    pub again: Option<String>,
+    started: bool,
+    /// That scan is being opened by itself. If the program ends over it, it is not tried again.
+    opening: Opening,
+    /// While the window is open: as it was set before, and what the program did then.
+    before: Option<[Values; 2]>,
+    /// The mesh that new ones begin with was set.
+    pub mesh_set: bool,
+    pub facts: Facts,
+    ask: Option<Ask>,
+    /// The theme that is on.
+    worn: Option<(String, AppearanceSettings, usize)>,
+}
+
+impl prefs_window::Host for Prefs {
+    type Snapshot = Values;
+
+    fn window(&mut self) -> &mut prefs_window::State<Values> {
+        &mut self.window
+    }
+
+    fn window_ref(&self) -> &prefs_window::State<Values> {
+        &self.window
+    }
+
+    fn take_snapshot(&self) -> Values {
+        self.now.clone()
+    }
+
+    fn matches(&self, snapshot: &Values) -> bool {
+        self.now == *snapshot
+    }
+
+    fn restore(&mut self, snapshot: &Values) -> Result<(), String> {
+        self.now = snapshot.clone();
+        Ok(())
+    }
+
+    fn confirm(&mut self) -> Result<(), String> {
+        if self.now.range[0] < self.now.range[1] { Ok(()) } else { Err("Scanning: the nearest distance must be smaller than the farthest".into()) }
+    }
+}
+
+impl AppearanceHost for Prefs {
+    fn appearance(&self) -> AppearanceSettings {
+        self.now.look.clone()
+    }
+
+    fn set_appearance(&mut self, settings: AppearanceSettings) {
+        self.now.look = settings;
+    }
+
+    // The letters are part of the program.
+    fn offers(&self, key: &str) -> bool {
+        key != "ui_font"
+    }
+
+    fn has_view_rows(&self) -> bool {
+        true
+    }
+
+    fn view_rows(&mut self, ui: &mut Ui) {
+        ui_kit::settings_row_help(ui, "Background", "Dark or light behind the model, whatever the rest of the window is", |ui| {
+            ui_kit::settings_segments(ui, "Background", &mut self.now.view, &["As the theme", "Dark", "Light"])
+        });
+        ui_kit::checkbox(ui, "Show the table's grid", &mut self.now.grid);
+    }
+}
+
+const fn page(icon: &'static str, label: &'static str, group: Option<&'static str>, handle: &'static str, draw: fn(&mut Ui, &mut Prefs), defaults: fn(&mut Prefs)) -> Page<Prefs> {
+    Page::Host(HostPage { icon: Icon::Kit(icon), label, group, handle, scroll: true, draw, defaults })
+}
+
+const PAGES: &[Page<Prefs>] = &[
+    page("home", "einstar.general", None, "prefs:page:General", general, |p| p.now.reopen = p.born.reopen),
+    page("eye", "prefs.structure.appearance", Some("einstar.look"), "prefs:page:Appearance", prefs_appearance_page::appearance_page::<Prefs>, |p| {
+        prefs_appearance_page::appearance_defaults(p);
+        (p.now.view, p.now.grid) = (p.born.view, p.born.grid);
+    }),
+    page("scan", "einstar.scanning", Some("einstar.scan"), "prefs:page:Scanning", scanning, |p| {
+        let b = p.born.clone();
+        (p.now.detail, p.now.range, p.now.points, p.now.sounds) = (b.detail, b.range, b.points, b.sounds);
+    }),
+    page("target", "einstar.markers", None, "prefs:page:Markers", markers, |p| p.now.markers = p.facts.markers.iter().filter(|k| k.usual).map(|k| k.id.clone()).collect()),
+    page("mesh", "einstar.mesh", None, "prefs:page:Mesh", mesh, |p| p.now.mesh = p.born.mesh.clone()),
+    page("lamp", "einstar.light", Some("einstar.scanner"), "prefs:page:Light", light, |p| (p.now.color, p.now.brightness) = (p.born.color, p.born.brightness)),
+    page("keys", "einstar.keys", Some("prefs.input"), "prefs:page:Keys", keys, |p| p.now.wheel_back = p.born.wheel_back),
+    page("folder", "einstar.files", Some("einstar.keep"), "prefs:page:Files", files, |p| p.now.save_as = p.born.save_as.clone()),
+];
+
+fn general(ui: &mut Ui, p: &mut Prefs) {
+    ui_kit::settings_page(ui, |ui| {
+        ui_kit::settings_heading(ui, "General", "How the program starts.");
+        ui_kit::settings_section(ui, "start", "When the program starts", |ui| {
+            ui_kit::checkbox(ui, "Open the last scan again", &mut p.now.reopen);
+            ui_kit::settings_short_note(ui, "What you set here or in the window is kept for the next time.");
+        });
+    });
+}
+
+fn scanning(ui: &mut Ui, p: &mut Prefs) {
+    ui_kit::settings_page(ui, |ui| {
+        ui_kit::settings_heading(ui, "Scanning", "What a new scan begins with. A scan that is open keeps its own.");
+        ui_kit::settings_section(ui, "scanning", "Scan", |ui| {
+            ui_kit::settings_form(ui, LABELS, |ui| {
+                ui_kit::settings_row_help(ui, "Detail, mm", "Finer detail fills up sooner, so the object must be smaller", |ui| {
+                    let mut at = DETAILS.iter().position(|d| *d == p.now.detail).unwrap_or(usize::MAX);
+                    if ui_kit::settings_segments(ui, "Detail, mm", &mut at, &["0.5", "1", "2"]) && at < DETAILS.len() {
+                        p.now.detail = DETAILS[at];
+                    }
+                });
+                for (k, label, help) in [(0, "Nearest, mm", "What is closer to the scanner than this is not used"), (1, "Farthest, mm", "What is farther from the scanner than this is not used")] {
+                    ui_kit::settings_row_help(ui, label, help, |ui| ui_kit::settings_number(ui, &mut p.now.range[k], 0.0..=1000.0, 5.0));
+                }
+                ui_kit::settings_row_help(ui, "Show as", "The points alone, or a quick surface. The switch beside the 3D view is for the scan that is open", |ui| {
+                    let mut at = usize::from(!p.now.points);
+                    if ui_kit::settings_segments(ui, "Show as", &mut at, &["Points", "Surface"]) {
+                        p.now.points = at == 0;
+                    }
+                });
+            });
+        });
+        if p.now.sounds.is_some() {
+            ui_kit::settings_section(ui, "sounds", "Sounds", |ui| {
+                if let Some(sounds) = &mut p.now.sounds {
+                    ui_kit::checkbox(ui, "Sounds while scanning", sounds);
+                }
+                ui_kit::settings_short_note(ui, "They tell you without looking whether the scan goes on or is lost.");
+            });
+        }
+    });
+}
+
+fn markers(ui: &mut Ui, p: &mut Prefs) {
+    ui_kit::settings_page(ui, |ui| {
+        ui_kit::settings_heading(ui, "Stickers and tags", "Which kinds a new scan looks for. A scan that is open keeps its own; change those beside the 3D view.");
+        if let Some((id, on)) = stickers::tiles(ui, &p.facts.markers, &p.now.markers) {
+            p.now.markers.retain(|m| *m != id);
+            if on {
+                p.now.markers.push(id);
+                p.now.markers.sort();
+            }
+        }
+    });
+}
+
+fn mesh(ui: &mut Ui, p: &mut Prefs) {
+    ui_kit::settings_page(ui, |ui| {
+        ui_kit::settings_heading(ui, "Mesh", "What Mesh begins with. You can still change it each time.");
+        ui_kit::settings_section(ui, "mesh", "New meshes", |ui| ui_kit::settings_form(ui, LABELS, |ui| make::choices(ui, &mut p.now.mesh, p.facts.spacing)));
+    });
+}
+
+fn light(ui: &mut Ui, p: &mut Prefs) {
+    ui_kit::settings_page(ui, |ui| {
+        ui_kit::settings_heading(ui, "Light and calibration", "How the scanner sees the object, and how exactly it measures.");
+        ui_kit::settings_section(ui, "light", "Light", |ui| {
+            ui_kit::checkbox(ui, "Colour light", &mut p.now.color);
+            ui_kit::settings_short_note(ui, "White light and the colour camera. Without it the scan has no colours.");
+            ui_kit::settings_form(ui, LABELS, |ui| {
+                ui_kit::settings_row_help(ui, "Brightness", "Of the infrared pictures the depth comes from. More for dark things, less for shiny ones", |ui| {
+                    ui_kit::slider(ui, &mut p.now.brightness, -3..=3, Slider { step: Some(1.0), format: |v| format!("{v:+.0}"), integer: true, ..Default::default() })
+                });
+            });
+        });
+        ui_kit::settings_section(ui, "calibration", "Calibration", |ui| {
+            ui_kit::settings_form(ui, LABELS, |ui| ui_kit::value_row(ui, "In use", &p.facts.calibration));
+            if ui_kit::button(ui, "Check or calibrate…", Button::Normal).clicked() {
+                p.ask = Some(Ask::Calibrate);
+            }
+        });
+    });
+}
+
+fn keys(ui: &mut Ui, p: &mut Prefs) {
+    ui_kit::settings_page(ui, |ui| {
+        ui_kit::settings_heading(ui, "Mouse and keys", "How the view is moved, and the keys there are.");
+        ui_kit::settings_section(ui, "mouse", "3D view", |ui| {
+            ui_kit::settings_bindings(
+                ui,
+                &[(&["Left drag"], "Turn"), (&["Middle drag"], "Move"), (&["Wheel"], "Zoom to the pointer"), (&["Double click"], "Show everything"), (&["Home"], "Show everything")],
+            );
+            ui_kit::checkbox(ui, "Turn the wheel the other way to zoom in", &mut p.now.wheel_back);
+        });
+        ui_kit::settings_section(ui, "keys", "Keys", |ui| {
+            ui_kit::settings_bindings(
+                ui,
+                &[
+                    (&["Space"], "Scan or pause"),
+                    (&["Ctrl", "O"], "Open a saved scan"),
+                    (&["Ctrl", "S"], "Save the model"),
+                    (&["Ctrl", "Z"], "Undo the last cut"),
+                    (&["Ctrl", ","], "Preferences"),
+                    (&["Ctrl", "+"], "Larger window contents"),
+                    (&["Ctrl", "-"], "Smaller window contents"),
+                    (&["F12"], "Show how long drawing takes"),
+                ],
+            );
+        });
+    });
+}
+
+fn files(ui: &mut Ui, p: &mut Prefs) {
+    ui_kit::settings_page(ui, |ui| {
+        ui_kit::settings_heading(ui, "Files", "Where scans are kept, and what is saved.");
+        ui_kit::settings_section(ui, "kept", "Scans", |ui| {
+            ui.add(egui::Label::new(format!("Every scan is kept in {}", p.facts.folder)).selectable(true).wrap());
+            if ui_kit::button(ui, "Show the folder", Button::Normal).clicked() {
+                p.ask = Some(Ask::Folder);
+            }
+        });
+        ui_kit::settings_section(ui, "save", "Saving the model", |ui| {
+            ui_kit::settings_form(ui, LABELS, |ui| {
+                ui_kit::settings_row_help(ui, "Save as", "What Ctrl+S and the button beside the File menu save", |ui| {
+                    let mut at = KINDS.iter().position(|k| k.0 == p.now.save_as).unwrap_or(0);
+                    ui_kit::dropdown(ui, "save as", &mut at, &KINDS.map(|k| k.1));
+                    p.now.save_as = KINDS[at.min(KINDS.len() - 1)].0.into();
+                });
+            });
+        });
+    });
+}
+
+impl Prefs {
+    /// What the program kept from the last time.
+    pub fn read(&mut self, kept: Value) {
+        self.now.read(&kept);
+        self.last = kept["last"].as_str().map(str::to_string);
+        self.again = self.last.clone().filter(|_| self.now.reopen && kept["opening"] != true);
+        self.kept = kept;
+    }
+
+    /// Follows what the program tells. The first time it is asked for what was kept: that is
+    /// returned.
+    pub fn follow(&mut self, s: &Status) -> Asks {
+        if let Some((name, _)) = &s.scan.saved {
+            self.last = Some(name.clone());
+        }
+        self.opening = match (self.opening, s.scan.job.is_some()) {
+            (Opening::Asked, true) => Opening::Working,
+            // It is open, or cannot be opened.
+            (Opening::Working, false) => Opening::No,
+            (Opening::Asked, false) if s.scan.saved.is_some() => Opening::No,
+            (as_before, _) => as_before,
+        };
+        if std::mem::replace(&mut self.started, true) {
+            return Asks::default();
+        }
+        self.born.take(s);
+        self.born.mesh = s.scan.make.clone().unwrap_or_default();
+        let mut now = self.born.clone();
+        now.read(&self.kept);
+        // A program that makes none, as without a graphics card, knows nothing about them.
+        if s.scan.make.is_some() {
+            now.mesh = self.own_mesh(now.mesh);
+        }
+        self.now = now;
+        self.asked = self.now.clone();
+        Asks { sent: self.now.asks(&self.born), usual: self.now.usual(&self.born) }
+    }
+
+    /// The last scan is being opened by itself.
+    pub fn opens(&mut self) {
+        self.opening = Opening::Asked;
+    }
+
+    /// Only settings the program knows, and all of those.
+    fn own_mesh(&self, set: make::Settings) -> make::Settings {
+        self.born.mesh.iter().map(|(key, usual)| (key.clone(), set.get(key).unwrap_or(usual).clone())).collect()
+    }
+
+    /// Something was set beside the 3D view: it counts from now on.
+    pub fn note(&mut self, path: &str, query: &str) {
+        let on = query == "on";
+        let v = &mut self.now;
+        match path {
+            "/detail" => v.detail = query.parse().unwrap_or(v.detail),
+            "/range" => {
+                if let Some((Ok(near), Ok(far))) = query.split_once('-').map(|(a, b)| (a.parse(), b.parse())) {
+                    v.range = [near, far];
+                }
+            }
+            "/sounds" => v.sounds = Some(on),
+            "/color" => v.color = on,
+            "/brightness" => v.brightness = query.parse().unwrap_or(v.brightness),
+            "/marker" => {
+                if let Some((kind, how)) = query.split_once('=') {
+                    v.markers.retain(|m| m != kind);
+                    if how == "on" {
+                        v.markers.push(kind.into());
+                        v.markers.sort();
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.asked = self.now.clone();
+    }
+
+    /// What the next mesh of a scan without one begins with.
+    pub fn mesh(&self) -> &make::Settings {
+        &self.now.mesh
+    }
+
+    pub fn open(&self) -> bool {
+        self.window.open
+    }
+
+    /// Opens the window with what the program does now, or closes it without a change.
+    pub fn toggle(&mut self, s: &Status) {
+        if self.window.open {
+            return prefs_window::close(self, true);
+        }
+        let before = self.now.clone();
+        self.now.take(s);
+        self.asked = self.now.clone();
+        self.before = Some([before, self.now.clone()]);
+        let page = self.window.section;
+        self.window.open_at(page, PAGES.len());
+    }
+
+    /// Draws the window. Returns what to ask of the program, as what is set there shows at once.
+    pub fn show(&mut self, ctx: &egui::Context) -> (Asks, Option<Ask>) {
+        // The keys for larger and smaller work without the window, too.
+        prefs_appearance::zoom_shortcuts(ctx, &mut self.now.look.ui_scale);
+        let options = Options {
+            id: egui::Id::unique("preferences"),
+            prefix: "prefs",
+            labels: Labels { title: "Preferences", icon: "settings", ok: "OK", cancel: "Cancel", apply: "Apply", restore_defaults_hint: "Sets this page as it was in the beginning" },
+            sidebar_footer: None,
+            above_page: None,
+        };
+        prefs_window::show(ctx, self, PAGES, &options, |_| ());
+        let mut ask = self.ask.take();
+        // That leaves the window, which has to agree with what is set.
+        if ask == Some(Ask::Calibrate) && prefs_window::press(self, PAGES, prefs_window::Button::Ok).is_err() {
+            ask = None;
+        }
+        // A distance counts once it is typed, not with each of its digits.
+        let mut now = self.now.clone();
+        let typing = self.window.open && (ctx.memory(|m| m.focused().is_some()) || ctx.input(|i| i.pointer.any_down()));
+        if typing || now.range[0] >= now.range[1] {
+            now.range = self.asked.range;
+        }
+        let asks = Asks { sent: now.asks(&self.asked), usual: now.usual(&self.asked) };
+        self.asked = now;
+        if !self.window.open
+            && let Some(before) = self.before.take()
+        {
+            self.mesh_set = self.now.mesh != before[0].mesh;
+            self.now = std::mem::take(&mut self.now).settle(&before);
+            self.asked = self.now.clone();
+        }
+        (asks, ask)
+    }
+
+    /// What the program is to keep, if that changed. Not what is only being tried out.
+    pub fn to_keep(&mut self) -> Option<&Value> {
+        if !self.started {
+            return None;
+        }
+        // While the window is open only what was applied.
+        let mut now = match &self.before {
+            Some(before) => self.window.snapshot().unwrap_or(&before[1]).clone().settle(before).write(&self.born),
+            None => self.now.write(&self.born),
+        };
+        // One that makes none may do so next time.
+        if self.born.sounds.is_none() && self.kept["sounds"].is_boolean() {
+            now.insert("sounds".into(), self.kept["sounds"].clone());
+        }
+        if self.opening != Opening::No {
+            now.insert("opening".into(), json!(true));
+        }
+        if let Some(last) = &self.last {
+            now.insert("last".into(), json!(last));
+        }
+        let now = Value::Object(now);
+        if now == self.kept || self.kept.is_null() && now == json!({}) {
+            return None;
+        }
+        self.kept = now;
+        Some(&self.kept)
+    }
+
+    /// Puts the theme and the size on that are set.
+    pub fn wear(&mut self, ctx: &egui::Context) {
+        let look = &self.now.look;
+        prefs_appearance::apply_ui_scale(ctx, look.ui_scale);
+        let dark = AppearanceHost::system_dark(self, ctx);
+        let id = look.active_theme(dark, |id| theme_files::find(id, &[]).is_some());
+        let now = (id.to_string(), AppearanceSettings { ui_scale: 1.0, ..look.clone() }, self.now.view);
+        if self.worn.as_ref() == Some(&now) {
+            return;
+        }
+        let file = theme_files::find(id, &[]);
+        solidcraft_theme::set_custom(file.map(|f| solidcraft_theme::Custom { dark: f.base.is_dark(), tokens: theme_files::resolve(f) }));
+        solidcraft_theme::set_dark(file.map_or(id != "light", |f| f.base.is_dark()));
+        solidcraft_theme::set_viewport_dark([None, Some(true), Some(false)][self.now.view]);
+        solidcraft_theme::set_vision(look.color_vision);
+        solidcraft_theme::apply(ctx);
+        self.worn = Some(now);
+    }
+
+    /// The program has told what it does by itself.
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    pub fn grid(&self) -> bool {
+        self.now.grid
+    }
+
+    /// 1, or −1 when the wheel is to zoom the other way.
+    pub fn wheel(&self) -> f64 {
+        if self.now.wheel_back { -1.0 } else { 1.0 }
+    }
+
+    pub fn save_as(&self) -> &str {
+        &self.now.save_as
+    }
+}
+
+/// The colours of the 3D view: behind everything, and of the fine and the coarse lines.
+pub fn paper() -> [[f32; 3]; 3] {
+    let t = solidcraft_theme::Tokens::view();
+    [t.viewport_top, t.grid, t.grid_major].map(|c| [c.r(), c.g(), c.b()].map(|v| f32::from(v) / 255.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds() -> Vec<Marker> {
+        ["a", "b"].map(|id| Marker { id: id.into(), name: id.into(), about: String::new(), usual: id == "a" }).into()
+    }
+
+    /// A program nothing was set in.
+    fn fresh() -> Status {
+        let mut s = Status { color: true, sounds: Some(true), ..Default::default() };
+        s.scan.usual = crate::status::Usual { detail: 1.0, range: [0.0, 1000.0], points: true, markers: vec!["a".into()] };
+        s.scan.make = json!({ "detail_mm": null, "holes": "small" }).as_object().cloned();
+        s
+    }
+
+    #[test]
+    fn asks_again_for_what_was_set() {
+        let mut p = Prefs::default();
+        p.read(Value::Null);
+        assert_eq!(p.follow(&fresh()), Asks::default());
+        assert_eq!(p.to_keep(), None, "nothing was set");
+        p.note("/range", "200-600");
+        p.note("/marker", "a=off");
+        p.note("/marker", "b=on");
+        assert_eq!(p.now.markers, ["b"]);
+        // For the open scan only.
+        p.note("/holes", "all");
+        p.note("/result", "surface");
+        p.now.mesh.insert("detail_mm".into(), json!(0.5));
+        p.now.points = false;
+        let kept = p.to_keep().unwrap().clone();
+        assert_eq!(kept, json!({ "range_mm": [200.0, 600.0], "points": false, "mesh": { "detail_mm": 0.5, "holes": "small" } }));
+        assert_eq!(p.to_keep(), None, "once is enough");
+
+        let mut p = Prefs::default();
+        // One setting a later program does not know.
+        let mut kept = kept;
+        kept["mesh"]["shine"] = json!(1);
+        p.read(kept);
+        let asks = p.follow(&fresh());
+        assert_eq!(asks, Asks { sent: vec![], usual: Some(json!({ "detail_mm": 1.0, "range_mm": [200.0, 600.0], "points": false, "markers": ["a"] })) });
+        assert_eq!(Value::Object(p.now.mesh.clone()), json!({ "detail_mm": 0.5, "holes": "small" }));
+        assert_eq!(p.follow(&fresh()), Asks::default(), "only at the start");
+    }
+
+    #[test]
+    fn leaves_what_makes_no_sense() {
+        let mut p = Prefs::default();
+        p.read(json!({ "view": 9, "save_as": "exe", "range_mm": "far", "look": 5, "grid": "yes", "last": "b", "reopen": true }));
+        p.follow(&fresh());
+        assert_eq!(p.now, Values { reopen: true, ..p.born.clone() });
+        assert_eq!(p.again.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn keeps_wishes_and_nothing_else() {
+        let ctx = egui::Context::default();
+        crate::look::install();
+        crate::look::fonts(&ctx);
+        let show = |p: &mut Prefs| {
+            let mut asks = Asks::default();
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| asks = p.show(&ui.ctx().clone()).0);
+            asks
+        };
+        let mut p = Prefs::default();
+        p.read(json!({ "range_mm": [200.0, 600.0] }));
+        p.follow(&fresh());
+        // Somebody else made it darker and finer meanwhile. The window shows that, but it is no wish.
+        let mut other = fresh();
+        (other.brightness, other.scan.usual.detail) = (-2, 0.5);
+        p.toggle(&other);
+        assert_eq!((p.now.brightness, p.now.detail), (-2, 0.5));
+        show(&mut p);
+        p.now.color = false;
+        assert_eq!(p.to_keep(), None, "not before it is applied");
+        assert_eq!(show(&mut p).sent, [("/color", "off".to_string())]);
+        prefs_window::press(&mut p, PAGES, prefs_window::Button::Apply).unwrap();
+        // The window is still open.
+        assert_eq!(p.to_keep(), Some(&json!({ "range_mm": [200.0, 600.0], "color": false })));
+        p.now.brightness = 3;
+        prefs_window::press(&mut p, PAGES, prefs_window::Button::Ok).unwrap();
+        assert_eq!(show(&mut p).sent, [("/brightness", "3".to_string())]);
+        assert_eq!(p.to_keep(), Some(&json!({ "range_mm": [200.0, 600.0], "color": false, "brightness": 3 })));
+        // A program without a graphics card and without sounds loses nothing of theirs.
+        let kept = json!({ "mesh": { "detail_mm": 0.5 }, "sounds": false });
+        let (mut p, mut poor) = (Prefs::default(), fresh());
+        p.read(kept);
+        (poor.sounds, poor.scan.make) = (None, None);
+        p.follow(&poor);
+        assert_eq!(p.to_keep(), None);
+    }
+
+    #[test]
+    fn a_scan_that_ends_the_program_is_not_opened_again() {
+        let mut p = Prefs::default();
+        p.read(json!({ "reopen": true, "last": "b" }));
+        p.follow(&fresh());
+        assert_eq!(p.again.take().as_deref(), Some("b"));
+        p.opens();
+        let kept = p.to_keep().unwrap().clone();
+        let mut after = Prefs::default();
+        after.read(kept);
+        assert_eq!(after.again, None);
+        // It went well: the next time it may be.
+        let mut open = fresh();
+        open.scan.saved = Some(("b".into(), 1.0));
+        p.follow(&open);
+        assert_eq!(p.to_keep(), Some(&json!({ "reopen": true, "last": "b" })));
+    }
+
+    #[test]
+    fn cancel_puts_everything_back() {
+        let mut p = Prefs::default();
+        p.read(Value::Null);
+        p.follow(&fresh());
+        p.toggle(&fresh());
+        prefs_window::hold(&mut p);
+        p.now.brightness = 2;
+        p.now.look.theme = "light".into();
+        assert_eq!(p.now.asks(&p.asked), [("/brightness", "2".to_string())]);
+        p.asked = p.now.clone();
+        // Closing it with its key is a Cancel.
+        p.toggle(&fresh());
+        assert!(!p.open());
+        assert_eq!(p.now.asks(&p.asked), [("/brightness", "0".to_string())]);
+        assert_eq!(p.to_keep(), None);
+        // A range that is none is not taken.
+        p.now.range = [500.0, 100.0];
+        assert!(prefs_window::Host::confirm(&mut p).is_err());
+    }
+
+    #[test]
+    fn every_page_draws_in_every_theme() {
+        crate::look::install();
+        let ctx = egui::Context::default();
+        crate::look::fonts(&ctx);
+        let mut p = Prefs { facts: Facts { markers: kinds(), folder: "D:/scans".into(), calibration: "The scanner's own".into(), spacing: 1.0 }, ..Default::default() };
+        p.read(Value::Null);
+        p.follow(&fresh());
+        p.toggle(&fresh());
+        for theme in ["dark", "light", "system"] {
+            p.now.look.theme = theme.into();
+            for page in 0..PAGES.len() {
+                p.window.section = page;
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    p.wear(&ui.ctx().clone());
+                    let (asks, ask) = p.show(&ui.ctx().clone());
+                    assert!(asks == Asks::default() && ask.is_none());
+                });
+            }
+        }
+    }
+}

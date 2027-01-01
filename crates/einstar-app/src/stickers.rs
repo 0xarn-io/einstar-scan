@@ -103,8 +103,34 @@ pub struct Asked {
 
 /// The list. `sheet` is the kind of tags to print and `first` the number to begin with.
 pub fn list(ui: &mut Ui, kinds: &[Marker], ticked: &[String], sheet: &mut Option<usize>, first: &mut u64, saving: bool) -> Asked {
-    let mut asked = Asked::default();
-    ui_kit::status_line(ui, "Tick only what is really there. Other things that look alike are then left alone. With nothing ticked, the program looks for none. If you untick a kind, the scan forgets where it saw them until you refine it.", StatusTone::Dim);
+    let mut asked = Asked { tick: tiles(ui, kinds, ticked), print: None };
+    ui.add_space(8.0);
+    ui_kit::status_line(ui, "If you untick a kind, the scan forgets where it saw them until you refine it.", StatusTone::Dim);
+    let tags: Vec<&Marker> = kinds.iter().filter(|k| look(&k.id).is_some_and(|l| l.0)).collect();
+    if !tags.is_empty() {
+        // The size that is looked for is most likely the one to print.
+        let at = sheet.get_or_insert_with(|| tags.iter().position(|k| ticked.contains(&k.id)).unwrap_or(0));
+        let sizes: Vec<&str> = tags.iter().map(|k| caption(&k.name).0).collect();
+        ui.add_space(8.0);
+        ui_kit::section_heading(ui, "Print numbered tags");
+        ui_kit::row(ui, "Size", |ui| ui_kit::dropdown(ui, "sheet", at, &sizes));
+        ui_kit::row(ui, "First number", |ui| ui_kit::number_field(ui, first, 0..=586, 1.0, "")).backing_on_hover_text("No number may be used twice around an object, so let a second sheet begin where the first one ended");
+        ui.add_enabled_ui(!saving, |ui| {
+            if ui_kit::button(ui, "Save as PDF…", ui_kit::Button::Normal).clicked()
+                && let Some(kind) = tags.get(*at)
+                && let Some((_, size)) = look(&kind.id)
+            {
+                asked.print = Some((kind.id.clone(), f64::from(size)));
+            }
+        });
+    }
+    asked
+}
+
+/// The kinds to tick. One that was pressed, and whether to look for it.
+pub fn tiles(ui: &mut Ui, kinds: &[Marker], ticked: &[String]) -> Option<(String, bool)> {
+    let mut tick = None;
+    ui_kit::status_line(ui, "Tick only what is really there. Other things that look alike are then left alone. With nothing ticked, the program looks for none.", StatusTone::Dim);
     let tags: Vec<&Marker> = kinds.iter().filter(|k| look(&k.id).is_some_and(|l| l.0)).collect();
     let others: Vec<&Marker> = kinds.iter().filter(|k| !look(&k.id).is_some_and(|l| l.0)).collect();
     for (title, kinds) in [("Stickers", &others), ("Numbered tags", &tags)] {
@@ -126,30 +152,13 @@ pub fn list(ui: &mut Ui, kinds: &[Marker], ticked: &[String], sheet: &mut Option
                 for (k, kind) in some.iter().enumerate() {
                     let on = ticked.contains(&kind.id);
                     if tile(ui, kind, on, row * columns as usize + k, vec2(width, height)).clicked() {
-                        asked.tick = Some((kind.id.clone(), !on));
+                        tick = Some((kind.id.clone(), !on));
                     }
                 }
             });
         }
     }
-    if !tags.is_empty() {
-        // The size that is looked for is most likely the one to print.
-        let at = sheet.get_or_insert_with(|| tags.iter().position(|k| ticked.contains(&k.id)).unwrap_or(0));
-        let sizes: Vec<&str> = tags.iter().map(|k| caption(&k.name).0).collect();
-        ui.add_space(8.0);
-        ui_kit::section_heading(ui, "Print numbered tags");
-        ui_kit::row(ui, "Size", |ui| ui_kit::dropdown(ui, "sheet", at, &sizes));
-        ui_kit::row(ui, "First number", |ui| ui_kit::number_field(ui, first, 0..=586, 1.0, "")).backing_on_hover_text("No number may be used twice around an object, so let a second sheet begin where the first one ended");
-        ui.add_enabled_ui(!saving, |ui| {
-            if ui_kit::button(ui, "Save as PDF…", ui_kit::Button::Normal).clicked()
-                && let Some(kind) = tags.get(*at)
-                && let Some((_, size)) = look(&kind.id)
-            {
-                asked.print = Some((kind.id.clone(), f64::from(size)));
-            }
-        });
-    }
-    asked
+    tick
 }
 
 /// A button that shows what is looked for; it opens the list.

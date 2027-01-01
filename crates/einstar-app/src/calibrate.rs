@@ -135,6 +135,15 @@ impl Desk {
         }
     }
 
+    /// The name of the calibration in use.
+    pub fn in_use(&self) -> String {
+        match self.used.and_then(|n| self.made.get(n)) {
+            Some(made) => made.name.clone(),
+            None if self.scanner => "The scanner's own".into(),
+            None => "The scanner is not connected".into(),
+        }
+    }
+
     /// The scanner or the program is at work for this.
     pub fn busy(&self) -> bool {
         matches!(self.step, Step::Look | Step::Guide | Step::Work)

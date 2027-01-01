@@ -25,6 +25,7 @@ use crate::scene::{grid_step, Colours, Model, Scene};
 use crate::add::{self, Places, Press as Add};
 use crate::status::{day, scan_title, size, Adding, Do, Status, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
 use crate::view::{Tool, View};
+use crate::prefs::{self, Prefs};
 use crate::{look, make, stickers, Gpu, Host, Marker};
 
 pub const NAME: &str = "Einstar Scan";
@@ -176,6 +177,7 @@ struct Window {
     make: make::Settings,
     desk: Desk,
     room: Room,
+    prefs: Prefs,
     settings_width: f32,
     pictures_width: f32,
     /// How high the two cards must be for what is in them.
@@ -189,7 +191,11 @@ impl Window {
     fn new(host: Arc<dyn Host>, created: Created) -> Self {
         let ctx = created.ctx;
         look::fonts(&ctx);
-        solidcraft_theme::apply(&ctx);
+        let mut prefs = Prefs::default();
+        prefs.read(host.kept());
+        prefs.facts.markers = host.markers();
+        prefs.facts.folder = host.scans().0.display().to_string();
+        prefs.wear(&ctx);
         host.window_opened();
         let drawing = created.render_state.map(|render| Drawing { scene: Scene::new(&render.device, &render.queue), render, shown: None });
         let (ask_model, loaded) = match &drawing {
@@ -240,6 +246,7 @@ impl Window {
             make: make::Settings::new(),
             desk: Desk::default(),
             room: Room::default(),
+            prefs,
             settings_width: 250.0,
             pictures_width: 270.0,
             settings_height: f32::MAX,
@@ -254,7 +261,11 @@ impl Window {
 
     fn send_with(&mut self, now: f64, path: &str, query: &str, body: &[u8]) {
         // Why the last press did nothing is shown for a while.
-        self.notice = self.host.send(path, query, body).err().map(|why| (why, now + 5.0, true));
+        let done = self.host.send(path, query, body);
+        if done.is_ok() {
+            self.prefs.note(path, query);
+        }
+        self.notice = done.err().map(|why| (why, now + 5.0, true));
     }
 
     fn take_news(&mut self, ctx: &egui::Context, now: f64) {
@@ -311,8 +322,23 @@ impl Window {
             if asked.is_some() && self.view.tool == Some(Tool::Cut) {
                 self.view.pick_up(None);
             }
-            if let Some(make) = status.scan.make.as_ref().filter(|m| self.status.scan.make.as_ref() != Some(*m)) {
-                self.make.clone_from(make);
+            // The first one tells what the program does by itself; then it is asked for what was
+            // set the last time.
+            let first = !self.prefs.started();
+            let asks = self.prefs.follow(&status);
+            for (path, query) in asks.sent {
+                // What cannot be set now is no news.
+                let _unused = self.host.send(path, &query, &[]);
+            }
+            if let Some(usual) = asks.usual {
+                self.host.usual(&usual);
+            }
+            let made = |s: &Status| (s.scan.start, s.scan.mesh.is_some(), s.scan.make.clone());
+            if let Some(make) = status.scan.make.as_ref().filter(|_| first || made(&self.status) != made(&status)) {
+                self.make.clone_from(if status.scan.mesh.is_some() { make } else { self.prefs.mesh() });
+            }
+            if self.view.table != status.scan.table {
+                (self.view.table, self.view.dirty) = (status.scan.table, true);
             }
             if status.scan.range != self.status.scan.range && !self.ranging {
                 self.range = status.scan.range;
@@ -504,6 +530,7 @@ impl Window {
             "back" => self.send(now, "/back", &TAKE_BACK.to_string()),
             "refine" => self.send(now, "/refine", ""),
             "uncut" => self.send(now, "/uncut", ""),
+            "preferences" => self.prefs.toggle(&self.status),
             "open" => {
                 self.chooser = if self.chooser.is_some() { None } else { Some(self.host.scans()) };
                 (self.ticking, self.calibrating, self.making, self.adding) = (false, false, false, None);
@@ -530,6 +557,10 @@ impl Window {
                 let tool = if what == "cut" { Tool::Cut } else { Tool::Measure };
                 self.big = None;
                 self.view.pick_up(if self.view.tool == Some(tool) { None } else { Some(tool) });
+            }
+            "save" => {
+                let kind = prefs::KINDS.iter().find(|k| k.0 == self.prefs.save_as()).map_or("ply", |k| k.0);
+                self.act(ctx, kind);
             }
             "ply" => self.save(ctx, "ply"),
             "stl" => self.save(ctx, "stl"),
@@ -576,6 +607,7 @@ impl Window {
             "to exstar" if !self.desk.scanner => (false, "Needs the scanner's calibration: connect the scanner and start the program again"),
             "to exstar" => (can(Do::ToExstar) && !self.saving, "Saves the scan with all its frames as a new EXStar project"),
             "calibrate" => (true, "Checks how exactly the scanner measures, and helps to calibrate it"),
+            "save" => self.command(self.prefs.save_as()),
             "ply" | "obj" => (can(Do::Save) && !self.saving, "Saves the model as a file, with its colours"),
             "asc" => (can(Do::Save) && !self.saving, "Saves the points as plain text, one in each line"),
             "stl" if self.status.scan.points && !can(Do::SaveStl) => (false, if self.status.scan.make.is_some() { "STL holds triangles; press Mesh first" } else { "STL holds triangles; choose Surface for it" }),
@@ -611,7 +643,7 @@ impl Window {
                 entry("from exstar", "Open an EXStar project…", "folder"),
                 entry("show exstar", "Show EXStar's model…", "folder"),
                 Item::sep(),
-                entry("ply", "Save as PLY…", "save").key("Ctrl+S"),
+                entry("ply", "Save as PLY…", "save"),
                 entry("stl", "Save as STL…", "save"),
                 entry("obj", "Save as OBJ…", "save"),
                 entry("asc", "Save as ASC…", "save"),
@@ -620,10 +652,14 @@ impl Window {
             // Between the other files and EXStar.
             let more = [("3mf", "Save as 3MF…"), ("glb", "Save as GLB with photos…"), ("photos", "Save as OBJ with photos…")];
             let at = items.len() - 1;
+            let preferred = self.prefs.save_as().to_string();
             items.splice(at..at, more.into_iter().filter(|_| self.status.scan.saves.is_some()).map(|(id, label)| entry(id, label, "save")));
+            items = items.into_iter().map(|i| if i.id == preferred { i.key("Ctrl+S") } else { i }).collect();
+            items.extend([Item::sep(), entry("preferences", "Preferences…", "settings").key("Ctrl+,")]);
             chosen = Menu::button_items(&file, &items).map(|i| i.id);
-            for (id, icon, tip) in [("open", "folder", "Open a saved scan"), ("ply", "save", "Save the model as PLY"), ("uncut", "undo", "Undo the last cut")] {
-                let enabled = self.command(id).0;
+            for (id, icon, tip) in [("open", "folder", "Open a saved scan"), ("save", "save", "Save the model (Ctrl+S)"), ("uncut", "undo", "Undo the last cut")] {
+                let (enabled, why) = self.command(id);
+                let tip = if id == "save" && !enabled && self.status.can(Do::Save) && !self.saving { why } else { tip };
                 if item(ui, &mut x, &format!("{id} icon"), Control::Icon { icon, size: 16.0, enabled }, tip).clicked() && enabled {
                     chosen = Some(id.to_string());
                 }
@@ -635,7 +671,13 @@ impl Window {
                 "starting" | "stopping" | "unknown" => t.warning,
                 _ => t.icon.gamma_multiply(0.6),
             };
-            let at = ui.painter().text(content.right_center() - vec2(t.space_16, 0.0), Align2::RIGHT_CENTER, self.status.lights(), font.clone(), t.app_bar_text);
+            let control = Control::Icon { icon: "settings", size: 16.0, enabled: true };
+            let mut right = content.right() - t.space_4 - app_bar::control_size(ui.ctx(), control).x;
+            let end = right - t.space_8;
+            if item(ui, &mut right, "preferences icon", control, "Preferences (Ctrl+,)").clicked() {
+                chosen = Some("preferences".to_string());
+            }
+            let at = ui.painter().text(pos2(end, content.center().y), Align2::RIGHT_CENTER, self.status.lights(), font.clone(), t.app_bar_text);
             let dot = at.left_center() - vec2(t.space_10, 0.0);
             ui.painter().circle_filled(dot, 4.0, color);
             let mut end = dot.x - t.space_16;
@@ -1293,10 +1335,63 @@ impl Window {
         }
     }
 
+    /// The Preferences window, and all that what is set there does.
+    fn preferences(&mut self, ctx: &egui::Context, now: f64) {
+        let was = self.prefs.open();
+        if was {
+            self.prefs.facts.spacing = self.status.scan.spacing;
+            self.prefs.facts.calibration = self.desk.in_use();
+        }
+        let (asks, ask) = self.prefs.show(ctx);
+        for (path, query) in asks.sent {
+            self.send(now, path, &query);
+        }
+        if let Some(usual) = asks.usual {
+            self.host.usual(&usual);
+        }
+        // A mesh that is there has settings of its own.
+        if std::mem::take(&mut self.prefs.mesh_set) && self.status.scan.mesh.is_none() {
+            self.make.clone_from(self.prefs.mesh());
+        }
+        if was {
+            // The keys are for that window alone.
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. })));
+        }
+        match ask {
+            Some(prefs::Ask::Folder) => show_folder(&self.host.scans().0),
+            Some(prefs::Ask::Calibrate) if !self.calibrating => self.act(ctx, "calibrate"),
+            _ => {}
+        }
+        self.prefs.wear(ctx);
+        let paper = prefs::paper();
+        if let Some(d) = &mut self.drawing
+            && (d.scene.paper != paper || self.view.grid != self.prefs.grid())
+        {
+            d.scene.paper = paper;
+            (self.view.grid, self.view.dirty) = (self.prefs.grid(), true);
+        }
+        self.view.wheel = self.prefs.wheel();
+        // The last scan, as soon as nothing else is open.
+        let mut last = None;
+        if self.prefs.started() && self.status.scan.unavailable.is_none() && self.command("open").0 {
+            last = self.prefs.again.take().filter(|last| self.status.scan.saved.is_none() && self.host.scans().1.iter().any(|s| s.0 == *last));
+        }
+        if last.is_some() {
+            self.prefs.opens();
+        }
+        if let Some(Err(why)) = self.prefs.to_keep().map(|all| self.host.keep(all)) {
+            self.notice = Some((why, now + 8.0, true));
+        }
+        // Only now that this is kept, in case the program ends over it.
+        if let Some(last) = last {
+            self.send(now, "/open", &escaped_path(Path::new(&last)));
+        }
+    }
+
     /// Keys for what is done most often, unless something is being typed or asked.
     fn keys(&mut self, ctx: &egui::Context) {
         use egui::{Event, Key, Modifiers};
-        if self.asking.is_some() || self.desk.busy() || ui_kit::Menu::any_open(ctx) || ctx.memory(|m| m.focused().is_some()) {
+        if self.asking.is_some() || self.desk.busy() || self.prefs.open() || ui_kit::Menu::any_open(ctx) || ctx.memory(|m| m.focused().is_some()) {
             return;
         }
         // Exactly these, and once: holding Space must not scan and pause in turn, and Alt+Space is
@@ -1304,9 +1399,14 @@ impl Window {
         let pressed = |with: Modifiers, wanted: Key| {
             ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, repeat: false, modifiers, .. } if *key == wanted && modifiers.matches_exact(with))))
         };
-        let all = [(Modifiers::NONE, Key::Space, "scan"), (Modifiers::COMMAND, Key::O, "open"), (Modifiers::COMMAND, Key::S, "ply"), (Modifiers::COMMAND, Key::Z, "uncut")];
-        if let Some(id) = all.into_iter().find(|k| pressed(k.0, k.1)).map(|k| k.2).filter(|id| self.command(id).0) {
-            self.act(ctx, id);
+        let all = [(Modifiers::NONE, Key::Space, "scan"), (Modifiers::COMMAND, Key::O, "open"), (Modifiers::COMMAND, Key::Comma, "preferences"), (Modifiers::COMMAND, Key::S, "save"), (Modifiers::COMMAND, Key::Z, "uncut")];
+        if let Some(id) = all.into_iter().find(|k| pressed(k.0, k.1)).map(|k| k.2) {
+            match self.command(id) {
+                (true, _) => self.act(ctx, id),
+                // The kind of file that was chosen may not be possible yet.
+                (false, why) if id == "save" && self.status.can(Do::Save) && !self.saving => self.notice = Some((why.into(), ctx.input(|i| i.time) + 6.0, true)),
+                _ => {}
+            }
         }
     }
 
@@ -1503,7 +1603,11 @@ impl Window {
 
     fn spot(&self, p: &egui::Painter, spot: &Spot) {
         let at: Vec<Pos2> = spot.at.iter().filter_map(|a| self.view.on_screen(*a)).collect();
-        let color = mark_color(spot.known, spot.at.len() == 1);
+        let color = match spot.known || solidcraft_theme::viewport_dark() {
+            true => mark_color(spot.known, spot.at.len() == 1),
+            // White would not show on a light ground.
+            false => Color32::from_black_alpha(150),
+        };
         match at[..] {
             [middle] => sticker(p, middle, spot.around(48, 1.0).filter_map(|a| self.view.on_screen(a)).collect(), color),
             _ if at.len() == spot.at.len() => tag(p, &at, spot.id, color),
@@ -1609,6 +1713,12 @@ pub fn list_row(ui: &mut Ui, label: &str, about: &str, end: &str) -> egui::Respo
 fn escaped_path(path: &Path) -> String {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.:\\/".contains(&b);
     path.to_string_lossy().bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Shows a folder where Windows shows files.
+fn show_folder(path: &Path) {
+    let path = std::path::absolute(path).unwrap_or(path.into());
+    let _unused = std::process::Command::new("explorer").arg(path).spawn();
 }
 
 /// Esc closes a list.
@@ -1839,6 +1949,7 @@ impl App for Window {
                 times.pop_front();
             }
         }
+        self.preferences(&ctx, now);
         let whole = ctx.content_rect();
         // On whole pixels, so that the picture is not smeared.
         let ppp = ctx.pixels_per_point();

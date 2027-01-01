@@ -10,6 +10,7 @@ mod hidden;
 mod look;
 mod make;
 mod pictures;
+mod prefs;
 mod scene;
 mod sign;
 mod status;
@@ -78,6 +79,8 @@ pub struct Marker {
     pub id: String,
     pub name: String,
     pub about: String,
+    /// Looked for until someone chooses otherwise.
+    pub usual: bool,
 }
 
 /// The program behind the window.
@@ -102,6 +105,17 @@ pub trait Host: Send + Sync {
     fn markers(&self) -> Vec<Marker>;
     /// Saves a sheet of tags for printing; the numbers begin with `first`.
     fn tag_sheet(&self, size_mm: f64, first: u64, path: &Path) -> Result<(), String>;
+    /// Sets what new scans begin with: the same as `scan.usual` in the state. The one that is open
+    /// keeps its own.
+    fn usual(&self, _what: &Value) {}
+    /// What was set for good, as `keep` was last given it; Null if nothing was.
+    fn kept(&self) -> Value {
+        Value::Null
+    }
+    /// Keeps it for the next start. The error says why not.
+    fn keep(&self, _settings: &Value) -> Result<(), String> {
+        Ok(())
+    }
     /// The window has taken over the graphics card's error messages; take them back.
     fn window_opened(&self);
     /// The window closes: the lights must go off. `asked` says how it was told

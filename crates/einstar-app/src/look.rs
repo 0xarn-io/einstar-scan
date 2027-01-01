@@ -61,6 +61,7 @@ const MASTERS: &[(&str, &str)] = &[
     ("camera", "<path d='M6 18L20 18L25 10L39 10L44 18L58 18L58 52L6 52Z' fill='B'/><circle cx='32' cy='34' r='12' fill='I'/><circle cx='32' cy='34' r='7' fill='Y'/>"),
     ("sliders", "<path d='M6 18L58 18M6 46L58 46' $/><circle cx='22' cy='18' r='8' fill='Y'/><circle cx='42' cy='46' r='8' fill='Y'/>"),
     ("web", "<circle cx='32' cy='32' r='25' $/><path d='M7 32L57 32M32 7C16 20 16 44 32 57M32 7C48 20 48 44 32 57' $/>"),
+    ("keys", "<path d='M6 16L58 16L58 48L6 48Z' %/><path d='M15 26L18 26M26 26L29 26M37 26L40 26M47 26L50 26M20 38L44 38' %/>"),
     ("settings", "<path d='M6 18L58 18M6 46L58 46' %/><circle cx='22' cy='18' r='8' fill='L'/><circle cx='42' cy='46' r='8' fill='L'/>"),
     ("help", "<circle cx='32' cy='32' r='26' $/><path d='M23 25C23 13 41 13 41 25C41 33 32 32 32 40' %/><circle cx='32' cy='48' r='3.5' fill='L'/>"),
     ("close", "<path d='M14 14L50 50M50 14L14 50' %/>"),

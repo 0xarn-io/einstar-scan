@@ -78,6 +78,12 @@ pub struct View {
     enough: f64,
     model: Option<Arc<Model>>,
     pub dirty: bool,
+    /// The table's grid is drawn.
+    pub grid: bool,
+    /// The table it stands for is known; else it lies under all of the model.
+    pub table: bool,
+    /// Which way the wheel zooms, 1 or −1.
+    pub wheel: f64,
     rect: Rect,
     /// The part of it that no card covers.
     pub free: Rect,
@@ -110,6 +116,9 @@ impl View {
             enough: 0.0,
             model: None,
             dirty: true,
+            grid: true,
+            table: false,
+            wheel: 1.0,
             rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
             free: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
         }
@@ -124,6 +133,11 @@ impl View {
     }
 
     /// Everything there is to see, as a middle and a radius.
+    fn floor(&self) -> f64 {
+        let low = self.model.as_ref().and_then(|m| m.bounds).map_or(0.0, |[low, _]| low[2]);
+        if self.table { 0.0 } else { low.min(0.0) }
+    }
+
     fn extent(&self) -> Option<(V3, f64)> {
         if let (true, Some([a, b])) = (self.joining, self.model.as_ref().and_then(|m| m.bounds)) {
             return Some(([0, 1, 2].map(|k| (a[k] + b[k]) / 2.0), (length(add(b, a, -1.0)) / 2.0).max(20.0)));
@@ -420,7 +434,7 @@ impl View {
                 self.taken(now);
                 let anchor = self.anchor.or_else(|| self.pick(at, scene)).unwrap_or_else(|| self.camera.along(self.relative(at), self.camera.distance, self.aspect()));
                 self.anchor = Some(anchor);
-                self.camera.zoom(1.12f64.powf(-f64::from(lines).clamp(-5.0, 5.0)), anchor);
+                self.camera.zoom(1.12f64.powf(-self.wheel * f64::from(lines).clamp(-5.0, 5.0)), anchor);
                 self.dirty = true;
             }
             if self.tool.is_none() && response.double_clicked_by(PointerButton::Primary) || response.double_clicked_by(PointerButton::Middle) {
@@ -502,7 +516,8 @@ impl View {
                 size,
                 live: live.as_ref().filter(|_| !marking || lights),
                 marking,
-                grid: self.joining,
+                grid: self.joining && self.grid,
+                floor: self.floor(),
                 used: scan.1,
                 scanner: self.place.as_ref().filter(|_| self.joining && scan.0).map(|p| (p, !self.following)),
                 enough,

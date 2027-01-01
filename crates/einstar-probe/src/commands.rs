@@ -185,8 +185,8 @@ fn image() -> Value {
 }
 
 /// Grid spacing to choose from, in mm.
-const SPACINGS: [f64; 2] = [0.2, 3.0];
-const FARTHEST: f64 = 1000.0;
+pub const SPACINGS: [f64; 2] = [0.2, 3.0];
+pub const FARTHEST: f64 = 1000.0;
 /// Longest time to wait in one go, in seconds.
 pub const LONGEST_WAIT: f64 = 600.0;
 /// A scan that finds no place for its frames for this long needs help.
@@ -366,6 +366,7 @@ pub const COMMANDS: &[Command] = &[
             settled(s)?;
             let j = &mut s.joining;
             j.next_spacing = p["mm"].as_f64().unwrap_or(j.next_spacing);
+            s.usual.spacing = j.next_spacing;
             if j.frames == 0 {
                 j.spacing = j.next_spacing;
             }
@@ -385,7 +386,7 @@ pub const COMMANDS: &[Command] = &[
             if near >= far {
                 return no(Kind::Bad, "Nearest must be less than farthest", "near_mm must be less than far_mm");
             }
-            s.joining.range = [near, far];
+            (s.joining.range, s.usual.range) = ([near, far], [near, far]);
             Ok(json!({ "near_mm": near, "far_mm": far }))
         }),
     },
@@ -1054,9 +1055,11 @@ fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
     (j.on, j.problem, j.cancel) = (false, None, false);
     if opening {
         j.forget();
-        j.markers = s.markers.clone();
         j.opening = true;
+        // Until it is open, and if it cannot be opened.
+        s.fresh();
     }
+    let j = &mut s.joining;
     j.putting = matches!(task, Task::Add(..));
     // What refining did stays true.
     if !matches!(task, Task::Mesh(_) | Task::Export(_) | Task::Add(..)) {

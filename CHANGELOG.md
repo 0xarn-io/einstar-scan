@@ -1,5 +1,14 @@
 # Changes
 
+## 0.5.1 (1 January 2027)
+
+- Every picture taken while scanning with colour is kept. Before, often a quarter of the frames or more lost theirs, and
+  with it the tags and stickers that hold the scan in place.
+- Preferences: what you set is kept for the next start. Look (themes, also light ones, size of the contents, 3D view),
+  scanning, stickers and tags, mesh, light and calibration, mouse and keys, files. Ctrl+, or the gear at the top.
+- The program can open the last scan again when it starts, and Ctrl+S saves the kind of file you choose.
+- The grid lies under a model without a table, such as one made of two scans, and no longer cuts through it.
+
 ## 0.5.0 (1 January 2027)
 
 - Scan an object, turn it over, scan it again, and make one scan of both: Add Scan. It fits the two by numbered

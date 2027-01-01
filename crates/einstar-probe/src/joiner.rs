@@ -38,6 +38,8 @@ const UPRIGHT_EVERY: Duration = Duration::from_millis(400);
 const UPRIGHT_SAMPLES: usize = 10_000;
 /// While nothing else happens, the time between two looks at what is wanted.
 const IDLE: Duration = Duration::from_millis(400);
+/// Longest wait for a colour picture; the scanner takes one every 90 ms.
+const PICTURE_LATEST: Duration = Duration::from_millis(120);
 
 /// Something to do with a saved scan.
 #[derive(Clone)]
@@ -844,6 +846,7 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                     if shared.lock().session != id {
                         continue;
                     }
+                    await_picture(shared, id, left.id, PICTURE_LATEST);
                     let shot = Shot { id: left.id, ready: live.corrected, lens: live.lens(), camera: live.color_camera(), depth: &depth };
                     match joiner.add(shared, shot) {
                         Ok(place) => geometry["place"] = json!(place.map(|p| p.columns())),
@@ -868,6 +871,21 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
             (joiner.grown, joiner.unchecked) = (false, false);
             stop_joining(e);
         }
+    }
+}
+
+/// Waits for the colour picture of a frame: the scanner sends it after the infrared images, and the
+/// depth can be ready sooner. Once the next pair or a later picture is there, it was lost. Without
+/// pictures lately none will come.
+fn await_picture(shared: &Shared, session: u64, id: u32, longest: Duration) {
+    let until = Instant::now() + longest;
+    let mut s = shared.lock();
+    while s.color && s.wanted && s.session == session && !s.quit && s.pair.is_none() && s.pictures.back().is_some_and(|p| p.0 < id && id - p.0 <= 3) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        s = shared.wait(s, left);
     }
 }
 
@@ -981,6 +999,50 @@ mod tests {
         assert_eq!(rig.scan(35..45), 9);
         let (frames, off) = rig.reopened(&dir, 0.0);
         assert!(frames == 43 && off < 0.001, "{frames} frames, {off} off");
+    }
+
+    #[test]
+    fn a_late_picture_is_waited_for_but_not_a_lost_one() {
+        const LONG: Duration = Duration::from_secs(20);
+        let shared = Arc::new(Shared::new());
+        shared.lock().wanted = true;
+        let wait = |id: u32, longest: Duration, then: fn(&mut crate::live::State)| {
+            let other = shared.clone();
+            let late = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                other.update(then);
+            });
+            let began = Instant::now();
+            await_picture(&shared, 0, id, longest);
+            let (took, last) = (began.elapsed(), shared.lock().pictures.back().map(|p| p.0));
+            late.join().unwrap();
+            assert!(took < LONG / 2, "{id}: {took:?}");
+            (took, last)
+        };
+        let comes = |id: u32| (id, Arc::new(Vec::new()));
+        // None so far, so none is waited for; then there is one.
+        wait(7, LONG, |_| {});
+        shared.lock().pictures.push_back(comes(7));
+        wait(7, LONG, |_| {});
+        // A late one is there when the wait is over, and also one that says that this one was lost.
+        assert_eq!(wait(8, LONG, |s| s.pictures.push_back((8, Arc::new(Vec::new())))).1, Some(8));
+        assert_eq!(wait(9, LONG, |s| s.pictures.push_back((10, Arc::new(Vec::new())))).1, Some(10));
+        // The next pair, colour switched off, Stop, another session and the end end it, too.
+        let ends: [fn(&mut crate::live::State); 5] = [
+            |s| s.pair = Some((0, capture::Frame::new(0, 9, Vec::new()), capture::Frame::new(1, 9, Vec::new()))),
+            |s| s.color = false,
+            |s| s.wanted = false,
+            |s| s.session = 1,
+            |s| s.quit = true,
+        ];
+        for end in ends {
+            wait(11, LONG, end);
+            let mut s = shared.lock();
+            (s.pair, s.color, s.wanted, s.session, s.quit) = (None, true, true, 0, false);
+        }
+        // Nothing comes any more.
+        assert!(wait(12, Duration::from_millis(80), |_| {}).0 >= Duration::from_millis(80));
+        wait(14, LONG, |_| {});
     }
 
     #[test]

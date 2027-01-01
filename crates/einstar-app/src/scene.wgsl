@@ -16,6 +16,8 @@ struct All {
     size: vec4f,        // picture in pixels; a point's size at distance 1; the model's spacing
     slope: vec4f,       // half of the view at distance 1; nearest and farthest drawn
     line: vec4f,        // colour of the scanner's lines
+    fine: vec4f,        // colours of the grid; w: how high it lies
+    coarse: vec4f,
 }
 @group(0) @binding(0) var<uniform> scene: All;
 
@@ -179,7 +181,7 @@ struct Ground {
     var out: Ground;
     out.p = scene.grid.xy + (vec2f(vec2u(i & 1, i >> 1)) * 2 - 1) * scene.grid.w;
     // A little below the table, which is part of the scan.
-    out.at = scene.view * vec4f(out.p, -1, 1);
+    out.at = scene.view * vec4f(out.p, scene.fine.w - 1, 1);
     return out;
 }
 fn lines(p: vec2f, w: vec2f) -> f32 {
@@ -193,7 +195,7 @@ fn lines(p: vec2f, w: vec2f) -> f32 {
     let fade = 1 - smoothstep(0.35, 1.0, length(in.p - scene.grid.xy) / scene.grid.w);
     let fine = lines(in.p / step1, w / step1) * (1 - smoothstep(0.15, 0.5, wide));
     let coarse = lines(in.p / step1 / 10, w / step1 / 10) * (1 - smoothstep(0.15, 0.5, wide / 10));
-    var c = vec4f(mix(vec3f(59, 65, 76), vec3f(82, 89, 102), coarse) / 255, max(fine, coarse));
+    var c = vec4f(mix(scene.fine.rgb, scene.coarse.rgb, coarse), max(fine, coarse));
     c = mix(c, vec4f(220, 60, 60, 255) / 255, 1 - min(abs(in.p.y) / w.y / 1.2, 1.0));
     c = mix(c, vec4f(60, 170, 60, 255) / 255, 1 - min(abs(in.p.x) / w.x / 1.2, 1.0));
     return vec4f(c.rgb, c.a * fade);

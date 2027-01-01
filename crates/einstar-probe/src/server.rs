@@ -45,6 +45,8 @@ pub fn state_json(s: &State) -> Value {
             "next_spacing_mm": j.next_spacing,
             "range_mm": j.range,
             "markers": j.markers.json(),
+            // What new scans begin with.
+            "usual": { "detail_mm": s.usual.spacing, "range_mm": s.usual.range, "points": s.usual.points, "markers": s.markers.json() },
             "result": if j.finish.points { "points" } else { "surface" },
             "table": j.table,
             "no_table": j.finish.no_table,

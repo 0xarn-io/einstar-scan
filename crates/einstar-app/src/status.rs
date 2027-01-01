@@ -34,6 +34,14 @@ pub struct Status {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct Usual {
+    pub detail: f64,
+    pub range: [f64; 2],
+    pub points: bool,
+    pub markers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scan {
     /// Why this computer cannot scan.
     pub unavailable: Option<String>,
@@ -45,6 +53,8 @@ pub struct Scan {
     pub range: [f64; 2],
     /// The kinds of stickers and tags that are looked for.
     pub markers: Vec<String>,
+    /// What new scans begin with.
+    pub usual: Usual,
     pub points: bool,
     pub table: bool,
     pub no_table: bool,
@@ -151,6 +161,12 @@ impl Status {
                 next_spacing: number(&s["next_spacing_mm"]),
                 range: [number(&s["range_mm"][0]), number(&s["range_mm"][1])],
                 markers: s["markers"].as_array().into_iter().flatten().filter_map(text).collect(),
+                usual: Usual {
+                    detail: number(&s["usual"]["detail_mm"]),
+                    range: [number(&s["usual"]["range_mm"][0]), number(&s["usual"]["range_mm"][1])],
+                    points: yes(&s["usual"]["points"]),
+                    markers: s["usual"]["markers"].as_array().into_iter().flatten().filter_map(text).collect(),
+                },
                 points: s["result"] == "points",
                 table: yes(&s["table"]),
                 no_table: yes(&s["no_table"]),

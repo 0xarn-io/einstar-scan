@@ -208,6 +208,15 @@ impl Joining {
     }
 }
 
+/// What new scans begin with, beside the kinds of stickers and tags. The one that is open may have
+/// come with others.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Usual {
+    pub spacing: f64,
+    pub range: [f64; 2],
+    pub points: bool,
+}
+
 pub struct State {
     pub seq: u64,
     /// There is something to get images from.
@@ -230,6 +239,7 @@ pub struct State {
     /// The kinds of stickers and tags new scans look for. The one that is open may have come
     /// with others.
     pub markers: Ticked,
+    pub usual: Usual,
     /// What computes the depth.
     pub engine: String,
     pub session: u64,
@@ -267,10 +277,15 @@ impl State {
     pub fn begin(&mut self) {
         self.joining.forget();
         self.joining.finish.cuts.clear();
-        // Points while scanning; a mesh is made of them afterwards.
-        self.joining.finish.points = true;
-        self.joining.spacing = self.joining.next_spacing;
-        self.joining.markers = self.markers.clone();
+        self.fresh();
+    }
+
+    /// Takes over what new scans begin with.
+    pub fn fresh(&mut self) {
+        let (j, usual) = (&mut self.joining, self.usual);
+        j.finish.points = usual.points;
+        (j.spacing, j.next_spacing, j.range) = (usual.spacing, usual.spacing, usual.range);
+        j.markers = self.markers.clone();
     }
 
     pub fn pause(&mut self) {
@@ -341,6 +356,8 @@ impl Shared {
             tilt_deg: None,
             seen: None,
             markers: Ticked::default(),
+            // Points while scanning; a mesh is made of them afterwards.
+            usual: Usual { spacing: 1.0, range: scan::RANGE, points: true },
             engine: String::new(),
             session: 0,
             viewer_seen: None,

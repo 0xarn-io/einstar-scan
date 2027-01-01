@@ -23,6 +23,8 @@ static SPEAKING: Mutex<()> = Mutex::new(());
 /// The graphics card stopped working, and the window with it.
 static LOST: AtomicBool = AtomicBool::new(false);
 
+/// Where the window's settings are kept, beside the scans.
+const KEPT: &str = "settings.json";
 /// The program is to start again once it has ended.
 static AGAIN: AtomicBool = AtomicBool::new(false);
 
@@ -83,6 +85,29 @@ impl Program {
     }
 }
 
+/// Sets what new scans begin with; what is left out or makes no sense stays. The scan that is
+/// open keeps its own, unless there is nothing in it yet.
+fn usually(s: &mut live::State, what: &Value) {
+    let within = |v: &Value, [from, to]: [f64; 2]| v.as_f64().filter(|v| (from..=to).contains(v));
+    if let Some(mm) = within(&what["detail_mm"], commands::SPACINGS) {
+        s.usual.spacing = mm;
+    }
+    let [near, far] = [0, 1].map(|k| within(&what["range_mm"][k], [0.0, commands::FARTHEST]));
+    if let (Some(near), Some(far)) = (near, far)
+        && near < far
+    {
+        s.usual.range = [near, far];
+    }
+    s.usual.points = what["points"].as_bool().unwrap_or(s.usual.points);
+    if let Some(markers) = crate::markers::Ticked::from_json(&what["markers"]) {
+        s.markers = markers;
+    }
+    let j = &s.joining;
+    if j.frames == 0 && j.model.is_none() && j.saved.is_none() && j.adding.is_none() && !j.busy() {
+        s.fresh();
+    }
+}
+
 impl Host for Program {
     fn next(&self, after: u64) -> Next {
         let (state, images) = server::news(&self.shared, after, !self.away.load(Ordering::SeqCst));
@@ -122,12 +147,28 @@ impl Host for Program {
     fn markers(&self) -> Vec<Marker> {
         let list = self.run("markers.list", &json!({})).unwrap_or_default();
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        list["kinds"].as_array().into_iter().flatten().map(|k| Marker { id: text(&k["id"]), name: text(&k["name"]), about: text(&k["about"]) }).collect()
+        let usual = crate::markers::Ticked::default();
+        list["kinds"].as_array().into_iter().flatten().map(|k| Marker { id: text(&k["id"]), name: text(&k["name"]), about: text(&k["about"]), usual: usual.has(&text(&k["id"])) }).collect()
     }
 
     fn tag_sheet(&self, size_mm: f64, first: u64, path: &Path) -> Result<(), String> {
         // The file dialog has asked already whether a file may be replaced.
         self.run("tags.sheet", &json!({ "size_mm": size_mm, "first": first, "path": path, "overwrite": true })).map(|_| ())
+    }
+
+    fn usual(&self, what: &Value) {
+        self.shared.update(|s| usually(s, what));
+    }
+
+    fn kept(&self) -> Value {
+        std::fs::read(self.scans.join(KEPT)).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default()
+    }
+
+    fn keep(&self, settings: &Value) -> Result<(), String> {
+        // Beside its place first: what was there stays until all of the new is written.
+        let (file, part) = (self.scans.join(KEPT), self.scans.join(format!("{KEPT}.part")));
+        let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&self.scans).and_then(|()| std::fs::write(&part, text)).and_then(|()| std::fs::rename(&part, &file)).map_err(|e| format!("The settings could not be kept: {e}"))
     }
 
     fn window_opened(&self) {
@@ -284,6 +325,38 @@ mod tests {
         assert!(p.send("/reboot", "", &[]).is_err());
         assert_eq!(p.file("ply"), Err("no model yet".into()));
         assert!(p.model().is_none() && p.scans().1.is_empty());
+    }
+
+    #[test]
+    fn a_new_scan_begins_as_usual() {
+        let shared = Shared::new();
+        let mut s = shared.lock();
+        usually(&mut s, &json!({ "detail_mm": 0.5, "range_mm": [200, 600], "points": false, "markers": ["tags-20"] }));
+        let now = |s: &live::State| (s.joining.spacing, s.joining.next_spacing, s.joining.range, s.joining.finish.points, s.joining.markers.json());
+        let usual = (0.5, 0.5, [200.0, 600.0], false, json!(["tags-20"]));
+        assert_eq!(now(&s), usual);
+        // Nonsense changes nothing.
+        usually(&mut s, &json!({ "detail_mm": 50, "range_mm": [600, 200], "points": "no" }));
+        assert_eq!(now(&s), usual);
+        // An old scan brings its own and keeps them; the next new one is as usual again.
+        (s.joining.frames, s.joining.spacing, s.joining.next_spacing, s.joining.range) = (9, 2.0, 2.0, [0.0, 400.0]);
+        usually(&mut s, &json!({ "range_mm": [100, 700] }));
+        assert_eq!((s.joining.next_spacing, s.joining.range), (2.0, [0.0, 400.0]));
+        s.begin();
+        assert_eq!(now(&s), (0.5, 0.5, [100.0, 700.0], false, json!(["tags-20"])));
+    }
+
+    #[test]
+    fn keeps_the_settings_beside_the_scans() {
+        let scans = std::env::temp_dir().join(format!("einstar-kept-{}", std::process::id()));
+        let p = Program { shared: Arc::new(Shared::new()), card: None, scans: scans.clone(), away: AtomicBool::new(false) };
+        assert_eq!(p.kept(), Value::Null);
+        p.keep(&json!({ "grid": false })).unwrap();
+        p.keep(&json!({ "grid": true })).unwrap();
+        assert_eq!((p.kept(), p.scans().1.len()), (json!({ "grid": true }), 0));
+        std::fs::write(scans.join(KEPT), "{ half").unwrap();
+        assert_eq!(p.kept(), Value::Null, "a broken file is none");
+        std::fs::remove_dir_all(&scans).unwrap();
     }
 
     #[test]

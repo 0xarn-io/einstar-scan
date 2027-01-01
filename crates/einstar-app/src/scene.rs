@@ -14,12 +14,11 @@ const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
 /// Numbers in the shader's `All`.
-const NUMBERS: usize = 4 * 16 + 10 * 4;
+const NUMBERS: usize = 4 * 16 + 12 * 4;
 /// How far around the pointer a point is looked for, in pixels.
 const AROUND: u32 = 4;
 /// So many bytes are copied to the card at once, so that drawing gets its turn.
 const AT_ONCE: u64 = 8 << 20;
-const BACKGROUND: wgpu::Color = wgpu::Color { r: 46.0 / 255.0, g: 52.0 / 255.0, b: 64.0 / 255.0, a: 1.0 };
 
 /// How surfaces are coloured, by the numbers the shaders know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +198,8 @@ pub struct Look<'a> {
     /// Over a model, what the scanner sees is only marked.
     pub marking: bool,
     pub grid: bool,
+    /// How high the grid lies.
+    pub floor: f64,
     pub used: [f64; 2],
     /// The scanner itself, and whether it lost its way.
     pub scanner: Option<(&'a M4, bool)>,
@@ -207,6 +208,8 @@ pub struct Look<'a> {
 }
 
 pub struct Scene {
+    /// The colours behind everything, and of the fine and the coarse lines of the grid.
+    pub paper: [[f32; 3]; 3],
     device: wgpu::Device,
     queue: wgpu::Queue,
     numbers: wgpu::Buffer,
@@ -327,6 +330,7 @@ impl Scene {
             }),
             device: device.clone(),
             queue: queue.clone(),
+            paper: [[46.0, 52.0, 64.0], [59.0, 65.0, 76.0], [82.0, 89.0, 102.0]].map(|c| c.map(|v| v / 255.0)),
             numbers,
             bound,
             live_layout,
@@ -423,6 +427,8 @@ impl Scene {
         }
         self.queue.write_buffer(&self.numbers, 0, bytemuck::cast_slice(&self.describe(look)));
         let Some(t) = &self.targets else { return };
+        let [r, g, b] = self.paper[0].map(f64::from);
+        let back = wgpu::Color { r, g, b, a: 1.0 };
         let mut commands = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -431,7 +437,7 @@ impl Scene {
                     view: &t.smooth,
                     depth_slice: None,
                     resolve_target: Some(&t.plain),
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(BACKGROUND), store: wgpu::StoreOp::Discard },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(back), store: wgpu::StoreOp::Discard },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth,
@@ -527,7 +533,8 @@ impl Scene {
             _ => [0.43, 0.67, 0.92, 0.0],
         };
         let reach = if c.held.is_some() { c.distance } else { 60.0 };
-        let vectors: [[f64; 4]; 10] = [
+        let [fine, coarse] = [1, 2].map(|k| self.paper[k].map(f64::from));
+        let vectors: [[f64; 4]; 12] = [
             [back[0], back[1], back[2], f64::from(mode as i32)],
             [c.target[0], c.target[1], c.target[2], c.distance * 2.5],
             [g.f, g.cx, g.cy, grid_step(c.distance)],
@@ -538,6 +545,8 @@ impl Scene {
             [f64::from(look.size[0]), f64::from(look.size[1]), spacing * 0.7 * f64::from(look.size[1]) / 2.0 / sy, spacing],
             [sx, sy, near, far],
             line,
+            [fine[0], fine[1], fine[2], look.floor],
+            [coarse[0], coarse[1], coarse[2], 1.0],
         ];
         [c.view(aspect), level, *place, to_color].iter().flatten().chain(vectors.iter().flatten()).map(|&v| v as f32).collect()
     }
@@ -752,19 +761,19 @@ mod tests {
             scene.model = what.map(|surface| Arc::new(Shelf::default().take(&device, &queue, &plate(surface)).unwrap()));
             scene.show(Some(&seen));
             let marking = what.is_some();
-            scene.draw(&Look { camera: &camera, colours, size, live: Some(&place), marking, grid: true, used: [100.0, 1000.0], scanner: Some((&place, false)), enough: 1.3 });
+            scene.draw(&Look { camera: &camera, colours, size, live: Some(&place), marking, grid: true, floor: 0.0, used: [100.0, 1000.0], scanner: Some((&place, false)), enough: 1.3 });
             let found = scene.pick([320.0, 200.0], &camera).expect("something in the middle");
             assert!((found[2] - height).abs() < 0.5, "{what:?} {found:?}");
             assert!(scene.pick([1.0, 1.0], &camera).is_none());
         }
         // Close up the points are far apart; the nearest one still counts.
         camera = Camera::framed((0.3, 0.9), middle, 40.0, 1.6);
-        scene.draw(&Look { camera: &camera, colours: Colours::Plain, size, live: None, marking: false, grid: false, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
+        scene.draw(&Look { camera: &camera, colours: Colours::Plain, size, live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
         let found = scene.pick([321.0, 201.0], &camera).expect("a point close by");
         assert!(length(crate::camera::add(found, middle, -1.0)) < 2.0, "{found:?}");
         scene.show(None);
         scene.model = None;
-        scene.draw(&Look { camera: &camera, colours: Colours::Quality, size: [300, 200], live: None, marking: false, grid: true, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
+        scene.draw(&Look { camera: &camera, colours: Colours::Quality, size: [300, 200], live: None, marking: false, grid: true, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
         assert!(scene.pick([150.0, 100.0], &camera).is_none());
     }
 
@@ -782,7 +791,7 @@ mod tests {
         scene.model = Some(Arc::new(model));
         let mut look = |pitch: f64| {
             let camera = Camera::framed((0.3, pitch), [100.0, 100.0, 50.0], 80.0, 1.6);
-            scene.draw(&Look { camera: &camera, colours: Colours::Plain, size: [640, 400], live: None, marking: false, grid: false, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
+            scene.draw(&Look { camera: &camera, colours: Colours::Plain, size: [640, 400], live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
             let started = std::time::Instant::now();
             while scene.look_at_marks(&now) {
                 assert!(started.elapsed().as_secs() < 5, "no answer");
@@ -872,7 +881,7 @@ mod tests {
                 .map(|k| {
                     let camera = Camera::framed((f64::from(k) * 0.06, 0.7), [1000.0, 1000.0, 125.0], 900.0, 1.6);
                     let start = std::time::Instant::now();
-                    scene.draw(&Look { camera: &camera, colours: Colours::Quality, size: [2880, 1800], live: None, marking: false, grid: true, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
+                    scene.draw(&Look { camera: &camera, colours: Colours::Quality, size: [2880, 1800], live: None, marking: false, grid: true, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
                     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                     start.elapsed()
                 })
