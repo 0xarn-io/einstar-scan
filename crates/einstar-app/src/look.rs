@@ -56,6 +56,8 @@ const MASTERS: &[(&str, &str)] = &[
     ("open", "<path d='M6 12L26 12L32 19L52 19L52 30L6 30Z' fill='C'/><path d='M14 28L62 28L52 54L4 54Z' fill='X'/>"),
     ("save", "<path d='M8 8L48 8L56 16L56 56L8 56Z' fill='B'/><path d='M18 8L44 8L44 24L18 24Z' fill='A'/><path d='M16 34L48 34L48 56L16 56Z' fill='A'/><path d='M22 42L42 42M22 49L42 49' stroke='Y' stroke-width='4'/>"),
     ("export", "<path d='M8 30L8 56L56 56L56 30' %/><path d='M32 44L32 16' stroke='Y' stroke-width='7'/><path d='M18 22L32 4L46 22Z' fill='Y'/>"),
+    // A body with its sizes, and an arrow into it.
+    ("cad", "<path d='M8 24L28 14L48 24L48 46L28 56L8 46Z' fill='A'/><path d='M28 34L48 24L48 46L28 56Z' fill='B'/><path d='M8 24L28 34L28 56' $/><path d='M58 6L40 24' stroke='Y' stroke-width='6'/><path d='M34 14L34 30L50 30Z' fill='Y'/>"),
     ("home", "<path d='M6 32L32 8L58 32' %/><path d='M14 32L32 16L50 32L50 56L38 56L38 40L26 40L26 56L14 56Z' fill='L'/>"),
     ("fit", "<path d='M8 22L8 8L22 8M42 8L56 8L56 22M56 42L56 56L42 56M22 56L8 56L8 42' %/><path d='M20 20L44 20L44 44L20 44Z' fill='L'/>"),
     ("eye", "<path d='M4 32C16 10 48 10 60 32C48 54 16 54 4 32Z' %/><circle cx='32' cy='32' r='9' fill='L'/>"),

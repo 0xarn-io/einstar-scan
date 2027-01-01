@@ -31,9 +31,10 @@ use crate::markers::Ticked;
 use crate::marks::Count;
 use crate::parts::{Model, ASIDE};
 use crate::both::Adding;
-use crate::compare::Comparing;
+use crate::compare::{Basis, Comparing};
 use crate::others::{self, Others};
 use crate::refine::Report;
+use crate::stray::Stray;
 use crate::thin::{self, Thin};
 use crate::{depth, scan, server, Link};
 
@@ -171,6 +172,8 @@ pub struct Joining {
     pub matching: bool,
     /// The scan is compared with a reference.
     pub comparing: Option<Comparing>,
+    /// The small pieces that were found last, to be marked.
+    pub stray: Option<Arc<Stray>>,
 }
 
 impl Joining {
@@ -182,6 +185,11 @@ impl Joining {
     /// Nobody wants to know any more where another pass would help.
     pub fn put_away(&mut self) {
         (self.checking, self.advising, self.cover, self.thin) = (false, false, None, None);
+    }
+
+    /// The small pieces that were found are those of the scan as it is now.
+    pub fn stray_now(&self) -> bool {
+        self.stray.as_ref().is_some_and(|f| !self.on && self.stands(f.model) && f.basis == Basis::of(self))
     }
 
     /// The mesh shows the scan as it is now.
@@ -230,7 +238,7 @@ impl Joining {
         self.drop_mesh();
         self.until = None;
         self.opening = false;
-        (self.adding, self.putting, self.comparing) = (None, false, None);
+        (self.adding, self.putting, self.comparing, self.stray) = (None, false, None, None);
         self.tasks.clear();
         self.cancel = self.job.is_some();
     }
@@ -541,6 +549,7 @@ impl Shared {
                 made: None,
                 adding: None,
                 comparing: None,
+                stray: None,
                 matching: false,
                 putting: false,
                 fits: false,

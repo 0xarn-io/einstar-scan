@@ -53,6 +53,8 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.holes` *b* | changes | The same for the quick surface: fills no holes, small ones or all |
 | `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth |
 | `model.uncut` *b* | changes | Takes back the last cut; `all` needs `confirm: true`, and there is no redo |
+| `model.stray` | changes | Finds and marks the pieces of the points under `mm` (5) across that lie apart, lone points too, to look at before `model.delete_stray`; `hide` takes the marks off |
+| `model.delete_stray` *b* | changes | Deletes those. It counts as a cut: `model.uncut` takes it back |
 | `mesh.select` *b* | changes | Chooses triangles of the made mesh: near points, in a box, inside an outline, a whole loose piece, a flat or a smooth area, or all; replaces, adds or removes |
 | `mesh.change_selection` *b* | changes | More, less, whole pieces, the others, or nothing |
 | `mesh.delete` *b* | changes | Takes the chosen triangles out of the mesh. The scan stays as it is |
@@ -70,6 +72,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.stickers` | reads | Stickers and tags the scan knows, and where |
 | `model.picture` | reads | The model from any side (tool `screenshot`) |
 | `model.export` | files | Saves PLY, STL, OBJ, ASC, GLB or 3MF; the mesh if there is a current one. STL and 3MF need one, or the model shown as a surface. `photos` puts the colour photos on GLB and OBJ. Needs a confirmation only to replace a file |
+| `model.to_solidcraft` | files | Saves the mesh (STL) or else the points (PLY) into `exports` and opens it in SolidCraft, the CAD program, as a new design on the person's screen; refused if it is not installed |
 | `compare.open` *b* | changes | Lays a model of how the thing should be (STL, OBJ, PLY, 3MF) on the scan and measures how far off the scan is; then wait for ready |
 | `compare.place` *b* | changes | Says how it lies when that is not sure: a `way`, or three `points` or more that are on both; then wait for ready |
 | `compare.look` *b* | changes | What the window shows of it: distances, a way, the scan or the reference alone, or nothing |

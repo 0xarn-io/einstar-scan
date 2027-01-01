@@ -234,6 +234,47 @@ struct Choice {
     options: Vec<[String; 3]>,
 }
 
+impl Choice {
+    /// What is chosen now, by its name.
+    fn now(&self) -> &str {
+        self.options.iter().find(|o| o[0] == self.value).map_or(&self.value, |o| &o[1]).trim_end_matches(" (recommended)")
+    }
+
+    /// As it stands on its button: some values alone do not say what is off, and with the usual
+    /// one the name is enough.
+    fn label(&self) -> String {
+        match self.now() {
+            "Default" => self.name.clone(),
+            now @ ("On" | "Off") => format!("{}: {now}", self.name),
+            now => now.to_string(),
+        }
+    }
+
+    fn full(&self) -> String {
+        format!("{}: {}", self.name, self.now())
+    }
+
+    /// Its rows in an open menu, which may be wider than the button it belongs to.
+    fn pick(&self, ui: &mut Ui, chosen: &mut Option<(String, String)>) {
+        let widest = self.options.iter().map(|o| wide(ui, &o[1])).fold(wide(ui, &self.name), f32::max) + Tokens::get().space_24;
+        let width = widest.clamp(ui.available_width(), ui.available_width().max(280.0));
+        ui.set_max_width(width);
+        ui.set_min_width(width);
+        for [value, name, about] in &self.options {
+            let row = ui_kit::list_picker(ui, value, name, *value == self.value);
+            if if about.is_empty() { row } else { row.on_hover_text(about) }.clicked() {
+                *chosen = Some((self.id.clone(), value.clone()));
+            }
+        }
+    }
+}
+
+/// How wide this is on a button.
+fn wide(ui: &Ui, text: &str) -> f32 {
+    let t = Tokens::get();
+    ui.painter().layout_no_wrap(text.into(), FontId::proportional(t.font_label), t.text).size().x
+}
+
 /// An open question on the screen.
 struct Standing {
     /// Where it is drawn, and since when.
@@ -595,7 +636,12 @@ impl Chat {
             self.foot = needs;
             ui.ctx().request_discard("the message box changed its height");
         }
-        let above = Rect::from_min_max(room.min, pos2(room.right(), split));
+        // What is scrolled away ends at a line, not in the middle of nowhere.
+        if !self.items.is_empty() {
+            let t = Tokens::get();
+            ui.painter().hline(room.x_range(), room.top(), Stroke::new(1.0, t.border));
+        }
+        let above = Rect::from_min_max(pos2(room.left(), room.top() + 1.0), pos2(room.right(), split));
         let mut above = ui.new_child(UiBuilder::new().id_salt("conversation").max_rect(above).layout(Layout::top_down(Align::Min)));
         above.set_clip_rect(ui.clip_rect().intersect(above.max_rect()));
         ScrollArea::vertical().id_salt("conversation").auto_shrink([false, false]).stick_to_bottom(true).show(&mut above, |ui| {
@@ -641,22 +687,32 @@ impl Chat {
         }
         let mut chosen = None;
         let all: Vec<_> = self.choices.iter().filter(|c| c.options.len() > 1).collect();
-        for pair in all.chunks(2) {
+        // One row for all of them: the conversation needs the room. The model and the effort come
+        // first; what is changed less often shares the last menu.
+        let (first, rest) = all.split_at(all.len().min(2));
+        if !all.is_empty() {
             ui.horizontal(|ui| {
-                let width = (ui.available_width() - ui.spacing().item_spacing.x * (pair.len() - 1) as f32) / pair.len() as f32;
-                for c in pair {
-                    let now = c.options.iter().find(|o| o[0] == c.value).map_or(c.value.as_str(), |o| &o[1]);
-                    // These alone do not say what is off.
-                    let named = if matches!(now, "On" | "Off" | "Default") { format!("{}: {now}", c.name) } else { now.to_string() };
-                    ui_kit::bounded_dropdown_menu(ui, ("assistant choice", &c.id), &named, width, |ui| {
-                        for [value, name, about] in &c.options {
-                            let row = ui_kit::list_picker(ui, value, name, *value == c.value);
-                            if if about.is_empty() { row } else { row.on_hover_text(about) }.clicked() {
-                                chosen = Some((c.id.clone(), value.clone()));
-                            }
+                let t = Tokens::get();
+                // What is switched on is not hidden.
+                let on: Vec<_> = rest.iter().filter(|c| c.now() == "On").map(|c| c.name.as_str()).collect();
+                let more = if on.is_empty() { "More".to_string() } else { on.join(", ") };
+                let (whole, gap) = (ui.available_width(), ui.spacing().item_spacing.x);
+                let last = if rest.is_empty() { 0.0 } else { (wide(ui, &more) + 34.0).min(whole / 3.0) + gap };
+                let width = (whole - last - gap * (first.len() - 1) as f32) / first.len() as f32;
+                for c in first {
+                    ui_kit::bounded_dropdown_menu(ui, ("assistant choice", &c.id), &c.label(), width, |ui| c.pick(ui, &mut chosen)).backing_on_hover_text(c.full());
+                }
+                if !rest.is_empty() {
+                    let all = rest.iter().map(|c| c.full()).collect::<Vec<_>>().join("\n");
+                    ui_kit::bounded_dropdown_menu(ui, "assistant more choices", &more, last - gap, |ui| {
+                        for c in rest {
+                            ui.push_id(&c.id, |ui| {
+                                ui.label(RichText::new(&c.name).size(t.font_small).color(t.text_dim));
+                                c.pick(ui, &mut chosen);
+                            });
                         }
                     })
-                    .backing_on_hover_text(&c.name);
+                    .backing_on_hover_text(all);
                 }
             });
         }

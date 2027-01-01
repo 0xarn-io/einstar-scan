@@ -1,5 +1,19 @@
 # Changes
 
+## 0.6.2 (2 January 2027)
+
+- Small pieces of the points that lie apart, lone points among them, can be found and deleted before a mesh is made:
+  press Small Pieces in Processing, under Points. Each gets a ring, so that you see what goes. "Small is under" says how
+  large they may be. Undo Cut brings them back, and they stay away when the scan is opened again. Look once more
+  after Refine: it moves the points a little, which can leave new ones.
+- Open in SolidCraft, beside Save in Processing and Inspection and in the Save menu: saves the mesh, or the points while there
+  is no mesh, into the folder exports and opens the file there as a new design, in mm and lying as it does here. If
+  SolidCraft is open already, its window takes the file. Agents have it as `model.to_solidcraft`.
+- A comparison lists the places that are too far off, the worst first: how far, how many mm across. They have their
+  numbers on the scan. Agents get the same list, with where each place is and which way it faces.
+- Assistant: what can be chosen about the agent takes one row, so the conversation has more room. Model and effort stand
+  there; the rest is under More, which names what is switched on. A line marks where the conversation begins.
+
 ## 0.6.1 (2 January 2027)
 
 - After "Lost", a scan with 0.5 mm detail finds its place again about as soon as one with 1 mm.

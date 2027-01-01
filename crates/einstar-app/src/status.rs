@@ -91,6 +91,8 @@ pub struct Scan {
     pub mesh: Option<Mesh>,
     /// What was done to the mesh, and what is chosen of it.
     pub edit: Option<crate::edit::Edit>,
+    /// The small pieces of the points that are marked.
+    pub stray: Option<crate::edit::Stray>,
     /// The scanner lies still, so the scan waits by itself.
     pub resting: bool,
     /// Where the scan should be better was asked for, and is shown as soon as it is found.
@@ -145,6 +147,8 @@ pub enum Do {
     Back,
     Refine,
     Cut,
+    /// Finding small pieces of the points, and deleting them.
+    Stray,
     Uncut,
     Measure,
     Gaps,
@@ -249,6 +253,7 @@ impl Status {
                 comparing: comparing(&s["compare"]),
                 make: s["make"].as_object().cloned(),
                 edit: crate::edit::Edit::read(&s["edit"]),
+                stray: crate::edit::Stray::read(&s["stray"]),
                 mesh: s["mesh"].as_object().map(|m| Mesh {
                     settings: m.get("settings").and_then(Value::as_object).cloned().unwrap_or_default(),
                     detail: number(&s["mesh"]["detail_mm"]),
@@ -331,6 +336,7 @@ impl Status {
             Do::Back => !busy && saved && s.frames > TAKE_BACK,
             Do::Refine => !busy && saved && s.frames >= 3,
             Do::Cut => model.is_some() && !self.shown(),
+            Do::Stray => model.is_some() && !self.shown() && !busy && !s.on,
             Do::Gaps => s.frames > 0 && !busy && (!s.on || s.resting),
             Do::Measure | Do::Save => model.is_some(),
             Do::Uncut => s.cuts > 0,
@@ -499,7 +505,7 @@ pub enum Look {
 }
 
 /// How far the scan is from the reference, in mm or as a share.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Found {
     pub within: f64,
     pub half: f64,
@@ -508,6 +514,10 @@ pub struct Found {
     pub inside: f64,
     pub seen: f64,
     pub beyond: f64,
+    /// The worst first: how far off, how many mm across, where, and the way it faces.
+    pub places: Vec<(f64, f64, [f64; 3], [f64; 3])>,
+    /// Also those that are not listed.
+    pub count: usize,
 }
 
 /// The reference the scan is compared with.
@@ -577,6 +587,8 @@ fn comparing(v: &Value) -> Option<Comparing> {
             inside: number(&r["inside_mm"]),
             seen: number(&r["seen_share"]),
             beyond: number(&r["beyond_share"]),
+            places: r["places"].as_array().into_iter().flatten().filter_map(|p| Some((p["off_mm"].as_f64()?, p["across_mm"].as_f64()?, serde_json::from_value(p["at"].clone()).ok()?, serde_json::from_value(p["facing"].clone()).ok()?))).collect(),
+            count: r["places_count"].as_u64().unwrap_or(0) as usize,
         }),
     })
 }
@@ -822,7 +834,7 @@ mod tests {
         assert!(asks.way() == Some(1) && !asks.points() && asks.ways == 2 && asks.reason() == "It fits in more than one way. ");
         let places = of(json!({ "id": 7, "file": "a.stl", "current": true, "shown": true, "step": "points", "look": "reference", "ways": [], "result": null })).comparing.unwrap();
         assert!(places.points() && places.side() == 1 && places.way().is_none());
-        let done = of(json!({ "id": 7, "current": true, "shown": true, "step": "done", "look": "distance", "ways": [{}], "within_mm": 0.3, "result": { "within_share": 0.9, "inside_mm": -0.987 } })).comparing.unwrap();
-        assert!(!done.points() && done.way().is_none() && done.found.is_some_and(|f| f.inside == -0.987 && f.within == 0.9) && done.within == 0.3);
+        let done = of(json!({ "id": 7, "current": true, "shown": true, "step": "done", "look": "distance", "ways": [{}], "within_mm": 0.3, "result": { "within_share": 0.9, "inside_mm": -0.987, "places": [{ "off_mm": -0.987, "at": [1, 2, 3], "facing": [0, 0, 1], "across_mm": 14.2, "area_mm2": 90 }], "places_count": 1 } })).comparing.unwrap();
+        assert!(!done.points() && done.way().is_none() && done.found.is_some_and(|f| f.inside == -0.987 && f.within == 0.9 && f.count == 1 && f.places == [(-0.987, 14.2, [1.0, 2.0, 3.0], [0.0, 0.0, 1.0])]) && done.within == 0.3);
     }
 }

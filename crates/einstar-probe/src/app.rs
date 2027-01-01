@@ -167,6 +167,12 @@ impl Host for Program {
         s.others.shown.iter().map(|o| (o.model.clone() as Arc<dyn Mesh>, lay(&o.name))).collect()
     }
 
+    fn stray(&self) -> Value {
+        // So many are marked.
+        const MOST: usize = 2000;
+        self.shared.lock().joining.stray.as_ref().map_or(Value::Null, |f| f.list(MOST))
+    }
+
     fn scans(&self) -> (PathBuf, Vec<(String, u64)>) {
         (self.scans.clone(), frames::list(&self.scans))
     }

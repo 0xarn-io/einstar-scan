@@ -14,6 +14,8 @@ use crate::status::{Comparing, Found};
 
 /// What one unit in a file can be. Without a choice it is what the file says, or else mm.
 const UNITS: [&str; 5] = ["Auto", "mm", "cm", "m", "inch"];
+/// So many of the places that are off are listed, and marked on the scan.
+pub const LISTED: usize = 5;
 /// The colours are strongest from so many times the tolerance on, as the program draws them.
 const STRONGEST: f64 = 5.0;
 /// From far inside to far outside, as the program draws them.
@@ -245,6 +247,13 @@ impl Compare {
         }
         ui.add_space(t.space_6);
         scale(ui, c.within);
+        if f.count > 0 {
+            ui.add_space(t.space_6);
+            ui_kit::section_heading(ui, &if f.count > LISTED { format!("Places beyond that, {LISTED} of {}", f.count) } else { "Places beyond that".into() });
+            for (k, (off, across, ..)) in f.places.iter().take(LISTED).enumerate() {
+                ui_kit::value_row(ui, &format!("{}   {}", k + 1, to_side(*off)), &format!("{across:.0} mm across")).backing_on_hover_text("The number is on the scan, where it is furthest off");
+            }
+        }
         if let Some(note) = &c.note {
             dim(ui, &format!("{note}."));
         }

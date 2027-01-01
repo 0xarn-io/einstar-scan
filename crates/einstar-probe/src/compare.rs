@@ -333,6 +333,11 @@ impl Basis {
     pub fn of(j: &Joining) -> Self {
         Basis { frames: j.frames, first: j.first, asked: j.asked, cuts: j.finish.cuts.clone(), no_table: j.finish.no_table }
     }
+
+    #[cfg(test)]
+    pub fn none() -> Self {
+        Basis { frames: 0, first: 0, asked: 0, cuts: Vec::new(), no_table: false }
+    }
 }
 
 /// Both sides of a comparison.
@@ -635,17 +640,19 @@ pub fn measure(m: &Model, thing: &Thing, level: &Pose, reference: &Reference, pl
     Ok(Found { mesh: Mesh { corners, triangles }, spacing: m.spacing, level: m.level, off, calm, reach, covered: there as f64 / spots.len().max(1) as f64 })
 }
 
+/// The one that stands for all that are joined with this one.
+fn root(of: &mut [u32], mut i: u32) -> u32 {
+    while of[i as usize] != i {
+        of[i as usize] = of[of[i as usize] as usize];
+        i = of[i as usize];
+    }
+    i
+}
+
 /// Where the reference ends and the scan goes on, some points beyond find another side of the
 /// reference nearby. They are bits among points with nothing to compare them with, and lie
 /// nowhere on the reference: there is nothing to compare these with either.
 fn lone_bits(triangles: &[[u32; 3]], off: &mut [f32]) {
-    fn root(of: &mut [u32], mut i: u32) -> u32 {
-        while of[i as usize] != i {
-            of[i as usize] = of[of[i as usize] as usize];
-            i = of[i as usize];
-        }
-        i
-    }
     let mut of: Vec<u32> = (0..off.len() as u32).collect();
     for t in triangles {
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
@@ -727,6 +734,49 @@ impl Found {
         self.level.apply(position(&self.mesh.corners[i], self.spacing))
     }
 
+    /// The places that are further off than that, the furthest first, and how many there are.
+    /// Points next to each other on the same side belong to one place. A few alone are noise.
+    fn places(&self, within: f64) -> (Vec<Value>, usize) {
+        const TOLD: usize = 10;
+        const FEW: usize = 6;
+        let way = |i: u32| {
+            let f = f64::from(self.calm[i as usize]);
+            if f.is_finite() && f.abs() > within { f.signum() as i8 } else { 0 }
+        };
+        let mut of: Vec<u32> = (0..self.calm.len() as u32).collect();
+        for t in &self.mesh.triangles {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                if way(a) != 0 && way(a) == way(b) {
+                    let (a, b) = (root(&mut of, a), root(&mut of, b));
+                    of[a as usize] = b;
+                }
+            }
+        }
+        let mut all: HashMap<u32, (Vec<u32>, f64)> = HashMap::new();
+        for i in (0..of.len() as u32).filter(|i| way(*i) != 0) {
+            all.entry(root(&mut of, i)).or_default().0.push(i);
+        }
+        all.retain(|_, place| place.0.len() >= FEW);
+        for t in self.mesh.triangles.iter().filter(|t| way(t[0]) != 0 && way(t[0]) == way(t[1]) && way(t[0]) == way(t[2])) {
+            if let Some(place) = all.get_mut(&root(&mut of, t[0])) {
+                let [a, b, c] = t.map(|i| self.at(i as usize));
+                let n = cross(minus(b, a), minus(c, a));
+                place.1 += dot(n, n).sqrt() / 2.0;
+            }
+        }
+        let far = |i: u32| f64::from(self.calm[i as usize]);
+        let mut found: Vec<(u32, Vec<u32>, f64)> = all.into_values().filter_map(|(points, area)| Some((points.iter().copied().max_by(|a, b| far(*a).abs().total_cmp(&far(*b).abs()))?, points, area))).collect();
+        // Of equal ones the same is always first.
+        found.sort_by(|a, b| far(b.0).abs().total_cmp(&far(a.0).abs()).then(a.0.cmp(&b.0)));
+        let told = found.iter().take(TOLD).map(|(deepest, points, area)| {
+            // From one end to the other: the furthest from any point is an end.
+            let from = |p: Vec3| points.iter().map(|i| self.at(*i as usize)).map(|q| (dot(minus(q, p), minus(q, p)).sqrt(), q)).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, p));
+            let at = self.at(*deepest as usize);
+            json!({ "off_mm": round(far(*deepest)), "at": at.map(round), "facing": mul(&self.level.r, direction(&self.mesh.corners[*deepest as usize]).map(f64::from)).map(round), "across_mm": round(from(from(at).1).0), "area_mm2": round(*area) })
+        }).collect();
+        (told, found.len())
+    }
+
     /// What there is to say about it. All in mm.
     pub fn numbers(&self, within: f64) -> Value {
         let known = || self.off.iter().enumerate().filter(|f| f.1.is_finite()).map(|(i, f)| (i, f64::from(*f)));
@@ -738,6 +788,7 @@ impl Found {
         let calm = || self.calm.iter().enumerate().filter(|f| f.1.is_finite()).map(|(i, f)| (i, f64::from(*f)));
         let end = |way: f64| calm().max_by(|a, b| (a.1 * way).total_cmp(&(b.1 * way))).filter(|f| f.1 * way > 0.0).map(|(i, f)| (round(f), self.at(i).map(round)));
         let (outside, inside) = (end(1.0), end(-1.0));
+        let (places, count) = self.places(within);
         json!({
             "within_mm": within,
             "within_share": round(far.partition_point(|f| *f <= within) as f64 / n),
@@ -745,6 +796,7 @@ impl Found {
             "mean_mm": round(known().map(|f| f.1).sum::<f64>() / n),
             "outside_mm": outside.map_or(0.0, |e| e.0), "outside_at": outside.map(|e| e.1),
             "inside_mm": inside.map_or(0.0, |e| e.0), "inside_at": inside.map(|e| e.1),
+            "places": places, "places_count": count,
             "points": far.len(),
             "reach_mm": round(self.reach),
             "beyond_share": round(1.0 - n / self.off.len() as f64),
@@ -1092,6 +1144,11 @@ pub mod tests {
         assert!(told["sure"] == true && told["step"] == "done" && told["look"] == "distance" && told["why"].is_null() && told["shown"] == true);
         assert!((told["result"]["inside_mm"].as_f64().unwrap() + 1.0).abs() < 0.05);
         assert_eq!(sure.with(0.5).json(true)["result"]["within_mm"], 0.5);
+        // The dent is one place, and there is no other.
+        let (places, inside) = (&told["result"]["places"], &told["result"]["inside_mm"]);
+        assert!(told["result"]["places_count"] == 1 && places[0]["off_mm"] == *inside && places[0]["at"] == told["result"]["inside_at"]);
+        assert!(places[0]["across_mm"].as_f64().unwrap() > 1.0 && places[0]["area_mm2"].as_f64().unwrap() > 0.5);
+        assert!(sure.with(5.0).json(true)["result"]["places"].as_array().unwrap().is_empty());
 
         // A plain block fits just as well turned round, so there are no numbers yet.
         let mut plain = compared(20, nothing());

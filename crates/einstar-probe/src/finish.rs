@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -11,15 +12,24 @@ use crate::calibration::Vec3;
 use crate::depth::cores;
 use crate::mesh::{direction, position, Mesh};
 use crate::planes::cross;
+use crate::stray::Places;
 use crate::track::Pose;
 use crate::volume::Corner;
 
-/// An outline drawn on the screen; everything behind it is cut away.
+/// Something that was taken away.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Cut {
+pub enum Cut {
+    /// An outline drawn on the screen; everything behind it is cut away.
+    Outline(Outline),
+    /// Small pieces that lay apart.
+    Pieces(Arc<Places>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outline {
     /// From the levelled space to the screen, -1 to 1 both ways; column by column.
-    pub view: [f64; 16],
-    pub outline: Vec<[f64; 2]>,
+    view: [f64; 16],
+    outline: Vec<[f64; 2]>,
 }
 
 impl Cut {
@@ -31,20 +41,37 @@ impl Cut {
         if outline.len() % 2 != 0 || !(3..=Self::MOST_POINTS).contains(&points) || view.iter().chain(outline).any(|v| !v.is_finite()) {
             return None;
         }
-        Some(Cut { view: view.try_into().ok()?, outline: outline.chunks_exact(2).map(|p| [p[0], p[1]]).collect() })
+        Some(Cut::Outline(Outline { view: view.try_into().ok()?, outline: outline.chunks_exact(2).map(|p| [p[0], p[1]]).collect() }))
     }
 
     /// Cuts away everything outside of the outline instead. None if it has too many corners.
-    pub fn around(mut self) -> Option<Self> {
+    pub fn around(self) -> Option<Self> {
+        let Cut::Outline(mut cut) = self else { return None };
         // All there is, with the outline as a hole in it. The way there and back is level, and
         // `hides` passes level lines by.
         const FAR: f64 = 1e9;
-        let first = self.outline[0];
-        self.outline.extend([first, [-FAR, first[1]], [-FAR, -FAR], [FAR, -FAR], [FAR, FAR], [-FAR, FAR], [-FAR, first[1]]]);
-        (self.outline.len() <= Self::MOST_POINTS).then_some(self)
+        let first = cut.outline[0];
+        cut.outline.extend([first, [-FAR, first[1]], [-FAR, -FAR], [FAR, -FAR], [FAR, FAR], [-FAR, FAR], [-FAR, first[1]]]);
+        (cut.outline.len() <= Self::MOST_POINTS).then_some(Cut::Outline(cut))
     }
 
     pub fn hides(&self, p: Vec3) -> bool {
+        match self {
+            Cut::Outline(cut) => cut.hides(p),
+            Cut::Pieces(places) => places.hides(p),
+        }
+    }
+
+    fn json(&self) -> Value {
+        match self {
+            Cut::Outline(cut) => json!({ "view": cut.view, "outline": cut.outline }),
+            Cut::Pieces(places) => json!({ "pieces": places.json() }),
+        }
+    }
+}
+
+impl Outline {
+    fn hides(&self, p: Vec3) -> bool {
         let m = &self.view;
         let at = |row: usize| m[row] * p[0] + m[4 + row] * p[1] + m[8 + row] * p[2] + m[12 + row];
         let w = at(3);
@@ -109,7 +136,7 @@ impl Finish {
     pub fn json(&self) -> Value {
         json!({
             "no_table": self.no_table, "holes": self.holes.name(), "points": self.points,
-            "cuts": self.cuts.iter().map(|c| json!({ "view": c.view, "outline": c.outline })).collect::<Vec<_>>(),
+            "cuts": self.cuts.iter().map(Cut::json).collect::<Vec<_>>(),
         })
     }
 
@@ -121,7 +148,7 @@ impl Finish {
             no_table: v["no_table"] == true,
             holes: v["holes"].as_str().and_then(Holes::named).unwrap_or_default(),
             points: v["points"] == true,
-            cuts: v["cuts"].as_array().into_iter().flatten().filter_map(|c| Cut::new(&numbers(&c["view"]), &numbers(&c["outline"]))).collect(),
+            cuts: v["cuts"].as_array().into_iter().flatten().filter_map(|c| if c["pieces"].is_object() { Places::from_json(&c["pieces"]).map(|p| Cut::Pieces(Arc::new(p))) } else { Cut::new(&numbers(&c["view"]), &numbers(&c["outline"])) }).collect(),
         }
     }
 

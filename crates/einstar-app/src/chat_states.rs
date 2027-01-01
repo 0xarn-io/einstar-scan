@@ -208,6 +208,32 @@ fn a_model_can_be_chosen() {
     assert!(s.shows("Fast mode: Off"), "{}", s.all());
 }
 
+/// What Claude Code lets one choose.
+fn four_choices(fast: &str) -> Value {
+    let on_off = json!([{ "value": "off", "name": "Off", "about": "" }, { "value": "on", "name": "On", "about": "" }]);
+    json!([
+        { "id": "model", "name": "Model", "value": "default", "options": [{ "value": "default", "name": "Default (recommended)", "about": "" }, { "value": "opus", "name": "Opus 5.6 with a long context", "about": "" }] },
+        { "id": "effort", "name": "Effort", "value": "default", "options": [{ "value": "default", "name": "Default", "about": "" }, { "value": "high", "name": "High", "about": "" }] },
+        { "id": "fast", "name": "Fast mode", "value": fast, "options": on_off },
+        { "id": "ultra", "name": "Ultracode", "value": "off", "options": on_off }
+    ])
+}
+
+/// One row, however many there are; what is on can be read without opening anything.
+#[test]
+fn many_choices_take_one_row() {
+    let mut s = Stage::new(&with(json!({ "state": "ready", "choices": four_choices("off") })));
+    let top = |s: &Stage, text: &str| s.texts.iter().find(|t| t.0 == text).unwrap_or_else(|| panic!("no {text} in {}", s.all())).1.center().y;
+    let row = ["Model", "Effort", "More"].map(|text| top(&s, text));
+    assert!(row.iter().all(|y| (y - row[0]).abs() < 3.0) && !s.shows("Ultracode"), "{row:?}");
+    s.press("More");
+    assert!(s.shows("Fast mode") && s.shows("Ultracode"), "{}", s.all());
+    s.press("On");
+    assert_eq!(s.sent(), one("choose", json!({ "id": "ultra", "value": "on" })), "the last On in the menu");
+    let s = Stage::new(&with(json!({ "state": "ready", "choices": four_choices("on") })));
+    assert!(s.shows("Fast mode") && !s.shows("More"), "{}", s.all());
+}
+
 #[test]
 fn a_question_is_answered_in_the_card() {
     for (pressed, with) in [("Yes", json!({ "id": 7, "yes": true, "always": false })), ("No", json!({ "id": 7, "yes": false, "always": false }))] {

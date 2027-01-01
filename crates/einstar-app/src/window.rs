@@ -211,6 +211,8 @@ struct Window {
     chosen: Receiver<edit::Loaded>,
     /// What is wrong with the mesh, as of the version the state told of.
     flaws: (u64, Vec<edit::Flaw>),
+    /// The same for small pieces of the points, and how large they are.
+    strays: (u64, Vec<([f64; 3], f64)>),
     choosing: bool,
     /// When to ask for it again after that failed.
     choose_again: f64,
@@ -270,6 +272,7 @@ impl Window {
             tools: edit::Tools::new(host.clone(), ctx.clone()),
             editing: false,
             flaws: (0, Vec::new()),
+            strays: (0, Vec::new()),
             losing: false,
             ask_chosen,
             chosen,
@@ -590,6 +593,10 @@ impl Window {
         if self.flaws.0 != version {
             self.flaws = (version, if version == 0 { Vec::new() } else { edit::Flaw::list(&self.host.problems()) });
         }
+        let version = self.status.scan.stray.as_ref().map_or(0, |f| f.version);
+        if self.strays.0 != version {
+            self.strays = (version, if version == 0 { Vec::new() } else { edit::Stray::places(&self.host.stray()) });
+        }
         // Without its mesh the card has nothing to work on.
         if self.editing && !self.status.scan.mesh.as_ref().is_some_and(|m| m.current) {
             self.leave_editing();
@@ -660,6 +667,20 @@ impl Window {
         let what = kind;
         let kind = if kind == "points" { "ply" } else { kind };
         self.store(ctx, self.scan_name(), kind, "", move |path| host.file(what).and_then(|data| write(path, &data).map_err(|e| format!("Could not save {}: {e}", path.display()))));
+    }
+
+    /// Has the model saved into the folder exports and opened in SolidCraft. On a thread, as a
+    /// big model takes seconds.
+    fn to_solidcraft(&mut self, ctx: &egui::Context) {
+        self.saving = true;
+        self.notice = Some(("Saving for SolidCraft…".into(), ctx.input(|i| i.time) + 60.0, false));
+        let (host, out, ctx) = (self.host.clone(), self.files.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _writing = WRITING.lock();
+            let done = host.ask("model.to_solidcraft", &serde_json::json!({}));
+            let _unused = out.send(done.map(|told| Some(format!("Saved {} and passed it to SolidCraft", told["file"].as_str().unwrap_or("the file")))));
+            ctx.request_repaint();
+        });
     }
 
     /// Saves a sheet of tags for printing.
@@ -770,6 +791,8 @@ impl Window {
                 self.tabs.open(Workspace::Processing, "mesh");
                 self.send(now, "/workspace", "processing");
             }
+            "stray" if self.status.scan.stray.is_some() => self.tools.hide_stray(),
+            "stray" => self.tools.find_stray(),
             "table" => self.send(now, "/table", if self.status.scan.no_table { "keep" } else { "remove" }),
             "ticks" => {
                 (self.chooser, self.calibrating, self.adding) = (None, self.calibrating && self.desk.busy(), None);
@@ -897,6 +920,7 @@ impl Window {
             "from exstar" => self.exstar(ctx, "/exstar/open"),
             "show exstar" => self.exstar(ctx, "/exstar/show"),
             "to exstar" => self.exstar(ctx, "/exstar/save"),
+            "solidcraft" => self.to_solidcraft(ctx),
             _ => {}
         }
     }
@@ -948,6 +972,8 @@ impl Window {
             // The points alone have a kind of their own.
             "ply" | "obj" | "glb" if can(Do::Save) && !surface => (false, "This needs a surface; make the mesh first"),
             "cut" if self.status.finished() && !self.status.shown() => (false, "Show the points first: this cuts the scan, not the mesh"),
+            "stray" if self.status.finished() && !self.status.shown() => (false, "Show the points first: this cleans the points. The mesh has Find Problems, under Edit"),
+            "stray" => when(can(Do::Stray), "Marks all small pieces of the points that lie apart, to look at before you delete them. Press again to hide the marks"),
             "table" => when(can(Do::Table), if s.no_table { "Shows the flat surface the object stands on again" } else { "Leaves out the flat surface the object stands on" }),
             "ticks" => (true, "Which stickers and numbered tags are looked for, and sheets of tags to print"),
             "across x" | "across y" | "across z" => when(can(Do::Measure) && !s.on, "Cuts the model there with a flat plane and shows the outline. The model stays whole"),
@@ -994,6 +1020,7 @@ impl Window {
             "calibrate" => (true, "Checks how exactly the scanner measures, and helps to calibrate it"),
             "save" => self.command(self.save_kind()),
             "save as" => when(can(Do::Save) && !self.saving, "Saves the mesh or the points as a file"),
+            "solidcraft" => when(can(Do::Save) && !self.saving, "Saves the mesh, or the points while there is no mesh, and opens the file in SolidCraft as a new design"),
             "ply" | "obj" => when(can(Do::Save) && !self.saving, "Saves the model as a file, with its colours"),
             "points" => when(can(Do::Save) && !self.saving, "Saves the scanned points with their colours"),
             "asc" => when(can(Do::Save) && !self.saving, "Saves the points as plain text, one in each line"),
@@ -1025,7 +1052,9 @@ impl Window {
             if id == preferred { item.key("Ctrl+S") } else { item }
         };
         let [mesh, points] = self.kinds();
-        mesh.into_iter().map(entry).chain([Item::sep()]).chain(points.into_iter().map(entry)).collect()
+        let (can, why) = self.command("solidcraft");
+        let there = Item::action("solidcraft", "Open in SolidCraft", "cad").on_if(can).off_because(Some(why.to_string()).filter(|_| !can));
+        mesh.into_iter().map(entry).chain([Item::sep()]).chain(points.into_iter().map(entry)).chain([Item::sep(), there]).collect()
     }
 
     /// What Ctrl+S saves: the kind chosen in Preferences, or the points while there is nothing else.
@@ -1205,6 +1234,7 @@ impl Window {
         };
         let open = button("open", "Open Scan", "open", self.chooser.is_some());
         let save = || button("save as", "Save", "export", false);
+        let cad = || button("solidcraft", "Open in SolidCraft", "cad", false);
         let place = &PLACES[s.workspace as usize];
         let tab = self.tabs.now(s.workspace);
         let colour = |k: usize, label, icon| {
@@ -1241,24 +1271,24 @@ impl Window {
                         .chain([button("place", "Put in Place", "target", false)])
                         .collect(),
                 ),
-                group("Clean Up", "cut", vec![button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)), button("uncut", &uncut, "undo", false), button("table", "Hide Table", "table", s.scan.no_table)]),
-                group("File", "export", vec![open, save()]),
+                group("Clean Up", "cut", vec![button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)), button("stray", "Small Pieces", "piece", s.scan.stray.is_some()), button("uncut", &uncut, "undo", false), button("table", "Hide Table", "table", s.scan.no_table)]),
+                group("File", "export", vec![open, save(), cad()]),
             ],
             "edit" => vec![
                 group("Choose", "edit", vec![with("with brush", "Paint", "edit", Tool::Brush), with("with lasso", "Draw Around", "lasso", Tool::Lasso), with("with area", "Area", "area", Tool::Area), with("with piece", "Loose Piece", "piece", Tool::Piece)]),
                 group("Chosen Part", "delete", vec![button("mesh delete", "Delete", "delete", false), button("erase", "Erase and Fill", "fill", false)]),
                 group("Repair", "gaps", vec![button("find", "Find Problems", "gaps", s.scan.edit.as_ref().is_some_and(|e| e.problems.is_some())), with("bridge", "Bridge", "bridge", Tool::Bridge)]),
                 group("Steps", "undo", vec![button("mesh undo", "Undo", "undo", false), button("mesh redo", "Redo", "redo", false)]),
-                group("File", "export", vec![save()]),
+                group("File", "export", vec![save(), cad()]),
             ],
             "mesh" => vec![
                 group("Mesh", "mesh", vec![button("make mesh", if s.scan.mesh.is_some() { "Make Again" } else { "Make Mesh" }, "mesh", false)]),
-                group("File", "export", vec![open, save()]),
+                group("File", "export", vec![open, save(), cad()]),
             ],
             "measure" => vec![
                 group("Distance", "measure", vec![button("measure", "Two Points", "measure", self.view.tool == Some(Tool::Measure))]),
                 group("Cross-Section", "section", vec![across(0, "Across X"), across(1, "Across Y"), across(2, "Across Z"), button("save cut", "Save DXF", "export", false)]),
-                group("File", "export", vec![open, save()]),
+                group("File", "export", vec![open, save(), cad()]),
             ],
             "compare" => vec![
                 group("Model", "mesh", vec![button("compare model", "Choose Model", "open", false), button("compare close", "Close", "close", false)]),
@@ -1273,7 +1303,7 @@ impl Window {
         };
         // In a narrow window the kinds stand in the menu of the group themselves.
         for file in groups.iter_mut().filter(|g| g.more.iter().any(|i| i.id == "save as")) {
-            file.more.retain(|i| i.id != "save as");
+            file.more.retain(|i| !["save as", "solidcraft"].contains(&&*i.id));
             file.more.extend(self.save_items("Save as "));
         }
         let row = ribbon::Row {
@@ -1628,6 +1658,7 @@ impl Window {
             if let Some(k) = segments(ui, "Refine to, mm", DETAILS.iter().position(|d| *d == s.next_spacing), &["0.5", "1", "2"], "How fine the points are after the next Refine, and in the next new scan") {
                 sent.push(("/detail", DETAILS[k].to_string()));
             }
+            ui.add_enabled_ui(status.can(Do::Stray), |ui| edit::clean(ui, &mut self.tools, s.stray.as_ref()));
             // Of the quick surface; the mesh has its own.
             if at == 1 {
                 ui.add_enabled_ui(status.can(Do::Holes), |ui| {
@@ -2599,6 +2630,15 @@ impl Window {
             p.add(Shape::closed_line(self.view.outline.clone(), beside));
             p.add(Shape::closed_line(self.view.outline.clone(), Stroke::new(2.0, blue)));
         }
+        // A lone point can hardly be seen, so each small piece has a ring around it.
+        if !self.status.scan.mesh.as_ref().is_some_and(|m| m.shown) {
+            for (at, mm) in &self.strays.1 {
+                let Some(middle) = self.view.on_screen(*at) else { continue };
+                let edge = self.view.on_screen(std::array::from_fn(|k| at[k] + axes.right[k] * mm * 0.5));
+                let radius = edge.map_or(5.0, |e| e.distance(middle) + 2.0).clamp(5.0, 200.0);
+                p.circle_stroke(middle, radius, Stroke::new(1.25, Color32::from_rgb(226, 140, 200)));
+            }
+        }
         if self.status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) != "compare" {
             // Not over a model that grows, nor over two that are being put together.
             let scan = &self.status.scan;
@@ -2634,6 +2674,16 @@ impl Window {
             if let Some(at) = self.view.on_screen(*place) {
                 p.circle(at, 10.0, blue, Stroke::new(1.5, Color32::WHITE));
                 p.text(at, Align2::CENTER_CENTER, k + 1, ui_kit::type_face::semibold(Tokens::get().font_label), readable(Color32::from_rgb(20, 28, 40), blue, 4.5));
+            }
+        }
+        // The places that are off, with the numbers they have on the card; not what is behind the thing.
+        let found = self.status.scan.comparing.as_ref().filter(|c| c.shown && self.up_to_date()).and_then(|c| c.found.as_ref());
+        if self.status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) == "compare" {
+            for (k, (.., place, facing)) in found.iter().flat_map(|f| &f.places).take(crate::compare::LISTED).enumerate() {
+                if let Some(at) = self.view.on_screen(*place).filter(|_| dot(*facing, axes.back) > 0.0) {
+                    p.circle(at, 8.0, Color32::from_black_alpha(150), Stroke::new(1.0, Color32::from_white_alpha(200)));
+                    p.text(at, Align2::CENTER_CENTER, k + 1, ui_kit::type_face::semibold(Tokens::get().font_caption), Color32::WHITE);
+                }
             }
         }
         for a in at {

@@ -1,6 +1,6 @@
 [package]
 name = "einstar-probe"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -22,7 +22,7 @@ serde_json = { version = "1.0.158", features = ["float_roundtrip"] }
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
 zune-jpeg = "0.5"
 
-# The Recycle Bin.
+# The Recycle Bin, and where SolidCraft is installed.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell"] }
 windows-core = "0.62"

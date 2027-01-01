@@ -127,6 +127,9 @@ object, or stickers or tags that stay on it. If the `message` says that it was n
    **whole depth**, so choose a side where nothing you want to keep lies in front or behind. Look from two
    sides afterwards. To keep one thing and nothing else, draw around it and add `"keep": true`: one cut instead
    of four. `model.uncut` takes the last one back.
+   For crumbs and lone points `model.stray {"mm": 5}` lists and marks all pieces under 5 mm that lie apart. See that
+   nothing of the object is among them, then `model.delete_stray {}`; it counts as a cut. Do this after refining, which can
+   leave new ones.
 3. Make the mesh: `model.mesh {}`, then `wait {"for": "ready"}`. It closes specks that are missing and takes out
    the roughness, by 0.1 mm at most (`"smooth": "off"` leaves it). For printing add `"closed": true`: a
    watertight mesh, also over the open bottom, without small loose pieces; `message` says how much was left out.

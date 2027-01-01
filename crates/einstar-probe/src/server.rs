@@ -78,6 +78,8 @@ pub fn state_json(s: &State) -> Value {
             "adding": j.adding.as_ref().map(|a| a.json()),
             // Null while nothing is compared.
             "compare": j.comparing.as_ref().map(|c| c.json(c.current(j))),
+            // The small pieces that are marked; null while none are.
+            "stray": j.stray.as_ref().filter(|_| j.stray_now()).map(|f| f.count()),
             "start": j.start,
             "model": s.drawn().map(|m| json!({ "version": m.version, "corners": m.corners, "triangles": m.triangles })),
             "make": j.unavailable.is_none().then(|| j.made.as_ref().map_or_else(Make::default, |m| m.make.clone()).json()),
@@ -469,6 +471,9 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
             }
             ("model.cut", params)
         }
+        // With what the command takes as JSON.
+        "/stray" => ("model.stray", if body.is_empty() { json!({}) } else { serde_json::from_slice(body).unwrap_or_default() }),
+        "/stray/delete" => ("model.delete_stray", json!({})),
         "/uncut" => ("model.uncut", json!({ "all": query == "all" })),
         "/open" => ("scan.open", json!({ "name": decoded(query).unwrap_or_default(), "discard_unsaved": true })),
         // The path of a project of EXStar: its frames as a new scan, or the model made there.

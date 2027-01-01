@@ -26,11 +26,12 @@ use crate::picture::{self, Camera, Show};
 use crate::reference::{self, UNITS};
 use crate::track::Pose;
 use crate::tags::Sheet;
-use crate::{export, exstar, frames, markers, marks, project, same, section, server};
+use crate::{export, exstar, frames, markers, marks, project, same, section, server, solidcraft};
 
 mod projects;
 pub use projects::lost;
 
+mod cleaning;
 mod editing;
 pub use editing::Editing;
 
@@ -1048,6 +1049,24 @@ pub const COMMANDS: &[Command] = &[
         }),
     },
     Command {
+        id: "model.stray",
+        label: "Small pieces",
+        doc: "Finds all pieces of the points smaller than a size that lie apart from the rest, lone points among them, and marks them in the window, to see what model.delete_stray would then take away. Never the piece with the most points. Look at the list: a small thing that was meant to be scanned can be one of them.",
+        mark: Mark::Changes,
+        takes: cleaning::find_takes,
+        gives: cleaning::find_gives,
+        run: Run::Slow(cleaning::find),
+    },
+    Command {
+        id: "model.delete_stray",
+        label: "Delete small pieces",
+        doc: "Deletes the small pieces found by model.stray from the points, and from what is made of them. It is one more cut: model.uncut takes it back.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: cleaning::delete_gives,
+        run: Run::Quick(cleaning::delete),
+    },
+    Command {
         id: "model.check",
         label: "Check the model",
         doc: "Measures the model to judge the scan: its size, how well it was seen, and its open edges.",
@@ -1237,6 +1256,15 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(export),
     },
     Command {
+        id: "model.to_solidcraft",
+        label: "Open in SolidCraft",
+        doc: "Saves the model into the folder exports under a new name and opens it in SolidCraft, the CAD program, on the screen of whoever sits at this computer: a mesh or surface as STL, which becomes a mesh body, otherwise the points as PLY, which become a point cloud. Both in mm and lying as they do here. SolidCraft makes a new design of it, in the window that is open or else in a new one. Refused when it is not installed. That SolidCraft has read the file is not checked.",
+        mark: Mark::Files,
+        takes: || object(json!({}), &[]),
+        gives: || at_least(json!({ "file": { "type": "string" }, "format": choice(&["stl", "ply"], "What was saved"), "bytes": { "type": "integer" }, "points": { "type": "integer" }, "triangles": { "type": "integer" }, "ready": { "type": "boolean" } })),
+        run: Run::Slow(|env, _| to_solidcraft(env, solidcraft::find(), &solidcraft::start)),
+    },
+    Command {
         id: "compare.open",
         label: "Compare with a model",
         doc: "Lays a model of how the thing should be, from a file, on the scan by its shape, and measures how far the scanned points are from it. Clean up first: cut away what is not the thing. Nothing of the scan is changed. Switches the lights off. Then state.wait for ready; compare under scan in the state says whether it is sure how the reference lies. Takes some seconds.",
@@ -1323,10 +1351,17 @@ pub const COMMANDS: &[Command] = &[
             at_least(json!({
                 "seen_share": typed("number", "The share of the reference that was scanned, 0 to 1. Say this with the other numbers"),
                 "within_mm": typed("number", "The tolerance, to either side"), "within_share": typed("number", "The share of the points that is within it"),
-                "half_mm": typed("number", "Half of the points are this close or closer"), "most_mm": typed("number", "95 % are"), "worst_mm": typed("number", "The furthest. A single point that those around it do not confirm is noise and does not count"),
+                "half_mm": typed("number", "Half of the points are this close or closer"), "most_mm": typed("number", "95 % are"), "worst_mm": typed("number", "The furthest. A single point that those around it do not confirm is noise and does not count. Nothing is cut off up to reach_mm"),
                 "mean_mm": typed("number", "The mean with its sign: how much too large or small it is all over"),
                 "outside_mm": typed("number", "The furthest outside"), "outside_at": at("Where that is on the scan"),
                 "inside_mm": typed("number", "The furthest inside, as a negative number"), "inside_at": at("Where that is on the scan"),
+                "places": json!({ "type": "array", "description": "The places beyond the tolerance, the furthest off first, 10 at most. Of a few points alone nothing is said", "items": {
+                    "type": "object", "properties": {
+                        "off_mm": typed("number", "How far off it is at most: plus outside, minus inside"), "at": { "type": "array", "items": { "type": "number" }, "description": "Where that is on the scan" },
+                        "facing": { "type": "array", "items": { "type": "number" }, "description": "The way the surface looks there; view it from that side" },
+                        "across_mm": typed("number", "From one end of the place to the other"), "area_mm2": { "type": "number" },
+                    } } }),
+                "places_count": typed("integer", "How many such places there are, also those that are not listed"),
                 "points": typed("integer", "How many were compared"),
                 "beyond_share": typed("number", "The share of the scan that has nothing of the reference within reach_mm or lies past its border. It is in none of the numbers"), "reach_mm": { "type": "number" },
                 "how": typed("string", "How the reference was laid on the scan: shape, chosen from several ways, or points"),
@@ -2367,6 +2402,24 @@ fn export(env: &Env, p: &Value) -> Answer {
     Ok(told)
 }
 
+/// Saves the model and hands the file to SolidCraft at `program`, which `start` starts.
+fn to_solidcraft(env: &Env, program: Option<PathBuf>, start: &dyn Fn(std::process::Command) -> std::io::Result<()>) -> Answer {
+    // Looked for first, so that no file is left behind for nothing.
+    let Some(program) = program else {
+        return no(Kind::Conflict, "SolidCraft was not found on this computer. Save the model as a file instead", "model.export");
+    };
+    catch_up(env)?;
+    // 3MF would tell the unit, but ours moves the thing into the corner of a printer's plate.
+    let format = if the_model(env, Some("stl"))?.0.mesh().triangles.is_empty() { "ply" } else { "stl" };
+    let mut told = export(env, &json!({ "format": format }))?;
+    let file = std::path::absolute(told["file"].as_str().unwrap_or_default()).unwrap_or_default();
+    if let Err(e) = start(solidcraft::opening(&program, &file)) {
+        return no(Kind::Conflict, format!("The model is saved, but SolidCraft could not be started: {e}"), file.display().to_string());
+    }
+    (told["file"], told["format"]) = (json!(file), json!(format));
+    Ok(told)
+}
+
 fn copy(env: &Env, p: &Value) -> Answer {
     let (name, to) = (p["name"].as_str().unwrap_or_default(), p["to"].as_str().unwrap_or_default());
     let Some(from) = frames::find(env.scans, name) else { return no(Kind::Missing, NO_SCAN, NO_SCAN_HINT) };
@@ -2704,6 +2757,7 @@ mod tests {
             ("model.picture", json!({ "from": "top", "show": "seen", "size": [200, 200] }), vec![json!({ "from": "inside" }), json!({ "size": [1, 1] }), json!({ "width_mm": 0 })]),
             ("camera.picture", json!({ "camera": "depth" }), vec![json!({}), json!({ "camera": "front" })]),
             ("model.export", json!({ "format": "stl" }), vec![json!({}), json!({ "format": "exe" }), json!({ "format": "ply", "photos": true })]),
+            ("model.to_solidcraft", json!({}), vec![json!({ "x": 1 })]),
             ("markers.list", json!({}), vec![json!({ "x": 1 })]),
             ("markers.tick", json!({ "kind": "tags-30", "on": true }), vec![json!({}), json!({ "kind": "tags-30" }), json!({ "kind": "tags-31", "on": true })]),
             ("model.stickers", json!({}), vec![json!({ "x": 1 })]),
@@ -2723,6 +2777,8 @@ mod tests {
             ("model.table", json!({ "hide": true }), vec![json!({}), json!({ "hide": 1 })]),
             ("model.holes", json!({ "fill": "small" }), vec![json!({}), json!({ "fill": "some" })]),
             ("model.cut", json!({ "outline": square, "view": vec![1.0; 16] }), vec![json!({ "outline": square }), json!({ "outline": [[0, 0], [1, 1]], "view": vec![1.0; 16] }), json!({ "outline": square, "view": [1] })]),
+            ("model.stray", json!({ "mm": 5 }), vec![json!({ "mm": 0 }), json!({ "hide": 1 })]),
+            ("model.delete_stray", json!({}), vec![json!({ "x": 1 })]),
             ("model.uncut", json!({ "all": true }), vec![json!({ "all": "x" })]),
             ("scanner.start", json!({}), vec![json!({ "x": 1 })]),
             ("scan.start", json!({ "frames": 1000 }), vec![json!({ "x": 1 }), json!({ "frames": 0 })]),
@@ -2946,6 +3002,14 @@ mod tests {
             if matches!(id, "scan.open" | "scan.join" | "scan.place" | "scan.delete" | "exstar.open" | "exstar.show") {
                 rig.shared.lock().joining.tasks.clear();
             }
+            if id == "model.stray" {
+                // Nobody here builds the model anew after the cuts before.
+                let mut s = rig.shared.lock();
+                let mut model = cleaning::tests::littered(7);
+                (model.finish, model.markers) = (s.joining.finish.clone(), s.joining.markers.clone());
+                (model.frames, model.asked) = (s.joining.frames, s.joining.asked);
+                s.joining.model = Some(Arc::new(model));
+            }
             if id == "mesh.select" {
                 editing::tests::with_mesh(&rig);
             }
@@ -3125,6 +3189,45 @@ mod tests {
     }
 
     #[test]
+    fn a_model_goes_to_solidcraft_as_a_file_of_its_own() {
+        let rig = Rig::new("cad");
+        let scans = rig.folder.join("scans");
+        let env = Env { shared: &rig.shared, scans: &scans, off: &never };
+        let begun = Mutex::new(Vec::new());
+        let start = |c: std::process::Command| {
+            begun.lock().unwrap().push((c.get_program().to_owned(), c.get_args().map(PathBuf::from).collect::<Vec<_>>()));
+            Ok(())
+        };
+        let program = || Some(PathBuf::from("C:/CAD/solidcraft.exe"));
+        // Without the program nothing is written.
+        let refused = to_solidcraft(&env, None, &start).unwrap_err();
+        plain(&refused);
+        assert!(refused.why.contains("not found") && !rig.folder.join("exports").exists());
+        let first = to_solidcraft(&env, program(), &start).unwrap();
+        let again = to_solidcraft(&env, program(), &start).unwrap();
+        assert!(first["format"] == "stl" && first["file"] != again["file"], "{first} {again}");
+        {
+            let begun = begun.lock().unwrap();
+            assert!(begun.len() == 2 && begun[0].0 == "C:/CAD/solidcraft.exe");
+            assert_eq!(begun[0].1, [PathBuf::from(first["file"].as_str().unwrap())]);
+            assert!(begun[0].1[0].is_absolute() && begun[0].1[0].parent() == Some(&*rig.folder.join("exports")));
+        }
+        // In mm and where it lies here: the same places as in the model.
+        let stl = std::fs::read(first["file"].as_str().unwrap()).unwrap();
+        let count = u32::from_le_bytes(stl[80..84].try_into().unwrap()) as usize;
+        assert!(count == first["triangles"].as_u64().unwrap() as usize && stl.len() == 84 + 50 * count);
+        let corner = |at: usize| -> [f32; 3] { std::array::from_fn(|k| f32::from_le_bytes(stl[at + 4 * k..][..4].try_into().unwrap())) };
+        let in_file = (0..count).flat_map(|t| (0..3).map(move |c| 84 + 50 * t + 12 + 12 * c)).map(corner).fold([f32::MAX; 3], |l, p| std::array::from_fn(|k| l[k].min(p[k])));
+        let m = rig.shared.filed("stl").unwrap();
+        let used: std::collections::BTreeSet<u32> = m.mesh().triangles.iter().flatten().copied().collect();
+        let here = used.iter().map(|i| m.level.apply(position(&m.mesh().corners[*i as usize], m.spacing))).fold([f64::MAX; 3], |l, p| std::array::from_fn(|k| l[k].min(p[k])));
+        assert!((0..3).all(|k| (f64::from(in_file[k]) - here[k]).abs() < 0.01), "{in_file:?} {here:?}");
+        // It cannot be started: that is said, and the file is there.
+        let failed = to_solidcraft(&env, program(), &|_| Err(std::io::Error::other("no right to"))).unwrap_err();
+        assert!(failed.why.contains("could not be started") && Path::new(&failed.hint).is_file());
+    }
+
+    #[test]
     fn a_model_without_photos_still_leaves_as_glb_and_3mf() {
         let rig = Rig::new("kinds");
         let glb = rig.run("model.export", json!({ "format": "glb" }), true).unwrap();
@@ -3154,7 +3257,7 @@ mod tests {
         let of = |mark: Mark| COMMANDS.iter().filter(|c| c.mark == mark).map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(of(Mark::Lights), ["scanner.start", "scanner.color_light", "scan.start", "calibration.check", "calibration.guide"]);
         assert_eq!(of(Mark::Overwrites), ["scan.delete", "project.delete", "scan.back", "scan.refine"]);
-        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "model.export", "compare.report", "calibration.sheet", "tags.sheet"]);
+        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "model.export", "model.to_solidcraft", "compare.report", "calibration.sheet", "tags.sheet"]);
         let rig = Rig::new("marks");
         rig.shared.lock().joining.frames = 50;
         let file = rig.folder.join("a.ply");

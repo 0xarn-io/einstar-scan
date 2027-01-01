@@ -50,6 +50,58 @@ pub struct Problems {
     pub count: [u64; 3],
 }
 
+/// The small pieces of the points that are marked now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stray {
+    /// Counts the searches.
+    pub version: u64,
+    /// Those under this size, in mm.
+    pub under: f64,
+    pub pieces: u64,
+    pub points: u64,
+}
+
+impl Stray {
+    pub fn read(v: &Value) -> Option<Self> {
+        let number = |k: &str| v[k].as_u64().unwrap_or(0);
+        v.is_object().then(|| Stray { version: number("version"), under: v["mm"].as_f64().unwrap_or(0.0), pieces: number("pieces"), points: number("points") })
+    }
+
+    fn said(&self) -> String {
+        let some = |n: u64, one: &str, more: &str| if n == 1 { format!("1 {one}") } else { format!("{} {more}", count(n)) };
+        match self.pieces {
+            0 => "No small pieces lie apart.".into(),
+            n => format!("{}, {}.", some(n, "small piece", "small pieces"), some(self.points, "point", "points")),
+        }
+    }
+
+    /// The middle of each and how large it is.
+    pub fn places(v: &Value) -> Vec<(V3, f64)> {
+        let one = |v: &Value| {
+            let at = v["at"].as_array()?;
+            Some(([at.first()?.as_f64()?, at.get(1)?.as_f64()?, at.get(2)?.as_f64()?], v["mm"].as_f64()?))
+        };
+        v.as_array().into_iter().flatten().filter_map(one).collect()
+    }
+}
+
+/// How small the pieces of the points are that are looked for, what was found, and its deletion.
+pub fn clean(ui: &mut Ui, tools: &mut Tools, found: Option<&Stray>) {
+    let tip = "Pieces of the points that lie apart from the rest and are smaller than this";
+    let field = ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Small is under", |ui| ui_kit::number_field(ui, &mut tools.small, 0.1..=1000.0, 0.5, " mm")));
+    let Some(found) = found else { return };
+    // They are looked for anew once another size was chosen.
+    if tools.small != tools.asked && !field.dragged() && !field.has_focus() {
+        tools.find_stray();
+    }
+    ui_kit::status_line(ui, &found.said(), StatusTone::Dim);
+    match pair(ui, [("unstray", "Hide marks", true, Button::Normal, ""), ("delete stray", "Delete", found.pieces > 0, Button::Primary, "Deletes what is marked. Undo Cut brings it back")]) {
+        Some(0) => tools.hide_stray(),
+        Some(_) => tools.ask("/stray/delete", json!({}), 0),
+        None => {}
+    }
+}
+
 /// One of them, to be marked on the mesh.
 pub struct Flaw {
     pub id: u64,
@@ -167,6 +219,8 @@ pub struct Tools {
     last: Option<V3>,
     /// Pieces smaller than this across are stray bits.
     small: f64,
+    /// The size small pieces of the points were looked for with last.
+    asked: f64,
     /// Which way new surface goes.
     follow: usize,
     /// Holes up to this long around are filled with all others.
@@ -208,7 +262,17 @@ impl Tools {
                 }
             }
         });
-        Tools { tool: Tool::Brush, radius: 5.0, through: false, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, follow: 0, most: 100.0, wide: 3.0, begun: None }
+        Tools { tool: Tool::Brush, radius: 5.0, through: false, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, asked: 0.0, follow: 0, most: 100.0, wide: 3.0, begun: None }
+    }
+
+    /// Marks small pieces of the points no longer.
+    pub fn hide_stray(&self) {
+        self.ask("/stray", json!({ "hide": true }), 0);
+    }
+
+    pub fn find_stray(&mut self) {
+        self.asked = self.small;
+        self.ask("/stray", json!({ "mm": self.small }), 0);
     }
 
     fn ask(&self, path: &'static str, body: Value, stroke: u64) {
@@ -540,6 +604,15 @@ mod tests {
         assert_eq!(all.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
         assert_eq!((all[0][0][0], all[1][0][0]), (3.0, 80.0));
         assert!(lines(p(0.0), &[None], 5.0).is_empty());
+    }
+
+    #[test]
+    fn small_pieces_are_read_and_told() {
+        let of = |pieces, points| Stray::read(&json!({ "version": 3, "mm": 5.0, "pieces": pieces, "points": points })).unwrap().said();
+        assert_eq!((of(0, 0), of(1, 1)), ("No small pieces lie apart.".into(), "1 small piece, 1 point.".into()));
+        assert_eq!(of(12, 9310), format!("12 small pieces, {} points.", count(9310)));
+        assert!(Stray::read(&json!(null)).is_none());
+        assert_eq!(Stray::places(&json!([{ "at": [1, 2, 3], "mm": 1.5, "points": 9 }, { "at": [1] }])), [([1.0, 2.0, 3.0], 1.5)]);
     }
 
     #[test]

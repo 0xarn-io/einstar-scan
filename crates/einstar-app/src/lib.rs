@@ -146,6 +146,11 @@ pub trait Host: Send + Sync {
     fn keeps(&self, _epoch: u64) -> bool {
         false
     }
+
+    /// The small pieces of the points, while `scan.stray` tells that there are some.
+    fn stray(&self) -> Value {
+        Value::Null
+    }
     /// Where scans are kept, and their names and sizes, newest first.
     fn scans(&self) -> (PathBuf, Vec<(String, u64)>);
     /// The scans that are shown beside the one that is worked on, and where.
