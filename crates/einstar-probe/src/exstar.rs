@@ -272,7 +272,7 @@ fn last_number(frames: &files::Frames) -> Result<u32, String> {
 }
 
 /// How the model stands, by the first frame that shows enough. Building it shows better.
-fn stand(recording: &Recording, poses: &[Option<Pose>]) -> Result<(Pose, bool), String> {
+pub fn stand(recording: &Recording, poses: &[Option<Pose>]) -> Result<(Pose, bool), String> {
     for (i, pose) in poses.iter().enumerate() {
         let frame = recording.read(i)?;
         let surface = Surface::new(&frame.depth, frame.size, frame.lens, RANGE, cores());
@@ -359,12 +359,27 @@ pub fn finished(file: &Path, version: u64, progress: Progress) -> Result<Model, 
 
 /// Puts the points into a grid and the model upright. `first` is where the scan began.
 fn placed(points: &[([f32; 3], (u32, u32))], triangles: Vec<[u32; 3]>, first: Pose, version: u64) -> Model {
+    let (corners, spacing, [low, high]) = gridded(points, 0.1);
+    let first = Pose { t: std::array::from_fn(|k| first.t[k] - f64::from(low[k])), ..first };
+    // The upper side of the picture, until the model shows better.
+    let above = first.r.map(|row| -row[1]);
+    let r = upright::axes(above, &first);
+    let middle: Vec3 = std::array::from_fn(|k| f64::from(high[k] - low[k]) / 2.0);
+    let level = Pose { r, t: mul(&r, middle).map(|v| -v) };
+    let level = upright::better(&corners, spacing, above, &first, &level, false).map_or(level, |l| l.0);
+    Model::finished(Mesh { corners, triangles }, spacing, level, version)
+}
+
+/// Points with the way they face and their colour as corners of a grid that begins at the
+/// lowest of them: these, its spacing, which is `least` or more, and the lowest and the
+/// highest place.
+pub fn gridded(points: &[([f32; 3], (u32, u32))], least: f64) -> (Vec<Corner>, f64, [[f32; 3]; 2]) {
     let (low, high) = points.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(low, high), (p, _)| {
         (std::array::from_fn(|k| low[k].min(p[k])), std::array::from_fn(|k| high[k].max(p[k])))
     });
     let side = (0..3).map(|k| f64::from(high[k] - low[k])).fold(0.0, f64::max);
-    // Only how exactly the points are kept hangs on this: to 1/32 of it.
-    let spacing = (side / (GRID - 1) as f64).max(0.1);
+    // How exactly the points are kept hangs on this, to 1/32 of it, and how big they are drawn.
+    let spacing = (side / (GRID - 1) as f64).max(least);
     let scale = PARTS as f64 / spacing;
     let corners: Vec<Corner> = points
         .par_iter()
@@ -374,14 +389,7 @@ fn placed(points: &[([f32; 3], (u32, u32))], triangles: Vec<[u32; 3]>, first: Po
             [x & 0xffff | y << 16, z & 0xffff | facing << 16, *color, 4 | x >> 16 << 8 | y >> 16 << 16 | z >> 16 << 24]
         })
         .collect();
-    let first = Pose { t: std::array::from_fn(|k| first.t[k] - f64::from(low[k])), ..first };
-    // The upper side of the picture, until the model shows better.
-    let above = first.r.map(|row| -row[1]);
-    let r = upright::axes(above, &first);
-    let middle: Vec3 = std::array::from_fn(|k| f64::from(high[k] - low[k]) / 2.0);
-    let level = Pose { r, t: mul(&r, middle).map(|v| -v) };
-    let level = upright::better(&corners, spacing, above, &first, &level, false).map_or(level, |l| l.0);
-    Model::finished(Mesh { corners, triangles }, spacing, level, version)
+    (corners, spacing, [low, high])
 }
 
 /// Keeps one point per small cube when there are too many.

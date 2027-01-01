@@ -16,6 +16,10 @@ and a known measure decide.
 | `open_edges.count`, `longest_mm` | One long edge at the bottom is normal for something on a table | Several long ones are holes: find them in pictures |
 | `triangles` | 0 for points, more for a mesh | 0 after `model.mesh`: it is out of date, or `model.result` shows points |
 
+`apart_mm` of a mesh: half of the scanned points are closer than `half`, 95 of 100 closer than `most`. `worst` stops
+at 10 and is large with `"closed": true` when loose pieces were left out; `message` then says how much. If that is more
+than crumbs, look at which pieces are gone before you save.
+
 Points have no edges, so `open_edges` is 0 for them: to find holes, make a mesh with `{"holes": "keep"}` first.
 A closed surface has `open_edges.count` 0, too. After filling all holes that says nothing about the scan, so judge
 before: an edge of 150 mm on a thing of 90 mm means that a whole side is missing, not a hole.

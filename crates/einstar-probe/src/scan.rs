@@ -942,7 +942,7 @@ pub mod tests {
     }
 
     /// The same of anything, given how far each point is from it, and from where on to look.
-    fn look(at: &Pose, from: f64, seed: u32, scene: impl Fn(Vec3) -> f64 + Sync) -> Vec<u16> {
+    pub fn look(at: &Pose, from: f64, seed: u32, scene: impl Fn(Vec3) -> f64 + Sync) -> Vec<u16> {
         let (w, h) = Live::SIZE;
         let mut depth = vec![0u16; w * h];
         in_rows(&mut depth, depth::cores(), |first, rows| {

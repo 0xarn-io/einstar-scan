@@ -44,6 +44,10 @@
 //!   einstar-probe --match SCAN OTHER
 //!                            Offline: where one saved scan lies in another one of the same
 //!                            object, by the numbered tags that both saw
+//!   einstar-probe --both SCAN OTHER [--scans DIR]
+//!                            offline: makes one scan of two of the same object, such as
+//!                            before and after turning it over, in a new folder in DIR.
+//!                            Finds by itself how they fit, and says so when it is not sure
 //!   einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]
 //!                            Offline: draws a sheet of numbered tags to print, as .pdf or
 //!                            .svg by the file's name. The black squares are 20 mm wide
@@ -97,15 +101,18 @@ use serde_json::{json, Value};
 mod app;
 mod bake;
 mod board;
+mod both;
 mod calibrate;
 mod calibration;
 mod check;
 mod capture;
 mod client;
+mod closed;
 mod commands;
 mod depth;
 mod export;
 mod exstar;
+mod fewer;
 mod finish;
 mod frames;
 mod front;
@@ -126,12 +133,15 @@ mod planes;
 mod refine;
 mod same;
 mod scan;
+mod smooth;
 mod server;
+mod shape;
 mod sheet;
 mod solve;
 mod stickers;
 mod tags;
 mod texture;
+mod thing;
 mod track;
 mod upright;
 mod volume;
@@ -540,6 +550,8 @@ struct Options {
     photos: bool,
     out: Option<PathBuf>,
     same: Option<(PathBuf, PathBuf)>,
+    /// Two scans to make one of.
+    both: Option<(PathBuf, PathBuf)>,
     tag_sheet: Option<PathBuf>,
     tag_size: Option<f64>,
     first_tag: Option<usize>,
@@ -582,6 +594,7 @@ fn parse_args() -> Result<Options, String> {
         photos: false,
         out: None,
         same: None,
+        both: None,
         tag_sheet: None,
         tag_size: None,
         first_tag: None,
@@ -627,6 +640,10 @@ fn parse_args() -> Result<Options, String> {
             "--match" => {
                 let (a, b) = args.next().zip(args.next()).ok_or("--match needs the folders of two scans")?;
                 o.same = Some((a.into(), b.into()));
+            }
+            "--both" => {
+                let (a, b) = args.next().zip(args.next()).ok_or("--both needs the folders of two scans")?;
+                o.both = Some((a.into(), b.into()));
             }
             "--tag-sheet" => o.tag_sheet = Some(args.next().ok_or("--tag-sheet needs a file")?.into()),
             "--tag-size" => o.tag_size = Some(args.next().and_then(|n| n.parse().ok()).ok_or("--tag-size needs millimetres, such as 20")?),
@@ -721,7 +738,7 @@ fn parse_args() -> Result<Options, String> {
 
 fn main() {
     let mut opts = parse_args().unwrap_or_else(|e| {
-        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
+        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --both SCAN OTHER [--scans DIR]\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
         std::process::exit(2);
     });
     if opts.version {
@@ -789,6 +806,9 @@ fn work(opts: &Options) {
     };
     if let Some((dir, other)) = &opts.same {
         return finish(same::run(dir, other));
+    }
+    if let Some((dir, other)) = &opts.both {
+        return finish(both::join(dir, other, &both::Place::Found, &opts.scans, &mut |_, _| true).map(|(_, told)| told));
     }
     if let Some(file) = &opts.tag_sheet {
         let size = opts.tag_size.unwrap_or(20.0);

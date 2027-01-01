@@ -44,7 +44,7 @@ impl Cut {
         (self.outline.len() <= Self::MOST_POINTS).then_some(self)
     }
 
-    fn hides(&self, p: Vec3) -> bool {
+    pub fn hides(&self, p: Vec3) -> bool {
         let m = &self.view;
         let at = |row: usize| m[row] * p[0] + m[4 + row] * p[1] + m[8 + row] * p[2] + m[12 + row];
         let w = at(3);

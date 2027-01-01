@@ -26,11 +26,13 @@ those marked with *b*; when one step is refused, none of it is done.
 | `exstar.show` *b* | changes | Shows the finished model EXStar made of a project, to look at, measure and export |
 | `exstar.save` *b* | files | Saves the scan as a new EXStar project in a new folder; then wait for ready |
 | `scan.match` | reads | How two saved scans lie to each other, by numbered tags both saw |
+| `scan.fit` | reads | How two scans of one object lie on each other, also when it was turned over; takes some seconds |
+| `scan.join` *b* | files | Makes one new scan of two and opens it, without the table; then wait for ready |
 | `scan.back` *b* | overwrites | Takes the last frames out for good |
 | `scan.refine` *b* | overwrites | Better places for all frames, then wait for ready |
-| `scan.cancel` *b* | changes | Stops opening, refining, taking back, making a mesh or saving for EXStar |
+| `scan.cancel` *b* | changes | Stops opening, joining two scans, refining, taking back, making a mesh or saving for EXStar |
 | `model.result` *b* | changes | Shows points, a quick surface, or the mesh |
-| `model.mesh` *b* | changes | Makes the finished mesh, with its own detail and holes; then wait for ready |
+| `model.mesh` *b* | changes | Makes the finished mesh, with its own detail, holes, smoothing, number of triangles, closed for printing; then wait for ready |
 | `model.table` *b* | changes | Hides the table, or shows it again |
 | `model.holes` *b* | changes | The same for the quick surface: fills no holes, small ones or all |
 | `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth |
@@ -55,6 +57,11 @@ Good to know:
 - `exstar.save` needs a scanner that was connected at the start, for its cameras. Its result is the `message`
   in the state. It never replaces anything and never writes into a folder called EXStar.
 - A model from `exstar.show` has no frames: cutting, holes, table and refining need `exstar.open`.
+- `scan.join` makes nothing when it is not sure how the two fit. Then `scan.fit` says why. If it gives several
+  ways, show them to the person and pass the `place` of the right one. Do not take the first just because it is
+  first: they fit about equally well. If there is none, pass three `points` or more that are on both.
+- While the person is adding a scan in the window, `adding` under `scan` in `state.read` is not null, and what would
+  change the open scan is refused. Let them finish. `scan.cancel` ends it, if they ask for that.
 - Opening a scan brings its own detail, range, cuts and holes. Change settings after it is ready.
 - A picture's number goes with `model.cut` and `model.measure`. The last 12 are known.
 - `scan.new` and `scan.open` refuse to leave a scan that could not be saved, for example with a full disk.

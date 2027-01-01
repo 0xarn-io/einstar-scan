@@ -10,7 +10,8 @@ use crate::frames::{Notes, Recording};
 use crate::markers::Ticked;
 use crate::scan::{Scan, RANGE};
 use crate::stickers::Board;
-use crate::refine::spread;
+use crate::thing::Thing;
+use crate::refine::{spread, Progress, STOPPED};
 use crate::track::{Pose, Surface};
 
 /// More frames only take longer.
@@ -18,24 +19,36 @@ const FRAMES: usize = 400;
 
 /// The stickers and tags of a saved scan, in its own space, and how its files are levelled.
 fn board(dir: &Path) -> Result<(Board, Option<Pose>), String> {
-    let recording = Recording::open(dir)?;
-    let notes = Notes::load(dir)?;
+    let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
+    Ok((learn(&recording, &notes, None, &mut |_, _| true)?, notes.level.map(|l| l.0)))
+}
+
+/// The stickers and tags of a saved scan, all or only those on an object.
+pub fn learn(recording: &Recording, notes: &Notes, only: Option<&Thing>, progress: Progress) -> Result<Board, String> {
     let range = notes.range.unwrap_or(RANGE);
     let markers = notes.markers.clone().unwrap_or_else(Ticked::all);
-    let placed: Vec<(usize, _)> = recording.poses(&notes).into_iter().enumerate().filter_map(|(i, p)| Some((i, p?))).collect();
+    let placed: Vec<(usize, _)> = recording.poses(notes).into_iter().enumerate().filter_map(|(i, p)| Some((i, p?))).collect();
     let mut board = Board::default();
     let picked: Vec<_> = placed.iter().step_by(placed.len().div_ceil(FRAMES).max(1)).collect();
-    for part in picked.chunks(2 * cores()) {
+    for (n, part) in picked.chunks(2 * cores()).enumerate() {
+        if !progress("Looking for stickers and tags", (n * 2 * cores()) as f64 / picked.len() as f64) {
+            return Err(STOPPED.into());
+        }
         let seen = spread(part.len(), |k| {
             let frame = recording.read(part[k].0)?;
-            let surface = Surface::new(&frame.depth, frame.size, frame.lens, range, 1);
+            let mut surface = Surface::new(&frame.depth, frame.size, frame.lens, range, 1);
+            if let Some(thing) = only {
+                let own = thing.seen(&surface, &part[k].1);
+                let depth: Vec<u16> = frame.depth.iter().zip(own).map(|(z, own)| z * u16::from(own)).collect();
+                surface = Surface::new(&depth, frame.size, frame.lens, range, 1);
+            }
             Ok::<_, String>(Scan::stickers(frame.color.as_deref(), &frame.camera, &surface, &markers))
         });
         for (seen, (_, pose)) in seen.into_iter().zip(part) {
             board.learn(pose, &seen?);
         }
     }
-    Ok((board, notes.level.map(|l| l.0)))
+    Ok(board)
 }
 
 /// Where the first scan lies in the space of the second one.

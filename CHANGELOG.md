@@ -1,5 +1,21 @@
 # Changes
 
+## 0.5.0 (1 January 2027)
+
+- Scan an object, turn it over, scan it again, and make one scan of both: Add Scan. It fits the two by numbered
+  tags or stickers on the object, or by its shape; where it is not sure it asks which way is right, or for three
+  places pressed on both. The result is a new scan without the table; the two originals stay.
+- Mesh takes out the roughness of the scan, by 0.1 mm at most. It can be turned off, or made stronger.
+- It can also make do with fewer triangles, by number or by how far the shape may differ, and "closed" gives a
+  watertight mesh for printing, without small loose pieces.
+- In a narrow window the buttons keep their whole names; what does not fit is in the menu under the group.
+- Closing the card for adding a scan in any way stops the search for how they fit, also with its button or Calibrate.
+- An EXStar project whose opening had finished is kept in the list when the program is closed just then.
+- Asking an agent for a command by words is no longer misled by the names of settings.
+- Saving over an older OBJ loses nothing when one of its files cannot be replaced, as when its picture is open in
+  another program: the older ones stay as they were. Materials and pictures of another OBJ are not replaced.
+- Saving with photos can be cancelled until the files are written.
+
 ## 0.4.3 (1 January 2027)
 
 - Adding another scan: a place counts only on the scan that is on the screen, a mark shows at once, and the

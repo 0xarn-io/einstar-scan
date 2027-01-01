@@ -83,7 +83,9 @@ fn found(all: &[Value], query: &str, limit: usize) -> Value {
             // "holes" finds hole, and "hole" holes.
             let score = words.iter().map(|w| {
                 let w = if w.len() > 3 { w.trim_end_matches('s') } else { w };
-                6 * usize::from(id.contains(w)) + 4 * usize::from(label.contains(w)) + 2 * usize::from(doc.contains(w)) + usize::from(params.contains(w))
+                let said = 6 * usize::from(id.contains(w)) + 4 * usize::from(label.contains(w)) + 2 * usize::from(doc.contains(w));
+                // A setting can be named like something else, as "light" smoothing.
+                if said > 0 { said } else { usize::from(params.contains(w)) }
             });
             (score.sum(), c)
         })
@@ -311,7 +313,7 @@ mod tests {
 
     #[test]
     fn finds_commands_by_words() {
-        for (words, id) in [("fill holes", "model.holes"), ("save as stl file", "model.export"), ("distance between points", "model.measure"), ("undo cut", "model.uncut"), ("turn off lights", "scanner.stop"), ("hide the table", "model.table")] {
+        for (words, id) in [("fill holes", "model.holes"), ("save as stl file", "model.export"), ("distance between points", "model.measure"), ("undo cut", "model.uncut"), ("turn off lights", "scanner.stop"), ("hide the table", "model.table"), ("smooth", "model.mesh"), ("fewer triangles", "model.mesh"), ("watertight for printing", "model.mesh")] {
             let (_, v) = told("find_commands", json!({ "query": words }));
             assert!(v["matches"].as_array().unwrap().iter().any(|m| m["id"] == id), "{words}: {v}");
         }

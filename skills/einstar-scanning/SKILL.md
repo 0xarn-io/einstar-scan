@@ -79,8 +79,10 @@ References, read them when you get there with `skill_reference {"file": ...}`:
    in, `scan.back` takes the last frames out.
 8. **Stop** the lights: `scanner.stop`, then `wait {"for": "lights_off"}`.
 
-To turn the object over, start a new scan: the two sides are not joined by this program. If tags
-stuck to the object itself show in both, `scan.match` tells how the two lie to each other.
+To scan the other side, pause, start a new scan, have the object turned over and scan again. Some of the
+object must be in both, such as its walls all around; a tag or two stuck to the object itself help with plain
+or regular shapes. Then `scan.join {"name": first, "other": second}` and `wait {"for": "ready"}`: it makes a new
+scan of both, without the table, and keeps the two. If the `message` says that it was not sure, see `scan.fit`.
 
 ## Finish a scan
 
@@ -94,26 +96,28 @@ stuck to the object itself show in both, `scan.match` tells how the two lie to e
    **whole depth**, so choose a side where nothing you want to keep lies in front or behind. Look from two
    sides afterwards. To keep one thing and nothing else, draw around it and add `"keep": true`: one cut instead
    of four. `model.uncut` takes the last one back.
-3. Make the mesh: `model.mesh {}`, then `wait {"for": "ready"}`. It closes specks that are missing;
-   `"holes": "all"` closes everything, also the open bottom, for example for printing. What is filled was not
+3. Make the mesh: `model.mesh {}`, then `wait {"for": "ready"}`. It closes specks that are missing and takes out
+   the roughness, by 0.1 mm at most (`"smooth": "off"` leaves it). For printing add `"closed": true`: a
+   watertight mesh, also over the open bottom, without small loose pieces; `message` says how much was left out.
+   For a lighter file add `"within_mm": 0.05` or `"triangles": 200000`, not both. What is filled was not
    measured, so say so. It only stretches a skin over what is open: a side that was never scanned does not come
    back, and the print is wrong there. Scan that side, or say first of all that it is missing. `mesh` under
-   `scan` in the state tells how far the scanned points are from it (`apart_mm`); at the scan's own detail it goes
-   through them, so that is 0. If there is none, `message` says why. After more scanning, cutting or refining
-   `current` is false: make it again.
+   `scan` in the state tells how far the scanned points are from it (`apart_mm`). Without smoothing and at the
+   scan's own detail it goes through them, so that is 0. If there is none, `message` says why. After more
+   scanning, cutting or refining `current` is false: make it again, and give every setting again: what is left
+   out is as usual, not as last time. To measure something exactly, make it with `"smooth": "off"`.
 4. Check: `model.check`, which is of the mesh now, and a measure the person knows: `model.measure` with two
    pixels of a picture.
 5. Save: `model.export {"format": "stl"}`. Without `path` the file goes into `exports`. PLY keeps colours
    and normals, STL and 3MF are for printing, OBJ for most other programs, ASC is the points alone as plain text.
    GLB is one file with the colour photos on the surface, for viewers and Blender: the best one for colours. If a
-   3MF reports `open_edges`, make the mesh with `"holes": "all"` first. Without a current mesh STL and 3MF are
+   3MF reports `open_edges`, make the mesh with `"closed": true` first. Without a current mesh STL and 3MF are
    refused, and the others hold only points. Two meshes of one scan, such as open and filled, need a `path` with
    a name that tells them apart. Tell the person the full file name.
 
 ## What these tools cannot do
 
 - Move the scanner, focus, or tell what is outside its view. Only the person can.
-- Join two scans, or scans of both sides of an object, into one.
 - Make a solid with exact faces (STEP), or repair a mesh beyond filling holes.
 - Undo `scan.refine` or `scan.back`; hence the copy.
 - Correct a measure by scaling. If straight things come out bent or known measures are off by the same share

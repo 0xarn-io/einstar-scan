@@ -17,8 +17,12 @@ Version: see [CHANGELOG.md](CHANGELOG.md), or run `einstar-probe --version`.
   shape is not enough. It can print the tags itself; a ready sheet is [docs/tags-20mm.pdf](docs/tags-20mm.pdf).
 - **Improve.** Refine finds better places for all frames together and builds the model again, with
   finer or coarser detail if you like. The last frames can be taken back.
+- **Scan both sides.** Scan an object, turn it over, scan it again, and make one scan of the two, without the
+  table. It finds how they fit by tags or stickers on the object, or by its shape.
+  When it is not sure, it asks: choose one of the ways it found, or press the same places on both.
 - **Clean up.** Hide the table, cut parts away, measure.
-- **Make a mesh** of the points that were scanned, with the detail you want and holes closed or not.
+- **Make a mesh** of the points that were scanned, with the detail you want, holes closed or not, smoothed or not,
+  with fewer triangles, or closed for 3D printing.
 - **Save** as PLY, STL, OBJ, ASC (plain points), GLB (with the colour photos on the surface) or 3MF (for printing).
 - **EXStar projects.** Open their frames as a scan, show the model EXStar made, or save a scan as a new
   EXStar project.
@@ -102,8 +106,6 @@ go into `exports` beside it. `program.log` says when the program started and end
 
 ## Not done yet
 
-- Joining two scans into one model, such as the top and the bottom of an object.
-- Smoothing a mesh, or limiting the number of its triangles.
 - Solid models with exact faces (STEP).
 - An installer. The program has to be built.
 - Linux and macOS are not tried.

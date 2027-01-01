@@ -37,9 +37,16 @@ pub fn next_version() -> u64 {
     VERSION.fetch_add(1, Ordering::Relaxed)
 }
 
-/// For telling models apart, also from those before the program was last started.
+/// Numbers from here on are for what is only looked at: nothing chosen on it is for the scan.
+pub const ASIDE: u64 = 1 << 50;
+
+/// For telling models apart, also from those before the program was last started. No two are
+/// the same.
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis() as u64)
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis() as u64);
+    LAST.fetch_max(now, Ordering::Relaxed);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// A piece of the model: ready to be handed to a graphics card.

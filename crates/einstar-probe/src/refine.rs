@@ -23,7 +23,7 @@ use crate::stickers::{distance, Pin, Sticker, PATTERN, TAG};
 use crate::track::{Pose, Surface};
 
 /// Called with what is going on and how far it is, 0 to 1. Answers false to stop.
-pub type Progress<'a> = &'a mut dyn FnMut(&'static str, f64) -> bool;
+pub type Progress<'a> = &'a mut (dyn FnMut(&'static str, f64) -> bool + Send);
 
 pub const STOPPED: &str = "stopped";
 const NOTHING: &str = "no frame of this scan shows anything in range";
@@ -83,6 +83,10 @@ struct View {
     middle: Vec3,
     reach: f64,
     stickers: Vec<Sticker>,
+    /// Which of the scans it is from, when two are refined together.
+    part: usize,
+    /// The pixels that show the object, which is all that two scans have in common, 64 each.
+    own: Vec<u64>,
 }
 
 impl View {
@@ -112,6 +116,19 @@ impl View {
             middle,
             reach,
             stickers,
+            part: 0,
+            own: Vec::new(),
+        }
+    }
+
+    /// Whether what is seen there belongs to the object.
+    fn owns(&self, q: Vec3) -> bool {
+        let [f, cx, cy] = self.lens;
+        let (x, y) = ((q[0] / q[2] * f + cx).round(), (q[1] / q[2] * f + cy).round());
+        let (w, h) = self.size;
+        q[2] > 0.0 && x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64 && {
+            let i = y as usize * w + x as usize;
+            self.own[i / 64] >> (i % 64) & 1 == 1
         }
     }
 
@@ -213,9 +230,14 @@ fn meet_parts(a: &View, b: &View, pivot: Vec3, gate: f64, of: (&[Sample], &[Samp
 fn meet<'a>(a: &View, b: &View, pivot: Vec3, gate: f64, samples: impl Iterator<Item = &'a Sample>) -> Meeting {
     let mut m = Meeting::default();
     let into = b.pose.inverse().after(&a.pose);
+    let across = a.part != b.part;
     for (p, normal, trust) in samples {
-        let q = into.apply(p.map(f64::from));
+        let p = p.map(f64::from);
+        let q = into.apply(p);
         let Some((hit, facing)) = b.hit(q) else { continue };
+        if across && !(a.owns(p) && b.owns(q)) {
+            continue;
+        }
         let d: Vec3 = std::array::from_fn(|k| hit[k] - q[k]);
         // Further apart one hides the other, which says nothing about the places.
         if dot(d, d) > 40.0 * 40.0 {
@@ -253,10 +275,11 @@ fn meet_stickers(m: &mut Meeting, a: &View, b: &View, pivot: Vec3, gate: f64) {
     let into = b.pose.inverse().after(&a.pose);
     let whole = m.weight.max(1.0);
     let mut pins: Vec<(Pin, Option<u16>)> = Vec::new();
-    for s in &a.stickers {
+    let across = a.part != b.part;
+    for s in a.stickers.iter().filter(|s| !across || a.owns(s.at)) {
         let at = into.apply(s.at);
         let far = |o: &Sticker| (0..3).map(|k| (o.at[k] - at[k]).powi(2)).sum::<f64>();
-        let Some(o) = b.stickers.iter().filter(|o| o.code == s.code).min_by(|x, y| far(x).total_cmp(&far(y))) else { continue };
+        let Some(o) = b.stickers.iter().filter(|o| o.code == s.code && (!across || b.owns(o.at))).min_by(|x, y| far(x).total_cmp(&far(y))) else { continue };
         if dot(mul(&into.r, s.facing), o.facing) < 0.7 {
             continue;
         }
@@ -285,7 +308,14 @@ fn pairs(views: &[View], gate: f64) -> Vec<(usize, usize)> {
     /// Samples skipped while only looking for what belongs together.
     const ROUGH: usize = 96;
     let n = views.len();
-    let near = (0..n).flat_map(|i| [1, 2, 4, 8].map(|d| (i, i + d))).filter(|&(_, j)| j < n);
+    let near = (0..n).flat_map(|i| [1, 2, 4, 8].map(|d| (i, i + d))).filter(|&(i, j)| j < n && views[i].part == views[j].part);
+    // Each of two scans gets half of the choices, however many frames it has.
+    let first = views.iter().filter(|v| v.part == 0).count();
+    let slot = |j: usize| match j.checked_sub(first) {
+        None if first == n => j * PARTS / n,
+        None => j * (PARTS / 2) / first,
+        Some(k) => PARTS / 2 + k * (PARTS / 2) / (n - first),
+    };
     let far = spread(n, |i| {
         let mut best = [(0.25, usize::MAX); PARTS];
         for j in (0..n).filter(|j| j.abs_diff(i) >= LATER) {
@@ -296,8 +326,9 @@ fn pairs(views: &[View], gate: f64) -> Vec<(usize, usize)> {
             }
             let m = meet(a, b, [0.0; 3], gate, a.main().iter().step_by(ROUGH));
             // Few samples make for a lucky score.
-            let share = m.matched / a.main().iter().step_by(ROUGH).map(|s| f64::from(s.2)).sum::<f64>().max(1e-9);
-            let best = &mut best[j * PARTS / n];
+            let all = a.main().iter().step_by(ROUGH).filter(|s| a.part == b.part || a.owns(s.0.map(f64::from)));
+            let share = m.matched / all.map(|s| f64::from(s.2)).sum::<f64>().max(if a.part == b.part { 1e-9 } else { 8.0 });
+            let best = &mut best[slot(j)];
             if m.matched > 0.4 * m.covered && share > best.0 {
                 *best = (share, j);
             }
@@ -453,7 +484,9 @@ fn improve(views: &mut [View], from: f64, progress: &mut dyn FnMut(f64) -> bool)
             let (i, j) = chosen[k];
             let mut m = meet_both(&views[i], &views[j], centre, gate);
             // Holds a pair together where its shape does not, as on a bare table.
-            (0..6).for_each(|k| m.a[k][k] += 1e-5 * m.weight.max(1.0));
+            // Two scans may have only walls in common, along which nothing stops them.
+            let firm = if views[i].part == views[j].part { 1e-5 } else { 1e-2 };
+            (0..6).for_each(|k| m.a[k][k] += firm * m.weight.max(1.0));
             // A comparison that fits badly is more likely wrong than useful.
             let trust = if m.matched < 0.3 * m.covered { 0.0 } else { 1.0 };
             m.b.iter_mut().for_each(|v| *v *= trust);
@@ -489,30 +522,42 @@ fn improve(views: &mut [View], from: f64, progress: &mut dyn FnMut(f64) -> bool)
 
 /// Improves the places in `poses`.
 fn settle(scan: &Scan, recording: &Recording, poses: &mut [Option<Pose>], from: f64, progress: Progress) -> Result<((f64, f64), (f64, f64)), String> {
+    let read = |i: usize, pose: Pose| {
+        let frame = recording.read(i)?;
+        let surface = scan.surface(&frame.depth, frame.size, frame.lens, 1)?;
+        let stickers = Scan::stickers(frame.color.as_deref(), &frame.camera, &surface, &scan.markers);
+        Ok(View::new(i, pose, &surface, stickers))
+    };
     let placed: Vec<usize> = (0..poses.len()).filter(|&i| poses[i].is_some()).collect();
-    if placed.len() < 3 {
+    let mut views = look(&[&placed], poses, &read, progress)?;
+    let result = improve(&mut views, from, &mut |share| progress("Refining", share))?;
+    follow(&views, &placed, poses);
+    Ok(result)
+}
+
+/// Gets frames ready to be compared: all of them, or some spread evenly over each list.
+fn look(lists: &[&[usize]], poses: &[Option<Pose>], read: &(impl Fn(usize, Pose) -> Result<View, String> + Sync), progress: Progress) -> Result<Vec<View>, String> {
+    let all: usize = lists.iter().map(|l| l.len()).sum();
+    if all < 3 {
         return Err("there are too few frames to refine".into());
     }
-    let step = placed.len().div_ceil(MOST_VIEWS);
-    let picked: Vec<usize> = placed.iter().copied().step_by(step).collect();
+    let picked: Vec<usize> = lists.iter().flat_map(|l| l.iter().copied().step_by(all.div_ceil(MOST_VIEWS))).collect();
     let mut views = Vec::with_capacity(picked.len());
     for part in picked.chunks(2 * cores()) {
         if !progress("Reading frames", views.len() as f64 / picked.len() as f64) {
             return Err(STOPPED.into());
         }
-        for view in spread(part.len(), |k| {
-            let frame = recording.read(part[k])?;
-            let surface = scan.surface(&frame.depth, frame.size, frame.lens, 1)?;
-            let stickers = Scan::stickers(frame.color.as_deref(), &frame.camera, &surface, &scan.markers);
-            Ok::<_, String>(View::new(part[k], poses[part[k]].unwrap(), &surface, stickers))
-        }) {
+        for view in spread(part.len(), |k| read(part[k], poses[part[k]].unwrap())) {
             views.push(view?);
         }
     }
-    let result = improve(&mut views, from, &mut |share| progress("Refining", share))?;
-    // Those between the picked ones move along with the one before them.
+    Ok(views)
+}
+
+/// Those between the picked ones move along with the one before them.
+fn follow(views: &[View], placed: &[usize], poses: &mut [Option<Pose>]) {
     let mut at = 0;
-    for &i in &placed {
+    for &i in placed {
         while at + 1 < views.len() && views[at + 1].frame <= i {
             at += 1;
         }
@@ -523,7 +568,50 @@ fn settle(scan: &Scan, recording: &Recording, poses: &mut [Option<Pose>], from: 
         }
     }
     views.iter().for_each(|v| poses[v.frame] = Some(v.pose));
-    Ok(result)
+}
+
+/// One of two scans of the same object.
+pub struct Half<'a> {
+    pub recording: &'a Recording,
+    /// Its places in the space of both.
+    pub poses: Vec<Option<Pose>>,
+    pub range: [f64; 2],
+    pub markers: Ticked,
+    /// Tells which pixels of a frame show the object.
+    pub own: &'a (dyn Fn(usize, &Surface) -> Vec<bool> + Sync),
+}
+
+/// How far the object as one scan saw it lies from how the other one did, in mm, and the
+/// share that lies together, before and after.
+pub type Seam = ((f64, f64), (f64, f64));
+
+/// Improves the places of two scans together. Within each everything counts, also what the
+/// object stood on, which keeps it in shape; between them only the object does.
+pub fn together(halves: &mut [Half; 2], progress: Progress) -> Result<Option<Seam>, String> {
+    let first = halves[0].poses.len();
+    let mut poses: Vec<Option<Pose>> = halves.iter().flat_map(|h| h.poses.iter().copied()).collect();
+    let read = |i: usize, pose: Pose| {
+        let (part, k) = if i < first { (0, i) } else { (1, i - first) };
+        let half = &halves[part];
+        let frame = half.recording.read(k)?;
+        let surface = Surface::new(&frame.depth, frame.size, frame.lens, half.range, 1);
+        let stickers = Scan::stickers(frame.color.as_deref(), &frame.camera, &surface, &half.markers);
+        Ok(View { part, own: (half.own)(k, &surface).chunks(64).map(|c| c.iter().rev().fold(0, |all, own| all << 1 | u64::from(*own))).collect(), ..View::new(i, pose, &surface, stickers) })
+    };
+    let placed: Vec<usize> = (0..poses.len()).filter(|&i| poses[i].is_some()).collect();
+    let (one, other) = placed.split_at(placed.partition_point(|&i| i < first));
+    let mut views = look(&[one, other], &poses, &read, progress)?;
+    improve(&mut views, 3.0, &mut |share| progress("Refining", share))?;
+    let seam: Vec<(usize, usize)> = pairs(&views, 4.0).into_iter().filter(|&(i, j)| views[i].part != views[j].part).collect();
+    let after = judge(&views, &seam);
+    let better: Vec<Pose> = views.iter().map(|v| v.pose).collect();
+    views.iter_mut().for_each(|v| v.pose = poses[v.frame].unwrap());
+    let before = judge(&views, &seam);
+    views.iter_mut().zip(better).for_each(|(v, p)| v.pose = p);
+    follow(&views, &placed, &mut poses);
+    halves[1].poses = poses.split_off(first);
+    halves[0].poses = poses;
+    Ok((!seam.is_empty()).then_some((before, after)))
 }
 
 /// Builds the model again from the frames and what `notes` says about them.

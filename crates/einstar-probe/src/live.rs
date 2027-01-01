@@ -26,7 +26,8 @@ use crate::joiner::{self, Task};
 use crate::make::Made;
 use crate::markers::Ticked;
 use crate::marks::Count;
-use crate::parts::Model;
+use crate::parts::{Model, ASIDE};
+use crate::both::Adding;
 use crate::refine::Report;
 use crate::{depth, scan, server, Link};
 
@@ -131,6 +132,10 @@ pub struct Joining {
     pub fits: bool,
     /// It is to be shown instead of the points or the live surface.
     pub show_mesh: bool,
+    /// Another scan is being added to this one, and someone has to say how they fit.
+    pub adding: Option<Adding>,
+    /// That is what the work there is now is for.
+    pub putting: bool,
 }
 
 impl Joining {
@@ -144,9 +149,10 @@ impl Joining {
         self.made.as_ref().filter(|_| self.show_mesh && self.mesh_current()).map(|m| &m.model)
     }
 
-    /// What is to be drawn: the mesh, else the points or the live surface.
+    /// What is to be drawn: two scans being put together, the mesh, else the points or the
+    /// live surface.
     pub fn drawn(&self) -> Option<&Arc<Model>> {
-        self.the_mesh().or(self.model.as_ref())
+        self.adding.as_ref().map(|a| &a.models[a.look]).or(self.the_mesh()).or(self.model.as_ref())
     }
 
     /// The model is one that EXStar made. There are no frames to it, so it cannot be built
@@ -168,6 +174,7 @@ impl Joining {
         self.drop_mesh();
         self.until = None;
         self.opening = false;
+        (self.adding, self.putting) = (None, false);
         self.tasks.clear();
         self.cancel = self.job.is_some();
     }
@@ -186,7 +193,7 @@ impl Joining {
     /// What was drawn on this version of the model still fits the one there is. The mesh has a
     /// number of its own, and fits as long as the frames are where they were.
     pub fn stands(&self, version: u64) -> bool {
-        version >= self.turned.max(self.first) || self.fits && self.made.as_ref().is_some_and(|m| m.model.version == version)
+        (self.turned.max(self.first)..ASIDE).contains(&version) || self.fits && self.made.as_ref().is_some_and(|m| m.model.version == version)
     }
 
     /// Some work on a saved scan is going on or waiting.
@@ -250,6 +257,7 @@ impl State {
             if self.joining.shown() {
                 self.begin();
             }
+            self.joining.adding = None;
             (self.joining.on, self.joining.until) = (true, None);
             self.wanted = true;
         }
@@ -365,6 +373,8 @@ impl Shared {
                 asked: 0,
                 opening: false,
                 made: None,
+                adding: None,
+                putting: false,
                 fits: false,
                 show_mesh: false,
             },

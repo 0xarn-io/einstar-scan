@@ -59,6 +59,8 @@ pub fn state_json(s: &State) -> Value {
                 "apart_before_mm": round(between(r.before)), "apart_mm": round(between(r.after)),
                 "together_before": round(r.before.1), "together": round(r.after.1),
             })),
+            // Null while no other scan is being added.
+            "adding": j.adding.as_ref().map(|a| a.json()),
             "start": j.start,
             "model": j.drawn().map(|m| json!({ "version": m.version, "corners": m.corners, "triangles": m.triangles })),
             "make": j.unavailable.is_none().then(|| j.made.as_ref().map_or_else(Make::default, |m| m.make.clone()).json()),
@@ -342,6 +344,10 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
     let given = |query: &str| decoded(query).unwrap_or_default().trim().trim_matches('"').to_string();
     // A page that is just being opened has not asked for images yet.
     let watched = || shared.update(|s| s.viewer_seen = Some(Instant::now()));
+    if path == "/add" || path.starts_with("/add/") {
+        let env = Env { shared, scans };
+        return Some(commands::add(&env, path, &decoded(query).unwrap_or_default(), body).map_or_else(|e| refused(&e), |()| Answer::done()));
+    }
     let (id, params) = match path {
         "/scan" => match query {
             "on" => {

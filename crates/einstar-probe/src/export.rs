@@ -15,6 +15,7 @@ use crate::frames::{self, Notes, Recording};
 use crate::live::{self, Job, Shared};
 use crate::parts::{self, Model};
 use crate::gpu::Card;
+use crate::make::Made;
 use crate::mesh::{direction, root, Mesh};
 use crate::planes::cross;
 use crate::refine::{self, STOPPED};
@@ -65,10 +66,11 @@ fn jpeg(baked: &Baked) -> Result<Vec<u8>, String> {
 const OURS: &str = "# Einstar Scan";
 
 /// Whether the material and picture beside this OBJ can be replaced: there are none, or they
-/// come from an earlier export.
+/// come from an earlier export. Without this OBJ they belong to another one, such as
+/// "a_b.obj" for "a b.obj", or one that got a new name.
 pub fn replaceable(obj: &Path) -> bool {
     let (material, picture) = (beside(obj, "mtl"), beside(obj, "jpg"));
-    !material.exists() && !picture.exists() || std::fs::read(material).is_ok_and(|m| m.starts_with(OURS.as_bytes()))
+    !material.exists() && !picture.exists() || obj.exists() && std::fs::read(material).is_ok_and(|m| m.starts_with(OURS.as_bytes()))
 }
 
 /// OBJ with its material and picture, which are found by `name`.
@@ -365,7 +367,7 @@ pub fn threemf(plain: &Plain, level: &Pose) -> Result<(Vec<u8>, usize), String> 
 }
 
 /// A zip file.
-fn zip(files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+pub fn zip(files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
     let large = |n: usize| u32::try_from(n).map_err(|_| "This model is too large for a 3MF file".to_string());
     let (mut out, mut list) = (Vec::new(), Vec::new());
     for (name, data) in files {
@@ -443,6 +445,7 @@ pub fn filed(shared: &Shared, scans: &Path, m: &Model, kind: &str, photos: Optio
             }
         },
     };
+    let (baked, baking) = baked.unzip();
     if let Some(b) = &baked {
         told["picture"] = about(b);
     }
@@ -450,8 +453,13 @@ pub fn filed(shared: &Shared, scans: &Path, m: &Model, kind: &str, photos: Optio
         Some(b) if kind == "obj" => obj(&plain, &m.level, b, name)?,
         b => vec![("glb", glb(&plain, &m.level, b.as_ref())?)],
     };
+    if baking.is_some_and(|b| !b.goes_on("Saving the file", 1.0)) {
+        return Err(NOT_SAVED.into());
+    }
     Ok((files, told))
 }
+
+const NOT_SAVED: &str = "Putting the photos on was stopped, and nothing was saved";
 
 /// Putting photos on the model that is open. One at a time: a big scan takes much memory.
 struct Baking<'a>(&'a Shared, u64);
@@ -490,9 +498,17 @@ impl Drop for Baking<'_> {
     }
 }
 
+/// Where the frames are in the grid of a made mesh, which can be another one than the scan's.
+/// Those that came later found no place.
+fn places(made: &Made, frames: usize) -> Vec<Option<Pose>> {
+    let back = made.model.level.inverse();
+    made.places.iter().map(|p| p.as_ref().map(|p| back.after(p))).chain(std::iter::repeat(None)).take(frames).collect()
+}
+
 /// The picture for the model that is open, or why there can be none for it. The outer error
-/// is for what may go well at another time.
-fn pictured(shared: &Shared, scans: &Path, m: &Model, plain: &Plain) -> Result<Result<Baked, String>, String> {
+/// is for what may go well at another time. As long as the second part is kept it can be
+/// cancelled.
+fn pictured<'a>(shared: &'a Shared, scans: &Path, m: &Model, plain: &Plain) -> Result<Result<(Baked, Baking<'a>), String>, String> {
     if plain.triangles.is_empty() {
         return Ok(Err("Photos need a surface, and this model is only points. Make a mesh first".into()));
     }
@@ -515,15 +531,12 @@ fn pictured(shared: &Shared, scans: &Path, m: &Model, plain: &Plain) -> Result<R
         return Err("The model is being worked on. Wait for that and try again".into());
     }
     let mut poses = recording.poses(&notes);
-    // A mesh with another detail has a grid of its own. It knows where the frames are in the
-    // levelled space; those that came later found no place.
     if let Some(made) = made {
-        let back = m.level.inverse();
-        poses = made.places.iter().map(|p| p.as_ref().map(|p| back.after(p))).chain(std::iter::repeat(None)).take(poses.len()).collect();
+        poses = places(&made, poses.len());
     }
     match parts::far_aside(|| bake::bake(&plain.shape(), &recording, &poses, &mut |what, share| baking.goes_on(what, share))) {
-        Err(e) if e == STOPPED => Err("Putting the photos on was stopped, and nothing was saved".into()),
-        done => Ok(done),
+        Err(e) if e == STOPPED => Err(NOT_SAVED.into()),
+        done => Ok(done.map(|b| (b, baking))),
     }
 }
 
@@ -531,20 +544,52 @@ fn pictured(shared: &Shared, scans: &Path, m: &Model, plain: &Plain) -> Result<R
 /// all the new ones are. The error is for the file named with it, or none if there is one
 /// with this name that is not to be replaced.
 pub fn put(files: &[(PathBuf, &[u8])], overwrite: bool) -> Result<(), (PathBuf, Option<std::io::Error>)> {
-    let part = |file: &Path| PathBuf::from(format!("{}.part", file.display()));
+    // Names of this time alone: one that could not be put back earlier stays.
+    static TIME: AtomicU64 = AtomicU64::new(0);
+    let time = TIME.fetch_add(1, Ordering::Relaxed);
+    let named = |file: &Path, ending: &str| PathBuf::from(format!("{}.{}-{time}.{ending}", file.display(), std::process::id()));
+    let (part, old) = (|file: &Path| named(file, "part"), |file: &Path| named(file, "old"));
     let taken = || files.iter().find(|f| !overwrite && f.0.exists()).map_or(Ok(()), |f| Err((f.0.clone(), None)));
+    let write = |file: &Path, data: &[u8]| {
+        let mut f = std::fs::File::create(part(file))?;
+        f.write_all(data)?;
+        // On the disk before it takes the place of another one.
+        f.sync_all()
+    };
+    let replace = |file: &Path| -> std::io::Result<()> {
+        if file.is_dir() {
+            return Err(std::io::Error::other("there is a folder with this name"));
+        }
+        // One alone is replaced in one go. Of several, the old ones wait beside them.
+        if files.len() > 1 && file.exists() {
+            std::fs::rename(file, old(file))?;
+        }
+        std::fs::rename(part(file), file)
+    };
     let all = || {
         taken()?;
-        for (file, data) in files {
-            std::fs::write(part(file), data).map_err(|e| (file.clone(), Some(e)))?;
-        }
+        files.iter().try_for_each(|(file, data)| write(file, data).map_err(|e| (file.clone(), Some(e))))?;
         taken()?;
-        // The first is the one that another program may have open; then nothing has changed yet.
-        files.iter().try_for_each(|(file, _)| std::fs::rename(part(file), file).map_err(|e| (file.clone(), Some(e))))
+        for (n, (file, _)) in files.iter().enumerate() {
+            if let Err(e) = replace(file) {
+                for (done, _) in &files[..n] {
+                    std::fs::remove_file(done).ok();
+                }
+                for (file, _) in files[..=n].iter().filter(|f| old(&f.0).exists()) {
+                    std::fs::rename(old(file), file).ok();
+                }
+                return Err((file.clone(), Some(e)));
+            }
+        }
+        Ok(())
     };
     let done = all();
-    if done.is_err() {
-        files.iter().for_each(|f| { std::fs::remove_file(part(&f.0)).ok(); });
+    for (file, _) in files {
+        std::fs::remove_file(part(file)).ok();
+        // Where it could not be put back, it is all there is of it.
+        if done.is_ok() {
+            std::fs::remove_file(old(file)).ok();
+        }
     }
     done
 }
@@ -780,10 +825,33 @@ mod tests {
         assert!(matches!(put(&all, false), Err((_, None))) && replaceable(&file) && put(&all, true).is_ok());
         let lost = [(dir.join("b.obj"), &b"new"[..]), (dir.join("no folder/b.mtl"), &b"new"[..])];
         assert!(matches!(put(&lost, true), Err((_, Some(_)))) && !dir.join("b.obj").exists());
+        // A folder is where the last one should go: then the first ones are as they were.
+        let picture = beside(&file, "jpg");
+        let was = [&file, &material].map(|f| std::fs::read(f).unwrap());
+        std::fs::remove_file(&picture).unwrap();
+        std::fs::create_dir(&picture).unwrap();
+        let new = [(file.clone(), &b"new"[..]), (material.clone(), b"new"), (picture.clone(), b"new")];
+        assert!(matches!(put(&new, true), Err((f, Some(_))) if f == picture));
+        assert_eq!([&file, &material].map(|f| std::fs::read(f).unwrap()), was);
+        std::fs::remove_dir(&picture).unwrap();
+        assert!(put(&new, true).is_ok() && std::fs::read(&picture).unwrap() == b"new");
+        // Another OBJ whose material would have the same name.
+        assert!(!replaceable(&dir.join("my_vase é.v2.obj")));
         std::fs::write(&material, "newmtl of someone else").unwrap();
         assert!(!replaceable(&file));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "nothing is left over");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_made_mesh_has_its_own_places() {
+        let model = |t: [f64; 3]| Model::finished(Mesh::default(), 0.5, Pose { t, ..Pose::default() }, 1);
+        let mut made = Made::test(model([-10.0, 0.0, 0.0]));
+        made.places = vec![Some(Pose { t: [1.0, 2.0, 3.0], ..Pose::default() }), None];
+        // From the levelled space back into the grid of the mesh, and one frame that came later.
+        let found: Vec<_> = places(&made, 3).iter().map(|p| p.as_ref().map(|p| p.t)).collect();
+        assert_eq!(found, [Some([11.0, 2.0, 3.0]), None, None]);
+        assert_eq!(places(&made, 1).len(), 1);
     }
 
     #[test]

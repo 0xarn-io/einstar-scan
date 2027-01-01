@@ -1,6 +1,7 @@
 //! "Make mesh": turns the scan as it stands into a mesh of its own, with settings of its own.
 //! The points stay what they were, so it can be made again another way at any time.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -10,17 +11,21 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 
 use crate::calibration::Vec3;
-use crate::finish::{minus, Cut, Finish, Holes};
+use crate::closed;
+use crate::fewer::{self, Fewer, Shape};
+use crate::finish::{length, minus, Cut, Finish, Holes};
 use crate::frames::{numbers, pose_from, pose_json, Notes, Recording};
 use crate::gpu::Card;
 use crate::markers::Ticked;
-use crate::mesh::{position, Mesh};
+use crate::mesh::{folded, position, Mesh};
 use crate::parts::{aside, next_version, Model};
+use crate::planes::cross;
 use crate::refine::{self, Progress, STOPPED};
 use crate::scan::Scan;
+use crate::smooth::{self, Smooth};
 use crate::stickers::Sticker;
 use crate::track::Pose;
-use crate::volume::{cube_id, Corner, Volume};
+use crate::volume::{cube_id, Corner, Volume, GRID, PARTS};
 
 /// Distances between points that can be asked for, in mm.
 pub const DETAIL: [f64; 2] = [0.2, 3.0];
@@ -37,18 +42,29 @@ pub struct Make {
     /// Distance between its points in mm; that of the scan if none is given.
     pub detail: Option<f64>,
     pub holes: Holes,
+    pub smooth: Smooth,
+    /// At most about so many triangles.
+    pub triangles: Option<usize>,
+    /// As few triangles as keep the shape within so many mm.
+    pub within: Option<f64>,
+    /// Watertight, for printing; then all holes are filled.
+    pub closed: bool,
 }
+
+/// What can be asked for: numbers of triangles, and distances in mm.
+pub const TRIANGLES: [u64; 2] = [100, 50_000_000];
+pub const WITHIN: [f64; 2] = [0.005, 5.0];
 
 impl Default for Make {
     fn default() -> Self {
-        Make { detail: None, holes: Holes::Small }
+        Make { detail: None, holes: Holes::Small, smooth: Smooth::Light, triangles: None, within: None, closed: false }
     }
 }
 
 impl Make {
     /// Only what can be chosen: the window offers the settings that are named here.
     pub fn json(&self) -> Value {
-        json!({ "detail_mm": self.detail, "holes": self.holes.name() })
+        json!({ "detail_mm": self.detail, "holes": self.holes.name(), "smooth": self.smooth.name(), "triangles": self.triangles, "within_mm": self.within, "closed": self.closed })
     }
 
     /// What is left out is as in `default`. The error is for the user.
@@ -62,12 +78,23 @@ impl Make {
                     make.detail = Some(mm.ok_or_else(|| format!("the detail of a mesh is from {} to {} mm", DETAIL[0], DETAIL[1]))?);
                 }
                 "holes" => make.holes = v.as_str().and_then(Holes::named).ok_or("holes can be: keep, small, all")?,
-                "smooth" if v == "off" => {}
-                "closed" if v == false => {}
-                "triangles" | "within_mm" if v.is_null() => {}
-                "smooth" | "closed" | "triangles" | "within_mm" => return Err(format!("{name} is not possible yet")),
+                "smooth" => make.smooth = v.as_str().and_then(Smooth::named).ok_or("smoothing can be: off, light, strong")?,
+                "closed" => make.closed = v.as_bool().ok_or("closed for printing is either on or off")?,
+                "triangles" if v.is_null() => make.triangles = None,
+                "triangles" => {
+                    let n = v.as_u64().filter(|n| (TRIANGLES[0]..=TRIANGLES[1]).contains(n));
+                    make.triangles = Some(n.ok_or_else(|| format!("the number of triangles is a whole number from {} to {}", TRIANGLES[0], TRIANGLES[1]))? as usize);
+                }
+                "within_mm" if v.is_null() => make.within = None,
+                "within_mm" => {
+                    let mm = v.as_f64().filter(|d| (WITHIN[0]..=WITHIN[1]).contains(d));
+                    make.within = Some(mm.ok_or_else(|| format!("the shape can be kept within {} to {} mm", WITHIN[0], WITHIN[1]))?);
+                }
                 other => return Err(format!("a mesh has no setting called {other}")),
             }
+        }
+        if make.triangles.is_some() && make.within.is_some() {
+            return Err("choose either a number of triangles or how closely the shape is kept, not both".into());
         }
         Ok(make)
     }
@@ -244,13 +271,13 @@ pub fn make(card: &Card, scan: &mut Scan, recording: &Recording, notes: &Notes, 
         go(0.8)?;
         mesh = aside(|| left.build(corners, space.0, &space.1, table));
     }
-    if let Some(most) = how.holes.most() {
-        mesh = aside(|| crate::finish::filled(mesh, space.0, most));
-    }
     if mesh.triangles.is_empty() {
         return Err("there is not enough surface for a mesh".into());
     }
-    go(0.85)?;
+    let begin = if how.detail.is_some() { 0.8 } else { 0.1 };
+    let (mesh, more) = aside(|| shaped(mesh, space.0, how, &mut |share| go(begin + (0.9 - begin) * share)))?;
+    let told = told.into_iter().chain(more).reduce(|a, b| format!("{a} {b}"));
+    go(0.9)?;
     let apart = aside(|| apart(&points, &corners_at(&mesh, space.0, space.1), &mesh.triangles));
     go(0.95)?;
     let mut model = aside(|| Model::finished(mesh, space.0, space.1, next_version()));
@@ -267,6 +294,91 @@ pub fn make(card: &Card, scan: &mut Scan, recording: &Recording, notes: &Notes, 
     })
 }
 
+/// Smooths a mesh, closes it and makes do with fewer triangles, as far as that is asked for.
+/// Also returns what someone should know about the result.
+fn shaped(mut mesh: Mesh, spacing: f64, how: &Make, go: &mut (dyn FnMut(f64) -> Result<(), String> + Send)) -> Result<(Mesh, Vec<String>), String> {
+    let (mut told, step) = (Vec::new(), spacing / PARTS as f64);
+    let fewer = how.triangles.map(Fewer::Count).or(how.within.map(Fewer::Within));
+    if how.smooth != Smooth::Off {
+        let mut shape = shape_of(mesh, spacing);
+        smooth::smooth(&mut shape.points, &shape.triangles, how.smooth, step, &mut |share| go(0.3 * share))?;
+        mesh = mesh_of(shape, spacing);
+    }
+    go(0.3)?;
+    if let Some(most) = how.holes.most().filter(|_| !how.closed) {
+        mesh = crate::finish::filled(mesh, spacing, most);
+    }
+    if !how.closed && fewer.is_none() {
+        return Ok((mesh, told));
+    }
+    let mut shape = shape_of(mesh, spacing);
+    if how.closed {
+        let (whole, pieces, share) = closed::closed(shape, &mut |share| go(0.3 + 0.1 * share))?;
+        shape = whole;
+        singled(&mut shape.points, step);
+        if pieces > 0 {
+            told.push(format!("For printing, loose pieces were left out, {pieces} of them larger than a square centimetre: {:.1} % of the surface in all.", share * 100.0));
+        }
+    }
+    go(0.4)?;
+    if let Some(fewer) = fewer {
+        if !how.closed {
+            // Where the surface touches itself, nothing could be taken away.
+            shape = closed::untangled(shape, 0.0);
+        }
+        shape = fewer::fewer(shape, fewer, step, &mut |share| go(0.4 + 0.6 * share))?;
+        if how.triangles.is_some_and(|n| shape.triangles.len() > n + n / 20) {
+            told.push(format!("The shape could not be kept with so few triangles. This mesh has {}.", shape.triangles.len()));
+        }
+    }
+    if how.closed {
+        // Corners that came together from different sides, which is rare.
+        singled(&mut shape.points, step);
+    }
+    Ok((mesh_of(shape, spacing), told))
+}
+
+fn shape_of(mesh: Mesh, spacing: f64) -> Shape {
+    let look = |c: &Corner| [c[2] & 0xff, c[2] >> 8 & 0xff, c[2] >> 16 & 0xff, c[3] & 0xff].map(|v| v as f32);
+    Shape { points: mesh.corners.par_iter().map(|c| position(c, spacing)).collect(), looks: mesh.corners.par_iter().map(look).collect(), triangles: mesh.triangles }
+}
+
+/// Puts corners at whole steps, as they are kept, each in a place of its own: programs would
+/// take those in the same place for one, and the mesh for one that is not watertight there.
+fn singled(points: &mut [Vec3], step: f64) {
+    let mut taken: HashSet<[i32; 3]> = HashSet::with_capacity(points.len());
+    for p in points {
+        let at = p.map(|v| (v / step).round() as i32);
+        let by = |i: usize| [0, 1, -1, 2, -2][i % 5];
+        let mut places = (0..125).map(|i| [at[0] + by(i), at[1] + by(i / 5), at[2] + by(i / 25)]);
+        *p = places.find(|p| taken.insert(*p)).unwrap_or(at).map(|v| f64::from(v) * step);
+    }
+}
+
+/// Back into the form corners are kept in, each facing the way the triangles around it do.
+fn mesh_of(shape: Shape, spacing: f64) -> Mesh {
+    let mut ways = vec![[0.0; 3]; shape.points.len()];
+    for t in &shape.triangles {
+        let p = t.map(|i| shape.points[i as usize]);
+        let n = cross(minus(p[1], p[0]), minus(p[2], p[0]));
+        let n = n.map(|v| v / length(n).max(1e-12));
+        for k in 0..3 {
+            // By the angle at the corner, so that it does not matter how a face is divided.
+            let (a, b) = (minus(p[(k + 1) % 3], p[k]), minus(p[(k + 2) % 3], p[k]));
+            let angle = length(cross(a, b)).atan2(a.iter().zip(b).map(|(a, b)| a * b).sum());
+            (0..3).for_each(|i| ways[t[k] as usize][i] += n[i] * angle);
+        }
+    }
+    let most = (GRID * PARTS - 1) as f64;
+    let corner = |((p, look), way): ((&Vec3, &[f32; 4]), &Vec3)| {
+        let [x, y, z] = p.map(|v| (v / spacing * PARTS as f64).round().clamp(0.0, most) as u32);
+        let [r, g, b, seen] = look.map(|v| v.round().clamp(0.0, 255.0) as u32);
+        let l = length(*way).max(1e-12);
+        [x & 0xffff | y << 16, z & 0xffff | folded(way.map(|v| (v / l) as f32)) << 16, r | g << 8 | b << 16, seen | x >> 16 << 8 | y >> 16 << 16 | z >> 16 << 24]
+    };
+    Mesh { corners: shape.points.par_iter().zip(&shape.looks).zip(&ways).map(corner).collect(), triangles: shape.triangles }
+}
+
 /// How far these points are from the nearest triangle.
 pub fn apart(points: &[Vec3], corners: &[Vec3], triangles: &[[u32; 3]]) -> Apart {
     let tree = Tree::new(corners, triangles);
@@ -278,6 +390,19 @@ pub fn apart(points: &[Vec3], corners: &[Vec3], triangles: &[[u32; 3]]) -> Apart
     far.par_sort_unstable_by(f64::total_cmp);
     let at = |share: f64| far[((far.len() - 1) as f64 * share) as usize];
     Apart { half: at(0.5), most: at(0.95), worst: at(1.0) }
+}
+
+/// How far along a curve that fills space this is: the bits of the three coordinates, which go
+/// from 0 to 1, in turns. What is close on the curve is close together.
+pub fn curve(at: Vec3) -> u64 {
+    let mut key = 0u64;
+    for (k, v) in at.into_iter().enumerate() {
+        let v = (v * 1_048_575.0) as u64;
+        for bit in 0..20 {
+            key |= (v >> bit & 1) << (3 * bit + k);
+        }
+    }
+    key
 }
 
 /// Boxes around boxes around triangles, to find the nearest one quickly.
@@ -303,18 +428,7 @@ impl<'a> Tree<'a> {
     pub fn new(corners: &'a [Vec3], triangles: &'a [[u32; 3]]) -> Self {
         let whole = corners.iter().fold(EMPTY, |b, &p| around(b, [p, p]));
         let size = (0..3).map(|k| whole[1][k] - whole[0][k]).fold(1e-9, f64::max);
-        // Along a curve that fills space: the bits of the three coordinates in turns.
-        let key = |t: &[u32; 3]| {
-            let mut key = 0u64;
-            for k in 0..3 {
-                let middle = t.iter().map(|&i| corners[i as usize][k]).sum::<f64>() / 3.0;
-                let v = ((middle - whole[0][k]) / size * 1_048_575.0) as u64;
-                for bit in 0..20 {
-                    key |= (v >> bit & 1) << (3 * bit + k);
-                }
-            }
-            key
-        };
+        let key = |t: &[u32; 3]| curve(std::array::from_fn(|k| (t.iter().map(|&i| corners[i as usize][k]).sum::<f64>() / 3.0 - whole[0][k]) / size));
         let mut order: Vec<(u64, u32)> = triangles.par_iter().zip(0u32..triangles.len() as u32).map(|(t, i)| (key(t), i)).collect();
         order.par_sort_unstable();
         let order: Vec<u32> = order.into_iter().map(|o| o.1).collect();
@@ -408,13 +522,57 @@ mod tests {
 
     #[test]
     fn settings_come_back_and_wrong_ones_are_refused() {
-        let make = Make { detail: Some(0.3), holes: Holes::All };
+        let make = Make { detail: Some(0.3), holes: Holes::All, smooth: Smooth::Light, triangles: Some(5000), within: None, closed: true };
+        assert_eq!(Make::from_json(&make.json()), Ok(make.clone()));
+        let make = Make { triangles: None, within: Some(0.05), ..make };
         assert_eq!(Make::from_json(&make.json()), Ok(make));
         assert_eq!(Make::from_json(&json!({})), Ok(Make::default()));
         assert_eq!(Make::from_json(&Make::default().json()), Ok(Make::default()));
-        for wrong in [json!(null), json!({ "detail_mm": 0.1 }), json!({ "detail_mm": "fine" }), json!({ "holes": "some" }), json!({ "smooth": "strong" }), json!({ "colour": 1 })] {
+        for wrong in [json!(null), json!({ "detail_mm": 0.1 }), json!({ "detail_mm": "fine" }), json!({ "holes": "some" }), json!({ "smooth": "much" }), json!({ "triangles": 3.5 }), json!({ "triangles": 1000, "within_mm": 0.1 }), json!({ "closed": "yes" }), json!({ "colour": 1 })] {
             assert!(Make::from_json(&wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_mesh_is_smoothed_closed_and_made_lighter() {
+        // A box of 30 x 20 x 10 mm without its bottom and with noise, in a grid of 0.5 mm.
+        let (spacing, noise) = (0.5, 0.06);
+        let mut shape = crate::fewer::tests::block(spacing, noise);
+        shape.triangles.retain(|t| t.iter().any(|&i| shape.points[i as usize][2] > 1.0));
+        shape.points.iter_mut().flatten().for_each(|v| *v = ((*v + 5.0) / spacing * PARTS as f64).round() * spacing / PARTS as f64);
+        let even = |m: &Mesh| {
+            // How far the corners in the middle of the top are from flat.
+            let top: Vec<f64> = m.corners.iter().map(|c| position(c, spacing)).filter(|p| p[2] > 14.0 && (8.0..32.0).contains(&p[0]) && (8.0..22.0).contains(&p[1])).map(|p| p[2] - 15.0).collect();
+            (top.iter().map(|v| v * v).sum::<f64>() / top.len() as f64).sqrt()
+        };
+        let edge = |m: &Mesh| m.corners.iter().map(|c| position(c, spacing)).map(|p| p[0].min(40.0 - p[0]) + p[2]).fold(0.0, f64::max);
+        let mut before = f64::INFINITY;
+        for smooth in [Smooth::Off, Smooth::Light, Smooth::Strong] {
+            let how = Make { smooth, holes: Holes::Keep, ..Make::default() };
+            let mesh = shaped(mesh_of(shape.clone(), spacing), spacing, &how, &mut |_| Ok(())).unwrap().0;
+            let worst = mesh.corners.iter().zip(&shape.points).map(|(c, p)| length(minus(position(c, spacing), *p))).fold(0.0, f64::max);
+            println!("{}: {:.4} mm uneven, moved {worst:.3} mm at most, edge at {:.3}", smooth.name(), even(&mesh), edge(&mesh));
+            assert!(even(&mesh) < before && worst < smooth.most() + 1e-9);
+            before = 0.7 * even(&mesh);
+            // The sharp edge is still one.
+            assert!(edge(&mesh) > 20.0 - 0.12);
+        }
+        let how = Make { closed: true, triangles: Some(1000), smooth: Smooth::Light, ..Make::default() };
+        let mesh = shaped(mesh_of(shape, spacing), spacing, &how, &mut |_| Ok(())).unwrap().0;
+        assert!(mesh.triangles.len() <= 1000 && mesh.triangles.len() > 900 && crate::fewer::flaws(&mesh.triangles) == 0);
+        // Corners in one place are put beside each other.
+        let mut same = vec![[1.0, 2.0, 3.0]; 20];
+        singled(&mut same, 0.5);
+        let places: HashSet<[i32; 3]> = same.iter().map(|p| p.map(|v| (v * 2.0) as i32)).collect();
+        assert!(places.len() == 20 && same[0] == [1.0, 2.0, 3.0]);
+        assert!(same.iter().flatten().zip([1.0, 2.0, 3.0].iter().cycle()).all(|(a, b)| (a - b).abs() <= 1.0));
+        // Light smoothing still does something in a coarse grid, and keeps to what it says.
+        let (mut coarse, step) = (crate::fewer::tests::block(2.5, 0.0), 3.0 / 32.0);
+        coarse.points.iter_mut().enumerate().for_each(|(i, p)| *p = p.map(|v| (v / step + (i % 3) as f64 - 1.0).round() * step));
+        let before = coarse.points.clone();
+        smooth::smooth(&mut coarse.points, &coarse.triangles, Smooth::Light, step, &mut |_| Ok(())).unwrap();
+        let moved: Vec<f64> = coarse.points.iter().zip(&before).map(|(a, b)| length(minus(*a, *b))).collect();
+        assert!(moved.iter().any(|m| *m > 0.05) && moved.iter().all(|m| *m < 0.1 + 1e-9));
     }
 
     /// By hand: SCANS are folders of scans, one after the other with a ; between, and MAKE the
@@ -433,9 +591,24 @@ mod tests {
             refine::rebuild(&mut scan, &recording, &mut notes, spacing, &mut |_, _| true).unwrap();
             println!("{dir}: {} frames, {} mm", scan.frames, scan.spacing());
             for how in &settings {
-                let finish = Finish::from_json(&notes.finish);
-                let made = make(&card, &mut scan, &recording, &notes, &finish, &Make::from_json(how).unwrap(), &mut |_, _| true).unwrap();
-                println!("  {how} {}", made.json(true, true));
+                let (finish, began) = (Finish::from_json(&notes.finish), Instant::now());
+                let made = make(&card, &mut scan, &recording, &notes, &finish, &Make::from_json(how).unwrap(), &mut |_, share| { if std::env::var("STEPS").is_ok() { println!("    {share:.2} at {:.2} s", began.elapsed().as_secs_f64()); } true }).unwrap();
+                // Programs put corners in the same place together, so that is how the edges are counted.
+                let (mesh, mut same) = (made.model.mesh(), std::collections::HashMap::new());
+                let count = same.len() as u32;
+                let one: Vec<u32> = mesh.corners.iter().map(|c| { let n = same.len() as u32; *same.entry(crate::volume::steps(c)).or_insert(n) }).collect();
+                let joined: Vec<[u32; 3]> = mesh.triangles.iter().map(|t| t.map(|i| one[i as usize])).filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).collect();
+                println!("  {how} {} {:?}", made.json(true, true)["apart_mm"], made.told);
+                println!("    {} triangles, {} mm, {:.1} s, flaws {} as numbered, {} by place, {} corners in a shared place", mesh.triangles.len(), made.model.spacing, made.seconds, fewer::flaws(&mesh.triangles), fewer::flaws(&joined), mesh.corners.len() as u32 - same.len() as u32 - count);
+                if let Ok(out) = std::env::var("PICTURES") {
+                    // All of it, and its middle from close by.
+                    for width in [None, Some(60.0)] {
+                        let camera = crate::picture::Camera::new(30.0, 35.0, [900, 700]);
+                        let drawn = crate::picture::model(&made.model, camera, None, width, crate::picture::Show::Shape).unwrap();
+                        let name = format!("{}-{}-{}.png", Path::new(dir).file_name().unwrap().to_string_lossy(), how.to_string().replace(|c: char| !c.is_alphanumeric() && c != '.', "_"), if width.is_some() { "near" } else { "all" });
+                        std::fs::write(Path::new(&out).join(name), drawn.png).unwrap();
+                    }
+                }
                 if let Ok(out) = std::env::var("OUT") {
                     let name = format!("{}-{}.stl", Path::new(dir).file_name().unwrap().to_string_lossy(), how.to_string().replace(|c: char| !c.is_alphanumeric() && c != '.', "_"));
                     std::fs::write(Path::new(&out).join(name), made.model.mesh().stl(made.model.spacing, &made.model.level)).unwrap();

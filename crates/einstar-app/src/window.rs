@@ -514,10 +514,12 @@ impl Window {
             }
             "add" => {
                 self.big = None;
+                self.stop_looking(now);
                 self.adding = if self.adding.is_some() { None } else { Some(self.host.scans().1) };
                 (self.chooser, self.ticking, self.calibrating, self.making) = (None, false, false, false);
             }
             "calibrate" => {
+                self.stop_looking(now);
                 self.calibrating = !self.calibrating;
                 (self.big, self.chooser, self.ticking, self.making, self.adding) = (None, None, false, false, None);
                 if !self.calibrating && self.desk.busy() {
@@ -663,13 +665,16 @@ impl Window {
         let s = &self.status;
         let running = s.running();
         let uncut = if s.scan.cuts > 1 { format!("Undo Cut ({})", s.scan.cuts) } else { "Undo Cut".to_string() };
+        // A name of one word is not cut in a narrow window; two words go on two lines.
+        let painter = ui.painter().clone();
+        let least = |label: &str| if label.contains(' ') { ribbon::BUTTON_MIN_WIDTH } else { ribbon::button_width(&painter, label) };
         let button = |id, label, icon, pressed| ribbon::Button {
             id,
             run: id,
             label,
             name: label,
             icon,
-            size: ButtonSize { width: ribbon::BUTTON_MAX_WIDTH, min_width: ribbon::BUTTON_MIN_WIDTH },
+            size: ButtonSize { width: ribbon::BUTTON_MAX_WIDTH, min_width: least(label) },
             enabled: self.command(id).0,
             planned: false,
             pressed,
@@ -882,6 +887,14 @@ impl Window {
         self.status.scan.adding.as_ref().filter(|a| a.points && self.up_to_date()).map(|a| a.look.min(1))
     }
 
+    /// The card for adding a scan goes away: nothing more is to come of it. What the program asks
+    /// stays, with the places that were marked.
+    fn stop_looking(&mut self, now: f64) {
+        if self.adding.is_some() && self.status.scan.adding.is_none() {
+            self.send(now, "/add/stop", "");
+        }
+    }
+
     /// The card that adds another scan.
     fn add(&mut self, ui: &mut Ui, bounds: Rect) {
         let now = ui.input(|i| i.time);
@@ -910,8 +923,8 @@ impl Window {
             }).inner;
         });
         if back {
-            // Also when it is still being looked how they fit.
-            press = (asked.is_some() || job).then_some(Add::Stop);
+            // Also when it is still being looked how they fit. Without any of it, this does nothing.
+            press = Some(Add::Stop);
             self.adding = None;
         }
         match press {

@@ -162,6 +162,18 @@ pub fn better(corners: &[Corner], spacing: f64, above: Vec3, first: &Pose, now: 
     Some((Pose { r, t: [-dot(r[0], middle), -dot(r[1], middle), -dot(r[2], best.middle)] }, stands))
 }
 
+/// Where the large flat parts of `some`, directions and places, would lie at height 0; the most
+/// likely thing to stand on first.
+pub fn flats(some: &[(Vec3, Vec3)], spacing: f64) -> Vec<Pose> {
+    let some: Vec<(Vec3, Vec3)> = some.iter().step_by((some.len() / SAMPLES).max(1)).copied().collect();
+    let mut found: Vec<Flat> = directions(&some).into_iter().map(|up| judge(&some, spacing, [0.0; 3], up, None)).filter(|f| f.weight > 0.0).collect();
+    found.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+    found.into_iter().map(|f| {
+        let f = exact(&some, spacing, f);
+        Pose { r: axes(f.up, &Pose::default()), t: [0.0, 0.0, -dot(f.up, f.middle)] }
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

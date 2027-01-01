@@ -177,6 +177,7 @@ impl View {
     /// The model the state tells of is here.
     pub fn arrived(&mut self, now: f64) {
         if std::mem::take(&mut self.fresh) {
+            self.drop_press();
             (self.auto, self.moving) = (true, None);
             if !self.held {
                 self.go(self.start(), now, 0.5);

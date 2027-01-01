@@ -1,7 +1,7 @@
 //! The threads behind the live view that turn images into depth and depth into the model,
 //! and that open, refine and shorten saved scans.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::both;
 use crate::calibration::Camera;
 use crate::capture;
 use crate::depth;
@@ -44,6 +45,14 @@ pub enum Task {
     Open(PathBuf),
     /// Make a scan of an EXStar project and open it.
     Import(PathBuf),
+    /// Make one scan of two saved ones of the same object and open it.
+    Join(PathBuf, PathBuf, both::Place),
+    /// The same for the scan that is open, which stays open until there is the new one. Asks
+    /// for help when it is not sure how they fit. With what was told, and how both stood then.
+    Add(PathBuf, PathBuf, Option<(both::Place, [Pose; 2])>),
+    /// Opens the scan that was just made of two: this one, what to say then, and the one to go
+    /// back to if that is stopped.
+    Made(PathBuf, String, PathBuf),
     /// Show the model EXStar made of a project. There are no frames to it.
     Show(PathBuf),
     /// Save the scan as an EXStar project in this new folder.
@@ -59,7 +68,7 @@ pub enum Task {
 impl Task {
     /// Leaves the scan there was for another one.
     pub fn opens(&self) -> bool {
-        matches!(self, Task::Open(_) | Task::Import(_) | Task::Show(_))
+        matches!(self, Task::Open(_) | Task::Import(_) | Task::Join(..) | Task::Made(..) | Task::Show(_))
     }
 }
 
@@ -148,8 +157,10 @@ struct Joiner {
     notes: Notes,
     /// This scan could not be saved, so do not try with every frame.
     unsaved: bool,
-    /// The scan just made of an EXStar project. It goes again when opening it is stopped.
+    /// The scan just made of an EXStar project or of two others. It goes again when opening it is stopped.
     made: Option<PathBuf>,
+    /// The scan to go back to when opening that one is stopped or fails.
+    back_to: Option<PathBuf>,
     /// How many tasks are done; see `Joining::asked`.
     asked: u64,
     /// The stickers in the last pictures and whether the scan knows them. None when they were
@@ -157,6 +168,11 @@ struct Joiner {
     seen: Option<Vec<(Sticker, bool)>>,
     /// What was last said about the room there is.
     told: Option<String>,
+}
+
+/// What to say when two scans became one.
+fn joined(told: &Value) -> String {
+    format!("Made one scan of both. Where they meet they lie {:.2} mm apart. The two you had are still there", told["apart_after_mm"].as_f64().unwrap_or_default())
 }
 
 impl Joiner {
@@ -181,6 +197,7 @@ impl Joiner {
             told: None,
             tasks: 0,
             made: None,
+            back_to: None,
             asked: 0,
             seen: None,
         }
@@ -462,7 +479,12 @@ impl Joiner {
             });
             return Ok(None);
         }
+        if let Task::Add(first, second, told) = &task {
+            return self.put_together(shared, start, [first, second], told.as_ref(), &mut progress).map(|()| None);
+        }
         self.scan(1.0)?;
+        // What to say once the new scan is open.
+        let mut made = None;
         let task = match task {
             Task::Import(file) => {
                 // The one that was open makes way first, as below.
@@ -473,6 +495,31 @@ impl Joiner {
                 if let Some(problem) = report["problems"][0].as_str() {
                     shared.update(|s| s.message = Some(format!("Not all of the project could be read: {problem}")));
                 }
+                Task::Open(dir)
+            }
+            Task::Join(first, second, place) => {
+                let before = self.recorder.as_ref().map(|r| r.dir.clone());
+                self.close();
+                match both::join(&first, &second, &place, &self.scans, &mut progress) {
+                    Ok((dir, told)) => {
+                        (self.made, self.back_to) = (Some(dir.clone()), before);
+                        made = Some(joined(&told));
+                        Task::Open(dir)
+                    }
+                    // Back to the scan there was, unless nobody wants it any more.
+                    Err(e) => {
+                        let wanted = { let s = shared.lock(); s.joining.start == start && !s.quit };
+                        let Some(dir) = before.filter(|_| wanted) else { return Err(e) };
+                        shared.update(|s| {
+                            s.joining.cancel = false;
+                            s.message = (e != STOPPED).then_some(e);
+                        });
+                        Task::Open(dir)
+                    }
+                }
+            }
+            Task::Made(dir, said, before) => {
+                (self.made, self.back_to, made) = (Some(dir.clone()), Some(before), Some(said));
                 Task::Open(dir)
             }
             task => task,
@@ -495,19 +542,20 @@ impl Joiner {
             notes.save(dir)?;
             self.finish = Finish::from_json(&notes.finish);
             // The scan opens without the mesh, too; it can be made again.
-            let made = Made::load(dir, scan.known()).unwrap_or_else(|e| {
+            let mesh = Made::load(dir, scan.known()).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 None
             });
-            let fits = made.as_ref().is_some_and(|m| m.fits(&make::places(&recording, &notes, &scan.level)));
+            let fits = mesh.as_ref().is_some_and(|m| m.fits(&make::places(&recording, &notes, &scan.level)));
             self.notes = notes;
             self.recorder = Some(recorder);
             let (finish, range, markers) = (self.finish.clone(), scan.range, scan.markers.clone());
             shared.update(|s| {
                 if s.joining.start == start {
                     (s.joining.finish, s.joining.range, s.joining.markers) = (finish, range, markers);
-                    (s.joining.made, s.joining.fits, s.joining.show_mesh) = (made.map(Arc::new), fits, true);
+                    (s.joining.made, s.joining.fits, s.joining.show_mesh) = (mesh.map(Arc::new), fits, true);
                 }
+                s.message = made.or(s.message.take());
             });
             return Ok(None);
         }
@@ -574,7 +622,7 @@ impl Joiner {
                 notes.dropped.extend((from..recording.len()).filter(|i| !notes.dropped.contains(i)).collect::<Vec<_>>());
                 refine::rebuild(scan, &recording, &mut notes, spacing, &mut progress).map(|()| None)
             }
-            Task::Open(_) | Task::Import(_) | Task::Show(_) | Task::Export(_) | Task::Mesh(_) => unreachable!("handled above"),
+            Task::Open(_) | Task::Import(_) | Task::Join(..) | Task::Add(..) | Task::Made(..) | Task::Show(_) | Task::Export(_) | Task::Mesh(_) => unreachable!("handled above"),
         };
         match done {
             Ok(report) => {
@@ -604,18 +652,70 @@ impl Joiner {
         }
     }
 
+    /// Makes one scan of two and has it opened, or shows what someone has to tell for that.
+    fn put_together(&mut self, shared: &Shared, start: u64, [first, second]: [&Path; 2], told: Option<&(both::Place, [Pose; 2])>, progress: refine::Progress) -> Result<(), String> {
+        // What was cut or ticked last belongs to the scan, which may be left for the new one.
+        let chosen = { let s = shared.lock(); (s.joining.start == start && self.start == start).then(|| (s.joining.finish.clone(), s.joining.markers.clone())) };
+        if let Some((finish, markers)) = chosen {
+            if finish != self.finish {
+                self.follow(finish);
+            }
+            self.look_for(&markers);
+        }
+        // One of them may be the scan that is open.
+        if let Some(r) = &self.recorder {
+            r.settle();
+        }
+        let done = both::add(first, second, told, &self.scans, progress);
+        let (mut problem, mut unwanted) = (None, None);
+        shared.update(|s| {
+            let j = &mut s.joining;
+            match done {
+                // Stopped at the last moment, or something else has been begun meanwhile.
+                done if j.cancel || j.on || j.start != start => {
+                    if let Ok(both::Added::Joined(dir, _)) = done {
+                        unwanted = Some(dir).filter(|_| j.start == start);
+                    }
+                    problem = Some(STOPPED.into());
+                }
+                Ok(both::Added::Joined(dir, told)) => {
+                    j.forget();
+                    (j.cancel, j.opening, j.putting) = (false, true, true);
+                    j.tasks.push_back(Task::Made(dir, joined(&told), first.into()));
+                }
+                Ok(both::Added::Unsure(adding)) => j.adding = Some(*adding),
+                Err(e) => match &mut j.adding {
+                    Some(adding) if e != STOPPED => adding.why = e,
+                    _ => problem = Some(e),
+                },
+            }
+        });
+        if let Some(dir) = unwanted {
+            frames::discard(&dir);
+        }
+        problem.map_or(Ok(()), Err)
+    }
+
     /// Does one task and shows how it went.
     fn work(&mut self, shared: &Shared, start: u64, task: Task) {
         // Making a mesh leaves the points and their model alone.
-        let (opening, aside) = (task.opens(), matches!(task, Task::Mesh(_)));
+        let (opening, aside) = (task.opens(), matches!(task, Task::Mesh(_) | Task::Add(..)));
         let same = aside || matches!(task, Task::Export(_));
+        let failed = match task {
+            Task::Join(..) | Task::Add(..) => "Could not make one scan of the two",
+            _ if opening => "Could not open the scan",
+            _ => "That did not work",
+        };
         self.told = None;
         self.tasks += u64::from(!aside);
         let result = self.run(shared, start, task);
         if opening && result.is_err() {
             self.close();
         }
-        if let Some(dir) = self.made.take().filter(|_| result.as_ref().is_err_and(|e| e == STOPPED)) {
+        // A whole scan that was made stays when it is another one or the end that is wanted.
+        let stopped = result.as_ref().is_err_and(|e| e == STOPPED) && { let s = shared.lock(); s.joining.start == start && !s.quit };
+        let before = self.back_to.take().filter(|_| result.is_err());
+        if let Some(dir) = self.made.take().filter(|_| stopped) {
             frames::discard(&dir);
         }
         let closed = result.is_err() && self.scan.as_ref().is_none_or(|s| s.frames == 0);
@@ -646,7 +746,11 @@ impl Joiner {
                 Ok(_) if same => {}
                 Ok(report) => s.joining.report = report,
                 Err(e) if e == STOPPED => {}
-                Err(e) => s.message = Some(format!("{}: {e}", if opening { "Could not open the scan" } else { "That did not work" })),
+                Err(e) => s.message = Some(format!("{failed}: {e}")),
+            }
+            if let Some(dir) = before {
+                (s.joining.cancel, s.joining.opening, s.joining.putting) = (false, true, false);
+                s.joining.tasks.push_back(Task::Open(dir));
             }
         });
     }
@@ -935,12 +1039,13 @@ mod tests {
 
     #[test]
     fn a_mesh_is_made_kept_and_out_of_date_when_it_should_be() {
+        let plain = || Make { smooth: crate::smooth::Smooth::Off, ..Make::default() };
         let Some(mut rig) = Rig::new("mesh") else { return };
         let state = |rig: &Rig| { let s = rig.shared.lock(); (s.joining.made.as_ref().map(|m| (m.model.corners, m.model.triangles)), s.joining.mesh_current()) };
-        assert!(rig.work(Task::Mesh(Make::default())).is_some_and(|m| m.contains("no scan")));
+        assert!(rig.work(Task::Mesh(plain())).is_some_and(|m| m.contains("no scan")));
         rig.scan(0..20);
         let dir = rig.folder();
-        assert_eq!((rig.work(Task::Mesh(Make::default())), state(&rig).1), (None, true));
+        assert_eq!((rig.work(Task::Mesh(plain())), state(&rig).1), (None, true));
         let first = rig.shared.lock().joining.made.clone().unwrap();
         println!("{} corners, {} triangles, {:?}, {:.2} s", first.model.corners, first.model.triangles, first.apart, first.seconds);
         assert!(first.model.triangles > 1000 && first.model.spacing == 1.0 && first.apart.worst < 1e-6);
@@ -955,11 +1060,11 @@ mod tests {
         assert!(state(&rig).1);
         // Cancelled, the one there was stays.
         rig.cancel(true);
-        rig.work(Task::Mesh(Make { detail: Some(0.7), ..Make::default() }));
+        rig.work(Task::Mesh(Make { detail: Some(0.7), ..plain() }));
         rig.cancel(false);
         assert!(state(&rig).1 && rig.shared.lock().joining.made.as_ref().unwrap().model.version == first.model.version);
         // Finer, in a grid of its own; the scan goes on in the one it had.
-        assert_eq!(rig.work(Task::Mesh(Make { detail: Some(0.7), ..Make::default() })), None);
+        assert_eq!(rig.work(Task::Mesh(Make { detail: Some(0.7), ..plain() })), None);
         let finer = rig.shared.lock().joining.made.clone().unwrap();
         println!("{} corners, {} triangles, {:?}, {:.2} s", finer.model.corners, finer.model.triangles, finer.apart, finer.seconds);
         assert!(finer.model.spacing == 0.7 && finer.model.corners as f64 > 1.7 * first.model.corners as f64 && finer.apart.most < 0.3);
@@ -972,7 +1077,7 @@ mod tests {
         // The next frame finds the place again, as the scanner may have been moved meanwhile.
         assert_eq!(rig.scan(20..23), 2);
         assert!(!state(&rig).1);
-        assert_eq!(rig.work(Task::Mesh(Make::default())), None);
+        assert_eq!(rig.work(Task::Mesh(plain())), None);
         let before = state(&rig);
         // It is there again when the scan is opened, and out of date once frames are taken back.
         let (frames, off) = rig.reopened(&dir, 0.0);
@@ -1080,6 +1185,146 @@ mod tests {
         rig.joiner.follow(Finish::default());
         let (frames, off) = rig.reopened(&new, 10.0);
         assert!(frames == 15 && off < 0.001, "{frames} frames, {off} off");
+    }
+
+    #[test]
+    fn another_scan_is_added_with_some_help() {
+        let Some(mut rig) = Rig::new("add") else { return };
+        let scans = rig.joiner.scans.clone();
+        let put = |from: [PathBuf; 2], names: [&str; 2]| for (dir, name) in from.iter().zip(names) { std::fs::rename(dir, scans.join(name)).unwrap() };
+        put(both::tests::two(&scans.join("same"), "brick"), ["brick", "brick over"]);
+        put(both::tests::two(&scans.join("sides"), "thing"), ["thing", "thing over"]);
+        let Rig { joiner, shared, .. } = &mut rig;
+        let shared = &*shared;
+        let send = |path: &str, query: &str, body: Value| crate::server::page(shared, &scans, path, query, body.to_string().as_bytes());
+        let adding = || crate::server::state_json(&shared.lock())["scan"]["adding"].clone();
+        // Does what is waiting, as the thread would.
+        let mut some = |most: usize| {
+            for _ in 0..most {
+                let (start, task) = { let mut s = shared.lock(); (s.joining.start, s.joining.tasks.pop_front()) };
+                let Some(task) = task else { break };
+                joiner.work(shared, start, task);
+            }
+            shared.lock().message.take()
+        };
+        assert!(send("/add", "brick", json!({})).unwrap_err().contains("Open a saved scan"));
+        send("/open", "brick", json!({})).unwrap();
+        some(9);
+        assert!(send("/add", "brick", json!({})).unwrap_err().contains("different"));
+        assert!(send("/add/way", "0", json!({})).is_err() && send("/add/look", "0", json!({})).is_err() && adding().is_null());
+
+        send("/add", "brick%20over", json!({})).unwrap();
+        assert_eq!(some(9), None);
+        let told = adding();
+        println!("{told}");
+        assert!(told["step"] == "way" && told["other"] == "brick over" && told["look"] == 0 && told["ways"].as_array().unwrap().len() > 1);
+        let first = shared.lock().joining.drawn().unwrap().clone();
+        send("/add/look", "1", json!({})).unwrap();
+        let second = shared.lock().joining.drawn().unwrap().clone();
+        assert!(first.version != second.version && first.epoch != second.epoch && second.corners > 5000 && !shared.lock().joining.stands(second.version));
+        // The brick is 40 mm high, whichever way both lie together.
+        for m in [&first, &second] {
+            let [low, high] = m.bounds.unwrap();
+            println!("{low:?} {high:?} {}", m.corners);
+            assert!(low[2] > -1.0 && high[2] < 42.0 && high[2] > 38.0);
+        }
+        send("/add/look", "other", json!({})).unwrap();
+        assert!(adding()["step"] == "points" && adding()["look"] == "other" && send("/add/look", "9", json!({})).is_err());
+        let wrong = json!({ "points": [[0, 0, 0, 0, 0, 0], [50, 0, 0, 0, 20, 0], [0, 50, 0, 30, 30, 0]] });
+        send("/add/points", "", wrong).unwrap();
+        assert!(some(9).is_none() && adding()["why"].as_str().unwrap().contains("do not match") && adding()["look"] == "other");
+        // What is not seen now cannot be changed.
+        for (path, query) in [("/uncut", ""), ("/table", "remove"), ("/refine", "")] {
+            let why = send(path, query, json!({})).unwrap_err();
+            assert!(why.contains("being added"), "{path}: {why}");
+        }
+        // Nothing is said about places that do not match once it has been left.
+        let wrong = json!({ "points": [[0, 0, 0, 0, 0, 0], [50, 0, 0, 0, 20, 0], [0, 50, 0, 30, 30, 0]] });
+        send("/add/points", "", wrong).unwrap();
+        send("/add/stop", "", json!({})).unwrap();
+        assert!(some(9).is_none() && adding().is_null());
+        // An agent can leave it, too.
+        send("/add", "brick%20over", json!({})).unwrap();
+        some(9);
+        assert!(adding().is_object());
+        send("/cancel", "", json!({})).unwrap();
+        assert!(adding().is_null() && !shared.lock().joining.cancel);
+        send("/add", "brick%20over", json!({})).unwrap();
+        some(9);
+        // It can be left, with the scan as it was. What was drawn on the picture does not count.
+        send("/add/stop", "", json!({})).unwrap();
+        assert!(!shared.lock().joining.stands(first.version) && !shared.lock().joining.stands(second.version));
+        assert!(adding().is_null() && shared.lock().joining.frames == 24 && shared.lock().joining.saved.as_ref().unwrap().0 == "brick");
+
+        // Stopping stops the work, too, before it begins or at its very end.
+        let count = || frames::list(&scans).len();
+        let here = count();
+        // What was chosen just before is kept with the scan, and nothing more until it is done.
+        shared.lock().joining.finish.no_table ^= true;
+        let chosen = shared.lock().joining.finish.json();
+        send("/add", "brick%20over", json!({})).unwrap();
+        assert!(send("/uncut", "", json!({})).unwrap_err().contains("being added"));
+        send("/add/stop", "", json!({})).unwrap();
+        assert!(some(9).is_none() && adding().is_null() && Notes::load(&scans.join("brick")).unwrap().finish == chosen && shared.lock().joining.frames == 24);
+        send("/add", "brick%20over", json!({})).unwrap();
+        some(9);
+        send("/add/way", "1", json!({})).unwrap();
+        send("/add/stop", "", json!({})).unwrap();
+        assert!(some(9).is_none() && adding().is_null() && shared.lock().joining.frames == 24 && count() == here);
+
+        send("/add", "brick%20over", json!({})).unwrap();
+        some(9);
+        // The place holds when the scan has been put another way up meanwhile.
+        let dir = scans.join("brick");
+        let as_it_was = Notes::load(&dir).unwrap();
+        let mut notes = as_it_was.clone();
+        let turn = Pose { r: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], t: [30.0, 5.0, 0.0] };
+        notes.level = notes.level.map(|(level, table)| (turn.after(&level), table));
+        assert!(notes.level.is_some());
+        notes.save(&dir).unwrap();
+        send("/add/way", "1", json!({})).unwrap();
+        // Stopped while the new scan is being opened: back to the one from before.
+        assert_eq!(some(1), None);
+        assert!(shared.lock().joining.opening && count() == here + 1, "{:?}", shared.lock().message);
+        send("/add/stop", "", json!({})).unwrap();
+        assert!(some(9).is_none() && count() == here && !shared.lock().joining.cancel && shared.lock().joining.saved.as_ref().unwrap().0 == "brick");
+
+        send("/add", "brick%20over", json!({})).unwrap();
+        some(9);
+        send("/add/way", "1", json!({})).unwrap();
+        assert!(some(9).unwrap().starts_with("Made one scan") && adding().is_null() && shared.lock().joining.frames == 48);
+
+        // When it is sure nobody is asked.
+        send("/open", "thing", json!({})).unwrap();
+        some(9);
+        send("/add", "thing%20over", json!({})).unwrap();
+        assert!(some(9).unwrap().starts_with("Made one scan") && shared.lock().joining.frames == 48);
+    }
+
+    #[test]
+    fn two_scans_are_joined_or_the_one_before_comes_back() {
+        let Some(mut rig) = Rig::new("join") else { return };
+        rig.scan(0..20);
+        let before = rig.folder();
+        let scans = rig.joiner.scans.clone();
+        let count = || frames::list(&scans).len();
+        let [a, b] = both::tests::two(&scans.join("same"), "brick");
+        rig.shared.lock().joining.start = 1;
+        let why = rig.work(Task::Join(a, b, both::Place::Found)).unwrap();
+        assert!(why.contains("more than one way") && rig.folder() == before && count() == 1, "{why}");
+
+        let [a, b] = both::tests::two(&scans.join("sides"), "thing");
+        rig.shared.lock().joining.start = 2;
+        rig.cancel(true);
+        assert_eq!(rig.work(Task::Join(a.clone(), b.clone(), both::Place::Found)), None);
+        rig.cancel(false);
+        assert!(rig.folder() == before && count() == 1);
+
+        rig.shared.lock().joining.start = 3;
+        let said = rig.work(Task::Join(a, b, both::Place::Found)).unwrap();
+        println!("{said}");
+        assert!(said.starts_with("Made one scan of both") && rig.folder() != before && count() == 2);
+        assert_eq!(rig.shared.lock().joining.frames, 48);
     }
 
     #[test]

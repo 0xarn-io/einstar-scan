@@ -67,6 +67,11 @@ impl Ticked {
         LIBRARY.iter().zip(&self.0).filter(|k| *k.1).map(|k| k.0.mark)
     }
 
+    /// Looks for what the other one looks for, too.
+    pub fn also(&mut self, other: &Ticked) {
+        self.0.iter_mut().zip(&other.0).for_each(|(a, b)| *a |= b);
+    }
+
     pub fn none(&self) -> bool {
         self.marks().next().is_none()
     }
