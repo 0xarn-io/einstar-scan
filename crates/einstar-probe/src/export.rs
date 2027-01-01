@@ -252,15 +252,15 @@ pub fn apart(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> Sound {
             .collect();
         round.sort_by(|a, b| a.0.total_cmp(&b.0));
         let n = round.len();
-        let mut alone: Vec<u32> = round.iter().map(|r| r.2).collect();
-        for i in 0..n {
-            let (a, b) = (round[i], round[(i + 1) % n]);
-            if n > 1 && !a.1 && b.1 {
-                link(a.2, b.2);
-                pairs.push((a.2, b.2));
-                alone.retain(|c| *c != a.2 && *c != b.2);
-            }
+        // Those next to each other first. What is around them, or lies on top of them, belongs
+        // together in turn, so that only what has no partner at all stays alone.
+        while let Some(i) = (0..round.len()).find(|&i| !round[i].1 && round[(i + 1) % round.len()].1) {
+            let (a, b) = (round[i].2, round[(i + 1) % round.len()].2);
+            link(a, b);
+            pairs.push((a, b));
+            round.retain(|r| r.2 != a && r.2 != b);
         }
+        let alone: Vec<u32> = round.iter().map(|r| r.2).collect();
         open += alone.len();
         if n > 1 {
             pairs.extend(alone.iter().map(|&c| (c, c)));
@@ -465,7 +465,7 @@ impl Drop for Baking<'_> {
 /// is for what may go well at another time.
 fn pictured(shared: &Shared, scans: &Path, m: &Model, plain: &Plain) -> Result<Result<Baked, String>, String> {
     if plain.triangles.is_empty() {
-        return Ok(Err("Photos need a surface, and this model is only points".into()));
+        return Ok(Err("Photos need a surface, and this model is only points. Make a mesh first".into()));
     }
     let (name, on) = { let s = shared.lock(); (s.joining.saved.as_ref().map(|s| s.0.clone()), s.joining.on) };
     let Some(dir) = name.and_then(|n| frames::find(scans, &n)) else { return Ok(Err("This model has no photos of its own".into())) };
@@ -476,11 +476,22 @@ fn pictured(shared: &Shared, scans: &Path, m: &Model, plain: &Plain) -> Result<R
     let (recording, notes) = (Recording::open(&dir)?, Notes::load(&dir)?);
     // What was read has to belong to this model and not to what came after it: after Refine
     // the old one stays for a moment.
-    let same = { let s = shared.lock(); s.joining.ready() && s.joining.model.as_ref().is_some_and(|now| now.version == m.version) };
+    let (same, made) = {
+        let s = shared.lock();
+        let j = &s.joining;
+        let made = j.made.clone().filter(|made| j.mesh_current() && made.model.version == m.version);
+        (if made.is_some() { !j.busy() } else { j.ready() && j.model.as_ref().is_some_and(|now| now.version == m.version) }, made)
+    };
     if !same {
         return Err("The model is being worked on. Wait for that and try again".into());
     }
-    let poses = recording.poses(&notes);
+    let mut poses = recording.poses(&notes);
+    // A mesh with another detail has a grid of its own. It knows where the frames are in the
+    // levelled space; those that came later found no place.
+    if let Some(made) = made {
+        let back = m.level.inverse();
+        poses = made.places.iter().map(|p| p.as_ref().map(|p| back.after(p))).chain(std::iter::repeat(None)).take(poses.len()).collect();
+    }
     match parts::far_aside(|| bake::bake(&plain.shape(), &recording, &poses, &mut |what, share| baking.goes_on(what, share))) {
         Err(e) if e == STOPPED => Err("Putting the photos on was stopped, and nothing was saved".into()),
         done => Ok(done),
@@ -659,6 +670,15 @@ mod tests {
         let used = uses(&sound.triangles);
         assert!(used.iter().all(|e| e.2 <= 2));
         assert_eq!(used.iter().filter(|e| e.2 == 1).count(), sound.open);
+    }
+
+    #[test]
+    fn surfaces_on_top_of_each_other_stay_closed() {
+        // The same cube three times: six triangles at every edge, and no order between them.
+        let (points, one) = cubes(&[[0, 0, 0]]);
+        let sound = apart(&points, &[&one[..], &one, &one].concat());
+        assert_eq!(sound.open, 0);
+        assert!(uses(&sound.triangles).iter().all(|e| e.2 == 2) && (volume(&sound) - 18.0).abs() < 1e-3);
     }
 
     fn plate() -> Plain {

@@ -2075,6 +2075,7 @@ mod tests {
         }
         let export = |format: &str| rig.run("model.export", json!({ "format": format }), true);
         assert_eq!(rig.run("model.result", json!({ "as": "mesh" }), true).unwrap_err().hint, "model.mesh");
+        assert!(!rig.seen()["scan"]["saves"].as_array().unwrap().contains(&json!("stl")));
         assert!(export("stl").unwrap_err().hint.starts_with("model.mesh"));
         assert_eq!(export("ply").unwrap()["triangles"], 0);
 
@@ -2105,6 +2106,7 @@ mod tests {
         }
         rig.run("model.result", json!({ "as": "mesh" }), true).unwrap();
         let seen = rig.seen();
+        assert!(["stl", "3mf"].iter().all(|k| seen["scan"]["saves"].as_array().unwrap().contains(&json!(k))));
         assert_eq!((&seen["scan"]["mesh"]["shown"], &seen["scan"]["mesh"]["settings"]), (&json!(true), &seen["scan"]["make"]));
 
         // Something was cut away since.

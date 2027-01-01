@@ -39,7 +39,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.measure` | reads | Distance between two points |
 | `model.stickers` | reads | Stickers and tags the scan knows, and where |
 | `model.picture` | reads | The model from any side (tool `screenshot`) |
-| `model.export` | files | Saves PLY, STL, OBJ, ASC, GLB or 3MF; the mesh if there is a current one; `photos` puts the colour photos on GLB and OBJ. STL and 3MF need a mesh, or the model shown as a surface. Needs a confirmation only to replace a file |
+| `model.export` | files | Saves PLY, STL, OBJ, ASC, GLB or 3MF; the mesh if there is a current one. STL and 3MF need one, or the model shown as a surface. `photos` puts the colour photos on GLB and OBJ. Needs a confirmation only to replace a file |
 | `tags.sheet` | files | Saves an A4 sheet of numbered tags to print. Needs a confirmation only to replace a file |
 | `camera.picture` | reads | What a camera sees (tool `screenshot`) |
 | `calibration.read` | reads | How a check or calibration goes, its result, which one is in use; `wait_s` waits for the end |

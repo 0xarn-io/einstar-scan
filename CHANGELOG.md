@@ -1,5 +1,11 @@
 # Changes
 
+## 0.4.1 (1 January 2027)
+
+- GLB and OBJ with photos can be saved of a mesh, also one with another detail than the scan's. They were refused
+  as soon as there was a mesh, and the window did not offer STL and 3MF for it.
+- 3MF files of a mesh with all holes closed are closed. Where surfaces touch they still had open edges.
+
 ## 0.4.0 (1 January 2027)
 
 - A scan shows as points. When it is done, Mesh makes the surface from it, at the scan's own detail or

@@ -97,16 +97,18 @@ stuck to the object itself show in both, `scan.match` tells how the two lie to e
 3. Make the mesh: `model.mesh {}`, then `wait {"for": "ready"}`. It closes specks that are missing;
    `"holes": "all"` closes everything, also the open bottom, for example for printing. What is filled was not
    measured, so say so. It only stretches a skin over what is open: a side that was never scanned does not come
-   back, and the print is wrong there. Scan that side, or say first of all that it is missing. `mesh` under `scan` in the state tells how far the scanned points are from it
-   (`apart_mm`); at the scan's own detail it goes through them, so that is 0. After more scanning, cutting or refining `current` is false: make it again.
+   back, and the print is wrong there. Scan that side, or say first of all that it is missing. `mesh` under
+   `scan` in the state tells how far the scanned points are from it (`apart_mm`); at the scan's own detail it goes
+   through them, so that is 0. If there is none, `message` says why. After more scanning, cutting or refining
+   `current` is false: make it again.
 4. Check: `model.check`, which is of the mesh now, and a measure the person knows: `model.measure` with two
    pixels of a picture.
 5. Save: `model.export {"format": "stl"}`. Without `path` the file goes into `exports`. PLY keeps colours
-   and normals, STL is for printing, OBJ for most other programs, ASC is the points alone as plain text.
-   GLB is one file with the colour photos on the surface, for viewers and Blender. 3MF is for slicers; if it
-   reports `open_edges`, `model.holes` closes most holes, and a slicer can usually mend the rest. Without a
-   current mesh PLY and OBJ hold only points, and STL and 3MF are refused. Two meshes of one scan, such as open
-   and filled, need a `path` with a name that tells them apart. Tell the person the full file name.
+   and normals, STL and 3MF are for printing, OBJ for most other programs, ASC is the points alone as plain text.
+   GLB is one file with the colour photos on the surface, for viewers and Blender: the best one for colours. If a
+   3MF reports `open_edges`, make the mesh with `"holes": "all"` first. Without a current mesh STL and 3MF are
+   refused, and the others hold only points. Two meshes of one scan, such as open and filled, need a `path` with
+   a name that tells them apart. Tell the person the full file name.
 
 ## What these tools cannot do
 
