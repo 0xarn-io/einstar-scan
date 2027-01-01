@@ -110,8 +110,10 @@ pub fn choices(ui: &mut Ui, s: &mut Settings, spacing: f64) {
 /// made. True if it is to be made with these settings.
 pub fn panel(ui: &mut Ui, s: &mut Settings, mesh: Option<&Mesh>, spacing: f64, ready: bool, job: Option<f64>) -> bool {
     let t = Tokens::get();
-    ui_kit::status_line(ui, "Makes one clean surface of all you scanned, to save or print.", StatusTone::Dim);
-    ui.add_space(t.space_6);
+    if mesh.is_none() {
+        ui_kit::status_line(ui, "No mesh yet. You see the scan. Make one clean surface of it, to save or print.", StatusTone::Dim);
+        ui.add_space(t.space_6);
+    }
     ui.add_enabled_ui(job.is_none(), |ui| {
         choices(ui, s, spacing);
     });
@@ -135,7 +137,7 @@ pub fn panel(ui: &mut Ui, s: &mut Settings, mesh: Option<&Mesh>, spacing: f64, r
         ui.add_space(t.space_6);
         ui_kit::section_heading(ui, "The mesh");
         if !m.current {
-            ui_kit::status_line(ui, "The scan has changed since. Make it again to take that in.", StatusTone::Warning);
+            ui_kit::status_line(ui, "The scan has changed since this mesh was made. Make it again to take that in.", StatusTone::Warning);
         }
         ui_kit::value_row(ui, "Triangles", &count(m.triangles));
         ui_kit::value_row(ui, "Detail", &format!("{} mm", m.detail));

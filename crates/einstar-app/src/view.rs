@@ -195,6 +195,18 @@ impl View {
         }
     }
 
+    /// A small picture of the model as it is first shown; None if it is not all there yet.
+    pub fn portrait(&self, scene: &mut Scene, size: [u32; 2]) -> Option<egui::ColorImage> {
+        let [a, b] = self.model.as_ref()?.bounds?;
+        let whole = length(add(b, a, -1.0)) / 2.0;
+        // Mostly the table is wider than what stands on it.
+        let radius = if self.table { (whole * 0.7).max(b[2]) } else { whole }.max(20.0);
+        let camera = Camera::framed(HOME, [0, 1, 2].map(|k| (a[k] + b[k]) / 2.0), radius, f64::from(size[0]) / f64::from(size[1]));
+        let mut with = |colours| scene.snap(&Look { camera: &camera, colours, size, live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
+        // In its own colours, unless one would hardly see it.
+        with(Colours::Camera).filter(|p| !dark(p)).or_else(|| with(Colours::Plain))
+    }
+
     /// From where the model is seen, in the words of the program's own pictures of it: turned to
     /// the right of the front and up, in degrees, and how much fits across. Null without one, and
     /// while the view is the scanner's.
@@ -704,6 +716,13 @@ impl View {
     }
 }
 
+/// Whether what stands before the ground of a picture is too dark to be seen in a small one.
+fn dark(picture: &egui::ColorImage) -> bool {
+    let bright = |c: &egui::Color32| u64::from(c.r().max(c.g()).max(c.b()));
+    let (count, sum) = picture.pixels.iter().filter(|c| Some(*c) != picture.pixels.first()).fold((0, 0), |(n, sum), c| (n + 1, sum + bright(c)));
+    sum < 75 * count
+}
+
 #[cfg(test)]
 mod tests {
     use egui::pos2;
@@ -798,5 +817,15 @@ mod tests {
         let p = v.camera.along(v.relative(pos2(300.0, 100.0)), 400.0, v.aspect());
         assert!(v.on_screen(p).unwrap().distance(pos2(300.0, 100.0)) < 0.01);
         assert!(v.on_screen(add(v.camera.eye(), v.camera.axes().back, 10.0)).is_none());
+    }
+
+    #[test]
+    fn a_dark_picture_is_noticed() {
+        let of = |grey: u8| {
+            let mut pixels = vec![egui::Color32::from_rgb(46, 52, 64); 100];
+            pixels[40..60].fill(egui::Color32::from_gray(grey));
+            dark(&egui::ColorImage::new([10, 10], pixels))
+        };
+        assert!(of(35) && !of(120));
     }
 }

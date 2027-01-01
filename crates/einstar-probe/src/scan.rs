@@ -251,7 +251,7 @@ impl Scan {
         } else {
             "with more it would not reach as far as this scan does."
         };
-        let said = (now > wanted).then(|| format!("This scan was made with {wanted} mm detail and is open with {now} mm, because {why}"))?;
+        let said = (now > wanted).then(|| format!("You see this scan with less detail than it has: {now} mm instead of {wanted} mm, because {why}"))?;
         Some([Some(said), self.left_out()].into_iter().flatten().collect::<Vec<_>>().join(" "))
     }
 

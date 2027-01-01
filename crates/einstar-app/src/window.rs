@@ -8,26 +8,29 @@ use std::sync::{Arc, Mutex};
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureId, Ui, ViewportCommand};
 use egui_wgpu::{RenderState, WgpuConfiguration, WgpuSetup, WgpuSetupExisting};
 use serde_json::{json, Value};
-use solidcraft_theme::{AccentRamp, TabAccent, Tokens};
-use solidcraft_ui_kit::app_bar::{self, Control};
+use solidcraft_theme::{TabAccent, Tokens};
+use solidcraft_ui_kit::app_bar::{self, Control, Switcher};
 use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::ribbon::{self, ButtonSize};
 use solidcraft_ui_kit::window_chrome::{self, TitleBar};
-use solidcraft_ui_kit::{self as ui_kit, toast, BackingTooltipExt as _, Container, Item, Menu, Panel, Segments, Slider, StatusTone, Surface, WorkspaceOptions, SHELL_GAP};
-use solidcraft_window_gpu::runner::{self, App, Created, Frame, RunOptions};
+use solidcraft_ui_kit::{self as ui_kit, toast, BackingTooltipExt as _, Container, Item, ItemDetail, Menu, Panel, Segments, Slider, StatusTone, Surface, WorkspaceOptions, SHELL_GAP};
+use solidcraft_window_gpu::runner::{self, App, Frame, RunOptions};
 
 use crate::calibrate::{self, Desk, Press, Room, Step};
 use crate::camera::{dot, M4, UPRIGHT};
 use crate::chat::Chat;
 use crate::edit;
 use crate::follow::{follow, loader, News};
+use crate::measure::Measure;
 use crate::pictures::{advice, Mark, Spot};
 use crate::scene::{grid_step, Colours, Model, Scene};
 use crate::add::{self, Places, Press as Add};
-use crate::status::{scan_title, size, Adding, Do, Status, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
-use crate::tree::Tree;
+use crate::status::{scan_title, size, Adding, Do, Status, Workspace, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
+use crate::tree::{Show, Tree};
 use crate::view::{Tool, View};
 use crate::prefs::{self, Prefs};
+use crate::start::{self, StartPage};
+use crate::tabs::{Tabs, PLACES};
 use crate::body::Body;
 use crate::navigator::{self, Act, Corner, Navigator};
 use crate::spacemouse::{self, Job};
@@ -41,7 +44,9 @@ const KNOWN: Color32 = Color32::from_rgb(120, 214, 150);
 const KNOWN_STICKER: Color32 = Color32::from_rgb(196, 168, 255);
 
 const BAR: f32 = app_bar::HEIGHT;
-const RIBBON: f32 = ribbon::GROUP_HEIGHT + 2.0 * ribbon::CARD_INSET;
+const RIBBON: f32 = ribbon::TAB_ROW_HEIGHT + ribbon::GROUP_HEIGHT + 2.0 * ribbon::CARD_INSET;
+/// How wide the button for the workspaces is, left of the toolbar.
+const SWITCHER: f32 = 88.0;
 const STRIP: f32 = 34.0;
 const PICTURES: [(usize, &str); 4] = [(DEPTH, "Depth"), (COLOR, "Colour"), (LEFT, "Left infrared"), (RIGHT, "Right infrared")];
 /// What surfaces can be coloured by.
@@ -70,7 +75,7 @@ pub fn run(host: Arc<dyn Host>, gpu: Option<Gpu>) -> Result<(), String> {
         surface_host: None,
         memory: None,
     };
-    runner::run(options, move |created| Box::new(Window::new(host, created))).map_err(|e| e.to_string())
+    runner::run(options, move |created| Box::new(Window::new(host, created.ctx, created.render_state))).map_err(|e| e.to_string())
 }
 
 /// Keeps which of Windows' messages may close the window next. Who sent it is not in there.
@@ -175,13 +180,18 @@ struct Window {
     mouse3d: spacemouse::Mouse,
     /// The card for calibrations is open in place of the settings.
     calibrating: bool,
-    /// The card for the mesh is open in place of the settings, and what was chosen on it.
-    making: bool,
     /// The card that adds another scan, with the saved ones to choose from, and the places
     /// pressed on both.
     adding: Option<Vec<(String, u64)>>,
     places: Places,
     make: make::Settings,
+    measure: Measure,
+    first: StartPage,
+    tabs: Tabs,
+    /// The scan and its model the last small picture was made of.
+    pictured: Option<(String, u64)>,
+    /// The program tells about itself.
+    about: bool,
     /// The card for editing the mesh is open in place of the settings.
     editing: bool,
     tools: edit::Tools,
@@ -211,16 +221,19 @@ struct Window {
 }
 
 impl Window {
-    fn new(host: Arc<dyn Host>, created: Created) -> Self {
-        let ctx = created.ctx;
+    fn new(host: Arc<dyn Host>, ctx: egui::Context, render: Option<RenderState>) -> Self {
         look::fonts(&ctx);
         let mut prefs = Prefs::default();
         prefs.read(host.kept());
         prefs.facts.markers = host.markers();
         prefs.facts.folder = host.scans().0.display().to_string();
         prefs.wear(&ctx);
+        let mut first = StartPage::default();
+        if prefs.again.is_none() {
+            first.show(host.scans().1);
+        }
         host.window_opened();
-        let drawing = created.render_state.map(|render| Drawing { scene: Scene::new(&render.device, &render.queue), render, shown: None });
+        let drawing = render.map(|render| Drawing { scene: Scene::new(&render.device, &render.queue), render, shown: None });
         let (ask_model, loaded) = match &drawing {
             Some(d) => {
                 let (ask, loaded) = loader(host.clone(), ctx.clone(), d.render.device.clone(), d.render.queue.clone());
@@ -280,13 +293,17 @@ impl Window {
             navigator: Navigator::default(),
             mouse3d: spacemouse::Mouse::default(),
             calibrating: false,
-            making: false,
             adding: None,
             places: Places::default(),
             make: make::Settings::new(),
+            measure: Measure::default(),
             desk: Desk::default(),
             room: Room::default(),
             prefs,
+            first,
+            tabs: Tabs::default(),
+            pictured: None,
+            about: false,
             chat: Chat::default(),
             covered: false,
             settings_width: 250.0,
@@ -335,8 +352,10 @@ impl Window {
                     d.scene.show(None);
                 }
             }
-            if self.start.is_some_and(|s| s != status.scan.start) {
+            let other = self.start.is_some_and(|s| s != status.scan.start);
+            if other {
                 self.view.forget();
+                self.measure.forget();
             }
             self.start = Some(status.scan.start);
             // What is drawn while another scan is added has colours of its own, and places to press.
@@ -360,8 +379,24 @@ impl Window {
             if drawn(asked) != drawn(was) {
                 self.view.changed();
             }
+            self.tabs.follow(&self.status, &status);
+            // What belongs to one workspace does not go along to the other.
+            if status.workspace != self.status.workspace {
+                if self.editing {
+                    self.leave_editing();
+                }
+                if asked.is_none() {
+                    // Measuring is what one goes to Inspection for.
+                    self.view.pick_up(Some(Tool::Measure).filter(|_| status.workspace == Workspace::Inspection));
+                    self.adding = None;
+                }
+                (self.chooser, self.ticking, self.big) = (None, false, None);
+                self.calibrating &= news.desk.busy();
+            } else if other && asked.is_none() && status.workspace == Workspace::Inspection {
+                self.view.pick_up(Some(Tool::Measure));
+            }
             // What is drawn then is not the scan, and must not be cut.
-            if asked.is_some() && self.view.tool == Some(Tool::Cut) {
+            if (asked.is_some() || status.finished()) && self.view.tool == Some(Tool::Cut) {
                 self.view.pick_up(None);
             }
             // The first one tells what the program does by itself; then it is asked for what was
@@ -514,6 +549,9 @@ impl Window {
     fn leave_editing(&mut self) {
         self.editing = false;
         self.tools.begun = None;
+        if self.tabs.now(Workspace::Processing) == "edit" {
+            self.tabs.open(Workspace::Processing, "mesh");
+        }
         if self.view.tool.is_some_and(Tool::chooses) {
             self.view.pick_up(None);
         }
@@ -567,7 +605,10 @@ impl Window {
     /// Asks where to, then writes the model there. On a thread, as a big model takes seconds.
     fn save(&mut self, ctx: &egui::Context, kind: &'static str) {
         let host = self.host.clone();
-        self.store(ctx, self.scan_name(), kind, "", move |path| host.file(kind).and_then(|data| write(path, &data).map_err(|e| format!("Could not save {}: {e}", path.display()))));
+        // What is meant now, though another workspace may be open by the time the dialog closes.
+        let what = kind;
+        let kind = if kind == "points" { "ply" } else { kind };
+        self.store(ctx, self.scan_name(), kind, "", move |path| host.file(what).and_then(|data| write(path, &data).map_err(|e| format!("Could not save {}: {e}", path.display()))));
     }
 
     /// Saves a sheet of tags for printing.
@@ -614,10 +655,29 @@ impl Window {
         });
     }
 
+    /// Leaves the page one begins with for something that was pressed. True if that is there
+    /// already, and a press would close or stop it.
+    fn leave_first(&mut self, what: &str) -> bool {
+        self.first.open = false;
+        self.chooser = None;
+        match what {
+            "add" => self.adding.is_some(),
+            "calibrate" => {
+                self.calibrating = self.desk.busy();
+                self.calibrating
+            }
+            _ => false,
+        }
+    }
+
     fn act(&mut self, ctx: &egui::Context, what: &str) {
         let now = ctx.input(|i| i.time);
+        // These show something where the page one begins with is.
+        if self.first.open && ["open", "new", "fresh", "start", "scan", "from exstar", "show exstar", "processing", "inspection", "add", "cut", "measure", "calibrate", "refine", "back", "uncut"].contains(&what) && self.leave_first(what) {
+            return;
+        }
         // Another card takes its place.
-        if matches!(what, "scan" | "open" | "mesh" | "add" | "calibrate") {
+        if matches!(what, "scan" | "open" | "add" | "calibrate" | "show points") {
             self.leave_editing();
         }
         match what {
@@ -628,7 +688,7 @@ impl Window {
             "start" => self.send(now, if self.status.running() { "/stop" } else { "/start" }, ""),
             "scan" => {
                 self.calibrating &= self.desk.busy();
-                (self.chooser, self.ticking, self.making, self.adding) = (None, false, false, None);
+                (self.chooser, self.ticking, self.adding) = (None, false, None);
                 self.send(now, "/scan", if self.status.scan.on { "off" } else { "on" });
             }
             "new" => self.send(now, "/scan", "new"),
@@ -637,24 +697,93 @@ impl Window {
             "refine" => self.send(now, "/refine", ""),
             "uncut" => self.send(now, "/uncut", ""),
             "preferences" => self.prefs.toggle(&self.status),
+            "about" => self.about = true,
+            "keys" => self.prefs.open_page(&self.status, "prefs:page:Keys"),
+            "first" => {
+                // A press on the page is none on the view under it.
+                self.view.pick_up(None);
+                self.first.show(self.host.scans().1);
+            }
+            "fresh" if self.command("new").0 => self.send(now, "/scan", "new"),
             "open" => {
                 self.chooser = if self.chooser.is_some() { None } else { Some(self.host.scans()) };
-                (self.ticking, self.calibrating, self.making, self.adding) = (false, false, false, None);
+                (self.ticking, self.calibrating, self.adding) = (false, false, None);
             }
-            "mesh" => {
-                self.making = !self.making;
-                (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
+            "scanning" | "processing" | "inspection" => self.send(now, "/workspace", what),
+            // EXStar's model is the only thing there is.
+            "show mesh" | "show points" if self.status.shown() => {}
+            "show points" => self.send(now, "/result", if self.status.scan.points { "points" } else { "surface" }),
+            // Where there is none of the scan as it is now, one goes to make it.
+            "show mesh" if self.status.scan.mesh.as_ref().is_some_and(|m| m.current) => self.send(now, "/result", "mesh"),
+            "show mesh" => {
+                self.tabs.open(Workspace::Processing, "mesh");
+                self.send(now, "/workspace", "processing");
+            }
+            "table" => self.send(now, "/table", if self.status.scan.no_table { "keep" } else { "remove" }),
+            "ticks" => {
+                (self.chooser, self.calibrating, self.adding) = (None, self.calibrating && self.desk.busy(), None);
+                self.ticking = !self.ticking;
+            }
+            "across x" | "across y" | "across z" => self.measure.across(what),
+            "save cut" => self.save_cut(ctx),
+            "navigator" => self.prefs.open_page(&self.status, "prefs:page:Navigation"),
+            "view home" | "view fit" => {
+                self.big = None;
+                if what == "view fit" { self.view.fit(now) } else { self.view.home(now) }
+            }
+            "view held" if self.matching() => {}
+            "view held" => {
+                self.big = None;
+                if self.view.held { self.view.home(now) } else { self.view.hold(true) }
+            }
+            _ if what.starts_with("colour ") => {
+                if let Some(c) = COLOURS.iter().find(|c| what.ends_with(c.2)) {
+                    (self.view.colours, self.view.dirty) = (c.0, true);
+                }
+            }
+            "make mesh" => {
+                let edits = self.status.scan.edit.as_ref().map_or(0, |e| e.done);
+                if edits > 0 && !self.losing {
+                    // The card asks first.
+                    self.leave_editing();
+                    (self.chooser, self.ticking, self.calibrating, self.adding, self.losing) = (None, false, false, None, true);
+                    self.tabs.open(Workspace::Processing, "mesh");
+                    return;
+                }
+                let mut settings = self.make.clone();
+                if edits > 0 {
+                    settings.insert("lose_edits".into(), Value::Bool(true));
+                }
+                self.losing = false;
+                self.send_with(now, "/mesh", "", Value::Object(settings).to_string().as_bytes());
             }
             "edit" if self.editing => self.leave_editing(),
             "edit" => {
                 self.stop_looking(now);
-                (self.big, self.chooser, self.ticking, self.calibrating, self.making, self.adding) = (None, None, false, false, false, None);
+                (self.big, self.chooser, self.ticking, self.calibrating, self.adding) = (None, None, false, false, None);
                 self.editing = true;
                 self.view.pick_up(Some(self.tools.tool));
                 if self.status.scan.mesh.as_ref().is_some_and(|m| !m.shown) {
                     self.send(now, "/result", "mesh");
                 }
             }
+            "with brush" | "with lasso" | "with area" | "with piece" => {
+                let tool = match what {
+                    "with brush" => Tool::Brush,
+                    "with lasso" => Tool::Lasso,
+                    "with area" => Tool::Area,
+                    _ => Tool::Piece,
+                };
+                (self.tools.tool, self.tools.begun) = (tool, None);
+                self.view.pick_up(Some(tool));
+            }
+            "bridge" => {
+                let ends = self.view.tool == Some(Tool::Bridge);
+                self.tools.begun = None;
+                self.view.pick_up(Some(if ends { self.tools.tool } else { Tool::Bridge }));
+            }
+            "erase" => self.tools.send(edit::Press::Erase),
+            "find" => self.tools.send(edit::Press::Find(self.status.scan.edit.as_ref().is_none_or(|e| e.problems.is_none()))),
             "mesh undo" => self.tools.send(edit::Press::Undo),
             "mesh redo" => self.tools.send(edit::Press::Redo),
             "mesh delete" => self.tools.send(edit::Press::Delete),
@@ -662,23 +791,25 @@ impl Window {
                 self.big = None;
                 self.stop_looking(now);
                 self.adding = if self.adding.is_some() { None } else { Some(self.tree.all()) };
-                (self.chooser, self.ticking, self.calibrating, self.making) = (None, false, false, false);
+                (self.chooser, self.ticking, self.calibrating) = (None, false, false);
             }
             "calibrate" => {
                 self.stop_looking(now);
                 self.calibrating = !self.calibrating;
-                (self.big, self.chooser, self.ticking, self.making, self.adding) = (None, None, false, false, None);
+                (self.big, self.chooser, self.ticking, self.adding) = (None, None, false, None);
                 if !self.calibrating && self.desk.busy() {
                     self.send(now, "/calibrate/stop", "");
                 }
             }
+            // The tool is in hand as soon as one is there.
+            "measure" if self.status.workspace != Workspace::Inspection => self.send(now, "/workspace", "inspection"),
             "cut" | "measure" => {
                 let tool = if what == "cut" { Tool::Cut } else { Tool::Measure };
                 self.big = None;
                 self.view.pick_up(if self.view.tool == Some(tool) { None } else { Some(tool) });
             }
             "save" => {
-                let kind = prefs::KINDS.iter().find(|k| k.0 == self.prefs.save_as()).map_or("ply", |k| k.0);
+                let kind = self.save_kind();
                 self.act(ctx, kind);
             }
             "assistant" => {
@@ -686,6 +817,7 @@ impl Window {
                 self.chat.toggle(ctx, &mut |what, with| tell(&*host, notice, now, what, with));
             }
             "ply" => self.save(ctx, "ply"),
+            "points" => self.save(ctx, "points"),
             "stl" => self.save(ctx, "stl"),
             "obj" => self.save(ctx, "obj"),
             "asc" => self.save(ctx, "asc"),
@@ -705,49 +837,125 @@ impl Window {
     /// Whether a command can be used now, and why it is there.
     fn command(&self, id: &str) -> (bool, &'static str) {
         let can = |what| self.status.can(what);
+        let surface = self.status.surface();
+        // What is off says why.
+        let s = &self.status.scan;
+        let why = match () {
+            () if s.adding.is_some() => Some("Finish or leave adding the other scan first"),
+            () if s.job.is_some() => Some("Wait until the work on the scan is done, or cancel it"),
+            () if self.saving => Some("Another file is being saved"),
+            () if s.on => Some("Pause the scan first"),
+            () if !self.status.some() => Some("Open a scan first, or make one"),
+            () if self.status.shown() => Some("This is the finished model of an EXStar project, which stays as it is"),
+            () => None,
+        };
+        let when = |can: bool, tip: &'static str| (can, why.filter(|_| !can).unwrap_or(tip));
         match id {
             "start" if !self.status.scanner => (can(Do::Connect) && !self.saving, "Looks for the scanner again; the program starts anew for that"),
             "start" if self.desk.step == Step::Work => (false, "The calibration is being worked out"),
-            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" | "mesh" | "edit" | "add" if self.desk.busy() => (false, "Finish or stop the calibration first"),
+            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" | "processing" | "inspection" | "measure" | "make mesh" | "edit" | "add" | "ticks" if self.desk.busy() => (false, "Finish or stop the calibration first"),
             "calibrate" if self.status.scan.adding.is_some() => (false, "Finish or leave adding the other scan first"),
             "measure" if self.matching() => (false, "Mark the places on both scans first"),
             "add" if self.status.scan.on => (false, "Pause the scan first"),
-            "add" => (can(Do::Add) || self.adding.is_some(), "Makes one model of this scan and another one of the same object, such as of its other side"),
+            "add" => when(can(Do::Add) || self.adding.is_some(), "Makes one model of this scan and another one of the same object, such as of its other side"),
             "start" => (can(Do::Start), "Turns the scanner's lights and cameras on or off"),
             "scan" => (can(Do::Scan), "Space, or the middle button on the scanner: once to look, again to scan, again to pause; hold it to turn everything off"),
-            "new" => (can(Do::New), "Starts a new scan; the last one stays saved"),
-            "back" => (can(Do::Back), "Forgets the last 3 seconds of the scan"),
+            "fresh" => (!self.status.some() || can(Do::New), "Leaves what is open, which stays saved, for an empty space"),
+            "first" if self.status.running() => (false, "Turn the scanner off first"),
+            "first" => when(!self.status.scan.on && self.status.scan.job.is_none(), "New scan, saved scans and the last ones with a picture"),
+            "new" => when(can(Do::New), "Starts a new scan; the last one stays saved"),
+            "back" => when(can(Do::Back), "Forgets the last 3 seconds of the scan"),
             "gaps" if self.status.scan.on && !self.status.scan.resting => (false, "Pause the scan first"),
-            "gaps" => (can(Do::Gaps) || self.status.scan.checking, "Marks where too little was seen, and says where to go on. Press again to hide it"),
-            "refine" => (can(Do::Refine), "Finds better places for all frames of this scan together, then builds the model again with the detail chosen"),
-            "mesh" if self.status.scan.on => (false, "Pause the scan first"),
-            // Once open it can be closed again.
-            "mesh" => (can(Do::Mesh) || self.making, "Makes one clean surface of all that was scanned"),
-            "edit" if !self.editing && !can(Do::Edit) => (false, if self.status.scan.on { "Pause the scan first" } else { "Press Mesh first: this works on the mesh you make" }),
+            "gaps" => when(can(Do::Gaps) || self.status.scan.checking, "Marks where too little was seen, and says where to go on. Press again to hide it"),
+            "refine" => when(can(Do::Refine), "Finds better places for all frames of this scan together, then builds the model again with the detail chosen"),
+            "processing" | "inspection" | "measure" if self.status.scan.on => (false, "Pause scanning first"),
+            "scanning" | "inspection" | "measure" if self.status.scan.adding.is_some() => (false, "Finish or leave adding the other scan first"),
+            "scanning" => (true, "The scanner, and scanning"),
+            "processing" => (true, "From the points to the finished mesh. Turns the lights off"),
+            "inspection" => (true, "Looking at the result and measuring it. Turns the lights off"),
+            "make mesh" => when(can(Do::Mesh), "Makes one clean surface of all that was scanned, with the settings at the left"),
+            // The points alone have a kind of their own.
+            "ply" | "obj" | "glb" if can(Do::Save) && !surface => (false, "This needs a surface; make the mesh first"),
+            "cut" if self.status.finished() && !self.status.shown() => (false, "Show the points first: this cuts the scan, not the mesh"),
+            "table" => when(can(Do::Table), if s.no_table { "Shows the flat surface the object stands on again" } else { "Leaves out the flat surface the object stands on" }),
+            "ticks" => (true, "Which stickers and numbered tags are looked for, and sheets of tags to print"),
+            "across x" | "across y" | "across z" => when(can(Do::Measure) && !s.on, "Cuts the model there with a flat plane and shows the outline. The model stays whole"),
+            "save cut" if self.measure.axis().is_none() => (false, "Cut across X, Y or Z first"),
+            "save cut" => when(self.measure.ready() && !self.saving, "Saves the outline as a drawing in mm (DXF), for CAD programs"),
+            "navigator" => (true, "What stands in the corner of the 3D view, and where"),
+            "view home" => (true, "Back to the first view"),
+            "view fit" => (true, "Everything there is, as large as it fits"),
+            "view held" => (!self.matching(), "From where the scanner is"),
+            "colour plain" => (true, "Grey, so that the shape is seen best"),
+            "colour camera" => (true, "The colours the scanner's camera saw"),
+            "colour quality" => (true, "How well each place was seen: red is little, green is well"),
+            "colour distance" => (true, "How far the scanner is from what it sees now"),
+            "edit" if !self.editing && !can(Do::Edit) => (false, if s.on { "Pause the scan first" } else { "Make the mesh first: this works on the mesh" }),
             "edit" => (true, "Choose parts of the mesh and take them away"),
-            "mesh undo" => (can(Do::Edit) && self.status.scan.edit.as_ref().is_some_and(|e| e.done > 0), ""),
-            "mesh redo" => (can(Do::Edit) && self.status.scan.edit.as_ref().is_some_and(|e| e.undone > 0), ""),
-            "mesh delete" => (self.editing && can(Do::Edit) && self.status.scan.edit.as_ref().is_some_and(|e| e.chosen > 0), ""),
-            "cut" => (can(Do::Cut), "Draw around what should go"),
-            "uncut" => (can(Do::Uncut), "Brings back what the last cut took away (Ctrl+Z)"),
-            "measure" => (can(Do::Measure), "Distance between two points of the model"),
-            "open" => (can(Do::Open), "Opens a saved scan (Ctrl+O)"),
-            "from exstar" => (can(Do::Open) && !self.saving, "Makes a new scan from the frames of an EXStar project, to refine it or go on with it. The project stays as it is"),
-            "show exstar" => (can(Do::Open) && !self.saving, "Shows the finished model EXStar made, to look at, measure and save"),
+            "mesh undo" | "mesh redo" if self.status.workspace != Workspace::Processing => (false, "The mesh is edited in Processing"),
+            "mesh undo" => when(can(Do::Edit) && s.edit.as_ref().is_some_and(|e| e.done > 0), "Takes back the last edit of the mesh (Ctrl+Z)"),
+            "mesh redo" => when(can(Do::Edit) && s.edit.as_ref().is_some_and(|e| e.undone > 0), "Does it again (Ctrl+Y)"),
+            "mesh delete" | "erase" if self.editing && !s.edit.as_ref().is_some_and(|e| e.chosen > 0) => (false, "Choose a part of the mesh first"),
+            "mesh delete" => when(self.editing && can(Do::Edit), "Takes what is chosen out of the mesh, which leaves a hole (Del)"),
+            "erase" => when(self.editing && can(Do::Edit), "Takes what is chosen away and lets the surface around it go on there"),
+            "find" => when(self.editing && can(Do::Edit), "Marks every hole, bad spot and loose bit on the mesh. Press again to hide the marks"),
+            "with brush" => when(self.editing && can(Do::Edit), "Paint over the mesh to choose"),
+            "with lasso" => when(self.editing && can(Do::Edit), "Draw around what you want to choose"),
+            "with area" => when(self.editing && can(Do::Edit), "Press a flat place to choose all of it"),
+            "with piece" => when(self.editing && can(Do::Edit), "Press a loose piece to choose all of it"),
+            "bridge" => when(self.editing && can(Do::Edit), "Lays a strip across a long hole, which leaves two smaller ones"),
+            "cut" => when(can(Do::Cut), "Draw around what should go"),
+            "uncut" if self.status.workspace != Workspace::Processing => (false, "Cuts are undone in Processing"),
+            "uncut" if !can(Do::Uncut) && self.status.scan.adding.is_none() => (false, "Nothing is cut away"),
+            "uncut" => when(can(Do::Uncut), "Brings back what the last cut took away (Ctrl+Z)"),
+            "measure" => when(can(Do::Measure), "Distances, size, surface and volume of the model, and cross-sections"),
+            "open" => when(can(Do::Open), "Opens a saved scan (Ctrl+O)"),
+            "from exstar" => when(can(Do::Open) && !self.saving, "Makes a new scan from the frames of an EXStar project, to refine it or go on with it. The project stays as it is"),
+            "show exstar" => when(can(Do::Open) && !self.saving, "Shows the finished model EXStar made, to look at, measure and save"),
             "to exstar" if !self.desk.scanner => (false, "Needs the scanner's calibration: connect the scanner and start the program again"),
-            "to exstar" => (can(Do::ToExstar) && !self.saving, "Saves the scan with all its frames as a new EXStar project"),
+            "to exstar" => when(can(Do::ToExstar) && !self.saving, "Saves the scan with all its frames as a new EXStar project"),
             "calibrate" => (true, "Checks how exactly the scanner measures, and helps to calibrate it"),
-            "save" => self.command(self.prefs.save_as()),
-            "save menu" => (can(Do::Save) && !self.saving, "Saves the points or the model as a file: choose the kind"),
-            "ply" | "obj" => (can(Do::Save) && !self.saving, "Saves the model as a file, with its colours"),
-            "asc" => (can(Do::Save) && !self.saving, "Saves the points as plain text, one in each line"),
-            "stl" if self.status.scan.points && !can(Do::SaveStl) => (false, if self.status.scan.make.is_some() { "STL holds triangles; press Mesh first" } else { "STL holds triangles; choose Surface for it" }),
-            "3mf" | "photos" if can(Do::Save) && !can(Do::SaveStl) => (false, if self.status.scan.make.is_some() { "This needs a surface; press Mesh first" } else { "This needs a surface; choose Surface for it" }),
-            "3mf" => (can(Do::SaveStl) && !self.saving, "Saves the shape for the programs of 3D printers"),
-            "glb" => (can(Do::Save) && !self.saving, "Saves the model with the scan's photos on it, all in one file, for viewers and Blender"),
-            "photos" => (can(Do::SaveStl) && !self.saving, ""),
-            "stl" => (can(Do::SaveStl) && !self.saving, "Saves the model as a file for 3D printing"),
+            "save" => self.command(self.save_kind()),
+            "save as" => when(can(Do::Save) && !self.saving, "Saves the mesh or the points as a file"),
+            "ply" | "obj" => when(can(Do::Save) && !self.saving, "Saves the model as a file, with its colours"),
+            "points" => when(can(Do::Save) && !self.saving, "Saves the scanned points with their colours"),
+            "asc" => when(can(Do::Save) && !self.saving, "Saves the points as plain text, one in each line"),
+            "stl" | "3mf" | "photos" if can(Do::Save) && !surface => (false, "This needs a surface; make the mesh first"),
+            "3mf" => when(can(Do::SaveStl) && !self.saving, "Saves the shape for the programs of 3D printers"),
+            "glb" => when(can(Do::Save) && !self.saving, "Saves the model with the scan's photos on it, all in one file, for viewers and Blender"),
+            "photos" => when(can(Do::SaveStl) && !self.saving, "Saves the shape with the scan's photos on it, as three files that belong together"),
+            "stl" => when(can(Do::SaveStl) && !self.saving, "Saves the model as a file for 3D printing"),
             _ => (true, ""),
+        }
+    }
+
+    /// What can be saved, and how it is called: first the kinds for a surface, then those for the
+    /// points and for going on elsewhere.
+    fn kinds(&self) -> [Vec<(&'static str, &'static str)>; 2] {
+        let mut mesh = vec![("stl", "STL, for 3D printing"), ("3mf", "3MF, for 3D printing"), ("obj", "OBJ, with colours"), ("photos", "OBJ with photos"), ("glb", "GLB with photos"), ("ply", "PLY, with colours")];
+        if self.status.scan.saves.is_none() {
+            mesh.retain(|k| !["3mf", "photos", "glb"].contains(&k.0));
+        }
+        [mesh, vec![("points", "Points as PLY, with colours"), ("asc", "Points as ASC, plain text"), ("to exstar", "A project for EXStar")]]
+    }
+
+    /// The entries of a menu for that.
+    fn save_items(&self, before: &str) -> Vec<Item> {
+        let preferred = self.save_kind();
+        let entry = |(id, label): (&str, &str)| {
+            let (can, why) = self.command(id);
+            let item = Item::action(id, &format!("{before}{label}"), "save").on_if(can).off_because(Some(why.to_string()).filter(|w| !can && !w.is_empty()));
+            if id == preferred { item.key("Ctrl+S") } else { item }
+        };
+        let [mesh, points] = self.kinds();
+        mesh.into_iter().map(entry).chain([Item::sep()]).chain(points.into_iter().map(entry)).collect()
+    }
+
+    /// What Ctrl+S saves: the kind chosen in Preferences, or the points while there is nothing else.
+    fn save_kind(&self) -> &'static str {
+        match prefs::KINDS.iter().find(|k| k.0 == self.prefs.save_as()).map_or("ply", |k| k.0) {
+            "ply" if !self.status.surface() => "points",
+            kind => kind,
         }
     }
 
@@ -767,30 +975,24 @@ impl Window {
             };
             item(ui, &mut x, "line", Control::Separator, "");
             let file = item(ui, &mut x, "file", Control::File { label: "File", enabled: true, open: false }, "");
-            let entry = |id: &str, label: &str, icon: &str| Item::action(id, label, icon).on_if(self.command(id).0);
+            let entry = |id: &str, label: &str, icon: &str| {
+                let (can, why) = self.command(id);
+                Item::action(id, label, icon).on_if(can).off_because(Some(why.to_string()).filter(|_| !can))
+            };
             let mut items = vec![
+                entry("first", "Start page", "home"),
                 entry("new", "New scan", "fresh"),
                 entry("open", "Open a saved scan…", "folder").key("Ctrl+O"),
                 entry("from exstar", "Open an EXStar project…", "folder"),
                 entry("show exstar", "Show EXStar's model…", "folder"),
                 Item::sep(),
-                entry("ply", "Save as PLY…", "save"),
-                entry("stl", "Save as STL…", "save"),
-                entry("obj", "Save as OBJ…", "save"),
-                entry("asc", "Save as ASC…", "save"),
-                entry("to exstar", "Save for EXStar…", "save"),
             ];
-            // Between the other files and EXStar.
-            let more = [("3mf", "Save as 3MF…"), ("glb", "Save as GLB with photos…"), ("photos", "Save as OBJ with photos…")];
-            let at = items.len() - 1;
-            let preferred = self.prefs.save_as().to_string();
-            items.splice(at..at, more.into_iter().filter(|_| self.status.scan.saves.is_some()).map(|(id, label)| entry(id, label, "save")));
-            items = items.into_iter().map(|i| if i.id == preferred { i.key("Ctrl+S") } else { i }).collect();
-            items.extend([Item::sep(), entry("preferences", "Preferences…", "settings").key("Ctrl+,")]);
+            items.extend(self.save_items("Save as "));
+            items.extend([Item::sep(), entry("preferences", "Preferences…", "settings").key("Ctrl+,"), entry("about", "About", "help")]);
             chosen = Menu::button_items(&file, &items).map(|i| i.id);
-            for (id, icon, tip) in [("open", "folder", "Open a saved scan"), ("save", "save", "Save the model (Ctrl+S)"), ("uncut", "undo", "Undo the last cut")] {
+            for (id, icon, tip) in [("open", "folder", "Open a saved scan"), ("save", "save", "Save the model (Ctrl+S)"), (if self.edited() { "mesh undo" } else { "uncut" }, "undo", if self.edited() { "Takes back the last edit of the mesh (Ctrl+Z)" } else { "Undo the last cut (Ctrl+Z)" }), ("mesh redo", "redo", "Does the edit of the mesh again (Ctrl+Y)")] {
                 let (enabled, why) = self.command(id);
-                let tip = if id == "save" && !enabled && self.status.can(Do::Save) && !self.saving { why } else { tip };
+                let tip = if enabled { tip } else { why };
                 if item(ui, &mut x, &format!("{id} icon"), Control::Icon { icon, size: 16.0, enabled }, tip).clicked() && enabled {
                     chosen = Some(id.to_string());
                 }
@@ -841,6 +1043,46 @@ impl Window {
         }
     }
 
+    /// The button at the left of the toolbar, with the list of the workspaces.
+    fn switcher(&mut self, ui: &mut Ui, rect: Rect) {
+        let t = Tokens::get();
+        let now = self.status.workspace;
+        let place = &PLACES[now as usize];
+        let accent = TabAccent::for_ramp(&t, place.ramp).color;
+        let chosen = card(ui, "switcher", rect, Surface::Chrome, |ui| {
+            let over = ui.rect_contains_pointer(rect);
+            app_bar::switcher(ui, &Switcher { name: place.name, caption: "Workspace", icon: place.icon, tip: "", open: over, floating: true, labels: true, folded: false, stage: false, accent, handle_rect: "w:rect", handle_target: "w:target" }, rect);
+            // The kit's button says only that it was pressed; the list needs to know where.
+            let response = ui.interact(rect, Id::unique("workspaces"), Sense::click()).backing_on_hover_text("Change workspace");
+            let items = PLACES.iter().enumerate().map(|(k, p)| {
+                let (can, why) = self.command(p.id);
+                let about = if can { p.about } else { why };
+                let tabs: Vec<_> = p.tabs.iter().map(|t| t.1).collect();
+                let detail = ItemDetail { lines: vec![about.into(), tabs.join(" · ")], badge: Some("Current".to_string()).filter(|_| k == now as usize), ramp: Some(p.ramp) };
+                Item::action(p.id, p.name, p.icon).on_if(can).detail(detail)
+            });
+            let items: Vec<_> = [Item::heading("Change workspace")].into_iter().chain(items).collect();
+            Menu::button_items(&response, &items).map(|i| i.id)
+        });
+        if let Some(id) = chosen.filter(|id| *id != *place.id) {
+            self.act(&ui.ctx().clone(), &id);
+        }
+    }
+
+    /// One of the tabs was pressed. Those for the points and the mesh show what they are for.
+    fn open_tab(&mut self, ctx: &egui::Context, id: &str) {
+        self.tabs.open(self.status.workspace, id);
+        if self.editing && id != "edit" {
+            self.leave_editing();
+        }
+        match id {
+            "edit" if !self.editing && self.command("edit").0 => self.act(ctx, "edit"),
+            "points" if self.status.finished() => self.act(ctx, "show points"),
+            "mesh" if !self.status.finished() && self.status.scan.mesh.as_ref().is_some_and(|m| m.current) => self.act(ctx, "show mesh"),
+            _ => {}
+        }
+    }
+
     fn ribbon(&mut self, ui: &mut Ui, rect: Rect) {
         let t = Tokens::get();
         let s = &self.status;
@@ -864,52 +1106,78 @@ impl Window {
             app_paints: false,
             covers: &[],
         };
-        let saves: Vec<Item> = {
-            let more = self.status.scan.saves.is_some();
-            let kinds = [
-                ("ply", "PLY, with colours…", true),
-                ("asc", "ASC, points as text…", true),
-                ("stl", "STL, for 3D printing…", true),
-                ("obj", "OBJ…", true),
-                ("3mf", "3MF, for 3D printers…", more),
-                ("glb", "GLB with photos…", more),
-                ("photos", "OBJ with photos…", more),
-                ("to exstar", "A project for EXStar…", true),
-            ];
-            kinds.into_iter().filter(|k| k.2).map(|(id, label, _)| Item::action(id, label, "save").on_if(self.command(id).0)).collect()
+        let open = button("open", "Open Scan", "open", self.chooser.is_some());
+        let save = || button("save as", "Save", "export", false);
+        let place = &PLACES[s.workspace as usize];
+        let tab = self.tabs.now(s.workspace);
+        let colour = |k: usize, label, icon| {
+            let id = ["colour plain", "colour camera", "colour quality", "colour distance"][k];
+            button(id, label, icon, self.view.colours == COLOURS[k].0)
         };
-        let row = ribbon::Row {
-            groups: vec![
-                group("Scanner", "lamp", vec![button("start", if !s.scanner { "Connect" } else if running { "Stop" } else { "Start" }, if running { "stop" } else { "lamp" }, false), button("calibrate", "Calibrate", "target", self.calibrating)]),
+        let with = |id, label, icon, tool| button(id, label, icon, self.view.tool == Some(tool));
+        let across = |k: usize, label| button(["across x", "across y", "across z"][k], label, "section", self.measure.axis() == Some(k));
+        let mut groups = match tab {
+            "scan" => vec![
+                group("Scanner", "lamp", vec![button("start", if !s.scanner { "Connect" } else if running { "Stop" } else { "Start" }, if running { "stop" } else { "lamp" }, false)]),
                 group(
                     "Scan",
                     "scan",
-                    [
+                    vec![
                         button("scan", s.scan_label(), if s.scan.on { "pause" } else { "scan" }, s.scan.on),
                         button("back", "Take Back", "back", false),
                         button("gaps", "Find Gaps", "gaps", s.scan.checking),
-                        button("refine", "Refine", "refine", false),
-                    ]
-                    .into_iter()
-                    .chain(s.scan.adds.then(|| button("add", "Add Scan", "add", self.adding.is_some() || s.scan.adding.is_some())))
-                    .chain([button("new", "New Scan", "fresh", false), button("open", "Open Scan", "open", self.chooser.is_some())])
-                    .collect(),
+                    ],
                 ),
-                group(
-                    "Model",
-                    "cut",
-                    self.status.scan.make.iter().flat_map(|_| [button("mesh", "Mesh", "mesh", self.making), button("edit", "Edit", "edit", self.editing)]).chain([
-                        button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)),
-                        button("uncut", &uncut, "undo", false),
-                        button("measure", "Measure", "measure", self.view.tool == Some(Tool::Measure)),
-                    ]).collect(),
-                ),
-                // One button that opens the kinds of file; a row of seven alike was too much.
-                group("Save", "export", vec![button("save menu", "Save", "export", false)]),
+                group("File", "export", vec![button("new", "New Scan", "fresh", false), open]),
             ],
+            "setup" => vec![
+                group("Markers", "markers", vec![button("ticks", "Stickers and Tags", "markers", self.ticking)]),
+                group("Scanner", "target", vec![button("calibrate", "Calibrate", "target", self.calibrating)]),
+            ],
+            "points" => vec![
+                group(
+                    "Improve",
+                    "refine",
+                    [button("refine", "Refine", "refine", false)]
+                        .into_iter()
+                        .chain(s.scan.adds.then(|| button("add", "Add Scan", "add", self.adding.is_some() || s.scan.adding.is_some())))
+                        .collect(),
+                ),
+                group("Clean Up", "cut", vec![button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)), button("uncut", &uncut, "undo", false), button("table", "Hide Table", "table", s.scan.no_table)]),
+                group("File", "export", vec![open, save()]),
+            ],
+            "edit" => vec![
+                group("Choose", "edit", vec![with("with brush", "Paint", "edit", Tool::Brush), with("with lasso", "Draw Around", "lasso", Tool::Lasso), with("with area", "Area", "area", Tool::Area), with("with piece", "Loose Piece", "piece", Tool::Piece)]),
+                group("Chosen Part", "delete", vec![button("mesh delete", "Delete", "delete", false), button("erase", "Erase and Fill", "fill", false)]),
+                group("Repair", "gaps", vec![button("find", "Find Problems", "gaps", s.scan.edit.as_ref().is_some_and(|e| e.problems.is_some())), with("bridge", "Bridge", "bridge", Tool::Bridge)]),
+                group("Steps", "undo", vec![button("mesh undo", "Undo", "undo", false), button("mesh redo", "Redo", "redo", false)]),
+                group("File", "export", vec![save()]),
+            ],
+            "mesh" => vec![
+                group("Mesh", "mesh", vec![button("make mesh", if s.scan.mesh.is_some() { "Make Again" } else { "Make Mesh" }, "mesh", false)]),
+                group("File", "export", vec![open, save()]),
+            ],
+            "measure" => vec![
+                group("Distance", "measure", vec![button("measure", "Two Points", "measure", self.view.tool == Some(Tool::Measure))]),
+                group("Cross-Section", "section", vec![across(0, "Across X"), across(1, "Across Y"), across(2, "Across Z"), button("save cut", "Save DXF", "export", false)]),
+                group("File", "export", vec![open, save()]),
+            ],
+            _ => vec![
+                group("Look", "eye", vec![button("view home", "Home", "home", false), button("view fit", "Show All", "fit", false), button("view held", "From Scanner", "handheld", self.view.held)]),
+                group("Colours", "colours", vec![colour(0, "Plain", "box"), colour(1, "Camera", "camera"), colour(2, "Quality", "eye"), colour(3, "Distance", "measure")]),
+                group("Corner", "axes", vec![button("navigator", "Navigator", "axes", false)]),
+            ],
+        };
+        // In a narrow window the kinds stand in the menu of the group themselves.
+        for file in groups.iter_mut().filter(|g| g.more.iter().any(|i| i.id == "save as")) {
+            file.more.retain(|i| i.id != "save as");
+            file.more.extend(self.save_items("Save as "));
+        }
+        let row = ribbon::Row {
+            groups,
             labels: true,
             small_icons: false,
-            accent: TabAccent::for_ramp(&t, AccentRamp::Main),
+            accent: TabAccent::for_ramp(&t, place.ramp),
             exit: false,
             reveal: None,
             more_tip: "More",
@@ -933,18 +1201,32 @@ impl Window {
                 drag_remove: "r:remove",
             },
         };
-        let out = card(ui, "ribbon", rect, Surface::Chrome, |ui| ribbon::show(ui, &row, rect.shrink(ribbon::CARD_INSET), &mut |_| None));
+        let tabs = ribbon::Tabs {
+            tabs: place.tabs.iter().map(|(id, label)| ribbon::Tab { id, label, accent: row.accent, contextual: false, aliases: &[] }).collect(),
+            active: tab,
+            add: None,
+            menu_open_from: &|_| false,
+            search_width: 0.0,
+            buttons: Vec::new(),
+            floating: true,
+            underline: None,
+            handles: ribbon::TabHandles { tab: "t:tab:", tab_rect: "t:rect:", add: "t:add", action: "t:run:" },
+        };
+        let (upper, lower) = rect.split_top_bottom_at_y(rect.top() + ribbon::TAB_ROW_HEIGHT);
+        let (opened, out) = card(ui, "ribbon", rect, Surface::Chrome, |ui| (ribbon::tabs(ui, &tabs, upper).actions, ribbon::show(ui, &row, lower.shrink(ribbon::CARD_INSET), &mut |_| None)));
+        let opened = opened.into_iter().find_map(|a| if let ribbon::TabAction::Select { index, already: false } = a { Some(place.tabs[index].0) } else { None });
         let mut kind = None;
         for drawn in out.buttons {
             if let Some(id) = row.groups.get(drawn.group).and_then(|g| g.buttons.get(drawn.index)).map(|b| b.id) {
-                if id == "save menu" {
-                    kind = Menu::button_items(&drawn.response, &saves).map(|i| i.id).or(kind);
-                }
                 let tip = match (id, &self.status.scan.unavailable) {
                     ("scan", Some(why)) => format!("Scanning needs a graphics card: {why}"),
                     _ => self.command(id).1.to_string(),
                 };
-                drawn.response.backing_on_hover_text(tip.clone()).backing_on_disabled_hover_text(tip);
+                let response = drawn.response.backing_on_hover_text(tip.clone()).backing_on_disabled_hover_text(tip);
+                if id == "save as" {
+                    let items = self.save_items("");
+                    kind = Menu::button_items(&response, &items).map(|i| i.id);
+                }
             }
         }
         drop(row);
@@ -959,6 +1241,9 @@ impl Window {
         if let Some(item) = out.menu_picked.first() {
             self.act(&ui.ctx().clone(), &item.id);
         }
+        if let Some(id) = opened {
+            self.open_tab(&ui.ctx().clone(), id);
+        }
     }
 
     fn settings(&mut self, ui: &mut Ui, bounds: Rect) {
@@ -969,11 +1254,6 @@ impl Window {
         let mut sent: Vec<(&str, String)> = Vec::new();
         Panel::workspace(ui, options, &mut "left".to_string(), &mut width, |ui| fitted(ui, bounds, &mut height, |ui| {
             let s = self.status.clone();
-            let segments = |ui: &mut Ui, label: &str, now: Option<usize>, names: &[&str], tip: &str| {
-                let mut at = now.unwrap_or(usize::MAX);
-                ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, label, |ui| ui_kit::segmented(ui, &mut at, names, Segments::default())));
-                (Some(at) != now && at < names.len()).then_some(at)
-            };
             ui_kit::section_heading(ui, "Scan");
             if let Some(k) = segments(ui, "Detail, mm", DETAILS.iter().position(|d| *d == s.scan.next_spacing), &["0.5", "1", "2"], "Finer detail fills up sooner. Used by the next new scan, and by Refine") {
                 sent.push(("/detail", DETAILS[k].to_string()));
@@ -1013,27 +1293,6 @@ impl Window {
             if brightness != s.brightness {
                 sent.push(("/brightness", brightness.to_string()));
             }
-            section(ui, "Model");
-            ui.add_enabled_ui(s.can(Do::Result), |ui| {
-                // The mesh can be shown once there is one that fits the scan.
-                let mesh = s.scan.mesh.as_ref().filter(|m| m.current);
-                let names = &["Points", "Surface", "Mesh"][..if mesh.is_some() { 3 } else { 2 }];
-                let now = if mesh.is_some_and(|m| m.shown) { 2 } else { usize::from(!s.scan.points) };
-                if let Some(k) = segments(ui, "Show", Some(now), names, "The points alone, a quick surface, or the mesh you made") {
-                    sent.push(("/result", ["points", "surface", "mesh"][k].into()));
-                }
-            });
-            ui.add_enabled_ui(s.can(Do::Holes), |ui| {
-                if let Some(k) = segments(ui, "Holes", HOLES.iter().position(|h| *h == s.scan.holes), &["Keep", "Small", "All"], "Which holes of the surface are filled") {
-                    sent.push(("/holes", HOLES[k].into()));
-                }
-            });
-            ui.add_enabled_ui(s.can(Do::Table), |ui| {
-                let mut hidden = s.scan.no_table;
-                if ui_kit::checkbox(ui, "Hide table", &mut hidden).backing_on_hover_text("Leaves out the flat surface the object stands on").changed() {
-                    sent.push(("/table", if hidden { "remove" } else { "keep" }.into()));
-                }
-            });
             // With the lights off there is nothing to tell of now.
             if s.running() {
                 section(ui, "Now");
@@ -1145,34 +1404,87 @@ impl Window {
         }
     }
 
-    /// The card that makes a mesh.
-    fn mesh(&mut self, ui: &mut Ui, bounds: Rect) {
+    /// The card for the way from the points to a mesh.
+    fn process(&mut self, ui: &mut Ui, bounds: Rect) {
         let now = ui.input(|i| i.time);
-        let (mut back, mut pressed) = (false, false);
-        let s = &self.status.scan;
-        let (ready, job) = (self.status.can(Do::Mesh) && !self.desk.busy(), s.job.as_ref().filter(|j| j.0.contains("mesh")).map(|j| j.1));
-        let edits = s.edit.as_ref().map_or(0, |e| e.done);
-        self.losing &= edits > 0 && ready;
-        let mut answer = None;
-        left_card(ui, bounds, ["mesh", "Mesh", "mesh"], (&mut self.settings_width, &mut self.settings_height), |ui| {
-            back = back_button(ui);
+        let (mut pressed, mut sent, mut answer) = (false, Vec::new(), None);
+        let edits = self.status.scan.edit.as_ref().map_or(0, |e| e.done);
+        self.losing &= edits > 0 && self.status.can(Do::Mesh);
+        let status = &self.status;
+        let s = &status.scan;
+        let (some, theirs) = (status.some(), status.shown());
+        let (ready, job) = (status.can(Do::Mesh) && !self.desk.busy(), s.job.as_ref().filter(|j| j.0.contains("mesh")).map(|j| j.1));
+        let tab = self.tabs.now(Workspace::Processing);
+        let mesh = self.losing || tab == "mesh" || tab == "edit" || tab == "view" && status.finished();
+        let title = if mesh { ["make", "Mesh", "mesh"] } else { ["points", "Points", "points"] };
+        left_card(ui, bounds, title, (&mut self.settings_width, &mut self.settings_height), |ui| {
+            if theirs || !some {
+                let why = if theirs { "This is the finished model of an EXStar project. It stays as it is; you can measure and save it." } else { "Open a saved scan, or scan something first. Then make its mesh here." };
+                ui_kit::status_line(ui, why, StatusTone::Dim);
+                return;
+            }
             if self.losing {
                 answer = edit::losing(ui, edits);
-            } else {
+                return;
+            }
+            if mesh {
                 pressed = make::panel(ui, &mut self.make, s.mesh.as_ref(), s.spacing, ready, job);
+                return;
+            }
+            let was = usize::from(!s.points);
+            let mut at = was;
+            ui_kit::with_row_label_tooltip(ui, "What you see of the scan: its points, or a quick surface over them. For the finished one, go to Mesh", |ui| {
+                ui_kit::row(ui, "Show", |ui| ui_kit::segmented(ui, &mut at, &["Points", "Surface"], Segments::default()))
+            });
+            if at != was {
+                sent.push(("/result", ["points", "surface"][at].to_string()));
+            }
+            if let Some(k) = segments(ui, "Refine to, mm", DETAILS.iter().position(|d| *d == s.next_spacing), &["0.5", "1", "2"], "How fine the points are after the next Refine, and in the next new scan") {
+                sent.push(("/detail", DETAILS[k].to_string()));
+            }
+            // Of the quick surface; the mesh has its own.
+            if at == 1 {
+                ui.add_enabled_ui(status.can(Do::Holes), |ui| {
+                    if let Some(k) = segments(ui, "Holes", HOLES.iter().position(|h| *h == s.holes), &["Keep", "Small", "All"], "Which holes of the quick surface are filled") {
+                        sent.push(("/holes", HOLES[k].into()));
+                    }
+                });
             }
         });
-        if pressed && edits > 0 {
-            self.losing = true;
-        } else if pressed || answer == Some(true) {
-            let mut settings = self.make.clone();
-            if answer.is_some() {
-                settings.insert("lose_edits".into(), Value::Bool(true));
-            }
-            self.send_with(now, "/mesh", "", Value::Object(settings).to_string().as_bytes());
+        for (path, query) in sent {
+            self.send(now, path, &query);
         }
-        self.losing &= answer.is_none() && !back;
-        self.making = !back;
+        self.losing &= answer != Some(false);
+        if pressed || answer == Some(true) {
+            self.act(&ui.ctx().clone(), "make mesh");
+        }
+    }
+
+    /// The card that measures.
+    fn measures(&mut self, ui: &mut Ui, bounds: Rect) {
+        if let Some(m) = self.status.scan.model.filter(|_| !self.status.scan.on) {
+            self.measure.follow(&self.host, ui.ctx(), m.version);
+        }
+        let mut save = false;
+        let (between, can_save) = (self.view.distance_between(), !self.saving);
+        left_card(ui, bounds, ["measure", "Measure", "measure"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+            if !self.status.some() {
+                ui_kit::status_line(ui, "Open a saved scan, or scan something first.", StatusTone::Dim);
+                return;
+            }
+            save = self.measure.panel(ui, between, &self.status.scan, self.view.tool == Some(Tool::Measure), self.status.finished(), can_save);
+        });
+        if save {
+            self.save_cut(&ui.ctx().clone());
+        }
+    }
+
+    /// Asks where to, then saves the outline that is drawn.
+    fn save_cut(&mut self, ctx: &egui::Context) {
+        if let Some((at, work)) = self.measure.save() {
+            let host = self.host.clone();
+            self.store(ctx, format!("{} {at}", self.scan_name()), "dxf", "", move |path| work(&*host, path));
+        }
     }
 
     /// The card that works on the mesh.
@@ -1293,7 +1605,11 @@ impl Window {
 
     /// How wide the cards on the right are.
     fn right_width(&self) -> f32 {
-        if self.chat.open { self.chat.width } else { self.pictures_width }
+        match () {
+            () if self.chat.open => self.chat.width,
+            () if self.status.scanning() => self.pictures_width,
+            () => 0.0,
+        }
     }
 
     fn picture(&self, ui: &mut Ui, k: usize, label: &str, width: f32) -> egui::Response {
@@ -1386,7 +1702,7 @@ impl Window {
     fn gaps(&self) -> Option<String> {
         let s = &self.status;
         match s.thin() {
-            _ if !s.scan.checking || self.calibrating || self.making => None,
+            _ if !s.scan.checking || self.calibrating || !s.scanning() => None,
             Some(thin) => Some(thin.advice.clone()).filter(|a| !a.is_empty()),
             // On a large scan this takes some seconds.
             None if s.scan.thin.is_none() => Some("Looking for gaps…".into()),
@@ -1477,7 +1793,7 @@ impl Window {
         }
     }
 
-    fn navigation(&mut self, ui: &mut Ui, bottom: Pos2, now: f64) {
+    fn navigation(&mut self, ui: &mut Ui, bottom: Pos2) {
         let colours = COLOURS.iter().find(|c| c.0 == self.view.colours).unwrap_or(&COLOURS[0]);
         let metrics = ui_kit::NavigationMetrics::for_size(ui_kit::NavigationSize::Regular);
         let buttons = [("home", "Home view", "home", false, false), ("fit", "Show everything", "fit", false, false), ("held", "From the scanner", "handheld", self.view.held, false), ("colours", colours.1, "colours", false, true)];
@@ -1487,6 +1803,7 @@ impl Window {
         let inset = ui_kit::NAV_BORDER + ui_kit::NAV_PADDING;
         let total = buttons.iter().map(|b| wide(b.4) + ui_kit::NAV_GAP).sum::<f32>() - ui_kit::NAV_GAP + 2.0 * inset;
         let rect = Rect::from_min_size(bottom - vec2((total / 2.0).round(), metrics.height()), vec2(total, metrics.height()));
+        let mut pressed = None;
         egui::Area::new(Id::unique("navigation")).order(egui::Order::Middle).movable(false).fixed_pos(rect.min).show(ui.ctx(), |ui| {
             ui.allocate_rect(rect, Sense::click());
             ui_kit::navigation_surface(ui, rect, ui_kit::NavigationSize::Regular, false);
@@ -1503,17 +1820,13 @@ impl Window {
                         self.view.dirty = true;
                     }
                 } else if response.clicked() {
-                    self.big = None;
-                    match id {
-                        "home" => self.view.home(now),
-                        "fit" => self.view.fit(now),
-                        _ if self.matching() => {}
-                        _ if self.view.held => self.view.home(now),
-                        _ => self.view.hold(true),
-                    }
+                    pressed = Some(format!("view {id}"));
                 }
             }
         });
+        if let Some(id) = pressed {
+            self.act(&ui.ctx().clone(), &id);
+        }
         if self.big.is_none() && self.view.colours == Colours::Quality && !self.view.tinted && self.view.joining && self.status.scan.model.is_some() {
             self.legend(ui, rect.center_top() - vec2(0.0, 22.0));
         }
@@ -1586,6 +1899,7 @@ impl Window {
             return;
         }
         let (title, text, first) = match s.scanner {
+            _ if !s.scanning() => ("No scan yet", "Open a saved one, or go to Scanning and make one.", "Go to Scanning"),
             true => ("Ready to scan", "Press Start, hold the scanner 30 to 50 cm from the object, then press Scan and move slowly around it.", "Start"),
             false => ("No scanner found", "Plug the scanner in, wait a few seconds, then press Connect. Saved scans open without it.", "Connect"),
         };
@@ -1600,12 +1914,13 @@ impl Window {
             let below = at.y + 32.0 + laid.size().y + 16.0;
             ui.painter().galley(at + vec2(0.0, 32.0), laid, t.text_dim);
             let place = |x: f32, width: f32| Rect::from_min_size(pos2(at.x + x, below), vec2(width, 32.0));
-            ui.add_enabled_ui(self.command("start").0, |ui| {
-                if ui_kit::button_at(ui, "first", place(0.0, 110.0), first, ui_kit::Button::Primary).clicked() {
-                    chosen = Some("start");
+            let what = if s.scanning() { "start" } else { "scanning" };
+            ui.add_enabled_ui(self.command(what).0, |ui| {
+                if ui_kit::button_at(ui, "first", place(0.0, 130.0), first, ui_kit::Button::Primary).clicked() {
+                    chosen = Some(what);
                 }
             });
-            if ui_kit::button_at(ui, "open", place(118.0, 150.0), "Open a saved scan…", ui_kit::Button::Normal).clicked() {
+            if ui_kit::button_at(ui, "open", place(138.0, 150.0), "Open a saved scan…", ui_kit::Button::Normal).clicked() {
                 chosen = Some("open");
             }
         });
@@ -1749,7 +2064,7 @@ impl Window {
     /// Something is being typed or asked, or a window of its own is open.
     fn busy(&self, ctx: &egui::Context) -> bool {
         // Also while the project's card asks something: a button of the SpaceMouse must not act behind the question.
-        self.asking.is_some() || self.tree.asks() || self.desk.busy() || self.prefs.open() || ui_kit::Menu::any_open(ctx) || ctx.memory(|m| m.focused().is_some())
+        self.asking.is_some() || self.tree.asks() || self.desk.busy() || self.prefs.open() || self.about || ui_kit::Menu::any_open(ctx) || ctx.memory(|m| m.focused().is_some())
     }
 
     /// Does what a key or a button stands for, or says why not.
@@ -1793,9 +2108,11 @@ impl Window {
             (Modifiers::COMMAND | Modifiers::SHIFT, Key::Z, "mesh redo"),
             (Modifiers::NONE, Key::Delete, "mesh delete"),
         ];
+        // On the page one begins with and in the other workspaces, Space has nothing to scan.
+        let idle = self.first.open || !self.status.scanning();
         // Nor does someone mean a scan who talks to the assistant and types on beside its box.
         let other = self.chat.open && self.chat.touched;
-        let all = all.into_iter().filter(|k| !other || !matches!(k.2, "scan" | "mesh delete"));
+        let all = all.into_iter().filter(|k| (!idle || k.2 != "scan") && (!other || !matches!(k.2, "scan" | "mesh delete")));
         if let Some(id) = all.into_iter().find(|k| pressed(k.0, k.1)).map(|k| k.2) {
             self.press(ctx, id);
         }
@@ -1814,7 +2131,7 @@ impl Window {
                 (text.clone(), *bad)
             }
             (None, Some(message)) => {
-                let bad = !["Saved for EXStar", "Made one scan of both"].iter().any(|good| message.starts_with(good));
+                let bad = is_bad(&message);
                 (message, bad)
             }
             (None, None) => return,
@@ -1840,6 +2157,77 @@ impl Window {
             self.save_tags(ui.ctx(), &id, size);
         }
         self.ticking = !back;
+    }
+
+    /// The page one begins with, in the place of everything else.
+    fn first_page(&mut self, ui: &mut Ui, space: Rect, now: f64) {
+        let mut page = std::mem::take(&mut self.first);
+        self.notice.take_if(|n| now >= n.1);
+        if let Some(n) = &self.notice {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((n.1 - now).max(0.05)));
+        }
+        // Only what went wrong, and was not closed yet.
+        let (scan, notice) = (self.scan_name(), self.notice.as_ref().filter(|n| n.2).map(|n| n.0.clone()));
+        let message = self.status.message.as_deref().filter(|m| self.closed.as_deref() != Some(*m) && is_bad(m));
+        let can = |id: &str| self.command(id).0;
+        let facts = start::Facts {
+            scan: Some(scan.as_str()).filter(|_| self.status.some()),
+            scanner: self.status.scanner,
+            problem: notice.as_deref().or(message),
+            can: &can,
+            covered: self.about || self.asking.is_some(),
+        };
+        let host = self.host.clone();
+        let pressed = ui.scope_builder(egui::UiBuilder::new().max_rect(space), |ui| page.draw(ui, &facts, |name| host.picture(name))).inner;
+        self.first = page;
+        let Some(pressed) = pressed else { return };
+        // What only shows something over the page leaves it there.
+        self.first.open = matches!(pressed, start::Press::Folder(_) | start::Press::Act("preferences" | "keys" | "about"));
+        match pressed {
+            start::Press::Act(id) if !self.first.open && self.leave_first(id) => {}
+            start::Press::Act(id) => self.act(&ui.ctx().clone(), id),
+            start::Press::Open(name) => self.send(now, "/open", &escaped_path(Path::new(&name))),
+            start::Press::Folder(name) => show_folder(&self.host.scans().0.join(name)),
+            start::Press::Leave => {}
+        }
+    }
+
+    /// Keeps a small picture with a saved scan, for the page one begins with.
+    fn portrait(&mut self) {
+        let s = &self.status;
+        let Some((name, _)) = s.scan.saved.as_ref().filter(|_| !s.running() && s.scan.job.is_none() && s.scan.adding.is_none() && !s.shown()) else { return };
+        let Some(version) = self.shown_version() else { return };
+        let now = (name.clone(), version);
+        if self.pictured.as_ref() == Some(&now) || s.scan.model.as_ref().map(|m| m.version) != Some(now.1) {
+            return;
+        }
+        if let Some(d) = &mut self.drawing
+            && let Some(picture) = self.view.portrait(&mut d.scene, start::PICTURE)
+        {
+            self.host.keep_picture(&now.0, &picture);
+        }
+        self.pictured = Some(now);
+    }
+
+    /// What the program is and what it is made of.
+    fn about(&mut self, ctx: &egui::Context) {
+        if !self.about {
+            return;
+        }
+        let ask = ui_kit::Confirm::new(Id::unique("about"), "help", NAME).actions("OK", "Close", None);
+        let (closed, action) = ask.show(ctx, true, |ui| {
+            let t = Tokens::get();
+            let folder = self.host.scans().0;
+            for (text, color) in [
+                (format!("Version {}", self.status.version), t.form_ink),
+                ("Scans with the Einstar handheld scanner. Independent, not made by Shining3D.".into(), t.form_ink),
+                (format!("Scans, settings and the log of what went wrong are in {}", folder.display()), t.text_dim),
+                ("The look of this window and parts of its code are SolidCraft's, used under the MIT and Apache 2.0 licences. All notices are in README.md.".into(), t.text_dim),
+            ] {
+                ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_label).color(color)).wrap());
+            }
+        });
+        self.about = !closed && action == ui_kit::Action::None;
     }
 
     /// Asks before the window closes, if something ends with it.
@@ -1911,10 +2299,15 @@ impl Window {
             self.notice = Some((why, ui.input(|i| i.time) + 5.0, true));
         }
         if self.tree.bringing {
-            (self.chooser, self.ticking, self.calibrating, self.making, self.adding) = (None, false, false, false, None);
+            (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
             if self.editing {
                 self.leave_editing();
             }
+        }
+        match out.show {
+            Some(Show::Points) => self.act(&ui.ctx().clone(), "show points"),
+            Some(Show::Mesh) => self.act(&ui.ctx().clone(), "show mesh"),
+            None => {}
         }
         out.rest.unwrap_or(bounds)
     }
@@ -2011,6 +2404,12 @@ impl Window {
         if self.view.outline.len() > 1 {
             p.add(Shape::closed_line(self.view.outline.clone(), beside));
             p.add(Shape::closed_line(self.view.outline.clone(), Stroke::new(2.0, blue)));
+        }
+        if self.status.workspace == Workspace::Inspection {
+            // Not over a model that grows, nor over two that are being put together.
+            let scan = &self.status.scan;
+            let shown = scan.model.as_ref().filter(|_| !scan.on && scan.adding.is_none()).map(|m| m.version);
+            self.measure.marks(p, &self.view, shown);
         }
         // How far the brush reaches.
         if let Some(over) = self.view.over.filter(|_| self.view.tool == Some(Tool::Brush))
@@ -2231,6 +2630,13 @@ fn snug(bounds: Rect, height: f32) -> Rect {
     Rect::from_min_max(bounds.min, pos2(bounds.right(), bounds.bottom().min(bounds.top() + height)))
 }
 
+/// A row with a choice of few. What was chosen, if that is another one now.
+fn segments(ui: &mut Ui, label: &str, now: Option<usize>, names: &[&str], tip: &str) -> Option<usize> {
+    let mut at = now.unwrap_or(usize::MAX);
+    ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, label, |ui| ui_kit::segmented(ui, &mut at, names, Segments::default())));
+    (Some(at) != now && at < names.len()).then_some(at)
+}
+
 /// A card where the settings are otherwise: its id, title and icon, and its width and height.
 pub fn left_card(ui: &mut Ui, bounds: Rect, [id, title, icon]: [&'static str; 3], (width, height): (&mut f32, &mut f32), add: impl FnOnce(&mut Ui)) {
     let options = WorkspaceOptions { id, title, icon, bounds: snug(bounds, *height), fill_height: false, compact: false, editor: false, enabled: true, header_actions: None, move_command: "" };
@@ -2432,6 +2838,11 @@ fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     done
 }
 
+/// Whether what the program says is about something that went wrong.
+fn is_bad(message: &str) -> bool {
+    !["Saved for EXStar", "Made one scan of both"].iter().any(|good| message.starts_with(good))
+}
+
 impl App for Window {
     fn on_exit(&mut self) {
         self.chat.instruct(&mut |what, with| self.host.chat_do(what, with).is_ok());
@@ -2447,6 +2858,13 @@ impl App for Window {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &Frame<'_>) {
+        self.whole(ui);
+    }
+}
+
+impl Window {
+    /// All there is to see.
+    fn whole(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         self.take_news(&ctx, now);
@@ -2460,6 +2878,12 @@ impl App for Window {
             }
         }
         self.preferences(&ctx, now);
+        self.portrait();
+        // The scanner's own button, a page or an agent may have begun something.
+        if self.first.open && !self.status.phase.is_empty() {
+            let begun = *self.first.begun.get_or_insert(self.status.scan.start);
+            self.first.open = !self.status.running() && self.status.scan.job.is_none() && begun == self.status.scan.start;
+        }
         self.chat.model = self.status.scan.model.is_some();
         // A question counts as read only while nothing lies over it.
         let over = self.prefs.open() || self.asking.is_some() || self.tree.asks() || Menu::any_open(&ctx) || egui::Popup::is_any_open(&ctx);
@@ -2488,7 +2912,6 @@ impl App for Window {
         let cards = Rect::from_min_max(pos2(space.left(), ribbon.bottom() + SHELL_GAP), pos2(space.right(), space.bottom() - STRIP - SHELL_GAP));
         // What the cards leave free.
         let free = Rect::from_min_max(cards.min + vec2(self.settings_width + 2.0 * SHELL_GAP, 0.0), cards.max - vec2(self.right_width() + 2.0 * SHELL_GAP, SHELL_GAP));
-        let left = if self.desk.busy() { cards } else { self.project(ui, cards) };
         let set = self.prefs.navigator();
         let (corner, half) = (set.corner, set.half());
         // At the bottom it stands above the bar there when there is no room beside that.
@@ -2498,6 +2921,8 @@ impl App for Window {
         let guided = self.calibrating && self.desk.guide.is_some();
         self.view.free = free;
         match self.big {
+            // Nothing is seen of it, and it must not take the mouse.
+            _ if self.first.open => {}
             Some(k) => self.big_picture(ui, k, space, free.shrink2(vec2(8.0, 60.0))),
             // Being led round the board needs the whole view.
             None if guided => {
@@ -2510,7 +2935,7 @@ impl App for Window {
                 self.compass(ui, compass, now);
             }
         }
-        if !guided {
+        if !guided && !self.first.open {
             // Beside what stands in the corner, or under it when that is too narrow.
             let (left, right) = (compass.x - half - 2.0 * SHELL_GAP, compass.x + half + 2.0 * SHELL_GAP);
             let beside = match corner {
@@ -2522,28 +2947,50 @@ impl App for Window {
             self.gauge(ui, if beside.width() < 200.0 && beside != free { under } else { beside });
         }
         self.title_bar(ui, Rect::from_min_max(whole.min, pos2(whole.right(), top)));
-        self.ribbon(ui, ribbon);
+        if self.first.open {
+            let mut room = space;
+            if self.chat.open {
+                room.max.x -= self.right_width() + 2.0 * SHELL_GAP;
+                self.assistant(ui, Rect::from_min_max(pos2(space.left(), space.top() + SHELL_GAP), pos2(space.right(), space.bottom() - SHELL_GAP)));
+            }
+            self.first_page(ui, room, now);
+            self.about(&ctx);
+            self.keys(&ctx);
+            self.leaving(&ctx, now);
+            window_chrome::resize_zones(ui);
+            return;
+        }
+        self.about(&ctx);
+        let (button, bar) = ribbon.split_left_right_at_x(ribbon.left() + SWITCHER);
+        self.switcher(ui, button);
+        self.ribbon(ui, bar.with_min_x(bar.left() + SHELL_GAP));
         if self.desk.busy() {
             self.view.pressed = None;
         }
+        // What is open, and under it the card of what one does. Calibrating is about no scan.
+        let mut left = cards;
+        if !self.desk.busy() {
+            left = self.project(ui, cards);
+        }
         match () {
-            () if self.desk.busy() => self.calibration(ui, left),
+            () if self.desk.busy() => self.calibration(ui, cards),
             () if self.adding.is_some() || self.status.scan.adding.is_some() => self.add(ui, left),
             () if self.chooser.is_some() => self.chooser(ui, left),
             () if self.ticking => self.ticks(ui, left),
             () if self.tree.bringing => self.bring(ui, left),
             () if self.calibrating => self.calibration(ui, left),
-            () if self.making => self.mesh(ui, left),
+            () if self.status.workspace == Workspace::Inspection => self.measures(ui, left),
             () if self.editing => self.edit(ui, left),
+            () if self.status.workspace == Workspace::Processing => self.process(ui, left),
             () => self.settings(ui, left),
         }
         if self.chat.open {
             self.assistant(ui, cards);
-        } else {
+        } else if self.status.scanning() {
             self.pictures(ui, cards);
         }
         if !guided {
-            self.navigation(ui, free.center_bottom(), now);
+            self.navigation(ui, free.center_bottom());
         }
         self.strip(ui, space);
         if self.big.is_none() {
@@ -2588,5 +3035,91 @@ mod tests {
         assert!(write(&folder, b"x").is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A program that only knows its workspace and a scan with a mesh.
+    struct Fake(Mutex<(u64, String, bool)>);
+
+    impl Host for Fake {
+        fn next(&self, _: u64) -> crate::Next {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let now = self.0.lock().unwrap();
+            let size = json!({ "version": 1, "corners": 7, "triangles": 9 });
+            let mesh = json!({ "settings": {}, "detail_mm": 1, "triangles": 9, "current": true, "shown": now.2 });
+            let scan = json!({ "frames": 9, "model": size, "mesh": mesh, "edit": { "version": 1 }, "make": {}, "saved": { "name": "one", "bytes": 9 }, "saves": ["ply", "stl"] });
+            crate::Next { seq: now.0, state: json!({ "phase": "off", "workspace": now.1, "scan": scan }), pictures: Vec::new() }
+        }
+        fn send(&self, path: &str, query: &str, _: &[u8]) -> Result<(), String> {
+            let mut now = self.0.lock().unwrap();
+            match path {
+                "/workspace" => now.1 = query.into(),
+                "/result" => now.2 = query == "mesh",
+                _ => {}
+            }
+            now.0 += 1;
+            Ok(())
+        }
+        fn model(&self) -> Option<Arc<dyn crate::Mesh>> { None }
+        fn chosen(&self) -> Option<Arc<dyn crate::Chosen>> { None }
+        fn problems(&self) -> Value { Value::Null }
+        fn scans(&self) -> (PathBuf, Vec<(String, u64)>) { Default::default() }
+        fn file(&self, _: &str) -> Result<Vec<u8>, String> { Err(String::new()) }
+        fn save_photos(&self, _: &Path) -> Result<(), String> { Err(String::new()) }
+        fn calibration(&self) -> Value { Value::Null }
+        fn board_sheet(&self) -> Vec<u8> { Vec::new() }
+        fn markers(&self) -> Vec<Marker> { Vec::new() }
+        fn tag_sheet(&self, _: f64, _: u64, _: &Path) -> Result<(), String> { Err(String::new()) }
+        fn window_opened(&self) {}
+        fn closing(&self, _: Option<&str>) {}
+        fn shared(&self) -> bool { false }
+        fn away(&self, _: bool) {}
+        fn again(&self) {}
+    }
+
+    fn words(shape: &Shape, out: &mut Vec<(String, Pos2)>) {
+        match shape {
+            Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
+            Shape::Vec(all) => all.iter().for_each(|s| words(s, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_list_and_the_tabs_can_be_pressed() {
+        look::install();
+        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false))));
+        let ctx = egui::Context::default();
+        let mut window = Window::new(host.clone(), ctx.clone(), None);
+        window.first.open = false;
+        let mut time = 0.0;
+        let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
+            // The state comes from another thread.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            time += 0.1;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(time), events, ..Default::default() };
+            let mut seen = Vec::new();
+            ctx.run_ui(raw, |ui| window.whole(ui)).shapes.iter().for_each(|s| words(&s.shape, &mut seen));
+            seen
+        };
+        // Presses the topmost of these words.
+        let mut press = |window: &mut Window, text: &str| {
+            let seen = (0..4).map(|_| frame(window, Vec::new())).last().unwrap();
+            let at = seen.iter().filter(|w| w.0 == text).map(|w| w.1).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or_else(|| panic!("no {text} in {seen:?}"));
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+                frame(window, events);
+            }
+            (0..4).for_each(|_| drop(frame(window, Vec::new())));
+        };
+        for (k, place) in PLACES.iter().enumerate().cycle().skip(1).take(3) {
+            let before = PLACES[window.status.workspace as usize].name;
+            press(&mut window, before);
+            press(&mut window, place.name);
+            assert_eq!((host.0.lock().unwrap().1.as_str(), window.status.workspace as usize), (place.id, k));
+            for (id, name) in place.tabs {
+                press(&mut window, name);
+                assert_eq!((window.tabs.now(window.status.workspace), window.editing), (*id, *id == "edit"), "{name}");
+            }
+        }
     }
 }

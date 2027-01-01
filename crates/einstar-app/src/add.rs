@@ -51,7 +51,7 @@ pub fn choose(ui: &mut Ui, scans: &[(String, u64)], this: Option<&str>) -> Optio
     ui_kit::section_heading(ui, "The other scan");
     let others: Vec<_> = scans.iter().filter(|s| Some(s.0.as_str()) != this).collect();
     if others.is_empty() {
-        ui_kit::status_line(ui, "There is no other scan yet. Press New Scan, scan the other side, then come back here.", StatusTone::Dim);
+        ui_kit::status_line(ui, "There is no other scan yet. Press New Scan in Scanning, scan the other side, then come back here.", StatusTone::Dim);
     }
     ui.spacing_mut().item_spacing.y = 2.0;
     let mut press = None;

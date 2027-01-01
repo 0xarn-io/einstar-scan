@@ -45,6 +45,7 @@ const MASTERS: &[(&str, &str)] = &[
     ("refine", "<path d='M6 48C16 28 24 60 34 40C42 24 50 44 58 30' stroke='C' stroke-width='5'/><path d='M6 34C20 22 44 22 58 14' stroke='Y' stroke-width='6'/><path d='M48 44L51 51L58 54L51 57L48 64L45 57L38 54L45 51Z' fill='X'/>"),
     ("cut", "<circle cx='17' cy='48' r='8' $/><circle cx='47' cy='48' r='8' $/><path d='M22 41L44 6M42 41L20 6' stroke='Y' stroke-width='6'/>"),
     // A body of triangles.
+    ("box", "<path d='M32 6L56 20L56 46L32 59L8 46L8 20ZM32 32L32 59M8 20L32 32L56 20' stroke='Y' stroke-width='3.5'/>"),
     ("mesh", "<path d='M32 6L56 20L56 46L32 59L8 46L8 20Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='A'/><path d='M32 6L56 20L56 46L32 59L8 46L8 20ZM32 6L32 59M8 20L32 32L56 20M8 46L32 32L56 46' stroke='Y' stroke-width='3.5'/>"),
     // A brush over a surface.
     ("edit", "<path d='M4 50L20 38L60 46L44 60Z' fill='B'/><path d='M12 48C18 40 30 40 34 48C28 54 18 54 12 48Z' fill='Y'/><path d='M24 34L48 4L58 12L32 40Z' fill='A'/><path d='M24 34L32 40L22 46Z' fill='Z'/>"),
@@ -78,7 +79,20 @@ const MASTERS: &[(&str, &str)] = &[
     ("dots", "<circle cx='12' cy='32' r='5' fill='L'/><circle cx='32' cy='32' r='5' fill='L'/><circle cx='52' cy='32' r='5' fill='L'/>"),
     ("chevron", "<path d='M14 24L32 42L50 24' %/>"),
     ("chevron_right", "<path d='M24 14L42 32L24 50' %/>"),
+    ("points", "<circle cx='14' cy='18' r='5' fill='Y'/><circle cx='32' cy='10' r='5' fill='Y'/><circle cx='50' cy='20' r='5' fill='Y'/><circle cx='24' cy='32' r='5' fill='Y'/><circle cx='42' cy='36' r='5' fill='Y'/><circle cx='12' cy='46' r='5' fill='Y'/><circle cx='32' cy='54' r='5' fill='Y'/><circle cx='52' cy='50' r='5' fill='Y'/>"),
     ("gaps", "<path d='M6 20L32 6L58 20L58 46L32 58L6 46Z' fill='A'/><circle cx='32' cy='32' r='14' fill='O'/><circle cx='32' cy='32' r='14' stroke='Y' stroke-width='5' stroke-dasharray='8 6'/>"),
+    // A sticker and a tag.
+    ("markers", "<circle cx='22' cy='22' r='16' fill='L'/><circle cx='22' cy='22' r='8' fill='I'/><path d='M34 34L60 34L60 60L34 60Z' fill='Y'/><path d='M41 41L53 41L53 53L41 53Z' fill='I'/>"),
+    // Something that stands on a flat place.
+    ("table", "<path d='M2 42L32 28L62 42L32 56Z' fill='Y'/><path d='M22 16L32 11L42 16L42 36L32 42L22 36Z' fill='A'/><path d='M32 21L42 16L42 36L32 42Z' fill='B'/>"),
+    // A body with a plane through it.
+    ("section", "<path d='M14 18L32 8L50 18L50 46L32 56L14 46Z' fill='A'/><path d='M32 28L50 18L50 46L32 56Z' fill='B'/><path d='M4 34L32 22L60 34L32 46Z' fill='Y'/>"),
+    ("lasso", "<path d='M10 26C10 6 54 6 54 26C54 44 30 48 20 40' $/><path d='M14 36L26 42L18 58Z' fill='Y'/>"),
+    ("area", "<path d='M6 40L32 24L58 40L32 56Z' fill='Y'/><path d='M6 26L32 10L58 26L32 42Z' fill='A'/>"),
+    ("piece", "<path d='M6 20L26 10L40 18L40 42L22 52L6 42Z' fill='A'/><path d='M46 42L56 37L62 42L62 54L52 59L46 54Z' fill='Y'/>"),
+    // A surface that closes over a place.
+    ("fill", "<path d='M6 36C18 22 46 22 58 36L58 54L6 54Z' fill='A'/><path d='M20 29C27 25 37 25 44 29L44 54L20 54Z' fill='Y'/>"),
+    ("bridge", "<path d='M6 12L22 12L22 52L6 52Z' fill='B'/><path d='M42 12L58 12L58 52L42 52Z' fill='B'/><path d='M22 25L42 25L42 39L22 39Z' fill='Y'/>"),
     ("zoom", "<circle cx='27' cy='27' r='17' %/><path d='M40 40L57 57' stroke='L' stroke-width='7'/>"),
     ("turn_around", "<path d='M14 20A22 22 0 1 1 10 36' %/><path d='M8 6L14 24L30 18Z' fill='L'/>"),
     ("delete", "<path d='M10 16L54 16M24 16L24 8L40 8L40 16' $/><path d='M14 20L50 20L46 58L18 58Z' fill='B'/>"),

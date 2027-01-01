@@ -24,7 +24,8 @@
   .tool.first { min-width: 84px; font-weight: 600; text-align: center; }
   #scan { border-color: var(--accent); background: var(--accent); color: var(--ink); }
   #scan.on { background: var(--text); border-color: var(--text); }
-  .tool:disabled, .tool[aria-disabled=true] { opacity: .45; cursor: default; pointer-events: none; }
+  .tool:disabled, .tool[aria-disabled=true] { opacity: .45; cursor: default; }
+  .tool:disabled:hover, .tool[aria-disabled=true]:hover { border-color: var(--line); }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   #lights { display: flex; align-items: center; gap: 7px; }
   #lights::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #59626b; }
@@ -72,6 +73,7 @@
   #scale b { width: 120px; height: 8px; border-radius: 2px; background: linear-gradient(90deg, #f00, #ff0, #0f0, #0ff, #00f); }
   .bar { gap: 8px 10px; padding: 6px 14px; }
   .bar .tool { padding: 4px 9px; }
+  body:not([data-workspace=processing]):not([data-workspace=inspection]) [data-in]:not([data-in~=scanning]), body[data-workspace=processing] [data-in]:not([data-in~=processing]), body[data-workspace=inspection] [data-in]:not([data-in~=inspection]) { display: none; }
   .bar i { width: 1px; height: 20px; background: var(--line); }
   .tool[aria-pressed=true] { border-color: var(--accent); background: var(--accent); color: var(--ink); }
   input[type=number] { width: 4.6em; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: inherit; font: inherit; }
@@ -121,10 +123,11 @@
 <body>
 <header>
   <h1>Einstar live view <small id="version"></small></h1>
-  <div class="group"><button class="tool first" id="toggle" disabled>Start</button><button class="tool first" id="scan" disabled>Scan</button><button class="tool" id="fresh" disabled>New scan</button></div>
+  <div class="group" role="group" aria-label="Workspace"><button class="tool" id="toScanning" aria-pressed="true" title="The scanner, and scanning">Scanning</button><button class="tool" id="toProcessing" aria-pressed="false" title="From the points to the finished mesh. Turns the lights off">Processing</button><button class="tool" id="toInspection" aria-pressed="false" title="Looking at the result and measuring it. Turns the lights off">Inspection</button></div>
+  <div class="group" data-in="scanning"><button class="tool first" id="toggle" disabled>Start</button><button class="tool first" id="scan" disabled>Scan</button><button class="tool" id="fresh" disabled>New scan</button></div>
   <span id="lights" role="status">Connecting</span>
-  <label><input type="checkbox" role="switch" id="color" checked disabled>Colour light</label>
-  <label title="Short tones while scanning: lost, found again, too near, too far"><input type="checkbox" role="switch" id="sounds">Sounds</label>
+  <label data-in="scanning"><input type="checkbox" role="switch" id="color" checked disabled>Colour light</label>
+  <label data-in="scanning" title="Short tones while scanning: lost, found again, too near, too far"><input type="checkbox" role="switch" id="sounds">Sounds</label>
   <dl>
     <div><dt>Distance</dt><dd id="distance">–</dd></div>
     <div><dt>Depth found</dt><dd id="found">–</dd></div>
@@ -135,23 +138,28 @@
 </header>
 <div class="bar" role="toolbar" aria-label="Model">
   <label>Colours <select id="surface"><option value="2">Plain</option><option value="1">Camera colour</option><option value="4">Scan quality</option><option value="0">Distance (live)</option></select></label>
-  <label title="Finer detail fills up sooner. Used by the next new scan, and by Refine">Detail <select id="detail"><option value="0.5" selected>0.5 mm</option><option value="1">1 mm</option><option value="2">2 mm</option></select></label>
-  <span class="group" title="Only what is this far from the scanner is used">Range <input type="number" id="nearest" min="0" max="990" step="10" value="0" aria-label="Nearest distance in mm">–<input type="number" id="farthest" min="10" max="1000" step="10" value="1000" aria-label="Farthest distance in mm"> mm</span>
-  <button class="tool" id="markers" title="Which kinds of stickers and numbered tags the program looks for">Stickers and tags</button>
+  <label data-in="scanning processing" title="Finer detail fills up sooner. Used by the next new scan, and by Refine">Detail <select id="detail"><option value="0.5" selected>0.5 mm</option><option value="1">1 mm</option><option value="2">2 mm</option></select></label>
+  <span class="group" data-in="scanning" title="Only what is this far from the scanner is used">Range <input type="number" id="nearest" min="0" max="990" step="10" value="0" aria-label="Nearest distance in mm">–<input type="number" id="farthest" min="10" max="1000" step="10" value="1000" aria-label="Farthest distance in mm"> mm</span>
+  <button class="tool" data-in="scanning" id="markers" title="Which kinds of stickers and numbered tags the program looks for">Stickers and tags</button>
   <i></i>
-  <button class="tool" id="back" title="Forgets the last 3 seconds of the scan" disabled>Take back 3 s</button>
-  <button class="tool" id="refine" title="Finds better places for all frames of this scan together, then builds the model again with the detail chosen" disabled>Refine</button>
-  <button class="tool" id="check" aria-pressed="false" title="Tells where another pass would make the scan better" disabled>Find gaps</button>
+  <label data-in="processing" title="Which holes of the mesh are filled. Small ones are up to 40 mm around">Holes in the mesh <select id="makeHoles"><option value="keep">Keep</option><option value="small">Small</option><option value="all">All</option></select></label>
+  <label data-in="processing" title="Takes out the roughness of the scan. Fine shapes get softer, too">Smoothing <select id="makeSmooth"><option value="off">Off</option><option value="light">Light</option><option value="strong">More</option></select></label>
+  <label data-in="processing" title="Fills every hole, so that the mesh has an inside and an outside"><input type="checkbox" role="switch" id="makeClosed">Closed</label>
+  <button class="tool" data-in="processing" id="make" title="Makes one clean surface of all that was scanned" disabled>Make mesh</button>
+  <span data-in="processing" id="made"></span>
+  <button class="tool" data-in="scanning" id="back" title="Forgets the last 3 seconds of the scan" disabled>Take back 3 s</button>
+  <button class="tool" data-in="processing" id="refine" title="Finds better places for all frames of this scan together, then builds the model again with the detail chosen" disabled>Refine</button>
+  <button class="tool" data-in="scanning" id="check" aria-pressed="false" title="Tells where another pass would make the scan better" disabled>Find gaps</button>
   <i></i>
-  <button class="tool" id="cut" aria-pressed="false" title="Draw around what should go" disabled>Cut</button>
-  <button class="tool" id="uncut" disabled>Undo cut</button>
-  <button class="tool" id="measure" aria-pressed="false" title="Press two points of the model" disabled>Measure</button>
-  <label title="Leaves out the table the object stands on"><input type="checkbox" role="switch" id="table" disabled>Hide table</label>
-  <label title="Small holes are up to 40 mm around">Holes <select id="holes"><option value="keep">Keep</option><option value="small">Fill small</option><option value="all">Fill all</option></select></label>
-  <label>Result <select id="result"><option value="surface">Surface</option><option value="points">Point cloud</option></select></label>
-  <button class="tool" id="compare" title="How far the scan is from a model of how the thing should be" disabled>Compare</button>
+  <button class="tool" data-in="processing" id="cut" aria-pressed="false" title="Draw around what should go" disabled>Cut</button>
+  <button class="tool" data-in="processing" id="uncut" disabled>Undo cut</button>
+  <button class="tool" data-in="inspection" id="measure" aria-pressed="false" title="Press two points of the model" disabled>Measure</button>
+  <label data-in="processing" title="Leaves out the table the object stands on"><input type="checkbox" role="switch" id="table" disabled>Hide table</label>
+  <label data-in="processing" title="Which holes of the quick surface are filled. Small ones are up to 40 mm around">Holes in the surface <select id="holes"><option value="keep">Keep</option><option value="small">Fill small</option><option value="all">Fill all</option></select></label>
+  <label data-in="processing">Show <select id="result"><option value="points">Points</option><option value="surface">Surface</option><option value="mesh" id="resultMesh" disabled>Mesh</option></select></label>
+  <button class="tool" data-in="inspection" id="compare" title="How far the scan is from a model of how the thing should be" disabled>Compare</button>
   <i></i>
-  <span class="group" id="edit" title="Works on the mesh you made. What is taken away can be brought back" hidden>Mesh
+  <span class="group" data-in="processing" id="edit" title="Works on the mesh you made. What is taken away can be brought back" hidden>Mesh
     <button class="tool" id="round" aria-pressed="false" title="Draw around what you want to choose. Hold Ctrl to take it away from what is chosen">Draw around</button>
     <button class="tool" id="brush" aria-pressed="false" title="Paint over what you want to choose. Hold Ctrl to take it away from what is chosen">Brush</button>
     <label title="How far the brush reaches around the pointer"><input type="number" id="radius" min="0.5" max="200" step="0.5" value="5" aria-label="Radius of the brush in mm"> mm</label>
@@ -160,8 +168,8 @@
     <button class="tool" id="stray" title="Chooses all loose pieces smaller than 5 mm, to look at before you delete them">Small pieces</button><button class="tool" id="find" title="Looks for holes, bad spots and loose bits">Find problems</button><button class="tool" id="repair" title="Repairs all of them as one step. Holes more than 100 mm around stay open" hidden>Repair all</button><span id="problems" style="white-space: nowrap"></span>
     <button class="tool" id="meshUndo">Undo</button><button class="tool" id="meshRedo">Redo</button><span id="chosen" style="white-space: nowrap"></span></span>
   <button class="tool" id="open">Open scan</button>
-  <a class="tool" href="/calibrate" title="Check how well the cameras are calibrated, and correct it">Calibration</a>
-  <div class="group">Save <a class="tool" id="ply" href="/model.ply" download aria-disabled="true">PLY</a><a class="tool" id="stl" href="/model.stl" download aria-disabled="true">STL</a><a class="tool" id="obj" href="/model.obj" download aria-disabled="true">OBJ</a><a class="tool" id="asc" href="/model.asc" title="The points as plain text: x y z, colour and direction" download aria-disabled="true">ASC</a><a class="tool" id="glb" href="/model.glb" title="One file with the photos on the surface, for viewers and Blender. Takes some seconds" download aria-disabled="true">GLB</a><a class="tool" id="threemf" href="/model.3mf" title="The shape, for 3D printing" download aria-disabled="true">3MF</a><button class="tool" id="toExstar" title="Saves the scan as a new project of EXStar, with all its frames" disabled>EXStar</button></div>
+  <a class="tool" data-in="scanning" href="/calibrate" title="Check how well the cameras are calibrated, and correct it">Calibration</a>
+  <div class="group" data-in="processing">Save <a class="tool" id="ply" href="/model.ply" download aria-disabled="true">PLY</a><a class="tool" id="stl" href="/model.stl" download aria-disabled="true">STL</a><a class="tool" id="obj" href="/model.obj" download aria-disabled="true">OBJ</a><a class="tool" id="points" href="/model.ply?points" download title="The scanned points with their colours" aria-disabled="true">Points (PLY)</a><a class="tool" id="asc" href="/model.asc" title="The points as plain text: x y z, colour and direction" download aria-disabled="true">ASC</a><a class="tool" id="glb" href="/model.glb" title="One file with the photos on the surface, for viewers and Blender. Takes some seconds" download aria-disabled="true">GLB</a><a class="tool" id="threemf" href="/model.3mf" title="The shape, for 3D printing" download aria-disabled="true">3MF</a><button class="tool" id="toExstar" title="Saves the scan as a new project of EXStar, with all its frames" disabled>EXStar</button></div>
 </div>
 <dialog id="library" aria-labelledby="libraryTitle"><h2 id="libraryTitle">Stickers and tags to look for</h2><p>Tick only what is really there. Other things that look alike are then left alone. With nothing ticked, the program looks for none. If you untick a kind, the scan forgets where it saw them until you refine it.</p><div id="kinds"></div><button class="tool" id="closeLibrary">Close</button></dialog>
 <dialog id="comparer" aria-labelledby="comparerTitle"><h2 id="comparerTitle">Compare with a model</h2><p>Lays a model of how the thing should be on the scan and shows how far off the scan is. Cut away first what is not the thing. STEP files have to be saved as STL or 3MF first.</p><p><label for="reference">File on this computer: STL, OBJ, PLY or 3MF</label></p><div class="given"><input id="reference" placeholder="C:\...\part.stl" spellcheck="false"></div><p><label>One unit in the file is <select id="unit"><option value="">as usual (mm)</option><option>mm</option><option>cm</option><option>m</option><option>inch</option></select></label> &nbsp; <label>Right within <input type="number" id="within" min="0.01" max="10" step="0.05" value="0.2"> mm</label></p><button class="tool first" id="compareNow">Compare</button> <button class="tool" id="closeComparer">Close</button></dialog>
@@ -170,7 +178,7 @@
 <main>
   <button class="view main" data-view="solid"><canvas></canvas><span>3D <i></i></span><div id="hint"><span id="grid"></span><span id="how"></span></div></button>
   <div id="space"><svg id="marks" aria-hidden="true"></svg><div id="progress" role="status"></div><div id="job" hidden><span id="jobName"></span><progress id="jobShare" max="1"></progress><button class="tool" id="cancel">Cancel</button></div>
-    <div id="gauge" hidden><span id="gaugeText"></span><b><u id="gaugeMark"></u></b></div><div id="compared" hidden><b id="comparedWith"></b><span id="comparedHow"></span><dl id="comparedNumbers" hidden><div><dt>Within <input type="number" id="withinNow" min="0.01" max="10" step="0.05" aria-label="Tolerance in mm"> mm</dt><dd id="cWithin"></dd></div><div><dt>Half is closer than</dt><dd id="cHalf"></dd></div><div><dt>95 % is closer than</dt><dd id="cMost"></dd></div><div><dt>Furthest outside</dt><dd id="cOutside"></dd></div><div><dt>Furthest inside</dt><dd id="cInside"></dd></div><div title="What was not scanned was not checked"><dt>Of the model scanned</dt><dd id="cSeen"></dd></div><div id="cBeyondLine" title="Too far from the model, or past its border. It is in none of the numbers"><dt>Of the scan not compared</dt><dd id="cBeyond"></dd></div></dl><span id="comparedNote"></span><div id="ramp" hidden><i></i><span id="rampLow"></span><span>0</span><span id="rampHigh"></span></div><div class="group" id="comparedWays"></div><div class="group"><button class="tool" id="comparedRight">This one is right</button><button class="tool" id="comparedPlaces">Press places instead</button><button class="tool" id="comparedUndo">Undo place</button><button class="tool" id="comparedUse">Use these places</button><button class="tool" id="comparedReport" title="Saves a page as PDF in the folder exports">Save report</button><button class="tool" id="comparedShow" aria-pressed="true">Colours</button><button class="tool" id="comparedClose">Close</button></div></div><div id="legend" hidden>Seen little <b></b> well</div><canvas id="compass" role="img" aria-label="Axes: press one to look along it"></canvas><div class="group"><button class="tool" id="home" title="Home key, or double-click">Home</button><button class="tool" id="fit" title="End key">Fit</button></div><div class="group" id="povGroup"><button class="tool" id="pov" aria-pressed="false" title="See the model from where the scanner is. Turn the view by hand to leave">Scanner view</button></div></div>
+    <div id="gauge" hidden><span id="gaugeText"></span><b><u id="gaugeMark"></u></b></div><div id="compared" data-in="inspection" hidden><b id="comparedWith"></b><span id="comparedHow"></span><dl id="comparedNumbers" hidden><div><dt>Within <input type="number" id="withinNow" min="0.01" max="10" step="0.05" aria-label="Tolerance in mm"> mm</dt><dd id="cWithin"></dd></div><div><dt>Half is closer than</dt><dd id="cHalf"></dd></div><div><dt>95 % is closer than</dt><dd id="cMost"></dd></div><div><dt>Furthest outside</dt><dd id="cOutside"></dd></div><div><dt>Furthest inside</dt><dd id="cInside"></dd></div><div title="What was not scanned was not checked"><dt>Of the model scanned</dt><dd id="cSeen"></dd></div><div id="cBeyondLine" title="Too far from the model, or past its border. It is in none of the numbers"><dt>Of the scan not compared</dt><dd id="cBeyond"></dd></div></dl><span id="comparedNote"></span><div id="ramp" hidden><i></i><span id="rampLow"></span><span>0</span><span id="rampHigh"></span></div><div class="group" id="comparedWays"></div><div class="group"><button class="tool" id="comparedRight">This one is right</button><button class="tool" id="comparedPlaces">Press places instead</button><button class="tool" id="comparedUndo">Undo place</button><button class="tool" id="comparedUse">Use these places</button><button class="tool" id="comparedReport" title="Saves a page as PDF in the folder exports">Save report</button><button class="tool" id="comparedShow" aria-pressed="true">Colours</button><button class="tool" id="comparedClose">Close</button></div></div><div id="legend" hidden>Seen little <b></b> well</div><canvas id="compass" role="img" aria-label="Axes: press one to look along it"></canvas><div class="group"><button class="tool" id="home" title="Home key, or double-click">Home</button><button class="tool" id="fit" title="End key">Fit</button></div><div class="group" id="povGroup"><button class="tool" id="pov" aria-pressed="false" title="See the model from where the scanner is. Turn the view by hand to leave">Scanner view</button></div></div>
   <button class="view" data-view="depth"><canvas></canvas><span>Depth <i></i></span><div id="scale"><span id="near"></span><b></b><span id="far"></span></div></button>
   <button class="view" data-view="left"><canvas></canvas><span>Left infrared <i></i></span></button>
   <button class="view" data-view="right"><canvas></canvas><span>Right infrared <i></i></span></button>
@@ -1167,6 +1175,7 @@ function setUpSolid(view) {
     redraw,
     restart() { middle = null; if (!joining && !pov) auto = true; },
     // Another scan: what was measured on the last one means nothing any more.
+    take: tool,
     // The mesh can no longer be edited.
     leave() { if (using === "round" || using === "brush") tool(null); },
     // What is chosen of the mesh, as it comes from the program; none of it without a head.
@@ -1358,6 +1367,7 @@ function showState(s) {
   $("gauge").hidden = phase !== "on" || !depth;
   if (solid) views.solid.rate.textContent = views.depth.rate.textContent;
   showScan(s.scan);
+  showWorkspace(s);
 }
 
 // Sets a control only when the program's own value changes, so that it does not jump back
@@ -1397,16 +1407,13 @@ function showScan(scan) {
   $("holes").disabled = shown || scan.result === "points";
   follow1("table", scan.no_table, "checked");
   follow1("holes", scan.holes);
-  follow1("result", scan.result);
   follow1("detail", String(scan.next_spacing_mm));
   if (String(used) !== String(scan.range_mm)) { used = scan.range_mm; [$("nearest").value, $("farthest").value] = used; }
   $("ply").setAttribute("aria-disabled", String(!model));
   $("obj").setAttribute("aria-disabled", String(!model));
-  $("asc").setAttribute("aria-disabled", String(!model));
-  $("glb").setAttribute("aria-disabled", String(!model));
+  for (const id of ["asc", "points"]) $(id).setAttribute("aria-disabled", String(!model));
   $("threemf").setAttribute("aria-disabled", String(!(scan.model && scan.model.triangles)));
   $("stl").setAttribute("aria-disabled", String(!(scan.model && scan.model.triangles)));
-  $("stl").title = scan.result === "points" ? "STL holds triangles; choose Surface for it" : "";
   const edit = scan.edit && scan.mesh && scan.mesh.current && scan.mesh.shown ? scan.edit : null;
   $("edit").hidden = !edit;
   if (!edit && solid) solid.leave();
@@ -1429,7 +1436,7 @@ function showScan(scan) {
   if (job) { $("jobName").textContent = job.what; $("jobShare").value = job.share; }
   const lost = scan.on && Boolean(scan.problem);
   $("progress").classList.toggle("lost", lost);
-  const later = some && scan.next_spacing_mm !== scan.spacing_mm ? " · new detail with the next scan, or Refine" : "";
+  const later = some && scan.next_spacing_mm !== scan.spacing_mm ? " · shown with " + scan.spacing_mm + " mm detail, " + scan.next_spacing_mm + " mm with the next scan or Refine" : "";
   const saved = scan.saved ? " · " + size(scan.saved.bytes) + " saved" : "";
   const r = scan.refined;
   const refined = r ? "Refined · surfaces " + r.apart_mm.toFixed(2) + " mm apart, before " + r.apart_before_mm.toFixed(2) + (r.found ? " · " + r.found + " lost frames found" : "") : null;
@@ -1446,6 +1453,37 @@ function showScan(scan) {
   if (scan.compare) $("gauge").hidden = true;
   if (solid) { solid.compare(scan.compare); compared = scan.compare; showCompared(compared); }
   followModel(scan);
+}
+
+let make = {};
+const ABOUT = { scanning: "The scanner, and scanning", processing: "From the points to the finished mesh. Turns the lights off", inspection: "Looking at the result and measuring it. Turns the lights off" };
+// A link that is off has a reason to read, but leads nowhere.
+document.addEventListener("click", e => { if (e.target.closest?.("a[aria-disabled=true]")) e.preventDefault(); });
+function showWorkspace({ workspace, scan }) {
+  const made = scan.mesh, current = Boolean(made && made.current), meshShown = current && made.shown;
+  // The tool in hand does not go along. Measuring is what one goes to Inspection for.
+  if (document.body.dataset.workspace !== workspace) solid?.take(workspace === "inspection" ? "measure" : null);
+  // What is drawn then is not the scan, and must not be cut.
+  if (meshShown && $("cut").getAttribute("aria-pressed") === "true") solid?.take(null);
+  document.body.dataset.workspace = workspace;
+  const surface = current || Boolean(scan.model && scan.model.triangles);
+  for (const [id, name] of [["toScanning", "scanning"], ["toProcessing", "processing"], ["toInspection", "inspection"]]) {
+    $(id).setAttribute("aria-pressed", String(workspace === name));
+    const why = name !== "scanning" && scan.on ? "Pause scanning first" : name !== "processing" && scan.adding ? "Finish or leave adding the other scan first" : "";
+    $(id).disabled = Boolean(why);
+    $(id).title = why || ABOUT[name];
+  }
+  $("make").disabled = !scan.make || !scan.frames || Boolean(scan.job);
+  $("make").textContent = made ? "Make it again" : "Make mesh";
+  $("made").textContent = !made || current ? "" : "The scan has changed since this mesh was made.";
+  make = scan.make || {};
+  if (scan.make) { follow1("makeHoles", scan.make.holes); follow1("makeSmooth", scan.make.smooth); follow1("makeClosed", scan.make.closed, "checked"); }
+  $("resultMesh").disabled = !current;
+  follow1("result", meshShown ? "mesh" : scan.result);
+  // A cut is made in the scan, not in the mesh.
+  if (meshShown) $("cut").disabled = true;
+  $("cut").title = meshShown ? "Show the points first: this cuts the scan, not the mesh" : "Draw around what should go";
+  for (const id of ["stl", "obj", "threemf", "glb", "ply"]) { $(id).setAttribute("aria-disabled", String(!surface)); $(id).title = surface ? "" : "This needs a surface; make the mesh first"; }
 }
 
 // The panel that tells how a comparison goes, and asks when it is not sure.
@@ -1517,6 +1555,8 @@ $("color").addEventListener("change", e => send("/color?" + (e.target.checked ? 
 $("sounds").addEventListener("change", e => send("/sounds?" + (e.target.checked ? "on" : "off")));
 $("scan").addEventListener("click", e => send("/scan?" + (e.target.classList.contains("on") ? "off" : "on")));
 $("fresh").addEventListener("click", () => send("/scan?new"));
+for (const id of ["toScanning", "toProcessing", "toInspection"]) $(id).addEventListener("click", () => send("/workspace?" + id.slice(2).toLowerCase()));
+$("make").addEventListener("click", () => send("/mesh", { ...make, holes: $("makeHoles").value, smooth: $("makeSmooth").value, closed: $("makeClosed").checked }));
 $("result").addEventListener("change", e => send("/result?" + e.target.value));
 $("detail").addEventListener("change", e => send("/detail?" + e.target.value));
 for (const id of ["nearest", "farthest"]) $(id).addEventListener("change", async () => {

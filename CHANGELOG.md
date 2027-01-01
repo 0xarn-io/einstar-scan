@@ -1,5 +1,24 @@
 # Changes
 
+## 0.6.0 (1 January 2027)
+
+- The toolbar works like SolidCraft's. The large button at its left shows the workspace and opens the list of the three,
+  with what each is for. Beside it are tabs, each with its own buttons in groups: Scan, Setup and View in Scanning;
+  Points, Mesh, Edit and View in Processing; Measure and View in Inspection.
+- Three workspaces. Scanning has all that belongs to the scanner. Processing goes from the points to
+  the finished mesh: refine, add another scan, cut away, make the mesh, save. Inspection shows the result and measures it,
+  and changes nothing. Switching the scanner on goes to Scanning; the other two turn the lights off. The web page has the
+  same three.
+- The card Project shows the points and the mesh of the open scan under it. A press shows the one or the other.
+- The Save button has every kind of file, with a reason beside those that need a mesh first. The points can be saved
+  alone, without a surface.
+- Measure has a card: besides the distance between two points it shows the size, the surface and, for a closed mesh, the
+  volume. A cross-section cuts the model with a flat plane, shows the outline with its lengths, and saves it as a DXF
+  drawing for CAD programs.
+- A page to begin with: a new scan, a saved scan or an EXStar project to open, and the last scans with a small
+  picture, date and size. It comes when the program starts without a scan, and from the File menu. About is there too.
+- The lights cannot be switched on while another scan is being added, so that the question how the two fit is not lost.
+
 ## 0.5.9 (1 January 2027)
 
 - SpaceMouse: the cap moves and turns the 3D view while the window is in front, as in SolidCraft. It is noticed by

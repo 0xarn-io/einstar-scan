@@ -18,7 +18,7 @@ use crate::finish::{self, Cut, Holes};
 use crate::joiner::Task;
 use crate::calibrate;
 use crate::compare::{self, Ask, Comparing, Told};
-use crate::live::{Joining, Shared, State, BRIGHTNESS, VIEWS};
+use crate::live::{Joining, Shared, State, Workspace, BRIGHTNESS, VIEWS};
 use crate::make::{Make, DETAIL, TRIANGLES, WITHIN};
 use crate::parts::Model;
 use crate::mesh::{position, Mesh};
@@ -26,7 +26,7 @@ use crate::picture::{self, Camera, Show};
 use crate::reference::{self, UNITS};
 use crate::track::Pose;
 use crate::tags::Sheet;
-use crate::{export, exstar, frames, markers, marks, project, same, server};
+use crate::{export, exstar, frames, markers, marks, project, same, section, server};
 
 mod projects;
 pub use projects::lost;
@@ -217,6 +217,7 @@ type Format = (&'static str, fn(&Mesh, f64, &Pose) -> Vec<u8>);
 /// The files a model can be saved as.
 pub const FORMATS: [Format; 4] = [("ply", Mesh::ply), ("stl", Mesh::stl), ("obj", Mesh::obj), ("asc", Mesh::asc)];
 /// Those and the ones `export` makes.
+const AXES: [&str; 3] = ["x", "y", "z"];
 pub const KINDS: [&str; 6] = ["ply", "stl", "obj", "asc", "glb", "3mf"];
 
 const SIDES: [(&str, [f64; 2]); 7] =
@@ -288,7 +289,7 @@ pub const COMMANDS: &[Command] = &[
         gives: lights,
         run: Run::Quick(|s, _, _| {
             light(s)?;
-            s.wanted = true;
+            s.look();
             Ok(running(s))
         }),
     },
@@ -775,9 +776,22 @@ pub const COMMANDS: &[Command] = &[
         }),
     },
     Command {
+        id: "window.workspace",
+        label: "Workspace",
+        doc: "Which of the three workspaces the window and the page show. scanning: everything about the scanner, with the points. processing: from the points to the finished mesh: refining, adding another scan, cutting away, making the mesh, saving. inspection: looking at the result and measuring it, which changes nothing. All commands work in each. Switching the scanner on goes to scanning by itself, and a mesh that is done to processing. The other two switch the lights off.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "show": choice(&["scanning", "processing", "inspection"], "Only scanning while scanning is on") }), &["show"]),
+        gives: || at_least(json!({ "show": { "type": "string" } })),
+        run: Run::Quick(|s, _, p| {
+            let Some(place) = Workspace::ALL.into_iter().find(|w| p["show"] == w.name()) else { return no(Kind::Bad, "There is no such workspace", "scanning, processing or inspection") };
+            go_to(s, place)?;
+            Ok(json!({ "show": p["show"] }))
+        }),
+    },
+    Command {
         id: "model.result",
         label: "Result",
-        doc: "What is shown, and with it what pictures, measures and checks are of: the scanned points, a quick surface over them, or the mesh that model.mesh made. New scans show points.",
+        doc: "What is shown, and with it what pictures, measures and checks are of: the scanned points, a quick surface over them, or the mesh that model.mesh made. mesh goes from the workspace scanning to processing, where the lights are off; otherwise the workspace stays. New scans show points.",
         mark: Mark::Changes,
         takes: || object(json!({ "as": choice(&["points", "surface", "mesh"], "mesh: only while there is one of the scan as it is now") }), &["as"]),
         gives: || at_least(json!({ "as": { "type": "string" } })),
@@ -786,6 +800,9 @@ pub const COMMANDS: &[Command] = &[
             let mesh = p["as"] == "mesh";
             if mesh && !s.joining.mesh_current() {
                 return no(Kind::Conflict, "There is no mesh of the scan as it is now. Make one first", "model.mesh");
+            }
+            if mesh && s.workspace() == Workspace::Scanning {
+                go_to(s, Workspace::Processing)?;
             }
             s.joining.show_mesh = mesh;
             if let Some(c) = &mut s.joining.comparing {
@@ -1007,6 +1024,7 @@ pub const COMMANDS: &[Command] = &[
                     "properties": { "middle": typed("number", "How often half of the points were seen at least, counted as frames taken squarely from 300 mm"), "little_share": typed("number", "Share seen less than 3 times, which is rough") },
                 },
                 "open_edges": at_least(json!({ "count": typed("integer", "Holes and outer edges; 0 for a closed surface and for points"), "longest_mm": typed("array", "Length around the five longest") })),
+                "surface_mm2": typed("number", "0 for points"), "volume_mm3": { "type": ["number", "null"], "description": "Null unless the surface is closed; model.mesh with closed makes one that is" },
             }))
         },
         run: Run::Slow(check_model),
@@ -1028,6 +1046,54 @@ pub const COMMANDS: &[Command] = &[
         },
         gives: || at_least(json!({ "distance_mm": { "type": "number" }, "along_mm": numbers(3, "Along x, y and up"), "points": list(numbers(3, ""), 2, 2, "The scanned points"), "moved_mm": numbers(2, "How far each was from the point asked for"), "ready": typed("boolean", "The model shows all that was scanned and chosen") })),
         run: Run::Slow(measure),
+    },
+    Command {
+        id: "model.section",
+        label: "Cross-section",
+        doc: "Cuts the surface that is shown, or the mesh while only points are, with a flat plane and gives the size of the outline there. The model itself stays whole. model.save_section makes a drawing of it.",
+        mark: Mark::Reads,
+        takes: || {
+            object(
+                json!({
+                    "axis": choice(&AXES, "Direction the plane is square to: x and y lie on the table, z is up"),
+                    "at_mm": typed("number", "Where on that axis; model.check tells how far the model reaches"),
+                    "outline": typed("boolean", "Gives the points of the lines, too; there can be thousands"),
+                }),
+                &["axis", "at_mm"],
+            )
+        },
+        gives: || {
+            let mut all = at_least(json!({
+                "lines": typed("integer", "Separate lines; 0 when the plane misses the model"), "open_lines": typed("integer", "Those that do not close, where the surface has a hole"),
+                "length_mm": typed("number", "Of all lines"), "size_mm": { "type": ["array", "null"], "description": "Width and height of the outline" },
+                "area_mm2": { "type": ["number", "null"], "description": "What it encloses, without holes; null unless all lines close" },
+                "version": typed("integer", "Of the model that was cut"),
+                "ready": typed("boolean", "The model shows all that was scanned and chosen"),
+            }));
+            // Only when it was asked for.
+            all["properties"]["outline"] = typed("array", "For each line its points in space, as x, y, z in mm; the first is there again at the end of one that closes");
+            all
+        },
+        run: Run::Slow(cut_through),
+    },
+    Command {
+        id: "model.save_section",
+        label: "Save a cross-section",
+        doc: "Saves the outline where a flat plane cuts the surface as a DXF drawing in mm, for CAD programs. Without a path it goes into the folder exports beside the scans, under a new name.",
+        mark: Mark::Files,
+        takes: || {
+            object(
+                json!({
+                    "axis": choice(&AXES, "As for model.section"), "at_mm": typed("number", "As for model.section"),
+                    "version": whole(0, i64::MAX, "From model.section: then only that same model is cut"),
+                    "path": typed("string", "Full path on a drive of this computer, ending in dxf; the folder must exist"),
+                    "overwrite": typed("boolean", "Replace the file if there is one"),
+                }),
+                &["axis", "at_mm"],
+            )
+        },
+        gives: || at_least(json!({ "file": { "type": "string" }, "lines": { "type": "integer" }, "open_lines": typed("integer", "Those that do not close, where the surface has a hole"), "ready": typed("boolean", "The model shows all that was scanned and chosen") })),
+        run: Run::Slow(save_section),
     },
     Command {
         id: "model.stickers",
@@ -1180,7 +1246,11 @@ pub const COMMANDS: &[Command] = &[
             if !c.show(if at == "way" { &way } else { at }) {
                 return no(Kind::Conflict, if at == "way" { "There is no such way" } else { "It is not sure yet how the reference lies" }, "compare under scan in the state tells what there is");
             }
-            Ok(json!({ "look": c.json(true)["look"] }))
+            let look = c.json(true)["look"].clone();
+            if at != "nothing" {
+                go_to(s, Workspace::Inspection)?;
+            }
+            Ok(json!({ "look": look }))
         }),
     },
     Command {
@@ -1360,6 +1430,7 @@ fn state_schema() -> Value {
         "sounds": typed("boolean", "Tones tell how the scan goes"),
         "process": typed("integer", "Number Windows knows the program by"),
         "phase": typed("string", "off, starting, on, stopping, or unknown when the lights may still be on"),
+        "workspace": typed("string", "scanning, processing or inspection: what the window is for now; see window.workspace"),
         "scanner": typed("boolean", "There is something to scan with"),
         "watched": typed("boolean", "Someone watches, without which the lights cannot be on"),
         "ready": typed("boolean", "No work on a saved scan is left and the model shows all that was scanned and chosen"),
@@ -1404,6 +1475,7 @@ fn scan(j: &Joining) -> Value {
 
 /// Whether the lights may go on now.
 fn light(s: &State) -> Result<(), Refusal> {
+    alone(s)?;
     if !s.scanner {
         return no(Kind::Conflict, "No scanner is connected", "");
     }
@@ -1427,7 +1499,31 @@ fn settled(s: &State) -> Result<(), Refusal> {
 /// What is done to the model would not show while another scan is drawn with it, and would
 /// come too late for the one that is made of both.
 fn alone(s: &State) -> Result<(), Refusal> {
-    if s.joining.adding.is_some() || s.joining.putting && s.joining.busy() { no(Kind::Conflict, "Another scan is being added to this one. Finish or stop that first", "scan.cancel leaves this scan as it is") } else { Ok(()) }
+    if s.joining.pairing() { no(Kind::Conflict, "Another scan is being added to this one. Finish or stop that first", "scan.cancel leaves this scan as it is") } else { Ok(()) }
+}
+
+/// Opens a workspace. The lights are on in the one for scanning only.
+fn go_to(s: &mut State, place: Workspace) -> Result<(), Refusal> {
+    if place != Workspace::Scanning {
+        if s.joining.on {
+            return no(Kind::Conflict, "Pause scanning first", "scan.pause");
+        }
+        if s.desk.looking() || s.desk.working() {
+            return no(Kind::Conflict, "Finish or stop the calibration first", "calibration.stop");
+        }
+    }
+    if place != Workspace::Processing {
+        alone(s)?;
+    }
+    s.place = place;
+    match place {
+        Workspace::Scanning => s.joining.show_mesh = false,
+        // Points or the mesh, whichever is shown.
+        Workspace::Processing => s.wanted = false,
+        // The result, which is the mesh as soon as there is one.
+        Workspace::Inspection => (s.wanted, s.joining.show_mesh) = (false, true),
+    }
+    Ok(())
 }
 
 /// Whether the model can be made another way.
@@ -1483,6 +1579,12 @@ fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
     }
     let j = &mut s.joining;
     (j.putting, j.matching) = (matches!(task, Task::Add(..)), matches!(task, Task::Compare(_)));
+    if j.putting {
+        s.place = Workspace::Processing;
+    } else if j.matching {
+        s.place = Workspace::Inspection;
+    }
+    let j = &mut s.joining;
     // What refining did stays true.
     if !matches!(task, Task::Mesh(_) | Task::Export(_) | Task::Add(..) | Task::Compare(_)) {
         j.report = None;
@@ -1731,11 +1833,13 @@ fn check_model(env: &Env, _: &Value) -> Answer {
         .collect();
     around.sort_unstable_by(|a, b| b.total_cmp(a));
     let longest: Vec<f64> = around.iter().take(5).map(|v| v.round()).collect();
+    let (surface, volume) = section::surface_and_volume(&m.mesh().positions(m.spacing), &m.mesh().triangles, around.is_empty());
     Ok(json!({
         "version": m.version, "ready": ready, "points": corners.len(), "triangles": m.mesh().triangles.len(), "spacing_mm": m.spacing,
         "low_mm": low.map(round), "size_mm": std::array::from_fn::<f64, 3, _>(|k| round(high[k] - low[k])),
         "seen": seen,
         "open_edges": { "count": around.len(), "longest_mm": longest },
+        "surface_mm2": round(surface), "volume_mm3": volume.map(round),
     }))
 }
 
@@ -1765,6 +1869,51 @@ fn measure(env: &Env, p: &Value) -> Answer {
         "distance_mm": round(square(a, b).sqrt()), "along_mm": std::array::from_fn::<f64, 3, _>(|k| round(b[k] - a[k])),
         "points": [a.map(round), b.map(round)], "moved_mm": [round(first_moved), round(second_moved)], "ready": ready,
     }))
+}
+
+/// The cut that is asked for: its axis, where it is and its lines; then the name of the scan,
+/// whether the model is up to date, and its version.
+#[allow(clippy::type_complexity)]
+fn lines_at(env: &Env, p: &Value) -> Result<(usize, f64, Vec<section::Line>, Option<String>, bool, u64), Refusal> {
+    let (Some(axis), Some(at)) = (AXES.iter().position(|a| p["axis"] == *a), p["at_mm"].as_f64()) else { return no(Kind::Bad, "This does not say where to cut", "") };
+    // What is shown, or the mesh of it while that is only points.
+    let (mut m, mut name, mut ready) = the_model(env, None)?;
+    if m.mesh().triangles.is_empty() {
+        (m, name, ready) = the_model(env, Some("stl"))?;
+    }
+    if m.mesh().triangles.is_empty() {
+        return no(Kind::Conflict, "A cross-section needs a surface, and this model is only points. Make a mesh first", "model.mesh, then state.wait for ready");
+    }
+    if p["version"].as_u64().is_some_and(|v| v != m.version) {
+        return no(Kind::Conflict, "The model has changed since this was cut. Look at the cut again, then save it", "model.section");
+    }
+    let corners: Vec<Vec3> = m.mesh().corners.par_iter().map(|c| m.level.apply(position(c, m.spacing))).collect();
+    Ok((axis, at, section::cut(&corners, &m.mesh().triangles, axis, at), name, ready, m.version))
+}
+
+fn cut_through(env: &Env, p: &Value) -> Answer {
+    let (axis, at, lines, _, ready, version) = lines_at(env, p)?;
+    let mut answer = json!({
+        "lines": lines.len(), "open_lines": lines.iter().filter(|l| !l.closed).count(), "length_mm": round(lines.iter().map(section::Line::length).sum()),
+        "size_mm": section::bounds(&lines).map(|[low, high]| [round(high[0] - low[0]), round(high[1] - low[1])]),
+        "area_mm2": section::area(&lines).map(round), "version": version, "ready": ready,
+    });
+    if p["outline"] == true {
+        let around = |l: &section::Line| -> Vec<Vec3> { l.points.iter().chain(l.points.first().filter(|_| l.closed)).map(|q| section::in_space(*q, axis, at).map(round)).collect() };
+        answer["outline"] = json!(lines.iter().map(around).collect::<Vec<_>>());
+    }
+    Ok(answer)
+}
+
+fn save_section(env: &Env, p: &Value) -> Answer {
+    let given = asked_file(p, "dxf")?;
+    let (axis, at, lines, name, ready, _) = lines_at(env, p)?;
+    if lines.is_empty() {
+        return no(Kind::Conflict, "The plane does not touch the model here", "model.check tells how far the model reaches");
+    }
+    let name = format!("{} {} {}", name.as_deref().unwrap_or("scan"), AXES[axis], round(at));
+    let files = store(env, given, &name, &[("dxf", section::dxf(&lines))], p["overwrite"] == true)?;
+    Ok(json!({ "file": files[0], "lines": lines.len(), "open_lines": lines.iter().filter(|l| !l.closed).count(), "ready": ready }))
 }
 
 fn draw(env: &Env, p: &Value) -> Answer {
@@ -2210,7 +2359,7 @@ impl Command {
             // Switching something off never waits for anybody.
             (_, "scanner.color_light") => Some("when on is true"),
             (Mark::Lights | Mark::Overwrites, _) => Some("always"),
-            (_, "model.export" | "tags.sheet") => Some("when overwrite is true"),
+            (_, "model.export" | "model.save_section" | "tags.sheet") => Some("when overwrite is true"),
             (_, "model.uncut") => Some("when all is true"),
             (_, "calibration.use") => Some("unless which is factory"),
             (_, "model.mesh") => Some("when lose_edits is true"),
@@ -2332,10 +2481,10 @@ pub fn batch(env: &Env, steps: &[Value], sure: bool) -> Result<Vec<Value>, (usiz
     let mut answer = Ok(Vec::new());
     env.shared.update(|s| {
         // Commands change nothing else. The threads that act on it see it only afterwards.
-        let before = (s.wanted, s.color, s.brightness, s.message.clone(), s.joining.clone(), s.markers.clone());
+        let before = (s.wanted, s.color, s.brightness, s.message.clone(), s.joining.clone(), s.markers.clone(), s.place, s.usual);
         let done: Result<Vec<_>, _> = ready.iter().enumerate().map(|(i, (work, params))| work(s, env.scans, params).map_err(|e| (i, e))).collect();
         if done.is_err() {
-            (s.wanted, s.color, s.brightness, s.message, s.joining, s.markers) = before;
+            (s.wanted, s.color, s.brightness, s.message, s.joining, s.markers, s.place, s.usual) = before;
         }
         answer = done;
     });
@@ -2437,6 +2586,8 @@ mod tests {
             ("scan.copy", json!({ "name": "one", "to": "two" }), vec![json!({ "name": "one" }), json!({ "name": 1, "to": "x" })]),
             ("model.check", json!({}), vec![json!({ "x": 1 })]),
             ("model.measure", json!({ "points": [[100, 100, 10], [130, 140, 10]] }), vec![json!({ "points": [[0, 0, 0]] }), json!({ "points": [[0, 0], [1, 1]] })]),
+            ("model.section", json!({ "axis": "z", "at_mm": 10, "outline": true }), vec![json!({ "axis": "z" }), json!({ "axis": "up", "at_mm": 1 }), json!({ "axis": "x", "at_mm": "1" })]),
+            ("model.save_section", json!({ "axis": "x", "at_mm": 110 }), vec![json!({ "axis": "x" }), json!({ "axis": "x", "at_mm": 110, "path": "a.dxf" })]),
             ("model.picture", json!({ "from": "top", "show": "seen", "size": [200, 200] }), vec![json!({ "from": "inside" }), json!({ "size": [1, 1] }), json!({ "width_mm": 0 })]),
             ("camera.picture", json!({ "camera": "depth" }), vec![json!({}), json!({ "camera": "front" })]),
             ("model.export", json!({ "format": "stl" }), vec![json!({}), json!({ "format": "exe" }), json!({ "format": "ply", "photos": true })]),
@@ -2452,6 +2603,7 @@ mod tests {
             ("scanner.color_light", json!({ "on": true }), vec![json!({}), json!({ "on": "yes" })]),
             ("scan.detail", json!({ "mm": 0.5 }), vec![json!({}), json!({ "mm": 0.1 }), json!({ "mm": null })]),
             ("scan.range", json!({ "near_mm": 200, "far_mm": 600 }), vec![json!({ "near_mm": 200 }), json!({ "near_mm": 0, "far_mm": 5000 }), json!({ "near_mm": 600, "far_mm": 200 })]),
+            ("window.workspace", json!({ "show": "processing" }), vec![json!({}), json!({ "show": "points" })]),
             ("model.result", json!({ "as": "points" }), vec![json!({}), json!({ "as": "solid" })]),
             ("model.table", json!({ "hide": true }), vec![json!({}), json!({ "hide": 1 })]),
             ("model.holes", json!({ "fill": "small" }), vec![json!({}), json!({ "fill": "some" })]),
@@ -2506,6 +2658,122 @@ mod tests {
             ("calibration.guide", json!({ "with": "sheet" }), vec![json!({}), json!({ "with": "tags" })]),
             ("calibration.finish", json!({}), vec![json!({ "x": 1 })]),
         ]
+    }
+
+    #[test]
+    fn the_lights_are_on_in_scanning_only() {
+        let rig = Rig::new("workspaces");
+        rig.shared.lock().scanner = true;
+        let is = |place: &str, lights: bool| {
+            let s = rig.shared.lock();
+            assert_eq!((s.workspace().name(), s.wanted), (place, lights));
+        };
+        let go = |place: &str| rig.run("window.workspace", json!({ "show": place }), true);
+        is("scanning", false);
+        for place in ["processing", "inspection"] {
+            rig.run("scanner.start", json!({}), true).unwrap();
+            is("scanning", true);
+            // Also without a mesh.
+            go(place).unwrap();
+            is(place, false);
+            rig.shared.lock().joining.on = true;
+            assert_eq!(go(place).unwrap_err().hint, "scan.pause");
+            is("scanning", false);
+            rig.shared.lock().joining.on = false;
+            // A calibration goes on in the one for scanning, and is not ended by looking elsewhere.
+            rig.run("calibration.check", json!({}), true).unwrap();
+            is("scanning", true);
+            assert_eq!(go(place).unwrap_err().hint, "calibration.stop");
+            rig.run("calibration.stop", json!({}), true).unwrap();
+            is("scanning", false);
+            go(place).unwrap();
+            rig.run("scan.new", json!({ "discard_unsaved": true }), true).unwrap();
+            is("scanning", false);
+        }
+    }
+
+    #[test]
+    fn nothing_switches_the_lights_on_while_two_scans_are_put_together() {
+        let rig = Rig::new("pairing");
+        {
+            let mut s = rig.shared.lock();
+            s.scanner = true;
+            s.joining.putting = true;
+            s.joining.tasks.push_back(Task::Refine(1.0));
+        }
+        let at = || { let s = rig.shared.lock(); (s.workspace().name(), s.wanted) };
+        assert_eq!(at(), ("processing", false));
+        for id in ["scanner.start", "scan.start", "calibration.check"] {
+            assert!(rig.run(id, json!({}), true).is_err(), "{id}");
+            assert_eq!(at(), ("processing", false), "{id}");
+        }
+        for place in ["scanning", "inspection"] {
+            assert!(rig.run("window.workspace", json!({ "show": place }), true).is_err());
+        }
+        rig.shared.lock().joining.tasks.clear();
+        rig.run("scanner.start", json!({}), true).unwrap();
+        assert_eq!(at(), ("scanning", true));
+    }
+
+    #[test]
+    fn a_batch_that_fails_leaves_the_workspace() {
+        let rig = Rig::new("batchplace");
+        let step = |show: &str| json!({ "id": "window.workspace", "params": { "show": show } });
+        let bad = json!({ "id": "scanner.start", "params": {} });
+        rig.shared.lock().scanner = false;
+        assert_eq!(rig.batch(json!([step("inspection"), bad]), true).unwrap_err().0, 1);
+        assert_eq!(rig.shared.lock().workspace().name(), "scanning");
+        rig.batch(json!([step("inspection")]), true).unwrap();
+        assert_eq!(rig.shared.lock().workspace().name(), "inspection");
+    }
+
+    #[test]
+    fn what_is_shown_is_a_choice_of_its_own() {
+        let rig = Rig::new("shown");
+        let at = || { let s = rig.shared.lock(); (s.workspace().name(), s.joining.the_mesh().is_some()) };
+        let run = |id: &str, p: Value| rig.run(id, p, true);
+        assert!(run("model.result", json!({ "as": "mesh" })).is_err());
+        {
+            let mut s = rig.shared.lock();
+            let mesh = crate::picture::tests::plate();
+            (s.joining.made, s.joining.fits) = (Some(Arc::new(crate::make::Made::test(mesh))), true);
+        }
+        assert_eq!(at(), ("scanning", false));
+        run("model.result", json!({ "as": "mesh" })).unwrap();
+        assert_eq!(at(), ("processing", true));
+        run("model.result", json!({ "as": "points" })).unwrap();
+        assert_eq!(at(), ("processing", false));
+        run("window.workspace", json!({ "show": "inspection" })).unwrap();
+        assert_eq!(at(), ("inspection", true));
+        run("window.workspace", json!({ "show": "scanning" })).unwrap();
+        assert_eq!(at(), ("scanning", false));
+    }
+
+    #[test]
+    fn a_drawing_is_only_of_the_cut_one_has_seen() {
+        let rig = Rig::new("seen-cut");
+        let cut = rig.run("model.section", json!({ "axis": "x", "at_mm": 110 }), false).unwrap();
+        let version = cut["version"].as_u64().unwrap();
+        let save = |version: u64| rig.run("model.save_section", json!({ "axis": "x", "at_mm": 110, "version": version }), false);
+        assert_eq!(save(version + 1).unwrap_err().kind, Kind::Conflict);
+        save(version).unwrap();
+    }
+
+    #[test]
+    fn points_are_saved_without_a_surface() {
+        let rig = Rig::new("points-alone");
+        let file = |kind: &str| crate::server::file(&rig.shared, &rig.folder.join("scans"), kind).unwrap();
+        let has = |data: Vec<u8>, what: &str| data.windows(what.len()).any(|w| w == what.as_bytes());
+        // The plate is a surface.
+        assert!(has(file("ply"), "element face") && !has(file("points"), "element face") && has(file("points"), "element vertex"));
+        // Without a surface, nothing else is saved in its place.
+        let mut points = Model::of(Mesh { corners: crate::picture::tests::plate().mesh().corners.clone(), triangles: Vec::new() }, 1.0);
+        points.version = 7;
+        rig.shared.lock().joining.model = Some(Arc::new(points));
+        for kind in ["ply", "obj", "glb", "stl", "3mf"] {
+            assert!(crate::server::file(&rig.shared, &rig.folder.join("scans"), kind).is_err(), "{kind}");
+        }
+        assert!(has(file("points"), "element vertex"));
     }
 
     #[test]
@@ -2581,6 +2849,7 @@ mod tests {
         assert_eq!(tried, all);
         assert!(rig.folder.join("scans/two/frames.bin").is_file() && rig.folder.join("exports/one.stl").is_file());
         assert!(std::fs::read(rig.folder.join("exports/tags 30 mm from 40.pdf")).unwrap().starts_with(b"%PDF"));
+        assert!(std::fs::read(rig.folder.join("exports/one x 110.dxf")).unwrap().ends_with(b"EOF\r\n"));
     }
 
     /// What the thread that owns the files does with a scan that is to be opened.
@@ -2703,7 +2972,7 @@ mod tests {
         run("compare.report", json!({ "path": saved["file"], "overwrite": true })).unwrap();
 
         // It is drawn until something else is asked for, and not once the scan has changed.
-        let drawn = || rig.shared.lock().joining.drawn().unwrap().version;
+        let drawn = || rig.shared.lock().drawn().unwrap().version;
         let colored = drawn();
         run("compare.look", json!({ "at": "nothing" })).unwrap();
         assert_ne!(drawn(), colored);
@@ -2753,12 +3022,13 @@ mod tests {
         let of = |mark: Mark| COMMANDS.iter().filter(|c| c.mark == mark).map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(of(Mark::Lights), ["scanner.start", "scanner.color_light", "scan.start", "calibration.check", "calibration.guide"]);
         assert_eq!(of(Mark::Overwrites), ["scan.delete", "project.delete", "scan.back", "scan.refine"]);
-        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.export", "compare.report", "tags.sheet"]);
+        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "model.export", "compare.report", "tags.sheet"]);
         let rig = Rig::new("marks");
         rig.shared.lock().joining.frames = 50;
         let file = rig.folder.join("a.ply");
         let sheet = rig.folder.join("a.pdf");
-        for f in [&file, &sheet] {
+        let drawing = rig.folder.join("a.dxf");
+        for f in [&file, &sheet, &drawing] {
             std::fs::write(f, "old").unwrap();
         }
         for (id, params) in [
@@ -2779,6 +3049,7 @@ mod tests {
             ("exstar.show", json!({ "path": rig.folder, "discard_unsaved": true })),
             ("model.export", json!({ "format": "ply", "path": file, "overwrite": true })),
             ("tags.sheet", json!({ "path": sheet, "overwrite": true })),
+            ("model.save_section", json!({ "axis": "x", "at_mm": 110, "path": drawing, "overwrite": true })),
         ] {
             let before = rig.seen();
             assert!(find(id).unwrap().confirm().is_some(), "{id}");
@@ -2786,7 +3057,7 @@ mod tests {
             assert_eq!(rig.batch(json!([{ "id": "scan.pause" }, { "id": id, "params": params }]), false).unwrap_err().0, 1, "{id}");
             assert_eq!(rig.seen(), before, "{id}");
         }
-        for f in [&file, &sheet] {
+        for f in [&file, &sheet, &drawing] {
             assert_eq!(std::fs::read(f).unwrap(), b"old");
         }
         // Off is always possible.

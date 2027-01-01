@@ -15,6 +15,7 @@ mod hidden;
 mod look;
 mod make;
 mod markdown;
+mod measure;
 mod navigator;
 mod pages;
 mod pictures;
@@ -23,8 +24,10 @@ mod scene;
 mod sign;
 mod spacemouse;
 mod status;
+mod start;
 mod stickers;
 mod themes;
+mod tabs;
 mod tree;
 mod view;
 mod window;
@@ -34,6 +37,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+pub use egui::ColorImage;
 pub use pictures::Raw;
 pub use window::NAME;
 
@@ -131,7 +135,8 @@ pub trait Host: Send + Sync {
     fn command(&self, _id: &str, _params: &Value) -> Result<Value, String> {
         Err("This program cannot do that".into())
     }
-    /// What goes into a file of the model. The kind is ply, stl, obj or asc, or another of `scan.saves`.
+    /// What goes into a file of the model. The kind is ply, stl, obj or asc, or another of `scan.saves`;
+    /// "points" is a PLY of the scanned points alone.
     fn file(&self, kind: &str) -> Result<Vec<u8>, String>;
     /// Saves the model as an OBJ with the colour photos on it, which is three files.
     fn save_photos(&self, path: &Path) -> Result<(), String>;
@@ -154,6 +159,12 @@ pub trait Host: Send + Sync {
     fn keep(&self, _settings: &Value) -> Result<(), String> {
         Ok(())
     }
+    /// The small picture of a saved scan, if it has one.
+    fn picture(&self, _scan: &str) -> Option<ColorImage> {
+        None
+    }
+    /// Keeps a small picture with a saved scan.
+    fn keep_picture(&self, _scan: &str, _picture: &ColorImage) {}
     /// The window has taken over the graphics card's error messages; take them back.
     fn window_opened(&self);
     /// The window closes: the lights must go off. `asked` says how it was told
@@ -163,6 +174,10 @@ pub trait Host: Send + Sync {
     fn shared(&self) -> bool;
     /// Nobody looks at the window, so it must not keep the lights on.
     fn away(&self, away: bool);
+    /// Runs one of the program's commands that leave the scan as it is, which can take a second. The error says why not.
+    fn ask(&self, _command: &str, _with: &Value) -> Result<Value, String> {
+        Err("This program does not know that".into())
+    }
     /// The assistant: its state, and the parts of the conversation that changed after `after`.
     /// Null when there is none.
     fn chat(&self, _after: u64) -> Value {

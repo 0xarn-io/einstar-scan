@@ -13,8 +13,19 @@ pub const DEPTH: usize = 3;
 /// Frames in 3 seconds.
 pub const TAKE_BACK: u64 = 33;
 
+/// What the window is for now: the scanner, the way from the points to a finished mesh, or looking
+/// at the result and measuring it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Workspace {
+    #[default]
+    Scanning,
+    Processing,
+    Inspection,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
+    pub workspace: Workspace,
     pub scanner: bool,
     /// Of the program.
     pub version: String,
@@ -132,7 +143,6 @@ pub enum Do {
     Mesh,
     Edit,
     Add,
-    Result,
     Table,
     Holes,
     Open,
@@ -149,6 +159,11 @@ impl Status {
         let yes = |v: &Value| v.as_bool().unwrap_or(false);
         let s = &v["scan"];
         Status {
+            workspace: match v["workspace"].as_str() {
+                Some("processing") => Workspace::Processing,
+                Some("inspection") => Workspace::Inspection,
+                _ => Workspace::Scanning,
+            },
             scanner: yes(&v["scanner"]),
             version: text(&v["version"]).unwrap_or_default(),
             phase: text(&v["phase"]).unwrap_or_default(),
@@ -249,6 +264,20 @@ impl Status {
         self.scan.model.is_some() && self.scan.frames == 0 && !self.scan.on
     }
 
+    pub fn scanning(&self) -> bool {
+        self.workspace == Workspace::Scanning
+    }
+
+    /// There is a surface to save: the one that is drawn, or the mesh beside the points.
+    pub fn surface(&self) -> bool {
+        self.scan.model.is_some_and(|m| m.triangles > 0) || self.scan.mesh.as_ref().is_some_and(|m| m.current)
+    }
+
+    /// What is drawn is a finished mesh: the one that was made, or one of EXStar.
+    pub fn finished(&self) -> bool {
+        self.shown() || self.scan.mesh.as_ref().is_some_and(|m| m.current && m.shown)
+    }
+
     /// What is being worked on for a while, and the share of it that is done.
     pub fn job(&self) -> Option<&(String, f64)> {
         self.scan.job.as_ref().or_else(|| self.scan.edit.as_ref()?.long.as_ref())
@@ -276,12 +305,11 @@ impl Status {
             Do::Uncut => s.cuts > 0,
             Do::Mesh => !busy && !s.on && s.make.is_some() && s.frames > 0,
             Do::Edit => !busy && !s.on && s.edit.as_ref().is_some_and(|e| e.long.is_none()) && s.mesh.as_ref().is_some_and(|m| m.current),
-            Do::Result => !self.shown(),
             Do::Table => (s.table || s.no_table) && !self.shown(),
             Do::Holes => !s.points && !self.shown(),
             Do::Open => !busy && !s.on,
             Do::ToExstar => !busy && !s.on && saved && s.frames > 0,
-            Do::SaveStl => model.is_some_and(|m| m.triangles > 0),
+            Do::SaveStl => model.is_some() && self.surface(),
         }
     }
 
@@ -333,7 +361,7 @@ impl Status {
     /// Where the scan should be better, while that is of the model one sees.
     pub fn thin(&self) -> Option<&Thin> {
         let s = &self.scan;
-        s.thin.as_ref().filter(|t| s.checking && (!s.on || s.resting) && s.model.is_some_and(|m| m.version == t.version))
+        s.thin.as_ref().filter(|t| self.scanning() && s.checking && (!s.on || s.resting) && s.model.is_some_and(|m| m.version == t.version))
     }
 
     /// Frames are being joined but the last one did not fit.
@@ -356,7 +384,7 @@ impl Status {
         if self.shown() {
             return "The finished model of an EXStar project".into();
         }
-        let later = if self.some() && s.next_spacing != s.spacing { " · new detail with the next scan, or Refine" } else { "" };
+        let later = if self.some() && s.next_spacing != s.spacing { format!(" · shown with {} mm detail, {} mm with the next scan or Refine", s.spacing, s.next_spacing) } else { String::new() };
         let saved = s.saved.as_ref().map(|(_, bytes)| format!(" · {} saved", size(*bytes))).unwrap_or_default();
         match (s.on, self.some()) {
             (true, false) => "Point the scanner at the object".into(),
@@ -368,7 +396,7 @@ impl Status {
                     format!("Refined · surfaces {:.2} mm apart, before {:.2}{found}{later}", r.after, r.before)
                 }
                 // The points are all there; the surface is the next step.
-                None if s.points && s.make.is_some() && s.mesh.is_none() => format!("Paused · {} frames joined{saved} · Mesh makes the surface", s.frames),
+                None if s.points && s.make.is_some() && s.mesh.is_none() && later.is_empty() => format!("Paused · {} frames joined{saved} · Make Mesh in Processing makes the surface", s.frames),
                 None => format!("Paused · {} frames joined{saved}{later}", s.frames),
             },
             (false, false) => String::new(),
@@ -482,6 +510,19 @@ mod tests {
     }
 
     #[test]
+    fn knows_a_finished_mesh() {
+        // Older programs tell of no workspace.
+        assert!(state(json!({})).scanning());
+        assert_eq!(Status::read(&json!({ "workspace": "inspection", "scan": {} })).workspace, Workspace::Inspection);
+        let model = json!({ "version": 4, "corners": 10, "triangles": 8 });
+        let mesh = |current: bool, shown: bool| json!({ "frames": 9, "model": model, "mesh": { "current": current, "shown": shown, "triangles": 8, "detail_mm": 1.0, "settings": {} } });
+        assert!(state(mesh(true, true)).finished());
+        assert!(!state(mesh(false, false)).finished() && !state(json!({ "frames": 9, "model": model })).finished());
+        // That of EXStar has no frames.
+        assert!(state(json!({ "model": model })).finished());
+    }
+
+    #[test]
     fn says_how_the_scan_goes_on() {
         let saved = json!({ "name": "a", "bytes": 2_340_000_000u64 });
         for (scan, text) in [
@@ -490,8 +531,8 @@ mod tests {
             (json!({ "on": true, "problem": "Lost", "resting": true }), "Lost"),
             (json!({ "on": true, "frames": 12, "resting": true }), "Waiting: pick up the scanner to go on"),
             (json!({ "on": true, "frames": 12, "saved": saved }), "Scanning · 12 frames joined · 2.3 GB saved"),
-            (json!({ "frames": 12, "next_spacing_mm": 0.5 }), "Paused · 12 frames joined · new detail with the next scan, or Refine"),
-            (json!({ "frames": 12, "result": "points", "make": { "holes": "small" } }), "Paused · 12 frames joined · Mesh makes the surface"),
+            (json!({ "frames": 12, "next_spacing_mm": 0.5 }), "Paused · 12 frames joined · shown with 1 mm detail, 0.5 mm with the next scan or Refine"),
+            (json!({ "frames": 12, "result": "points", "make": { "holes": "small" } }), "Paused · 12 frames joined · Make Mesh in Processing makes the surface"),
             (json!({ "frames": 12, "refined": { "found": 4, "apart_before_mm": 0.31, "apart_mm": 0.1 } }), "Refined · surfaces 0.10 mm apart, before 0.31 · 4 lost frames found"),
             (json!({ "frames": 12, "job": { "what": "Refining", "share": 0.5 } }), ""),
         ] {
@@ -622,7 +663,7 @@ mod tests {
     fn a_model_of_exstar_stays_as_it_is() {
         let s = state(json!({ "table": true, "model": { "version": 1, "corners": 9, "triangles": 3 } }));
         assert_eq!((s.scan_label(), s.progress().as_str(), s.at_stake(false).len()), ("Scan", "The finished model of an EXStar project", 0));
-        assert!([Do::Cut, Do::Result, Do::Table, Do::Holes, Do::Refine, Do::ToExstar].iter().all(|d| !s.can(*d)));
+        assert!([Do::Cut, Do::Table, Do::Holes, Do::Refine, Do::ToExstar].iter().all(|d| !s.can(*d)));
         assert!([Do::Scan, Do::New, Do::Measure, Do::Save, Do::SaveStl, Do::Open].iter().all(|d| s.can(*d)));
         let saved = |on| state(json!({ "on": on, "frames": 9, "saved": { "name": "a", "bytes": 5 } }));
         assert!(saved(false).can(Do::ToExstar) && !saved(true).can(Do::ToExstar));

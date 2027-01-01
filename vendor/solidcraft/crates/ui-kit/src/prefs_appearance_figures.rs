@@ -50,7 +50,7 @@ pub fn scale_specimen(ui: &mut Ui, scale: f32) {
         &p,
         pos2(icon.right() + t.space_6 * scale, feature.center().y),
         egui::Align2::LEFT_CENTER,
-        "Extrude1",
+        "Scan 1",
         crate::type_face::semibold(t.font_label * scale),
         t.selected_ink,
     );

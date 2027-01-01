@@ -4,9 +4,11 @@
 param(
     [Parameter(Mandatory)] [string] $Out,
     # The repository, or a copy of it at some version.
-    [string] $Folder = (Split-Path $PSScriptRoot)
+    [string] $Folder
 )
 $ErrorActionPreference = 'Stop'
+# Not as the parameter's default: Windows PowerShell does not know the script's folder there yet.
+if (-not $Folder) { $Folder = Split-Path $PSScriptRoot }
 $Folder = (Resolve-Path $Folder).Path
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 $utf8 = New-Object Text.UTF8Encoding $false
@@ -86,7 +88,9 @@ foreach ($part in 'crates', 'vendor') {
 
 $rule = '=' * 80
 $all = New-Object Text.StringBuilder
-[void] $all.Append("Software by others in Einstar Scan`n`nEinstar Scan is built from the $($lines.Count) packages below. Their licence texts follow.`n`n")
+# Versions up to 0.5.9 had no licence of their own yet.
+$own = if (Test-Path (Join-Path $Folder 'LICENSE-MIT')) { "Einstar Scan itself is under MIT OR Apache-2.0, see LICENSE-MIT and LICENSE-APACHE beside this file.`n" }
+[void] $all.Append("Software by others in Einstar Scan`n`n${own}Einstar Scan is built from the $($lines.Count) packages below. Their licence texts follow.`n`n")
 [void] $all.Append(($lines -join "`n") + "`n")
 if ($without.Count) {
     [void] $all.Append("`nThese came without a licence file; the texts of MIT and Apache-2.0 are below:`n`n" + ($without -join "`n") + "`n")

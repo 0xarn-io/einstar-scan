@@ -18,7 +18,7 @@ exstar-files frame <file> <number> <folder>   one depth image as points, and its
 and is sometimes given to two frames in a row.
 
 `write::Writer` makes a new project in a new folder: `create`, `add` for every frame,
-`finish`. EXStar opens them and makes the finished mesh from them: the owner tried two on 31
+`finish`. EXStar opens them and makes the finished mesh from them: two were tried on 31
 December 2026, one with colour (103 frames) and one without (713), both with an empty
 `SERIALCODE`.
 
@@ -31,7 +31,8 @@ Written again from what was read, the start, the frames, the cloud and the calib
 - points found in the pictures (section 4), the project's own list of stickers, and one small
   number per camera in `.data_cm`, which is 0 instead.
 
-This folder has its own workspace, so building the main tool does not touch it.
+This folder has its own workspace, so building the main tool does not touch it. Its licence is the
+same: MIT OR Apache-2.0. It is not made or supported by Shining3D; EXStar is a name of theirs.
 
 ## File layouts
 

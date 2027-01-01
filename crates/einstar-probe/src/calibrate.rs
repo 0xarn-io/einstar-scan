@@ -408,6 +408,7 @@ pub fn act(shared: &Shared, what: &str, query: &str) -> Option<Result<(), String
             result = match () {
                 () if s.desk.store.is_none() || !s.scanner => Err("There is no scanner."),
                 () if s.joining.on => Err("Pause the scan first."),
+                () if s.joining.pairing() => Err("Another scan is being added. Finish or stop that first."),
                 () if !matches!(s.phase, "off" | "on") => Err("The scanner is just starting or stopping. Try again in a moment."),
                 () if matches!(s.desk.step, Step::Look | Step::Guide | Step::Work(_)) => Err("Already at it."),
                 () => Ok(()),
@@ -415,7 +416,8 @@ pub fn act(shared: &Shared, what: &str, query: &str) -> Option<Result<(), String
             if result.is_ok() {
                 s.desk.begin(if what == "check" { Step::Look } else { Step::Guide });
                 s.desk.color.get_or_insert(s.color);
-                (s.wanted, s.color, s.message) = (true, true, None);
+                s.look();
+                (s.color, s.message) = (true, None);
                 s.viewer_seen = Some(Instant::now());
                 if what == "board" {
                     let target = if query == "printed" { solve::printed() } else { solve::dotted() };

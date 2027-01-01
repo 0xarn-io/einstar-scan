@@ -46,6 +46,12 @@ without asking you. Use it only with an agent you trust. What follows holds for 
 - **What goes where.** The conversation, the pictures it takes and the names of your scans go to the agent you
   chose, under your own account or key, and nowhere else. An agent may keep conversations itself, as it does elsewhere.
 
+## Scanning, Processing, Inspection
+
+The window has three workspaces. An agent sees which one is open, and can switch so that you see what it talks about. Its
+commands work in each. Pictures and measures are of what is shown. While scanning is on, only Scanning can be open.
+Opening one of the other two switches the lights off.
+
 ## Connect Claude Code from outside
 
 Start the live view as usual. Then, once, in PowerShell in the folder of this repository:

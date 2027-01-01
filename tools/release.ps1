@@ -9,20 +9,23 @@
 # The notes are the version's section of CHANGELOG.md. Everything else is taken from the tag, and the program is built from
 # it anew, which takes some minutes: for other computers, so without needing Microsoft's runtime library, and without the
 # names of this computer's folders in it. The installed program and the usual target folder are not touched.
-# It stops when the repository is not private, when the tag is not on GitHub, when the release is already there,
-# and when the built program is of another version, needs the runtime library, or names the user's folder.
+# A release is as public as its repository; what it shows before says which that is. It stops when the tag is not on
+# GitHub, when the release is already there, and when the built program is of another version, needs the runtime library,
+# or names the user's folder.
 param(
     [Parameter(Mandatory, Position = 0)] [string] $Version,
     [switch] $Create,
     [switch] $NotesOnly,
     [int] $Jobs = 6,
-    [string] $Folder = (Split-Path $PSScriptRoot),
+    [string] $Folder,
     [string] $Out
 )
 $ErrorActionPreference = 'Stop'
 $Version = $Version -replace '^v', ''
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Not a version: $Version" }
 $tag = "v$Version"
+# Not as the parameter's default: Windows PowerShell does not know the script's folder there yet.
+if (-not $Folder) { $Folder = Split-Path $PSScriptRoot }
 $Folder = (Resolve-Path $Folder).Path
 if (-not $Out) { $Out = Join-Path $Folder 'target/releases' }
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $Out $tag))
@@ -79,16 +82,10 @@ function Confirm-Nameless([string] $dir) {
     }
 }
 
-# A release is as public as its repository.
-function Confirm-Private {
-    $repo = (Invoke-Checked 'Asking GitHub about the repository' { gh repo view --json nameWithOwner,visibility }) | ConvertFrom-Json
-    if ($repo.visibility -ne 'PRIVATE') { throw "$($repo.nameWithOwner) is $($repo.visibility), not private. Nothing was made." }
-    $repo.nameWithOwner
-}
-
 Push-Location $Folder
 try {
-    $repo = Confirm-Private
+    $about = (Invoke-Checked 'Asking GitHub about the repository' { gh repo view --json nameWithOwner,visibility }) | ConvertFrom-Json
+    $repo = $about.nameWithOwner
 
     $here = Invoke-Checked "Looking for the tag $tag" { git rev-parse --verify --quiet "refs/tags/$tag^{commit}" }
     # An annotated tag has a second line, which names the commit.
@@ -167,7 +164,7 @@ For Windows 11 and a graphics card with Vulkan; the scanner needs the WinUSB dri
 
     ''
     "Release:  Einstar Scan $Version, for the tag $tag ($($here.Substring(0, 7)))"
-    "In:       $repo, which is private"
+    "In:       $repo, which is $(if ($about.visibility -eq 'PUBLIC') { 'PUBLIC: anybody can download this' } else { $about.visibility.ToLower() })"
     "Latest:   $latest"
     if ($assets.Count) { foreach ($a in $assets) { "File:     $a  ($([math]::Round((Get-Item $a).Length / 1MB, 1)) MB)" } } else { 'File:     none, notes only' }
     "Notes:    $notesFile"
@@ -177,7 +174,6 @@ For Windows 11 and a graphics card with Vulkan; the scanner needs the WinUSB dri
         'Nothing was made on GitHub. With -Create it will be.'
         return
     }
-    [void] (Confirm-Private)
     Invoke-Checked 'Making the release' {
         gh release create $tag @assets -R $repo --verify-tag --title "Einstar Scan $Version" --notes-file $notesFile "--latest=$latest"
     }

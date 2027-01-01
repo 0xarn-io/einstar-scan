@@ -39,6 +39,22 @@ References, read them when you get there with `skill_reference {"file": ...}`:
    another way to do it. The `calibration` commands keep another calibration on this computer; use one only
    when the person has seen the result and wants it. `factory` always goes back to the scanner's own.
 
+## What the person sees
+
+The window has three workspaces: **Scanning** for the scanner and the points, **Processing** for the way from the points to
+the finished mesh, **Inspection** for looking at the result and measuring it. `workspace` in the state says which one is open.
+All commands work in each, so you never have to switch to get something done. Pictures, measures and checks are of what is
+shown: the mesh, if there is one of the scan as it is now and it was chosen, otherwise the points. `mesh.shown` under `scan`
+tells. `model.result` changes it, and so does switching: Inspection shows the mesh if there is one that is up to date,
+Scanning shows the points, Processing leaves it as it is. Look at it before you judge a number. The colours of a comparison
+show in Inspection.
+
+It mostly goes by itself: starting or beginning a scan shows Scanning, and a mesh that is done shows Processing. Otherwise use
+`window.workspace {"show": "inspection"}`, so that the person sees what you talk about. While scanning is on only Scanning can
+be open: `scan.pause` first. Opening Processing or Inspection switches the scanner's lights off; going back to Scanning does
+not switch them on again. While two scans are being put together only Processing can be open, and during a calibration only
+Scanning. If the person switched, do not switch back without a reason.
+
 ## A scan session
 
 1. **Look.** `state {}`. Is there a scanner (`scanner: true`)? Is something open or going on already?

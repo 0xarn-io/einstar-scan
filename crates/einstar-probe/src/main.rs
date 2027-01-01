@@ -157,6 +157,7 @@ mod rest;
 mod room;
 mod same;
 mod scan;
+mod section;
 mod select;
 mod smooth;
 mod server;

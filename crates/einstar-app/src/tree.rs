@@ -9,10 +9,10 @@ use std::sync::Arc;
 use egui::{pos2, Context, Id, Rect, Ui};
 use serde_json::{json, Value};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_kit::browser::{Browser, BrowserState, Event, Node, NodeId, NodeMenu, Rename, Selectable, Style};
+use solidcraft_ui_kit::browser::{Browser, BrowserState, Event, Node, NodeId, NodeMenu, Rename, Rows, Selectable, Style};
 use solidcraft_ui_kit::{self as ui_kit, Item, Row, StatusTone};
 
-use crate::status::{scan_title, size, Status};
+use crate::status::{count, scan_title, size, Status};
 use crate::window::{back_button, left_card, list_row, section};
 use crate::Host;
 
@@ -99,6 +99,37 @@ pub struct Out {
     pub failed: Option<String>,
     /// One of the window's own commands.
     pub act: Option<&'static str>,
+    /// What of the open scan was pressed.
+    pub show: Option<Show>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Show {
+    Points,
+    Mesh,
+}
+
+/// What the mesh is called here and what its tip says; whether it is there as the scan is now.
+fn mesh(status: &Status) -> (String, String, bool) {
+    match &status.scan.mesh {
+        None if status.finished() => ("Mesh".into(), "The finished model of an EXStar project".into(), true),
+        None => ("Mesh, not made yet".into(), "Make it in Processing".into(), false),
+        Some(m) if m.current => ("Mesh".into(), format!("{} triangles", count(m.triangles)), true),
+        Some(_) => ("Mesh, out of date".into(), "The scan has changed since this mesh was made".into(), false),
+    }
+}
+
+/// The points and the mesh of the open scan, under it.
+fn parts(rows: &mut Rows, depth: usize, status: &Status) {
+    // EXStar's finished model has no points.
+    if !status.shown() {
+        let points = status.scan.model.as_ref().filter(|_| !status.finished()).map(|m| format!("{} points", count(m.corners)));
+        let row = Row { depth, icon: "points", label: "Points", selected: !status.finished(), tip: points.as_deref(), ..Row::default() };
+        rows.row(Node { id: id("/points"), key: "/points", row, select: Selectable::Yes(2), ..Node::default() });
+    }
+    let (name, tip, there) = mesh(status);
+    let row = Row { depth, icon: "mesh", label: &name, selected: status.finished(), dim: !there, tip: Some(&tip), ..Row::default() };
+    rows.row(Node { id: id("/mesh"), key: "/mesh", row, select: Selectable::Yes(2), ..Node::default() });
 }
 
 pub struct Tree {
@@ -245,8 +276,11 @@ impl Tree {
                     bring = ui_kit::text_button(ui, "Bring In\u{2026}", rests).on_hover_text("Copies a saved scan or a project of EXStar into this project").clicked();
                 });
             } else if let Some(scan) = &alone {
+                events = self.single(ui, &scan.title(), status);
                 ui_kit::status_line(ui, "This scan is in no project. A project puts several scans together, such as the parts of something big.", StatusTone::Dim);
                 gather = ui_kit::text_button(ui, "New Project with a Copy of It", rests).on_hover_text(format!("Takes {} on the disk. This scan stays as it is", size(scan.bytes))).clicked();
+            } else if status.some() {
+                events = self.single(ui, &open.map_or("New scan".to_string(), |name| self.title(name)), status);
             } else {
                 ui_kit::status_line(ui, "No project is open. A project puts several scans together, such as the parts of something big.", StatusTone::Dim);
                 fresh = ui_kit::text_button(ui, "New Project", rests && !status.some()).clicked();
@@ -265,13 +299,31 @@ impl Tree {
         }
         self.bringing |= bring;
         self.bringing &= project.is_some();
-        if let Some(p) = &project {
-            for event in events {
-                self.pressed(&ctx, event, p);
+        for event in events {
+            match (&event, &project) {
+                (Event::Select { id: which, .. }, _) if *which == id("/points") => out.show = Some(Show::Points),
+                (Event::Select { id: which, .. }, _) if *which == id("/mesh") => out.show = Some(Show::Mesh),
+                (_, Some(p)) => self.pressed(&ctx, event, p),
+                (Event::Fold { open, .. }, None) => self.folded = !open,
+                _ => {}
             }
         }
         self.question(&ctx);
         out
+    }
+
+    /// The open scan when it is in no project.
+    fn single(&mut self, ui: &mut Ui, title: &str, status: &Status) -> Vec<Event> {
+        let folded = self.folded;
+        let browser = Browser::new(&mut self.rows, Style::default(), id("/scan")).scroll(false);
+        let shown = browser.show(ui, |rows| {
+            let row = Row { fold: Some(!folded), icon: "scan", label: title, name: true, radio: Some(true), ..Row::default() };
+            rows.row(Node { id: id("/scan"), key: "/scan", row, ..Node::default() });
+            if !folded {
+                parts(rows, 1, status);
+            }
+        });
+        shown.events
     }
 
     fn rows(&mut self, ui: &mut Ui, project: &Project, open: Option<&str>, status: &Status, rests: bool, why: &str) -> Vec<Event> {
@@ -298,6 +350,9 @@ impl Tree {
                 let tip = format!("{}. {}", size(scan.bytes), if here { "It is open" } else { "Double-click to open it" });
                 let row = Row { depth: 1, icon: "scan", label: &title, name: true, radio: Some(here), selected: selected == Some(id(&scan.name)), tip: Some(&tip), ..Row::default() };
                 rows.row(Node { id: id(&scan.name), key: &scan.name, row, rename: Rename::Inline, menu: NodeMenu::Items(&menu), select: Selectable::Yes(1), ..Node::default() });
+                if here {
+                    parts(rows, 2, status);
+                }
             }
             // One that is not on disk yet.
             if open.is_none() && !project.scans.is_empty() && status.scan.job.is_none() {
@@ -452,6 +507,15 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_what_became_of_the_mesh() {
+        let of = |scan: Value| mesh(&Status::read(&json!({ "scan": scan })));
+        assert!(!of(json!({ "frames": 12 })).2);
+        let made = |current: bool| json!({ "frames": 12, "mesh": { "settings": {}, "detail_mm": 0.5, "corners": 7, "triangles": 1_234_567, "current": current, "shown": current, "apart_mm": { "half": 0, "most": 0, "worst": 0 } } });
+        assert_eq!(of(made(true)).0, "Mesh");
+        assert_eq!(of(made(false)).1, "The scan has changed since this mesh was made");
+    }
 
     #[test]
     fn reads_what_the_program_lists() {

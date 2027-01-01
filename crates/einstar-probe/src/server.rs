@@ -29,6 +29,7 @@ pub fn state_json(s: &State) -> Value {
         "seq": s.seq,
         "scanner": s.scanner,
         "phase": s.phase,
+        "workspace": s.workspace().name(),
         "color": s.color,
         "message": s.message,
         "ir_exposure_us": s.exposure,
@@ -76,7 +77,7 @@ pub fn state_json(s: &State) -> Value {
             // Null while nothing is compared.
             "compare": j.comparing.as_ref().map(|c| c.json(c.current(j))),
             "start": j.start,
-            "model": j.drawn().map(|m| json!({ "version": m.version, "corners": m.corners, "triangles": m.triangles })),
+            "model": s.drawn().map(|m| json!({ "version": m.version, "corners": m.corners, "triangles": m.triangles })),
             "make": j.unavailable.is_none().then(|| j.made.as_ref().map_or_else(Make::default, |m| m.make.clone()).json()),
             "mesh": j.made.as_ref().map(|m| m.json(j.mesh_current(), j.show_mesh && j.mesh_current())),
             "edit": j.made.as_ref().filter(|_| j.mesh_current()).map(|_| j.editing.json()),
@@ -328,8 +329,10 @@ fn chosen(shared: &Shared, query: &str) -> Answer {
 fn model(shared: &Shared, scans: &Path, path: &str, query: &str) -> Answer {
     // Files get everything; the page takes what there is.
     let model = match path.split_once('.') {
+        // The points, though there is a mesh.
+        Some((_, "ply")) if query == "points" => shared.model(),
         Some((_, kind)) => shared.filed(kind),
-        None => shared.lock().joining.drawn().cloned(),
+        None => shared.lock().drawn().cloned(),
     };
     let name = shared.lock().joining.saved.as_ref().map_or("scan".to_string(), |s| s.0.replace('/', " - "));
     let Some(m) = model else { return Answer::no("404 Not Found", "no model yet") };
@@ -343,20 +346,33 @@ fn model(shared: &Shared, scans: &Path, path: &str, query: &str) -> Answer {
         "/model.stl" => m.mesh().stl(m.spacing, &m.level),
         "/model.3mf" if m.triangles == 0 => return Answer::no("409 Conflict", "a point cloud has no triangles for 3MF; use /model.ply"),
         "/model.glb" | "/model.3mf" => match export::filed(shared, scans, &m, &path["/model.".len()..], None, &name, &commands::never) {
-            Ok((mut files, _)) => files.remove(0).1,
+            Ok((mut files, told)) => {
+                if let Some(why) = told["without_photos"].as_str() {
+                    shared.update(|s| s.message = Some(format!("The file has no photos in it. {why}")));
+                }
+                files.remove(0).1
+            }
             Err(e) => return Answer::no("409 Conflict", &e),
         },
         "/model.obj" => m.mesh().obj(m.spacing, &m.level),
         "/model.asc" => m.mesh().asc(m.spacing, &m.level),
+        // Without faces, as programs take it for a surface otherwise.
+        _ if query == "points" && m.triangles > 0 => crate::mesh::Mesh { corners: m.mesh().corners.clone(), triangles: Vec::new() }.ply(m.spacing, &m.level),
         _ => m.mesh().ply(m.spacing, &m.level),
     };
     Answer { file: Some(format!("{name}{}", &path["/model".len()..])), ..Answer::ok("application/octet-stream", body) }
 }
 
 /// The model as a file of one kind, one of `commands::KINDS`. A GLB has the photos of the scan
-/// on it if there are any, which takes some seconds.
+/// on it if there are any, which takes some seconds. "points" is a PLY of the scanned points,
+/// whatever is shown.
 pub fn file(shared: &Shared, scans: &Path, kind: &str) -> Result<Vec<u8>, String> {
-    model(shared, scans, &format!("/model.{kind}"), "").result()
+    let (kind, query) = if kind == "points" { ("ply", "points") } else { (kind, "") };
+    // The mesh may be out of date since the window asked where to.
+    if matches!(kind, "ply" | "obj" | "glb") && query.is_empty() && shared.filed(kind).is_some_and(|m| m.triangles == 0) {
+        return Err("There is no surface of the scan as it is now. Make the mesh first".into());
+    }
+    model(shared, scans, &format!("/model.{kind}"), query).result()
 }
 
 /// Does what the page asks for with the same words.
@@ -396,6 +412,7 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
             "new" => ("scan.new", json!({ "discard_unsaved": true })),
             _ => return Some(Answer::done()),
         },
+        "/workspace" => ("window.workspace", json!({ "show": query })),
         "/result" => ("model.result", json!({ "as": query })),
         // With the settings as JSON; those left out are as usual.
         "/mesh" => match serde_json::from_slice(if body.is_empty() { b"{}" } else { body }) {

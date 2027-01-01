@@ -7,7 +7,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use einstar_app::{Gpu, Host, Marker, Mesh, Next, Piece, Raw};
+use einstar_app::{ColorImage, Gpu, Host, Marker, Mesh, Next, Piece, Raw};
 use serde_json::{json, Value};
 
 use crate::commands::{self, Env};
@@ -25,6 +25,8 @@ static LOST: AtomicBool = AtomicBool::new(false);
 
 /// Where the window's settings are kept, beside the scans.
 const KEPT: &str = "settings.json";
+/// What a saved scan looks like, for the list of them.
+const PICTURE: &str = "picture.png";
 /// The program is to start again once it has ended.
 static AGAIN: AtomicBool = AtomicBool::new(false);
 
@@ -135,7 +137,7 @@ impl Host for Program {
     }
 
     fn model(&self) -> Option<Arc<dyn Mesh>> {
-        self.shared.lock().joining.drawn().cloned().map(|m| m as Arc<dyn Mesh>)
+        self.shared.lock().drawn().cloned().map(|m| m as Arc<dyn Mesh>)
     }
 
     fn chosen(&self) -> Option<Arc<dyn einstar_app::Chosen>> {
@@ -162,6 +164,10 @@ impl Host for Program {
     fn save_photos(&self, path: &Path) -> Result<(), String> {
         // The file dialog has asked already whether a file may be replaced.
         self.run("model.export", &json!({ "format": "obj", "photos": true, "path": path, "overwrite": true })).map(|_| ())
+    }
+
+    fn ask(&self, command: &str, with: &Value) -> Result<Value, String> {
+        self.run(command, with)
     }
 
     fn calibration(&self) -> Value {
@@ -197,6 +203,28 @@ impl Host for Program {
         let (file, part) = (self.scans.join(KEPT), self.scans.join(format!("{KEPT}.part")));
         let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&self.scans).and_then(|()| std::fs::write(&part, text)).and_then(|()| std::fs::rename(&part, &file)).map_err(|e| format!("The settings could not be kept: {e}"))
+    }
+
+    fn picture(&self, scan: &str) -> Option<ColorImage> {
+        let file = std::fs::File::open(frames::find(&self.scans, scan)?.join(PICTURE)).ok()?;
+        let mut from = png::Decoder::new(std::io::BufReader::new(file)).read_info().ok()?;
+        let info = from.info();
+        let size = [info.width as usize, info.height as usize];
+        if info.color_type != png::ColorType::Rgb || info.bit_depth != png::BitDepth::Eight || size[0] * size[1] > 4_000_000 {
+            return None;
+        }
+        let mut rgb = vec![0; size[0] * size[1] * 3];
+        from.next_frame(&mut rgb).ok()?;
+        Some(ColorImage::from_rgb(size, &rgb))
+    }
+
+    fn keep_picture(&self, scan: &str, picture: &ColorImage) {
+        let Some(dir) = frames::find(&self.scans, scan) else { return };
+        let rgb: Vec<u8> = picture.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
+        // Without it the scan is only listed without a picture.
+        if let Err(why) = crate::capture::write_png(&dir.join(PICTURE), picture.size[0], picture.size[1], png::ColorType::Rgb, &rgb) {
+            log::note(&format!("no small picture of a scan: {why}"));
+        }
     }
 
     fn window_opened(&self) {

@@ -16,9 +16,7 @@
   <a href="CHANGELOG.md">Changes</a>
 </p>
 
-<!-- The picture of the window goes here, as docs/pictures/window.png:
 ![The window of Einstar Scan with a scanned object](docs/pictures/window.png)
--->
 
 Einstar Scan runs the Shining3D Einstar, builds the model while you scan, and cleans up, measures and saves the
 result. It takes the place of Shining3D's own program, EXStar, and can open and write EXStar's projects.
@@ -71,9 +69,9 @@ then `target/release/einstar-probe.exe`.
 2. **Start.** Press Start. The lights go on: do not look into the scanner. Hold it 30 to 50 cm from the object.
 3. **Scan.** Press Scan and move slowly around the object, about a hand's width a second. Keep some of what is already
    scanned in view. If the scanner is lost, go back to a place it has seen and hold still.
-4. **Finish.** Pause. Find Gaps shows where another pass would help. Then press Stop, which switches the lights off, and
-   Refine.
-5. **Save.** Hide the table, cut away what you do not want, press Mesh, and Save.
+4. **Finish.** Pause. Find Gaps shows where another pass would help. Then press Stop, which switches the lights off.
+5. **Save.** Choose Processing with the large button at the left of the toolbar. Under Points, press Refine,
+   hide the table and cut away what you do not want. Under Mesh, press Make Mesh, then Save.
 
 Every scan is saved while you make it. Delete asks first and moves a scan to the Recycle Bin. [The guide](docs/guide.md) has the details: your files,
 what the program does to the scanner, and the command line.
@@ -125,6 +123,7 @@ How the work is done is in [CONTRIBUTING.md](CONTRIBUTING.md), and what to know 
 
 ## Licence
 
-This program itself is under MIT OR Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+MIT OR Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)). The parts by others keep
+their own licences, see [NOTICE](NOTICE).
 
 Einstar, EXStar and Shining3D are names of Shining 3D Tech Co., Ltd., used here only to say what the program works with.

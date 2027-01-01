@@ -353,6 +353,10 @@ fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &m
             }
         });
     });
+    // Einstar Scan: no heading over nothing.
+    if samples.is_empty() {
+        return;
+    }
     ui.add_space(t.file_section_gap);
     FileView::section(ui, &samples_title, t.space_10, |ui| {
         let (shown, picks): (Vec<_>, Vec<_>) =

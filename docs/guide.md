@@ -43,6 +43,7 @@ Every scan is saved while you make it, in a folder of its own in `scans`, named 
   model from then on.
 - `scan.json` holds what was decided afterwards: better places, cuts, holes, frames taken back.
 - `mesh.bin` is the mesh last made of it. It can be made again at any time, and a copy of a scan starts without.
+- `picture.png` is the small picture on the start page. It comes back by itself when it is gone.
 
 Calibrations made here are files in the same folder (`calibration-....json`), and so is the choice of sounds
 (`sounds.json`). Models saved without a file name

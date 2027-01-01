@@ -590,6 +590,11 @@ impl Joiner {
             shared.update(|s| {
                 if s.joining.start == start {
                     (s.joining.kept, s.joining.finish, s.joining.model) = (Finish::default(), Finish::default(), Some(model));
+                    // There is nothing to scan on, nor to change. But someone may have begun to look
+                    // through the scanner meanwhile.
+                    if !s.wanted && !s.desk.looking() && !s.desk.working() {
+                        (s.place, s.joining.show_mesh) = (crate::live::Workspace::Inspection, true);
+                    }
                 }
             });
             return Ok(None);
@@ -677,7 +682,7 @@ impl Joiner {
             shared.update(|s| {
                 if s.joining.start == start {
                     (s.joining.kept, s.joining.finish, s.joining.range, s.joining.markers) = (finish.clone(), finish, range, markers);
-                    (s.joining.made, s.joining.fits, s.joining.show_mesh) = (mesh.map(Arc::new), fits, true);
+                    (s.joining.made, s.joining.fits) = (mesh.map(Arc::new), fits);
                     s.joining.editing = editing.unwrap_or_default();
                 }
                 let said = made.or(s.joining.editing.trouble.clone()).or(s.message.take());
@@ -710,10 +715,15 @@ impl Joiner {
             let told = saved.err().map(|e| format!("The mesh could not be saved with the scan: {e}")).or(made.told.clone());
             shared.update(|s| {
                 if s.joining.start == start {
-                    (s.joining.made, s.joining.fits, s.joining.show_mesh) = (Some(made), true, true);
+                    // Someone may have begun to look through the scanner or to calibrate meanwhile.
+                    let free = !s.wanted && !s.desk.looking() && !s.desk.working();
+                    (s.joining.made, s.joining.fits, s.joining.show_mesh) = (Some(made), true, free);
                     s.joining.editing = editing;
                     if let Some(c) = &mut s.joining.comparing {
                         c.shown = false;
+                    }
+                    if free && s.place == crate::live::Workspace::Scanning {
+                        s.place = crate::live::Workspace::Processing;
                     }
                     s.message = told.or(s.message.take());
                 }
@@ -1421,7 +1431,7 @@ mod tests {
         println!("{c:#}");
         assert!(c["sure"] == true && c["current"] == true && c["result"]["most_mm"].as_f64().unwrap() < 0.1, "{c}");
         let version = rig.shared.lock().joining.comparing.as_ref().unwrap().model().version;
-        assert!(rig.shared.lock().joining.drawn().is_some_and(|m| m.version == version));
+        assert!(rig.shared.lock().joining.drawn(true).is_some_and(|m| m.version == version));
         // A mesh made now is what is looked at; more frames put the comparison out of date.
         assert_eq!(rig.work(Task::Mesh(Make::default())), None);
         assert!(seen(&rig)["shown"] == false && seen(&rig)["current"] == true);
@@ -1447,13 +1457,13 @@ mod tests {
         let first = rig.shared.lock().joining.made.clone().unwrap();
         println!("{} corners, {} triangles, {:?}, {:.2} s", first.model.corners, first.model.triangles, first.apart, first.seconds);
         assert!(first.model.triangles > 1000 && first.model.spacing == 1.0 && first.apart.most < 1e-6 && first.apart.worst < 2.0);
-        assert!(rig.shared.lock().joining.drawn().is_some_and(|m| m.version == first.model.version));
+        assert!(rig.shared.lock().joining.drawn(true).is_some_and(|m| m.version == first.model.version));
         // A cut puts it out of date, and taking that back does not.
         let mut view = [0.0; 16];
         (view[0], view[5], view[10], view[15]) = (0.01, 0.01, 0.01, 1.0);
         let cut = crate::finish::Cut::new(&view, &[-0.5, -0.5, 0.5, -0.5, 0.5, 0.5]).unwrap();
         rig.shared.lock().joining.finish.cuts.push(cut);
-        assert!(!state(&rig).1 && rig.shared.lock().joining.drawn().is_none_or(|m| m.version != first.model.version));
+        assert!(!state(&rig).1 && rig.shared.lock().joining.drawn(true).is_none_or(|m| m.version != first.model.version));
         rig.shared.lock().joining.finish.cuts.clear();
         assert!(state(&rig).1);
         // Cancelled, the one there was stays.
@@ -1710,9 +1720,9 @@ mod tests {
         let told = adding();
         println!("{told}");
         assert!(told["step"] == "way" && told["other"] == "brick over" && told["look"] == 0 && told["ways"].as_array().unwrap().len() > 1);
-        let first = shared.lock().joining.drawn().unwrap().clone();
+        let first = shared.lock().joining.drawn(true).unwrap().clone();
         send("/add/look", "1", json!({})).unwrap();
-        let second = shared.lock().joining.drawn().unwrap().clone();
+        let second = shared.lock().joining.drawn(true).unwrap().clone();
         assert!(first.version != second.version && first.epoch != second.epoch && second.corners > 5000 && !shared.lock().joining.stands(second.version));
         // Advice is about the one scan, and the picture shows two.
         let advised = |asked: bool| {

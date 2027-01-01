@@ -1,7 +1,8 @@
 [package]
 name = "einstar-app"
-version = "0.5.9"
+version = "0.6.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 description = "The scanner's native window, built on SolidCraft's interface kit"
 
 [dependencies]

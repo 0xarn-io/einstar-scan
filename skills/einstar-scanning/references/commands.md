@@ -43,6 +43,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.back` *b* | overwrites | Takes the last frames out for good |
 | `scan.refine` *b* | overwrites | Better places for all frames, then wait for ready |
 | `scan.cancel` *b* | changes | Stops opening, joining two scans, refining, taking back, making a mesh, repairing or erasing on it, comparing or saving for EXStar |
+| `window.workspace` *b* | changes | Shows Scanning (scanner and points), Processing (from the points to the saved mesh) or Inspection (looking and measuring). Only Scanning while scanning is on |
 | `model.result` *b* | changes | Shows points, a quick surface, or the mesh |
 | `model.mesh` *b* | changes | Makes the finished mesh, with its own detail, holes, smoothing, number of triangles, closed for printing; then wait for ready |
 | `model.table` *b* | changes | Hides the table, or shows it again |
@@ -59,8 +60,10 @@ those marked with *b*; when one step is refused, none of it is done.
 | `mesh.fill` *b* | changes | Closes one hole, by `id` or `at` a place on its rim; `follow`: flat, slope or curve |
 | `mesh.bridge` *b* | changes | Lays a strip across a long hole, `from` one place on its rim `to` another |
 | `mesh.undo` *b*, `mesh.redo` *b* | changes | Takes back or does again one edit of the mesh, `steps` of them or `all`; kept with the scan |
-| `model.check` | reads | Size, how well seen, open edges |
+| `model.check` | reads | Size, surface, volume if closed, how well seen, open edges |
 | `model.measure` | reads | Distance between two points |
+| `model.section` | reads | Size, length and area of the outline where a flat plane cuts the model |
+| `model.save_section` | files | Saves that outline as a DXF drawing for CAD. Needs a confirmation only to replace a file |
 | `model.stickers` | reads | Stickers and tags the scan knows, and where |
 | `model.picture` | reads | The model from any side (tool `screenshot`) |
 | `model.export` | files | Saves PLY, STL, OBJ, ASC, GLB or 3MF; the mesh if there is a current one. STL and 3MF need one, or the model shown as a surface. `photos` puts the colour photos on GLB and OBJ. Needs a confirmation only to replace a file |

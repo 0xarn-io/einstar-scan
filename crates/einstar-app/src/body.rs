@@ -93,7 +93,7 @@ impl Body {
     /// A scan as it is now. The error says why it cannot be used.
     pub fn of_scan(mesh: &dyn Mesh) -> Result<Self, String> {
         if mesh.cloud() {
-            return Err("Points have no sides to press. Press Mesh first, then use it in the corner".into());
+            return Err("Points have no sides to press. Make the mesh first, then use it in the corner".into());
         }
         let (step, level) = (mesh.spacing() / 32.0, mesh.level());
         // Crumbs far from the scan would make it tiny.
@@ -571,7 +571,7 @@ pub mod tests {
     #[test]
     fn says_why_a_scan_does_not_do() {
         assert!(Body::of_scan(&Ball::new(0.1)).unwrap_err().contains("too flat"));
-        assert!(Body::of_scan(&Ball { cloud: true, ..Ball::new(1.0) }).unwrap_err().contains("Mesh"));
+        assert!(Body::of_scan(&Ball { cloud: true, ..Ball::new(1.0) }).unwrap_err().contains("mesh"));
         let none = Ball { triangles: vec![], ..Ball::new(1.0) };
         assert!(Body::of_scan(&none).unwrap_err().contains("no model"));
     }

@@ -157,7 +157,8 @@ pub struct Joining {
     /// The mesh last made of this scan, and whether the frames are still where they were then.
     pub made: Option<Arc<Made>>,
     pub fits: bool,
-    /// It is to be shown instead of the points or the live surface.
+    /// The mesh is shown, as long as there is one of the scan as it is now, instead of the points
+    /// or the live surface.
     pub show_mesh: bool,
     /// What is chosen on it and was done to it. Goes with it.
     pub editing: Editing,
@@ -197,10 +198,10 @@ impl Joining {
         self.comparing.as_ref().filter(|c| c.shown && c.current(self)).map(|c| c.model())
     }
 
-    /// What is to be drawn: two scans being put together, a comparison, the mesh, else the
-    /// points or the live surface.
-    pub fn drawn(&self) -> Option<&Arc<Model>> {
-        self.adding.as_ref().map(|a| &a.models[a.look]).or(self.compared()).or(self.the_mesh()).or(self.model.as_ref())
+    /// What is to be drawn: two scans being put together, a comparison if that is wanted, the
+    /// mesh, else the points or the live surface.
+    pub fn drawn(&self, compared: bool) -> Option<&Arc<Model>> {
+        self.adding.as_ref().map(|a| &a.models[a.look]).or(self.compared().filter(|_| compared)).or(self.the_mesh()).or(self.model.as_ref())
     }
 
     /// The model is one that EXStar made. There are no frames to it, so it cannot be built
@@ -241,7 +242,7 @@ impl Joining {
     /// The same for a mesh, which can be newer than the model it was made of.
     pub fn drop_mesh(&mut self) {
         self.first = self.made.take().map_or(self.first, |m| self.first.max(m.model.version + 1));
-        (self.fits, self.show_mesh, self.editing) = (false, false, self.editing.next());
+        (self.fits, self.editing) = (false, self.editing.next());
     }
 
     /// What was drawn on this version of the model still fits the one there is. The mesh has a
@@ -259,6 +260,11 @@ impl Joining {
     /// Some work on a saved scan is going on or waiting.
     pub fn busy(&self) -> bool {
         self.job.is_some() || !self.tasks.is_empty()
+    }
+
+    /// Another scan is being put together with this one, or how is being asked.
+    pub fn pairing(&self) -> bool {
+        self.adding.is_some() || self.putting && self.busy()
     }
 
     /// Nothing is being worked on, and the model shows all that was scanned and chosen.
@@ -322,12 +328,54 @@ pub struct State {
     pub desk: calibrate::Desk,
     /// A few words about the assistant for the window, which asks it for the rest.
     pub chat: serde_json::Value,
+    /// The workspace that was chosen last; see `workspace`.
+    pub place: Workspace,
+}
+
+/// What the window and the page are for now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Workspace {
+    /// Everything about the scanner, with the points.
+    #[default]
+    Scanning,
+    /// From the points to the finished mesh.
+    Processing,
+    /// Looking at the result and measuring it. Nothing of the scan changes here.
+    Inspection,
+}
+
+impl Workspace {
+    pub const ALL: [Workspace; 3] = [Workspace::Scanning, Workspace::Processing, Workspace::Inspection];
+
+    pub fn name(self) -> &'static str {
+        ["scanning", "processing", "inspection"][self as usize]
+    }
 }
 
 impl State {
     /// No page is asking for images.
     pub fn unwatched(&self) -> bool {
         self.viewer_seen.is_none_or(|t| t.elapsed() > VIEWER_TIMEOUT)
+    }
+
+    /// Which workspace is open. The lights are on in the one for scanning only, and two scans are
+    /// put together in the one for processing only.
+    pub fn workspace(&self) -> Workspace {
+        match () {
+            () if self.wanted || self.joining.on || self.desk.looking() || self.desk.working() => Workspace::Scanning,
+            () if self.joining.pairing() => Workspace::Processing,
+            () => self.place,
+        }
+    }
+
+    /// What is to be drawn. A comparison is something to look at, so it shows in Inspection only.
+    pub fn drawn(&self) -> Option<&Arc<Model>> {
+        self.joining.drawn(self.workspace() == Workspace::Inspection)
+    }
+
+    /// Switches the scanner on to look.
+    pub fn look(&mut self) {
+        (self.wanted, self.place, self.joining.show_mesh) = (true, Workspace::Scanning, false);
     }
 
     /// Starts joining frames, if that is possible, with the scanner if it is off.
@@ -340,13 +388,14 @@ impl State {
             self.joining.adding = None;
             self.joining.put_away();
             (self.joining.on, self.joining.until) = (true, None);
-            self.wanted = true;
+            self.look();
         }
     }
 
     /// Leaves the scan there is for an empty one.
     pub fn begin(&mut self) {
         self.joining.forget();
+        (self.place, self.joining.show_mesh) = (Workspace::Scanning, false);
         self.joining.finish.cuts.clear();
         self.fresh();
     }
@@ -382,7 +431,8 @@ impl State {
         }
         let busy = self.joining.job.is_some() || !self.joining.tasks.is_empty();
         match (button, how) {
-            (1, 1) if !self.wanted => self.wanted = self.scanner && !self.desk.working(),
+            (1, 1) if !self.wanted && self.scanner && !self.desk.working() && !self.joining.pairing() => self.look(),
+            (1, 1) if !self.wanted => {}
             (1, 1) if self.joining.on => self.pause(),
             (1, 1) if !busy => self.scan(),
             (1, 3) => self.wanted = false,
@@ -485,6 +535,7 @@ impl Shared {
             },
             listed: 0,
             desk: calibrate::Desk::default(),
+            place: Workspace::default(),
             chat: serde_json::Value::Null,
         };
         Shared { state: Mutex::new(state), changed: Condvar::new() }

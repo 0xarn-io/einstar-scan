@@ -374,7 +374,7 @@ fn scanning(ui: &mut Ui, p: &mut Prefs) {
                 for (k, label, help) in [(0, "Nearest, mm", "What is closer to the scanner than this is not used"), (1, "Farthest, mm", "What is farther from the scanner than this is not used")] {
                     ui_kit::settings_row_help(ui, label, help, |ui| ui_kit::settings_number(ui, &mut p.now.range[k], 0.0..=1000.0, 5.0));
                 }
-                ui_kit::settings_row_help(ui, "Show as", "The points alone, or a quick surface. The switch beside the 3D view is for the scan that is open", |ui| {
+                ui_kit::settings_row_help(ui, "Show as", "The points alone, or a quick surface. For the scan that is open there is a switch in Processing", |ui| {
                     let mut at = usize::from(!p.now.points);
                     if ui_kit::settings_segments(ui, "Show as", &mut at, &["Points", "Surface"]) {
                         p.now.points = at == 0;
@@ -395,7 +395,7 @@ fn scanning(ui: &mut Ui, p: &mut Prefs) {
 
 fn markers(ui: &mut Ui, p: &mut Prefs) {
     ui_kit::settings_page(ui, |ui| {
-        ui_kit::settings_heading(ui, "Stickers and tags", "Which kinds a new scan looks for. A scan that is open keeps its own; change those beside the 3D view.");
+        ui_kit::settings_heading(ui, "Stickers and tags", "Which kinds a new scan looks for. A scan that is open keeps its own; change those in Scanning.");
         if let Some((id, on)) = stickers::tiles(ui, &p.facts.markers, &p.now.markers) {
             p.now.markers.retain(|m| *m != id);
             if on {
@@ -408,7 +408,7 @@ fn markers(ui: &mut Ui, p: &mut Prefs) {
 
 fn mesh(ui: &mut Ui, p: &mut Prefs) {
     ui_kit::settings_page(ui, |ui| {
-        ui_kit::settings_heading(ui, "Mesh", "What Mesh begins with. You can still change it each time.");
+        ui_kit::settings_heading(ui, "Mesh", "What Make Mesh begins with. You can still change it each time.");
         ui_kit::settings_section(ui, "mesh", "New meshes", |ui| ui_kit::settings_form(ui, LABELS, |ui| make::choices(ui, &mut p.now.mesh, p.facts.spacing)));
     });
 }
@@ -448,7 +448,7 @@ fn keys(ui: &mut Ui, p: &mut Prefs) {
             ui_kit::settings_bindings(
                 ui,
                 &[
-                    (&["Space"], "Scan or pause"),
+                    (&["Space"], "Scan or pause, in Scanning"),
                     (&["Ctrl", "O"], "Open a saved scan"),
                     (&["Ctrl", "S"], "Save the model"),
                     (&["Ctrl", "Z"], "Undo the last cut, or the last edit of the mesh"),

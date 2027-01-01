@@ -9,9 +9,12 @@ SolidCraft patches; `vendor/README.md` lists its patches.
 SolidCraft is licensed MIT OR Apache-2.0: see `LICENSE-MIT`, `LICENSE-APACHE` and `NOTICE`.
 egui, winit and solidcore carry their own licence files.
 
-Changed here: the `Cargo.toml` files of the three workspaces, which name fewer crates; and in
-`crates/ui-kit/src/prefs_appearance_themes.rs` one condition: a host that imports no themes (`theme_files_offered`)
-shows no filter for imported ones.
+Changed here: the `Cargo.toml` files of the three workspaces, which name fewer crates; and in `crates/ui-kit/src`
+- `start_page.rs`, which draws no heading over samples when there are none,
+- `prefs_appearance_figures.rs`, whose example text is a scan,
+- `prefs_appearance_themes.rs`, one condition: a host that imports no themes (`theme_files_offered`) shows no filter for
+  imported ones.
+
 Left out on purpose: SolidCraft's name, logo, app icon, brand kit and icon artwork. Those are
 under its `LICENSE-BRAND` and may not be used. The icons in `crates/einstar-app` are our own.
 

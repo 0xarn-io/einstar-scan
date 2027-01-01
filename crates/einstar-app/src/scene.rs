@@ -382,7 +382,7 @@ impl Scene {
         let drawn = Use::RENDER_ATTACHMENT | Use::TEXTURE_BINDING;
         let view = |samples, format, usage| self.texture(size, samples, format, usage).create_view(&Default::default());
         let (smooth, depth) = (view(SAMPLES, COLOR, Use::RENDER_ATTACHMENT), view(SAMPLES, DEPTH, drawn));
-        let (plain, shade, result) = (view(1, COLOR, drawn), view(1, wgpu::TextureFormat::R8Unorm, drawn), view(1, COLOR, drawn));
+        let (plain, shade, result) = (view(1, COLOR, drawn), view(1, wgpu::TextureFormat::R8Unorm, drawn), view(1, COLOR, drawn | Use::COPY_SRC));
         let found = self.texture(size, 1, wgpu::TextureFormat::R32Float, Use::RENDER_ATTACHMENT | Use::COPY_SRC);
         self.targets = Some(Targets {
             size,
@@ -527,6 +527,30 @@ impl Scene {
         self.camera = Some(*look.camera);
         self.hidden.drawn();
         self.hidden_now.drawn();
+    }
+
+    /// Another picture of the same, aside from the one that is shown.
+    pub fn snap(&mut self, look: &Look) -> Option<egui::ColorImage> {
+        let shown = (self.targets.take(), self.camera.take());
+        self.draw(look);
+        let (aside, _) = (self.targets.take(), self.camera.take());
+        (self.targets, self.camera) = shown;
+        let [wide, high] = look.size;
+        let row = (wide * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(row * high), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut commands = self.device.create_command_encoder(&Default::default());
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None };
+        commands.copy_texture_to_buffer(aside?.result.texture().as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout }, wgpu::Extent3d { width: wide, height: high, depth_or_array_layers: 1 });
+        let sent = self.queue.submit([commands.finish()]);
+        let (done, mapped) = std::sync::mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            let _unused = done.send(result);
+        });
+        self.device.poll(wgpu::PollType::Wait { submission_index: Some(sent), timeout: Some(Duration::from_secs(1)) }).ok();
+        mapped.recv_timeout(Duration::from_millis(100)).ok()?.ok()?;
+        let bytes = buffer.get_mapped_range(..).ok()?;
+        let pixels: Vec<u8> = bytes.chunks(row as usize).flat_map(|line| &line[..wide as usize * 4]).copied().collect();
+        Some(egui::ColorImage::from_rgba_unmultiplied([wide as usize, high as usize], &pixels))
     }
 
     /// Finds out which stickers and tags are behind something. True while that takes.
@@ -789,6 +813,10 @@ mod tests {
             assert!((found[2] - height).abs() < 0.5, "{what:?} {found:?}");
             assert!(scene.pick([1.0, 1.0], &camera).is_none());
         }
+        // A small picture aside leaves the shown one as it is.
+        let aside = scene.snap(&Look { camera: &camera, colours: Colours::Plain, size: [150, 100], live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 }).unwrap();
+        assert_eq!((aside.size, scene.picture().unwrap().1), ([150, 100], size));
+        assert!(aside[(75, 50)] != aside[(0, 0)], "the plate is in the middle");
         // Close up the points are far apart; the nearest one still counts.
         camera = Camera::framed((0.3, 0.9), middle, 40.0, 1.6);
         scene.draw(&Look { camera: &camera, colours: Colours::Plain, size, live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
