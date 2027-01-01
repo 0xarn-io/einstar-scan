@@ -22,7 +22,7 @@ use flate2::Compression;
 use serde_json::{json, Value};
 
 use crate::calibration::Camera;
-use crate::make;
+use crate::{history, make};
 use crate::markers::Ticked;
 use crate::project;
 use crate::refine::{spread, STOPPED};
@@ -634,7 +634,7 @@ pub fn write(
 /// Takes a scan that `write` has just made away again.
 pub fn discard(dir: &Path) {
     // Only what was made here: something else may have been put there meanwhile.
-    for file in [UNFINISHED, FRAMES, NOTES, "scan.json.new", "mesh.bin", "mesh.bin.new"] {
+    for file in [UNFINISHED, FRAMES, NOTES, "scan.json.new", "mesh.bin", "mesh.bin.new", history::FILE] {
         _ = std::fs::remove_file(dir.join(file));
     }
     _ = std::fs::remove_dir(dir);
@@ -679,7 +679,7 @@ pub fn find(scans: &Path, name: &str) -> Option<PathBuf> {
 /// when it is whole. Returns the bytes copied.
 /// `go` is told the share that is done, and stops it by saying no.
 pub fn copy(from: &Path, to: &Path, go: &mut dyn FnMut(f64) -> bool) -> std::io::Result<u64> {
-    for file in [NOTES, make::FILE] {
+    for file in [NOTES, make::FILE, history::FILE] {
         if from.join(file).exists() {
             std::fs::copy(from.join(file), to.join(file))?;
             OpenOptions::new().write(true).open(to.join(file))?.sync_all()?;

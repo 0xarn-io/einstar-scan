@@ -337,11 +337,11 @@ mod tests {
     /// The skill must not speak of commands that are not there, nor leave any out.
     #[test]
     fn the_skill_names_the_commands_there_are() {
-        let families = ["state", "scanner", "scan", "model", "camera", "calibration"];
+        let families = ["state", "scanner", "scan", "model", "camera", "calibration", "compare"];
         for (file, text) in FILES {
             for word in text.split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '_')) {
                 let word = word.trim_matches('.');
-                if word.split_once('.').is_some_and(|(family, name)| families.contains(&family) && !["json", "ply", "stl", "obj", "asc", "glb", "3mf", "png"].contains(&name)) {
+                if word.split_once('.').is_some_and(|(family, name)| families.contains(&family) && !["json", "ply", "stl", "obj", "asc", "glb", "3mf", "png", "pdf"].contains(&name)) {
                     assert!(commands::find(word).is_ok(), "{file} speaks of {word}");
                 }
             }

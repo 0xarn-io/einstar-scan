@@ -1,121 +1,98 @@
-# Einstar Scan
+<p align="center">
+  <img src="docs/pictures/icon.png" width="96" height="96" alt="Einstar Scan" />
+</p>
 
-A program for the Shining3D Einstar handheld 3D scanner. It replaces Shining3D's own program,
-EXStar: it runs the scanner, builds the model while you scan, and cleans up and saves the result.
-"Einstar Scan" is a working title.
+<h1 align="center">Einstar Scan</h1>
 
-This is an independent project. It is not made, supported or approved by Shining3D, and it is not
-part of SolidCraft, although its window is built from SolidCraft's open-source parts.
+<p align="center">
+  <strong>A 3D scanning program for the Einstar handheld scanner, for you and for AI agents.</strong>
+</p>
 
-Version: see [CHANGELOG.md](CHANGELOG.md), or run `einstar-probe --version`.
+<p align="center">
+  <a href="#get-it">Get it</a> ·
+  <a href="#scan-in-five-steps">Scan in five steps</a> ·
+  <a href="docs/guide.md">Guide</a> ·
+  <a href="docs/agents.md">Agents</a> ·
+  <a href="CHANGELOG.md">Changes</a>
+</p>
+
+<!-- The picture of the window goes here, as docs/pictures/window.png:
+![The window of Einstar Scan with a scanned object](docs/pictures/window.png)
+-->
+
+Einstar Scan runs the Shining3D Einstar, builds the model while you scan, and cleans up, measures and saves the
+result. It takes the place of Shining3D's own program, EXStar, and can open and write EXStar's projects.
+
+> This is an independent project. It is not made, supported or approved by Shining3D, and it is not part of
+> SolidCraft, although its window is built from SolidCraft's open-source parts. "Einstar Scan" is a working title.
 
 ## What it can do
 
-- **Scan.** Live pictures and depth, and a 3D model that grows as you move. The buttons and the light on
-  the scanner work, too. Start, pause and go on, also with a saved scan.
-- **Guide you** without looking at the screen: short sounds and the scanner's light tell when it is lost, too
-  near or too far. Put the scanner down and the scan waits. When you ask, the model shows where another pass would
-  help.
-- **Keep its place.** It follows the shape of the object, and round stickers or printed numbered tags where
-  shape is not enough. It can print the tags itself; a ready sheet is [docs/tags-20mm.pdf](docs/tags-20mm.pdf).
-- **Improve.** Refine finds better places for all frames together and builds the model again, with
-  finer or coarser detail if you like. The last frames can be taken back.
-- **Scan both sides.** Scan an object, turn it over, scan it again, and make one scan of the two, without the
-  table. It finds how they fit by tags or stickers on the object, or by its shape.
-  When it is not sure, it asks: choose one of the ways it found, or press the same places on both.
+- **Scan.** Live pictures and depth, and a 3D model that grows as you move. The buttons and the light on the scanner
+  work, too. Start, pause and go on, also with a saved scan.
+- **Guide you** without looking at the screen: short sounds and the scanner's light tell when it is lost, too near or
+  too far. Put the scanner down and the scan waits. Find Gaps shows where another pass would help.
+- **Keep its place.** It follows the shape of the object, and round stickers or printed numbered tags where shape is not
+  enough. It can print the tags itself; a ready sheet is [docs/tags-20mm.pdf](docs/tags-20mm.pdf).
+- **Improve.** Refine finds better places for all frames together and builds the model again, with finer or coarser
+  detail if you like. The last frames can be taken back.
+- **Scan both sides.** Scan an object, turn it over, scan it again, and make one scan of the two, without the table. When
+  it is not sure how they fit, it asks.
+- **Projects.** Put several scans together, like the components of an assembly. A project works on copies; your scans stay
+  as they are.
 - **Clean up.** Hide the table, cut parts away, measure.
-- **Make a mesh** of the points that were scanned, with the detail you want, holes closed or not, smoothed or not,
-  with fewer triangles, or closed for 3D printing.
+- **Make a mesh** with the detail you want, holes closed or not, smoothed or not, with fewer triangles, or closed for 3D
+  printing.
 - **Save** as PLY, STL, OBJ, ASC (plain points), GLB (with the colour photos on the surface) or 3MF (for printing).
-- **EXStar projects.** Open their frames as a scan, show the model EXStar made, or save a scan as a new
-  EXStar project.
-- **Calibration.** Check it with ordinary pictures, or make a new one with the scanner's board or a
-  printed sheet.
-- **Ask the assistant.** Write to an AI agent in the window, such as Claude Code, and it does the work in the
-  program while you hold the scanner. It needs the agent installed and signed in on this computer, or an API key
-  of your own from Anthropic.
-- **Work with AI agents.** Everything above can also be done by an agent or a script from outside; see
-  [docs/agents.md](docs/agents.md).
+- **EXStar projects.** Open their frames as a scan, show the model EXStar made, or save a scan as a new project.
+- **Calibrate.** Check the scanner with ordinary pictures, or make a new calibration with its board or a printed sheet.
+- **Look the way you like.** 27 themes, dark and light.
 
-## What you need
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
-- Windows. It has only been used on Windows 11.
-- A graphics card with Vulkan. It has only been tried on an NVIDIA card. Without one, scans cannot be made
-  or refined.
-- [Rust](https://rustup.rs), 1.98 or newer, to build it.
-- For scanning: an Einstar, with the WinUSB driver (next section). Saved scans open without a scanner.
+## Get it
 
-## The driver, once
+You need Windows 11 and a graphics card with Vulkan; only NVIDIA has been tried. Without one, scans cannot be made or
+refined. For scanning you need an Einstar. Saved scans open without it.
 
-Windows has to use its general USB driver, WinUSB, for the scanner. [Zadig](https://zadig.akeo.ie) sets
-that up:
+1. Download the zip from the newest of the [releases](../../releases) and unzip it into a folder of its own.
+2. Open `Start Einstar Scan.cmd`, or start `einstar-probe.exe --app`. The program is not signed, so Windows may ask
+   before it runs.
+3. Once only: give the scanner Windows' general USB driver, WinUSB. [The guide](docs/guide.md#the-driver-once) says how,
+   and how to go back to EXStar.
 
-1. Close EXStar, plug the scanner in and start Zadig.
-2. Options > List All Devices, then choose `SHINING-CAM` (USB ID `3267 0003`). Make sure it is this one:
-   another device would stop working.
-3. Choose `WinUSB` on the right and press Replace Driver.
+To build it yourself, install [Rust](https://rustup.rs) 1.98 or newer and run `cargo build --release`. The program is
+then `target/release/einstar-probe.exe`.
 
-`einstar-probe` without any options lists the scanner and the driver it uses.
+## Scan in five steps
 
-EXStar brings a driver of its own, so expect it not to find the scanner while WinUSB is chosen. To go back:
-Device Manager, the scanner, Update driver, Browse my computer, Let me pick from a list, and choose
-Shining3D's driver.
+1. **Prepare.** Put the object on a table with some pattern, or with a few things around it. Round or flat objects need
+   stickers or [printed tags](docs/tags-20mm.pdf), and nobody may move those during the scan.
+2. **Start.** Press Start. The lights go on: do not look into the scanner. Hold it 30 to 50 cm from the object.
+3. **Scan.** Press Scan and move slowly around the object, about a hand's width a second. Keep some of what is already
+   scanned in view. If the scanner is lost, go back to a place it has seen and hold still.
+4. **Finish.** Pause. Find Gaps shows where another pass would help. Then press Stop, which switches the lights off, and
+   Refine.
+5. **Save.** Hide the table, cut away what you do not want, press Mesh, and Save.
 
-## Build and start
+Every scan is saved while you make it. Delete asks first and moves a scan to the Recycle Bin. [The guide](docs/guide.md) has the details: your files,
+what the program does to the scanner, and the command line.
 
-```powershell
-cargo build --release
-```
+## Agents and the assistant
 
-The program is then `target/release/einstar-probe.exe`. Start it in the folder where your scans
-should go, or say where with `--scans`:
+Everything you can do with the buttons, an AI agent can do too, while you hold the scanner and watch. Connect Claude
+Code, Codex or another agent over MCP, or use the program from a script. How that works, what an agent has to ask first
+and what it can never do is in [docs/agents.md](docs/agents.md).
 
-| Command | Does |
-|---|---|
-| `einstar-probe --app` | Opens the program in its own window |
-| `einstar-probe --live` | The same as a page in the browser, at http://127.0.0.1:8317 |
-| `einstar-probe --call state.read` | Runs one command in the program that is already running, and prints the answer |
-| `einstar-probe --mcp` | Lets an AI agent use the program that is already running |
-| `einstar-probe --commands` | Lists all commands with their parameters |
-
-The page is also there while the window is open. It can be reached from this computer only. A wrong
-option prints all there are; they are explained at the top of
-[main.rs](crates/einstar-probe/src/main.rs).
-
-To scan: press Start, hold the scanner 30 to 50 cm from the object, press Scan and move slowly around it.
-Do not look into the scanner while its lights are on.
-
-## Your scans
-
-Every scan is saved while you make it, in a folder of its own in `scans`, named by date and time:
-
-- `frames.bin` holds all depth pictures. Scanning only adds to it. Taking frames back leaves them out of the
-  model from then on.
-- `scan.json` holds what was decided afterwards: better places, cuts, holes, frames taken back.
-- `mesh.bin` is the mesh last made of it. It can be made again at any time, and a copy of a scan starts without.
-
-Calibrations made here are files in the same folder (`calibration-....json`), and so is the choice of sounds
-(`sounds.json`). Models saved without a file name
-go into `exports` beside it. `assistant.json` holds what you chose for the assistant; conversations are not
-kept by this program, and an API key is not in it but in the Windows Credential Manager. `program.log` says when the program started and ended. Only Delete, which asks first, deletes a scan, and puts it into the Recycle Bin. Git leaves out `scans`, `captures` and `target`.
-
-## What it does to the scanner
-
-- It only changes settings that are gone when the scanner is unplugged: lights, exposure, cameras on
-  and off.
-- It reads the scanner's calibration and never writes to it. Nor does it write the scanner's memory or
-  firmware, or restart it. A calibration made here stays on the computer, and you can always go back to the
-  scanner's own.
-- The lights go on only when you start, scan or calibrate, or an agent does it for you, and stay on only while the window or page is open
-  or an agent is at work. They go off on Stop, when the program ends, and when pictures stop coming. If the
-  program cannot confirm that they are off, it says so and keeps trying while it runs. Unplugging the
-  scanner always turns them off.
-- `--capture` takes a few pictures without a window, and turns the lights off again by itself.
+There is also an assistant inside the window: open its panel, choose the agent (Claude Code or another one on this
+computer, under your own sign-in, or an API key of your own from Anthropic) and write to it. It works the program while
+you hold the scanner, and asks you in its panel before the lights go on and before anything is replaced, unless you
+choose "Do everything". Preferences, Assistant has its settings.
 
 ## Not done yet
 
 - Solid models with exact faces (STEP).
-- An installer. The program has to be built.
+- An installer.
 - Linux and macOS are not tried.
 
 ## What is in this repository
@@ -126,27 +103,28 @@ kept by this program, and an API key is not in it but in the Windows Credential 
 | `crates/einstar-app` | The window |
 | `exstar-files` | Reads and writes EXStar projects; also usable alone. It describes the file format |
 | `skills` | What an AI agent reads about scanning; also built into the program |
-| `docs` | The page about agents, and the sheet of tags |
+| `docs` | The guide, the page about agents, and the sheet of tags |
+| `tools` | Makes the releases and runs the checks |
 | `vendor/solidcraft` | Parts of SolidCraft, egui and winit |
 
-Tests: `cargo test --release`. They need a graphics card, but no scanner. They take about 3 GB of its memory at most.
-`EINSTAR_CARD_MB` sets that limit, also for `--track`, `--refine` and the viewer; at it the model gets coarser.
+How the work is done is in [CONTRIBUTING.md](CONTRIBUTING.md), and what to know about safety and keys in
+[SECURITY.md](SECURITY.md).
 
-## Licences of what it builds on
+## What it is built on
 
-- **SolidCraft** (window, theme, camera, how the assistant talks to agents), egui: MIT or Apache-2.0; winit: Apache-2.0. See
-  [vendor/solidcraft/README.md](vendor/solidcraft/README.md) and its `NOTICE`. SolidCraft's themes come with it;
-  the palettes some carry are by others, all named there. Its name (but for the theme "SolidCraft 95"), logo and
-  icons are not covered and not used here.
-- **libeinstar**: its notes on how the scanner talks over USB. BSD-3-Clause, see
-  [LICENSE-libeinstar](crates/einstar-probe/LICENSE-libeinstar).
-- **AprilTag**: the patterns of the numbered tags (family 36h11). BSD-2-Clause, see
-  [LICENSE-apriltag](crates/einstar-probe/LICENSE-apriltag).
-- **anthropic**: [Anthropic's own library](https://github.com/anthropics/anthropic-sdk-rust) for its API, a public beta.
-  Apache-2.0.
-- Other Rust packages are listed in `Cargo.lock`, each under its own licence.
+- **[SolidCraft](https://github.com/tangency-labs/solidcraft)**: the window, themes, camera, the assistant's card and how
+  it talks to agents. MIT or Apache-2.0. The way holes in a mesh get their first triangles is done as in its solidcore
+  (parts Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES, Apache-2.0).
+- **[egui](https://github.com/emilk/egui)** (MIT or Apache-2.0) and **[winit](https://github.com/rust-windowing/winit)**
+  (Apache-2.0), with SolidCraft's fixes.
+- **[libeinstar](https://github.com/hardparking/libeinstar)**: its notes on how the scanner talks over USB. BSD-3-Clause.
+- **AprilTag**: the patterns of the numbered tags. BSD-2-Clause.
+- **[anthropic](https://github.com/anthropics/anthropic-sdk-rust)**: Anthropic's own library for its API. Apache-2.0.
+
+[NOTICE](NOTICE) names all parts by others and where their licences are. Each release brings the full texts.
+
+## Licence
 
 This program itself is under MIT OR Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
 
-Einstar, EXStar and Shining3D are names of Shining 3D Tech Co., Ltd., used here only to say what the program
-works with.
+Einstar, EXStar and Shining3D are names of Shining 3D Tech Co., Ltd., used here only to say what the program works with.

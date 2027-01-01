@@ -41,6 +41,12 @@
 //!                            .ply .stl .obj .asc .glb or .3mf, tells the kind. --photos puts
 //!                            the scan's colour photos on the surface of a GLB or OBJ.
 //!                            Changes nothing in the scan. Needs a graphics card
+//!   einstar-probe --compare SCAN REFERENCE [--unit mm|cm|m|inch] [--within MM] [--out FILE.pdf]
+//!                            offline: lays a model of how the thing should be (.stl .obj
+//!                            .ply or .3mf) on a scan by its shape and measures how far the
+//!                            scan is from it. --out saves a page with the numbers and two
+//!                            views. 0.2 mm is right unless --within is given. Changes
+//!                            nothing in the scan. Needs a graphics card
 //!   einstar-probe --match SCAN OTHER
 //!                            Offline: where one saved scan lies in another one of the same
 //!                            object, by the numbered tags that both saw
@@ -115,11 +121,14 @@ mod client;
 mod coach;
 mod closed;
 mod commands;
+mod compare;
 mod cover;
 mod depth;
+mod edit;
 mod export;
 mod exstar;
 mod fewer;
+mod fill;
 mod finish;
 mod frames;
 mod front;
@@ -127,23 +136,28 @@ mod gpu;
 mod joiner;
 mod landmarks;
 mod guide;
+mod history;
 mod live;
 mod log;
 mod make;
 mod markers;
 mod marks;
 mod mcp;
+mod mend;
 mod mesh;
 mod parts;
 mod picture;
 mod planes;
+mod problems;
 mod project;
 mod rays;
 mod refine;
+mod reference;
 mod rest;
 mod room;
 mod same;
 mod scan;
+mod select;
 mod smooth;
 mod server;
 mod shape;
@@ -559,6 +573,9 @@ struct Options {
     whole: bool,
     to_exstar: Option<PathBuf>,
     export: Option<PathBuf>,
+    compare: Option<(PathBuf, PathBuf)>,
+    unit: Option<f64>,
+    within: Option<f64>,
     photos: bool,
     out: Option<PathBuf>,
     same: Option<(PathBuf, PathBuf)>,
@@ -603,6 +620,9 @@ fn parse_args() -> Result<Options, String> {
         whole: false,
         to_exstar: None,
         export: None,
+        compare: None,
+        unit: None,
+        within: None,
         photos: false,
         out: None,
         same: None,
@@ -647,6 +667,9 @@ fn parse_args() -> Result<Options, String> {
             "--exstar" => o.exstar = Some(args.next().ok_or("--exstar needs a project of EXStar")?.into()),
             "--whole" => o.whole = true,
             "--to-exstar" => o.to_exstar = Some(args.next().ok_or("--to-exstar needs the folder of a scan")?.into()),
+            "--compare" => o.compare = Some((args.next().ok_or("--compare needs the folder of a scan")?.into(), args.next().ok_or("--compare needs the file of a reference")?.into())),
+            "--unit" => o.unit = Some(args.next().and_then(|u| reference::UNITS.iter().find(|n| n.0 == u)).ok_or("--unit needs mm, cm, m or inch")?.1),
+            "--within" => o.within = Some(args.next().and_then(|n| n.parse().ok()).filter(|n| (0.01..=10.0).contains(n)).ok_or("--within needs a number of mm from 0.01 to 10")?),
             "--export" => o.export = Some(args.next().ok_or("--export needs the folder of a scan")?.into()),
             "--photos" => o.photos = true,
             "--match" => {
@@ -698,7 +721,7 @@ fn parse_args() -> Result<Options, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    let extra = !with.is_empty() || confirm || out.is_some() && o.to_exstar.is_none() && o.export.is_none();
+    let extra = !with.is_empty() || confirm || out.is_some() && o.to_exstar.is_none() && o.export.is_none() && o.compare.is_none();
     match &mut o.job {
         Some(client::Job::Call { with: w, confirm: c, out: f, .. }) => (*w, *c, *f) = (with, confirm, out),
         _ if extra => return Err("--with, --confirm and --out go with --call".into()),
@@ -732,6 +755,9 @@ fn parse_args() -> Result<Options, String> {
     if o.whole && o.exstar.is_none() {
         return Err("--whole goes with --exstar".into());
     }
+    if (o.unit.is_some() || o.within.is_some()) && o.compare.is_none() {
+        return Err("--unit and --within go with --compare".into());
+    }
     if (o.export.is_some() || o.photos) && (o.export.is_none() || o.out.is_none() || o.to_exstar.is_some()) {
         return Err("--export needs --out, and --photos goes with both".into());
     }
@@ -750,7 +776,7 @@ fn parse_args() -> Result<Options, String> {
 
 fn main() {
     let mut opts = parse_args().unwrap_or_else(|e| {
-        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --both SCAN OTHER [--scans DIR]\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
+        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --compare SCAN REFERENCE [--unit mm|cm|m|inch] [--within MM] [--out FILE.pdf]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --both SCAN OTHER [--scans DIR]\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
         std::process::exit(2);
     });
     if opts.version {
@@ -845,6 +871,9 @@ fn work(opts: &Options) {
     }
     if let (Some(dir), Some(out)) = (&opts.export, &opts.out) {
         return finish(export::run(dir, out, opts.photos));
+    }
+    if let Some((dir, reference)) = &opts.compare {
+        return finish(compare::run(dir, reference, opts.unit, opts.within.unwrap_or(compare::WITHIN), opts.out.as_deref()));
     }
     if let Some(dir) = &opts.refine {
         return finish(refine::run(dir, opts.spacing, opts.points, opts.asc));

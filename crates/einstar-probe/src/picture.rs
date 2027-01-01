@@ -26,6 +26,8 @@ pub enum Show {
     Color,
     /// How well each spot was seen: red a little, green well.
     Seen,
+    /// The colours as they are, in even light, so that they can be read by a scale.
+    Scale,
 }
 
 /// Looks at the model from far away, so that a millimetre is as long everywhere.
@@ -129,6 +131,7 @@ pub fn point(number: u64, [x, y]: [f64; 2]) -> Result<(Vec3, u64), String> {
 /// A model drawn, and what is needed to work with the picture.
 pub struct Drawn {
     pub png: Vec<u8>,
+    pub rgb: Vec<u8>,
     pub number: u64,
     pub camera: Camera,
     pub mm_per_pixel: f64,
@@ -226,10 +229,16 @@ pub fn model(m: &Model, mut camera: Camera, centre: Option<Vec3>, width_mm: Opti
             Show::Shape => [0.36, 0.38, 0.41],
             Show::Color => std::array::from_fn(|k| (mean(&|c| f64::from(c[2].to_le_bytes()[k]) / 255.0).powi(2) * 2.2).min(1.0)),
             Show::Seen => rating(mean(&|c| f64::from(c[3] & 0xff) / 4.0)).map(|v| v * v),
+            Show::Scale => std::array::from_fn(|k| mean(&|c| f64::from(c[2].to_le_bytes()[k]) / 255.0).powi(2)),
         };
-        let light = 0.25 + 0.75 * dot(n, key).max(0.0) + 0.15 * n[2].max(0.0);
+        let light = match show {
+            Show::Scale => 0.6 + 0.45 * dot(n, back),
+            _ => 0.25 + 0.75 * dot(n, key).max(0.0) + 0.15 * n[2].max(0.0),
+        };
         base.map(|v| (v * light).min(1.0).sqrt() * 255.0)
     };
+    // A scale is for paper.
+    let background = if show == Show::Scale { [255; 3] } else { BACKGROUND };
     let [out_w, out_h] = camera.size;
     let mut rgb = vec![0u8; out_w * out_h * 3];
     let mut depth = vec![f32::NAN; out_w * out_h];
@@ -239,7 +248,7 @@ pub fn model(m: &Model, mut camera: Camera, centre: Option<Vec3>, width_mm: Opti
             for k in 0..FINER * FINER {
                 let v = pixels[(y * FINER + k / FINER) * w + x * FINER + k % FINER].load(Ordering::Relaxed);
                 nearest = nearest.min(v);
-                let color = if v == u64::MAX { BACKGROUND.map(f64::from) } else { shade((v & 0xffff_ffff) as usize) };
+                let color = if v == u64::MAX { background.map(f64::from) } else { shade((v & 0xffff_ffff) as usize) };
                 (0..3).for_each(|i| sum[i] += color[i]);
             }
             (0..3).for_each(|i| colors[x * 3 + i] = (sum[i] / (FINER * FINER) as f64) as u8);
@@ -256,7 +265,7 @@ pub fn model(m: &Model, mut camera: Camera, centre: Option<Vec3>, width_mm: Opti
     if pictures.1.len() > KNOWN {
         pictures.1.pop_front();
     }
-    Ok(Drawn { png, number, camera, mm_per_pixel: camera.mm_per_pixel() })
+    Ok(Drawn { png, rgb, number, camera, mm_per_pixel: camera.mm_per_pixel() })
 }
 
 pub fn png([w, h]: [usize; 2], color: png::ColorType, data: &[u8]) -> Result<Vec<u8>, String> {

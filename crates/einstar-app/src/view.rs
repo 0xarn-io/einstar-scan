@@ -9,6 +9,7 @@ use egui::{Key, PointerButton, Pos2, Rect, Response};
 use crate::camera::{add, along_axis, length, place, turn, Camera, Move, Sight, HOME, HOME_LIVE, M4, UPRIGHT, V3};
 use crate::pictures::Depth;
 use crate::scene::{Colours, Look, Model, Scene};
+use crate::spacemouse::Push;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -16,6 +17,20 @@ pub enum Tool {
     Measure,
     /// Marks places on two scans.
     Match,
+    /// These choose parts of the mesh: painting, drawing around, and pressing a place.
+    Brush,
+    Lasso,
+    Area,
+    Piece,
+    /// Lays a strip across a hole between two places.
+    Bridge,
+}
+
+impl Tool {
+    /// Whether it is one of those that choose.
+    pub fn chooses(self) -> bool {
+        matches!(self, Tool::Brush | Tool::Lasso | Tool::Area | Tool::Piece | Tool::Bridge)
+    }
 }
 
 struct Grip {
@@ -48,6 +63,15 @@ pub struct View {
     pub ends: Vec<V3>,
     /// A place of the model that was pressed with `Match` in hand, until it is taken.
     pub pressed: Option<V3>,
+    /// What the brush went over since it was last asked; None is where there was nothing.
+    pub painted: Vec<Option<V3>>,
+    /// A new stroke began with that.
+    pub begins: bool,
+    /// Where the brush is while it paints, and what it is held over otherwise.
+    painting: Option<Pos2>,
+    pub over: Option<V3>,
+    /// Ctrl was held when this began: it takes away.
+    pub away: bool,
     /// The picture on the screen still shows the model before.
     undrawn: bool,
     /// The model the state tells of is put in full view once it is there, whatever was done to the camera since.
@@ -70,6 +94,9 @@ pub struct View {
     grip: Option<Grip>,
     /// The point the wheel zooms to, until the pointer moves.
     anchor: Option<V3>,
+    /// While the cap of the 3D mouse is pushed: the point it turns about, or none for the middle of
+    /// the view, wherever that goes.
+    capped: Option<Option<V3>>,
     depth: Option<Depth>,
     /// The camera of the picture on the screen.
     drawn: Option<Camera>,
@@ -100,6 +127,11 @@ impl View {
             outline: Vec::new(),
             ends: Vec::new(),
             pressed: None,
+            painted: Vec::new(),
+            begins: false,
+            painting: None,
+            over: None,
+            away: false,
             tinted: false,
             undrawn: false,
             fresh: false,
@@ -112,6 +144,7 @@ impl View {
             moving: None,
             grip: None,
             anchor: None,
+            capped: None,
             depth: None,
             drawn: None,
             moved: f64::NEG_INFINITY,
@@ -160,6 +193,19 @@ impl View {
             }
             None => Camera { yaw: angles.0, pitch: angles.1, ..self.camera },
         }
+    }
+
+    /// From where the model is seen, in the words of the program's own pictures of it: turned to
+    /// the right of the front and up, in degrees, and how much fits across. Null without one, and
+    /// while the view is the scanner's.
+    pub fn seen(&self) -> serde_json::Value {
+        let c = &self.camera;
+        if c.held.is_some() || self.model.as_ref().is_none_or(|m| m.bounds.is_none()) {
+            return serde_json::Value::Null;
+        }
+        let yaw = -c.yaw.to_degrees();
+        let across = 2.0 * c.distance * (crate::camera::FOV / 2.0).tan() * self.aspect();
+        serde_json::json!({ "yaw": yaw - 360.0 * (yaw / 360.0).round(), "pitch": c.pitch.to_degrees(), "centre": c.target, "width_mm": across.clamp(1.0, 100_000.0) })
     }
 
     fn start(&self) -> Camera {
@@ -266,6 +312,52 @@ impl View {
         self.dirty = true;
     }
 
+    /// Goes as the cap of a 3D mouse is pushed: as far in a second as SolidCraft's view does.
+    pub fn drive(&mut self, push: Option<Push>, scene: &Scene, now: f64) {
+        // A line that is being drawn belongs to the view it was begun in.
+        let Some(push) = push.filter(|_| !self.drawing()) else {
+            self.capped = None;
+            return;
+        };
+        self.taken(now);
+        // It stays the same for as long as the cap is pushed: what comes to the middle meanwhile
+        // must not catch the view.
+        let about = self.capped.unwrap_or_else(|| {
+            let (middle, size) = self.extent().unwrap_or((self.camera.target, f64::INFINITY));
+            if push.traced {
+                return Some(self.pick(self.free.center(), scene).unwrap_or(middle));
+            }
+            // The middle of the view, unless that was moved away from all there is.
+            (length(add(self.camera.target, middle, -1.0)) > size).then_some(middle)
+        });
+        self.capped = Some(about);
+        self.push(push, about);
+    }
+
+    /// A line round what is to go is being drawn.
+    pub fn drawing(&self) -> bool {
+        !self.outline.is_empty()
+    }
+
+    fn push(&mut self, push: Push, about: Option<V3>) {
+        let c = &mut self.camera;
+        let [right, near, down] = push.shift.map(|v| v * push.seconds);
+        c.pan(right * 0.6, down * 0.6, about.unwrap_or(c.target));
+        c.zoom((-near * 1.5).exp(), c.target);
+        let about = about.unwrap_or(c.target);
+        let [tilt, turn, lean] = push.turn.map(|v| v * 2.0 * push.seconds);
+        if push.level {
+            c.orbit(turn + lean, tilt, about);
+            // What it leans from before goes, quickly but not at once.
+            let left = c.roll * (-8.0 * push.seconds).exp();
+            c.turn_in_view([0.0, 0.0, if left.abs() < 1e-4 { -c.roll } else { left - c.roll }], about);
+        } else {
+            c.turn_in_view([-tilt, -turn, lean], about);
+        }
+        self.anchor = None;
+        self.dirty = true;
+    }
+
     /// Looks from where the scanner is, or lets go of it.
     pub fn hold(&mut self, now: bool) {
         if now == self.held {
@@ -289,6 +381,7 @@ impl View {
         }
         self.tool = tool;
         self.outline.clear();
+        (self.painting, self.over) = (None, None);
         if tool != Some(Tool::Measure) {
             self.ends.clear();
         }
@@ -389,7 +482,7 @@ impl View {
         self.model.is_some() && !self.undrawn
     }
 
-    fn pick(&self, p: Pos2, scene: &Scene) -> Option<V3> {
+    pub fn pick(&self, p: Pos2, scene: &Scene) -> Option<V3> {
         let (camera, size) = (self.drawn.as_ref()?, scene.picture()?.1);
         let at = [f64::from((p.x - self.rect.left()) / self.rect.width()) * f64::from(size[0]), f64::from((p.y - self.rect.top()) / self.rect.height()) * f64::from(size[1])];
         scene.pick(at, camera)
@@ -410,7 +503,7 @@ impl View {
         let ctx = &response.ctx;
         let now = ctx.input(|i| i.time);
         let mut done = None;
-        let (pointer, shift) = ctx.input(|i| (i.pointer.clone(), i.modifiers.shift));
+        let (pointer, shift, command) = ctx.input(|i| (i.pointer.clone(), i.modifiers.shift, i.modifiers.command));
         // Also where it was pressed when it has left the window since.
         let at = pointer.interact_pos().unwrap_or(rect.center());
         let over = response.contains_pointer() && !covered;
@@ -419,14 +512,21 @@ impl View {
         if pointer.delta() != egui::Vec2::ZERO {
             self.anchor = None;
         }
-        if over && self.grip.is_none() && self.outline.is_empty() && let Some(button) = buttons.into_iter().find(|b| pointer.button_pressed(*b)) {
+        if over && self.grip.is_none() && self.outline.is_empty() && self.painting.is_none() && let Some(button) = buttons.into_iter().find(|b| pointer.button_pressed(*b)) {
             self.taken(now);
             let at = pointer.press_origin().unwrap_or(at);
-            if self.tool == Some(Tool::Cut) && button == PointerButton::Primary && !shift {
+            self.away = command;
+            let plain = button == PointerButton::Primary && !shift;
+            // A place counts only for the model it was pressed on.
+            let touch = |v: &Self| v.pick(at, scene).filter(|_| v.tool != Some(Tool::Match) || !v.undrawn);
+            if matches!(self.tool, Some(Tool::Cut | Tool::Lasso)) && plain {
                 self.outline = vec![at];
+            } else if self.tool == Some(Tool::Brush) && plain && let Some(first) = touch(self) {
+                // Beside the mesh there is nothing to paint on, and a drag turns the view.
+                (self.painting, self.begins) = (Some(at), true);
+                self.painted = vec![Some(first)];
             } else {
-                // A place counts only for the model it was pressed on.
-                let touched = self.pick(at, scene).filter(|_| self.tool != Some(Tool::Match) || !self.undrawn);
+                let touched = touch(self);
                 let point = touched.or(self.extent().map(|e| e.0)).unwrap_or(self.camera.target);
                 self.grip = Some(Grip { button, from: at, last: at, touched, point, pan: button == PointerButton::Middle || shift, far: false });
             }
@@ -437,6 +537,24 @@ impl View {
             }
             if !pointer.primary_down() {
                 done = self.finish_outline();
+            }
+        }
+        if let Some(from) = self.painting {
+            // A fast pointer makes wide steps.
+            let steps = (from.distance(at) / 8.0).ceil().min(12.0) as usize;
+            for k in 1..=steps {
+                let point = self.pick(from + (at - from) * (k as f32 / steps as f32), scene);
+                self.painted.push(point);
+            }
+            self.painting = pointer.primary_down().then_some(at);
+        }
+        if self.tool == Some(Tool::Brush) && self.grip.is_none() {
+            if !over {
+                self.over = None;
+            } else if let Some(last) = self.painted.last() {
+                self.over = *last;
+            } else if pointer.delta() != egui::Vec2::ZERO {
+                self.over = self.pick(at, scene);
             }
         }
         if let Some(mut grip) = self.grip.take() {
@@ -454,9 +572,9 @@ impl View {
             }
             if pointer.button_down(grip.button) {
                 self.grip = Some(grip);
-            } else if matches!(self.tool, Some(Tool::Measure | Tool::Match)) && !grip.pan && grip.button == PointerButton::Primary && !grip.far && let Some(point) = grip.touched {
+            } else if matches!(self.tool, Some(Tool::Measure | Tool::Match | Tool::Area | Tool::Piece | Tool::Bridge)) && !grip.pan && grip.button == PointerButton::Primary && !grip.far && let Some(point) = grip.touched {
                 // A press that did not turn the view marks a point.
-                if self.tool == Some(Tool::Match) {
+                if self.tool != Some(Tool::Measure) {
                     self.pressed = Some(point);
                 } else {
                     if self.ends.len() == 2 {
@@ -512,7 +630,7 @@ impl View {
                 self.dirty = true;
             }
         }
-        if pressed(Key::Escape) && self.tool.is_some_and(|t| t != Tool::Match) {
+        if pressed(Key::Escape) && self.tool.is_some_and(|t| t != Tool::Match && !t.chooses()) {
             self.pick_up(None);
         }
     }
@@ -614,6 +732,52 @@ mod tests {
         assert!(v.tool.is_none() && v.ends.is_empty());
         v.pick_up(Some(Tool::Cut));
         assert!(!v.held);
+    }
+
+    #[test]
+    fn what_is_seen_goes_the_way_the_cap_is_pushed() {
+        let begin = || {
+            let mut v = View::new();
+            v.rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 400.0));
+            v.camera.target = [0.0; 3];
+            v
+        };
+        let still = Push { shift: [0.0; 3], turn: [0.0; 3], seconds: 0.05, traced: false, level: false };
+        let pushed = |push: Push| {
+            let mut v = begin();
+            v.push(push, Some([0.0; 3]));
+            v
+        };
+        let (near, at) = (begin().camera.axes().back.map(|v| v * 100.0), |v: &View, p| v.on_screen(p).unwrap() - pos2(400.0, 200.0));
+        // A whole push for a second goes 0.6 of the height; this one is a twentieth of that.
+        let d = at(&pushed(Push { shift: [1.0, 0.0, 1.0], ..still }), [0.0; 3]);
+        assert!((d - egui::vec2(12.0, 12.0)).length() < 0.01, "{d:?}");
+        assert!(pushed(Push { shift: [0.0, 1.0, 0.0], ..still }).camera.distance < 600.0);
+        // What is nearest goes as under a drag: to the right, and down.
+        for level in [false, true] {
+            let d = at(&pushed(Push { turn: [0.0, 1.0, 0.0], level, ..still }), near);
+            assert!(d.x > 5.0 && d.y.abs() < 2.0, "{d:?}");
+            let d = at(&pushed(Push { turn: [1.0, 0.0, 0.0], level, ..still }), near);
+            assert!(d.y > 5.0 && d.x.abs() < 0.1, "{d:?}");
+        }
+        // It may lean, until the horizon is kept level; the turning point stays all the while.
+        let mut v = pushed(Push { turn: [0.0, 0.0, 1.0], ..still });
+        assert!((v.camera.roll.abs() - 0.1).abs() < 1e-9);
+        for _ in 0..60 {
+            v.push(Push { turn: [0.3, 0.2, 0.0], level: true, ..still }, Some([0.0; 3]));
+        }
+        assert!(v.camera.roll == 0.0 && at(&v, [0.0; 3]).length() < 0.01, "{}", v.camera.roll);
+        // Without a point of its own it turns about the middle, wherever that was moved to.
+        let mut v = begin();
+        v.push(Push { shift: [1.0, 0.0, 0.0], ..still }, None);
+        let middle = v.camera.target;
+        v.push(Push { turn: [0.5, 1.0, 0.0], ..still }, None);
+        assert!(middle[0] != 0.0 && length(add(v.camera.target, middle, -1.0)) < 1e-9);
+        // Pulled back for long, it stays in front of what is seen.
+        for _ in 0..200 {
+            v.push(Push { shift: [0.0, -1.0, 0.0], ..still }, None);
+        }
+        assert!(v.camera.distance == 5000.0 && length(add(v.camera.target, middle, -1.0)) < 1e-9, "{}", v.camera.distance);
     }
 
     #[test]

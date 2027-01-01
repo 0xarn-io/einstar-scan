@@ -12,12 +12,15 @@ use serde_json::{json, Value};
 use crate::both;
 use crate::calibration::Camera;
 use crate::capture;
+use crate::commands::Editing;
 use crate::coach::{self, Coach};
+use crate::compare::{self, Ask, Basis, Comparing};
 use crate::depth;
 use crate::exstar;
 use crate::finish::Finish;
 use crate::frames::{self, Frame, Notes, Recorder, Recording};
 use crate::gpu::Card;
+use crate::history::History;
 use crate::live::{Job, Shared, DEPTH};
 use crate::make::{self, Made, Make};
 use crate::markers::Ticked;
@@ -28,6 +31,7 @@ use crate::refine::{self, Report, STOPPED};
 use crate::rest::{self, Rest};
 use crate::scan::{Scan, EARLY};
 use crate::stickers::Sticker;
+use crate::thing::Thing;
 use crate::track::{Pose, Surface};
 use crate::volume::{some, Tiles};
 
@@ -71,6 +75,8 @@ pub enum Task {
     Back(usize),
     /// A mesh of the scan as it stands.
     Mesh(Make),
+    /// How far the scan is from a reference.
+    Compare(Ask),
 }
 
 impl Task {
@@ -545,6 +551,9 @@ impl Joiner {
             turned = s.joining.finish.cuts.is_empty() && s.joining.start == self.start;
             if turned {
                 (s.joining.table, s.joining.turned, s.joining.fits) = (better.1, u64::MAX, false);
+                if let Some(c) = &mut s.joining.comparing {
+                    c.turned = true;
+                }
             }
         });
         let Some(scan) = self.scan.as_mut().filter(|_| turned) else { return };
@@ -661,6 +670,7 @@ impl Joiner {
                 None
             });
             let fits = mesh.as_ref().is_some_and(|m| m.fits(&make::places(&recording, &notes, &scan.level)));
+            let (mesh, editing) = mesh.map(|m| Editing::load(m, dir)).unzip();
             self.notes = notes;
             self.recorder = Some(recorder);
             let (finish, range, markers) = (self.finish.clone(), scan.range, scan.markers.clone());
@@ -668,8 +678,9 @@ impl Joiner {
                 if s.joining.start == start {
                     (s.joining.kept, s.joining.finish, s.joining.range, s.joining.markers) = (finish.clone(), finish, range, markers);
                     (s.joining.made, s.joining.fits, s.joining.show_mesh) = (mesh.map(Arc::new), fits, true);
+                    s.joining.editing = editing.unwrap_or_default();
                 }
-                let said = made.or(s.message.take());
+                let said = made.or(s.joining.editing.trouble.clone()).or(s.message.take());
                 s.message = match (said, less) {
                     (Some(said), Some(less)) => Some(format!("{}. {less}", said.trim_end_matches('.'))),
                     (said, less) => said.or(less),
@@ -690,14 +701,27 @@ impl Joiner {
             let (recording, scan) = (Recording::open(&recorder.dir)?, self.scan.as_mut().expect("used above"));
             let finish = shared.lock().joining.finish.clone();
             let made = Arc::new(make::make(&self.card.clone()?, scan, &recording, &self.notes, &finish, how, &mut progress)?);
-            let told = made.save(&recorder.dir).err().map(|e| format!("The mesh could not be saved with the scan: {e}")).or(made.told.clone());
+            let saved = made.save(&recorder.dir);
+            let editing = Editing::of_new(saved.is_ok());
+            if saved.is_ok() {
+                // They were of the mesh there was.
+                History::remove(&recorder.dir);
+            }
+            let told = saved.err().map(|e| format!("The mesh could not be saved with the scan: {e}")).or(made.told.clone());
             shared.update(|s| {
                 if s.joining.start == start {
                     (s.joining.made, s.joining.fits, s.joining.show_mesh) = (Some(made), true, true);
+                    s.joining.editing = editing;
+                    if let Some(c) = &mut s.joining.comparing {
+                        c.shown = false;
+                    }
                     s.message = told.or(s.message.take());
                 }
             });
             return Ok(None);
+        }
+        if let Task::Compare(ask) = &task {
+            return self.compare(shared, start, ask, &mut progress).map(|()| None);
         }
         let recorder = self.recorder.as_ref().filter(|_| self.start == start).ok_or("there is no saved scan to work on")?;
         recorder.settle();
@@ -740,7 +764,7 @@ impl Joiner {
                 notes.dropped.extend((from..recording.len()).filter(|i| !notes.dropped.contains(i)).collect::<Vec<_>>());
                 refine::rebuild(scan, &recording, &mut notes, spacing, &mut progress).map(|()| None)
             }
-            Task::Open(_) | Task::Import(_) | Task::Join(..) | Task::Add(..) | Task::Made(..) | Task::Show(_) | Task::Export(_) | Task::Mesh(_) => unreachable!("handled above"),
+            Task::Open(_) | Task::Import(_) | Task::Join(..) | Task::Add(..) | Task::Made(..) | Task::Show(_) | Task::Export(_) | Task::Mesh(_) | Task::Compare(_) => unreachable!("handled above"),
         };
         match done {
             Ok(report) => {
@@ -768,6 +792,40 @@ impl Joiner {
                 Err(e)
             }
         }
+    }
+
+    /// Compares the scan as it stands with a reference, or goes on with what was told.
+    fn compare(&mut self, shared: &Shared, start: u64, ask: &Ask, progress: refine::Progress) -> Result<(), String> {
+        let done = match ask {
+            Ask::Open { file, unit, within } => {
+                // It may still have to be put upright, as for a mesh.
+                let scan = self.scan.as_mut().filter(|s| self.start == start && s.frames > 0).ok_or("there is no scan to compare")?;
+                let tiles = scan.tiles(true)?;
+                let count: usize = tiles.values().map(|t| t.len()).sum();
+                if let Some(better) = scan.upright(&some(&tiles, (count / UPRIGHT_SAMPLES).max(1))) {
+                    self.turn(shared, better);
+                }
+                let recorder = self.recorder.as_ref().ok_or("there is no saved scan to work on")?;
+                recorder.settle();
+                let (recording, scan) = (Recording::open(&recorder.dir)?, self.scan.as_mut().expect("used above"));
+                let (finish, basis) = { let s = shared.lock(); (s.joining.finish.clone(), Basis::of(&s.joining)) };
+                let notes = Notes { finish: finish.json(), range: Some(scan.range), ..self.notes.clone() };
+                let thing = Thing::of(&recording, &notes, progress)?;
+                Comparing::begin(compare::bare(scan, &finish)?, thing, file, *unit, *within, basis, progress)?
+            }
+            Ask::Place(told) => {
+                // Closed while this waited.
+                let now = { let s = shared.lock(); s.joining.comparing.clone().ok_or(if s.joining.cancel { STOPPED } else { "nothing is being compared now" })? };
+                now.placed(told, progress)?
+            }
+        };
+        shared.update(|s| {
+            // Stopped at the last moment, or left for another scan.
+            if s.joining.start == start && !s.joining.cancel {
+                s.joining.comparing = Some(done);
+            }
+        });
+        Ok(())
     }
 
     /// Makes one scan of two and has it opened, or shows what someone has to tell for that.
@@ -818,7 +876,7 @@ impl Joiner {
     /// Does one task and shows how it went.
     fn work(&mut self, shared: &Shared, start: u64, task: Task) {
         // Making a mesh leaves the points and their model alone.
-        let (opening, aside) = (task.opens(), matches!(task, Task::Mesh(_) | Task::Add(..)));
+        let (opening, aside) = (task.opens(), matches!(task, Task::Mesh(_) | Task::Add(..) | Task::Compare(_)));
         let same = aside || matches!(task, Task::Export(_));
         let failed = match task {
             Task::Join(..) | Task::Add(..) => "Could not make one scan of the two",
@@ -1336,6 +1394,45 @@ mod tests {
         assert_eq!((rig.shared.lock().joining.markers.clone(), rig.joiner.scan.as_ref().unwrap().board.count()), (Ticked::all(), 16));
         rig.joiner.close();
         std::fs::remove_dir_all(&rig.joiner.scans).unwrap();
+    }
+
+    #[test]
+    fn a_scan_is_compared_with_a_moved_copy_of_itself() {
+        let Some(mut rig) = Rig::new("compare") else { return };
+        assert!(rig.work(Task::Compare(Ask::Open { file: "x.stl".into(), unit: None, within: 0.2 })).is_some_and(|m| m.contains("no scan")));
+        rig.scan(0..20);
+        // Its own surface, moved.
+        let m = compare::bare(rig.joiner.scan.as_mut().unwrap(), &Finish::default()).unwrap();
+        let points: Vec<_> = m.mesh().corners.iter().map(|c| m.level.apply(crate::mesh::position(c, m.spacing))).collect();
+        let r = crate::reference::Reference::new(points.clone(), m.mesh().triangles.clone(), 1.0).unwrap();
+        let place = Pose { r: crate::depth::rotation([0.5, 1.0, -0.4]), t: [50.0, 70.0, -20.0] };
+        let file = compare::tests::saved(&r, &place, "scan");
+        let ask = || Task::Compare(Ask::Open { file: file.clone(), unit: None, within: 0.2 });
+        let told = rig.work(ask());
+        let seen = |rig: &Rig| crate::server::state_json(&rig.shared.lock())["scan"]["compare"].clone();
+        println!("{told:?} {:#}", seen(&rig));
+        // It may look the same from two sides; three places settle it.
+        if seen(&rig)["sure"] == false {
+            let back = place.inverse();
+            let pairs = [[0.0; 3], [60.0, 0.0, 0.0], [0.0, 60.0, 0.0]].map(|p| (p, back.apply(p))).to_vec();
+            assert_eq!(rig.work(Task::Compare(Ask::Place(compare::Told::Points(pairs)))), None);
+        }
+        let c = seen(&rig);
+        println!("{c:#}");
+        assert!(c["sure"] == true && c["current"] == true && c["result"]["most_mm"].as_f64().unwrap() < 0.1, "{c}");
+        let version = rig.shared.lock().joining.comparing.as_ref().unwrap().model().version;
+        assert!(rig.shared.lock().joining.drawn().is_some_and(|m| m.version == version));
+        // A mesh made now is what is looked at; more frames put the comparison out of date.
+        assert_eq!(rig.work(Task::Mesh(Make::default())), None);
+        assert!(seen(&rig)["shown"] == false && seen(&rig)["current"] == true);
+        rig.scan(20..23);
+        assert!(seen(&rig)["current"] == false);
+        // Cancelled, the one there was stays.
+        rig.cancel(true);
+        rig.work(ask());
+        rig.cancel(false);
+        assert!(seen(&rig)["current"] == false && seen(&rig)["result"] == c["result"]);
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

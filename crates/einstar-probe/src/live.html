@@ -18,6 +18,7 @@
   h1 { margin: 0; font-size: 15px; font-weight: 600; }
   h1 small { font-size: 12px; font-weight: 400; opacity: .6; }
   .group { display: flex; align-items: center; gap: 6px; }
+  #edit { flex-wrap: wrap; }
   .tool { padding: 6px 13px; border: 1px solid var(--line); border-radius: 4px; background: var(--space); color: inherit; font: inherit; text-decoration: none; white-space: nowrap; cursor: pointer; }
   .tool:hover { border-color: var(--dim); }
   .tool.first { min-width: 84px; font-weight: 600; text-align: center; }
@@ -81,6 +82,14 @@
   #gauge[hidden], #legend[hidden] { display: none; }
   #gauge b { display: block; position: relative; height: 8px; margin-top: 5px; border-radius: 2px; background: linear-gradient(90deg, #ff7b6e 0 6%, #f2c14e 6% 12%, #4fb06d 12% 45%, #f2c14e 45% 63%, #ff7b6e 63%); }
   #gauge u { position: absolute; top: -3px; width: 4px; height: 14px; margin-left: -2px; border-radius: 2px; background: #fff; box-shadow: 0 0 0 1px var(--ink); }
+  #space #compared { left: 10px; top: 42px; width: 270px; display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 4px; background: #20242df2; pointer-events: auto; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  #space #compared[hidden], #compared [hidden] { display: none; }
+  #compared dl { display: grid; gap: 4px; margin: 0; }
+  #compared dl div { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  #compared .group { position: static; flex-wrap: wrap; width: auto; justify-content: flex-start; }
+  #ramp { display: grid; grid-template-columns: 1fr auto 1fr; gap: 3px; }
+  #ramp i { grid-column: 1 / -1; height: 8px; border-radius: 2px; background: linear-gradient(90deg, #192d8c, #4187d7 20%, #96d2f0 40%, #ced0cc 40% 60%, #facd78 60%, #ee783c 80%, #a51423); }
+  #rampHigh { text-align: right; }
   #legend { right: 10px; bottom: 10px; display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 3px; background: #20242dd9; }
   #legend b { width: 120px; height: 8px; border-radius: 2px; background: linear-gradient(90deg, #e8524a, #f2c14e, #4fb06d); }
   #marks { inset: 0; width: 100%; height: 100%; }
@@ -95,6 +104,8 @@
   #kinds label { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
   dialog p { margin: 0 0 12px; color: var(--dim); overflow-wrap: anywhere; }
   #scans { display: grid; gap: 6px; margin-bottom: 14px; }
+  .given { display: flex; margin-bottom: 14px; }
+  .given input { flex: 1; min-width: 0; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: inherit; font: inherit; }
   #exstar { display: flex; gap: 6px; margin-bottom: 14px; }
   #exstar input { flex: 1; min-width: 0; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: inherit; font: inherit; }
   #scans .tool { display: flex; justify-content: space-between; gap: 12px; text-align: left; font-variant-numeric: tabular-nums; }
@@ -138,18 +149,28 @@
   <label title="Leaves out the table the object stands on"><input type="checkbox" role="switch" id="table" disabled>Hide table</label>
   <label title="Small holes are up to 40 mm around">Holes <select id="holes"><option value="keep">Keep</option><option value="small">Fill small</option><option value="all">Fill all</option></select></label>
   <label>Result <select id="result"><option value="surface">Surface</option><option value="points">Point cloud</option></select></label>
+  <button class="tool" id="compare" title="How far the scan is from a model of how the thing should be" disabled>Compare</button>
   <i></i>
+  <span class="group" id="edit" title="Works on the mesh you made. What is taken away can be brought back" hidden>Mesh
+    <button class="tool" id="round" aria-pressed="false" title="Draw around what you want to choose. Hold Ctrl to take it away from what is chosen">Draw around</button>
+    <button class="tool" id="brush" aria-pressed="false" title="Paint over what you want to choose. Hold Ctrl to take it away from what is chosen">Brush</button>
+    <label title="How far the brush reaches around the pointer"><input type="number" id="radius" min="0.5" max="200" step="0.5" value="5" aria-label="Radius of the brush in mm"> mm</label>
+    <button class="tool" data-to="grow" title="One row of triangles more all around">More</button><button class="tool" data-to="shrink" title="One row of triangles less all around">Less</button><button class="tool" data-to="piece" title="All of each piece that something is chosen of">Whole piece</button><button class="tool" data-to="invert" title="All that is not chosen now, in place of what is">The others</button><button class="tool" data-to="clear" title="Nothing is chosen any more">None</button>
+    <button class="tool" id="delete">Delete</button><button class="tool" id="erase" title="Takes what is chosen away and lets the surface around it go on there">Erase and fill</button>
+    <button class="tool" id="stray" title="Chooses all loose pieces smaller than 5 mm, to look at before you delete them">Small pieces</button><button class="tool" id="find" title="Looks for holes, bad spots and loose bits">Find problems</button><button class="tool" id="repair" title="Repairs all of them as one step. Holes more than 100 mm around stay open" hidden>Repair all</button><span id="problems" style="white-space: nowrap"></span>
+    <button class="tool" id="meshUndo">Undo</button><button class="tool" id="meshRedo">Redo</button><span id="chosen" style="white-space: nowrap"></span></span>
   <button class="tool" id="open">Open scan</button>
   <a class="tool" href="/calibrate" title="Check how well the cameras are calibrated, and correct it">Calibration</a>
   <div class="group">Save <a class="tool" id="ply" href="/model.ply" download aria-disabled="true">PLY</a><a class="tool" id="stl" href="/model.stl" download aria-disabled="true">STL</a><a class="tool" id="obj" href="/model.obj" download aria-disabled="true">OBJ</a><a class="tool" id="asc" href="/model.asc" title="The points as plain text: x y z, colour and direction" download aria-disabled="true">ASC</a><a class="tool" id="glb" href="/model.glb" title="One file with the photos on the surface, for viewers and Blender. Takes some seconds" download aria-disabled="true">GLB</a><a class="tool" id="threemf" href="/model.3mf" title="The shape, for 3D printing" download aria-disabled="true">3MF</a><button class="tool" id="toExstar" title="Saves the scan as a new project of EXStar, with all its frames" disabled>EXStar</button></div>
 </div>
 <dialog id="library" aria-labelledby="libraryTitle"><h2 id="libraryTitle">Stickers and tags to look for</h2><p>Tick only what is really there. Other things that look alike are then left alone. With nothing ticked, the program looks for none. If you untick a kind, the scan forgets where it saw them until you refine it.</p><div id="kinds"></div><button class="tool" id="closeLibrary">Close</button></dialog>
+<dialog id="comparer" aria-labelledby="comparerTitle"><h2 id="comparerTitle">Compare with a model</h2><p>Lays a model of how the thing should be on the scan and shows how far off the scan is. Cut away first what is not the thing. STEP files have to be saved as STL or 3MF first.</p><p><label for="reference">File on this computer: STL, OBJ, PLY or 3MF</label></p><div class="given"><input id="reference" placeholder="C:\...\part.stl" spellcheck="false"></div><p><label>One unit in the file is <select id="unit"><option value="">as usual (mm)</option><option>mm</option><option>cm</option><option>m</option><option>inch</option></select></label> &nbsp; <label>Right within <input type="number" id="within" min="0.01" max="10" step="0.05" value="0.2"> mm</label></p><button class="tool first" id="compareNow">Compare</button> <button class="tool" id="closeComparer">Close</button></dialog>
 <dialog id="chooser" aria-labelledby="chooserTitle"><h2 id="chooserTitle">Open a saved scan</h2><p id="folder"></p><div id="scans"></div><p><label for="project">Or a project of EXStar: its folder, or its file that ends in .sln_E10_ir</label></p><div id="exstar"><input id="project" placeholder="D:\EXStar\..." spellcheck="false"><button class="tool" id="exstarScan" title="Makes a scan of its frames, which can be refined and continued. The project stays as it is">Open its frames</button><button class="tool" id="exstarModel" title="Shows the finished model EXStar made, to look at, measure and save">Show its model</button></div><button class="tool" id="closeChooser">Close</button></dialog>
 <div id="message" role="alert"></div>
 <main>
   <button class="view main" data-view="solid"><canvas></canvas><span>3D <i></i></span><div id="hint"><span id="grid"></span><span id="how"></span></div></button>
   <div id="space"><svg id="marks" aria-hidden="true"></svg><div id="progress" role="status"></div><div id="job" hidden><span id="jobName"></span><progress id="jobShare" max="1"></progress><button class="tool" id="cancel">Cancel</button></div>
-    <div id="gauge" hidden><span id="gaugeText"></span><b><u id="gaugeMark"></u></b></div><div id="legend" hidden>Seen little <b></b> well</div><canvas id="compass" role="img" aria-label="Axes: press one to look along it"></canvas><div class="group"><button class="tool" id="home" title="Home key, or double-click">Home</button><button class="tool" id="fit" title="End key">Fit</button></div><div class="group" id="povGroup"><button class="tool" id="pov" aria-pressed="false" title="See the model from where the scanner is. Turn the view by hand to leave">Scanner view</button></div></div>
+    <div id="gauge" hidden><span id="gaugeText"></span><b><u id="gaugeMark"></u></b></div><div id="compared" hidden><b id="comparedWith"></b><span id="comparedHow"></span><dl id="comparedNumbers" hidden><div><dt>Within <input type="number" id="withinNow" min="0.01" max="10" step="0.05" aria-label="Tolerance in mm"> mm</dt><dd id="cWithin"></dd></div><div><dt>Half is closer than</dt><dd id="cHalf"></dd></div><div><dt>95 % is closer than</dt><dd id="cMost"></dd></div><div><dt>Furthest outside</dt><dd id="cOutside"></dd></div><div><dt>Furthest inside</dt><dd id="cInside"></dd></div><div title="What was not scanned was not checked"><dt>Of the model scanned</dt><dd id="cSeen"></dd></div><div id="cBeyondLine" title="Too far from the model, or past its border. It is in none of the numbers"><dt>Of the scan not compared</dt><dd id="cBeyond"></dd></div></dl><span id="comparedNote"></span><div id="ramp" hidden><i></i><span id="rampLow"></span><span>0</span><span id="rampHigh"></span></div><div class="group" id="comparedWays"></div><div class="group"><button class="tool" id="comparedRight">This one is right</button><button class="tool" id="comparedPlaces">Press places instead</button><button class="tool" id="comparedUndo">Undo place</button><button class="tool" id="comparedUse">Use these places</button><button class="tool" id="comparedReport" title="Saves a page as PDF in the folder exports">Save report</button><button class="tool" id="comparedShow" aria-pressed="true">Colours</button><button class="tool" id="comparedClose">Close</button></div></div><div id="legend" hidden>Seen little <b></b> well</div><canvas id="compass" role="img" aria-label="Axes: press one to look along it"></canvas><div class="group"><button class="tool" id="home" title="Home key, or double-click">Home</button><button class="tool" id="fit" title="End key">Fit</button></div><div class="group" id="povGroup"><button class="tool" id="pov" aria-pressed="false" title="See the model from where the scanner is. Turn the view by hand to leave">Scanner view</button></div></div>
   <button class="view" data-view="depth"><canvas></canvas><span>Depth <i></i></span><div id="scale"><span id="near"></span><b></b><span id="far"></span></div></button>
   <button class="view" data-view="left"><canvas></canvas><span>Left infrared <i></i></span></button>
   <button class="view" data-view="right"><canvas></canvas><span>Right infrared <i></i></span></button>
@@ -355,12 +376,16 @@ function setUpSolid(view) {
       gl_Position = view * level * vec4(p, 1.0);
       gl_PointSize = clamp(dot1 / gl_Position.w, 1.5, 16.0);
     }`, `
-    uniform bool colored, picking;
+    uniform bool colored, picking, chosen, scaled;
     uniform bool rated;
+    uniform vec3 toward;
     in vec3 normal, color;
     out vec4 result;` + LIT + `
     void main() {
       if (picking) { result = packed(gl_FragCoord.z); return; }
+      if (chosen) { result = vec4(lit(vec3(0.96, 0.66, 0.22), normalize(normal)), 0.72); return; }
+      // Colours that are read by a scale stay as they are, in even light.
+      if (scaled) { result = vec4(min(color * (0.6 + 0.45 * abs(dot(normalize(normal), toward))), 1.0), 1.0); return; }
       result = vec4(lit(rated ? color : colored ? lifted(color) : vec3(0.596, 0.612, 0.635), normalize(normal)), 1.0);
     }`);
 
@@ -578,7 +603,7 @@ function setUpSolid(view) {
 
   const nothing = gl.createVertexArray();
   // The model comes in parts, each with buffers of its own, by its key.
-  function putPart(parts, { key, corners, triangles, coarser, fewer, span }, cornerData, triangleData) {
+  function putPart(parts, { key, stamp, corners, triangles, coarser, fewer, span }, cornerData, triangleData) {
     let part = parts.get(key);
     if (!corners) {
       if (part) dropPart(part);
@@ -599,7 +624,7 @@ function setUpSolid(view) {
     gl.bufferData(gl.ARRAY_BUFFER, cornerData, gl.DYNAMIC_DRAW);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, triangleData, gl.DYNAMIC_DRAW);
     // How many to draw in full detail and in the two coarser ones, and from where on.
-    Object.assign(part, { points: [corners, ...fewer], counts: [triangles, ...coarser], starts: [0, triangles, triangles + coarser[0]], span });
+    Object.assign(part, { points: [corners, ...fewer], counts: [triangles, ...coarser], starts: [0, triangles, triangles + coarser[0]], span, stamp });
   }
   function dropPart(part) {
     gl.deleteVertexArray(part.array);
@@ -744,7 +769,10 @@ function setUpSolid(view) {
     gl.uniform3f(meshShader.at("back"), ...axes(camera).back);
     gl.uniform1i(meshShader.at("picking"), picking);
     gl.uniform1i(meshShader.at("colored"), $("surface").value === "1");
-    gl.uniform1i(meshShader.at("rated"), $("surface").value === "4");
+    gl.uniform1i(meshShader.at("chosen"), false);
+    gl.uniform1i(meshShader.at("scaled"), Boolean(comparison && comparison.shown));
+    gl.uniform3fv(meshShader.at("toward"), axes(camera).back);
+    gl.uniform1i(meshShader.at("rated"), $("surface").value === "4" && !(comparison && comparison.shown));
     // Without triangles it is a point cloud; the points leave a little room between them.
     const k = model.spacing, whole = multiply(multiply(view, model.level), [k, 0, 0, 0, 0, k, 0, 0, 0, 0, k, 0, 0, 0, 0, 1]);
     // What is finer than the picture is drawn coarser, and a little more so while things
@@ -761,7 +789,26 @@ function setUpSolid(view) {
         gl.drawArrays(gl.POINTS, 0, part.points[level]);
       }
     }
+    if (picking || !chosen.size || chosenOf !== model.epoch) return;
+    // What is chosen, over the parts it was chosen on.
+    gl.uniform1i(meshShader.at("chosen"), true);
+    gl.enable(gl.BLEND);
+    gl.depthMask(false);
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(-2, -20);
+    for (const [key, patch] of chosen) {
+      const part = parts.get(key);
+      if (!part || part.stamp !== patch.of || !inView(whole, part.span)) continue;
+      gl.bindVertexArray(part.array);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, patch.buffer);
+      gl.drawElements(gl.TRIANGLES, patch.count, gl.UNSIGNED_SHORT, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, part.triangles);
+    }
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
   }
+  let chosen = new Map(), chosenOf = 0;
   function drawLive(view, picking) {
     if (!shown || !range || joining && !(place && following)) return;
     // Over a model it only marks what the scanner sees now.
@@ -865,7 +912,7 @@ function setUpSolid(view) {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     drawAxes();
     drawMarks(view);
-    $("legend").hidden = !(joining && model && $("surface").value === "4");
+    $("legend").hidden = !(joining && model && $("surface").value === "4") || Boolean(comparison && comparison.shown);
     $("grid").textContent = joining ? (step < 1 ? step.toFixed(1) : step) + " mm grid" : "";
   }
   const redraw = () => { if (!queued) { queued = true; requestAnimationFrame(render); } };
@@ -947,20 +994,23 @@ function setUpSolid(view) {
   }
 
   // Cutting and measuring. What they draw lies over the picture.
-  const marks = $("marks"), HOW = { null: "Drag to turn, wheel to zoom, middle-drag to move", cut: "Draw around what should go; it is cut right through. Right-drag turns, Esc ends", measure: "Press two points of the model. Drag still turns, Esc ends" };
-  let using = null, outline = [], ends = [];
+  const marks = $("marks"), HOW = { null: "Drag to turn, wheel to zoom, middle-drag to move", cut: "Draw around what should go; it is cut right through. Right-drag turns, Esc ends", measure: "Press two points of the model. Drag still turns, Esc ends", round: "Draw around what you want, Ctrl takes away. Right-drag turns, Esc ends", brush: "Paint to choose, Ctrl takes away. Right-drag turns, Esc ends" };
+  let using = null, outline = [], ends = [], painted = null, away = false;
+  let comparison = null, places = { scan: [], reference: [] }; // what is compared, and the places pressed on both
+  const pressing = () => comparison && comparison.shown && comparison.step === "points" && !using ? places[comparison.look] : null;
   function tool(which) {
     if (which) setPov(false);
     using = which;
     outline = [];
+    painted = null;
     if (which !== "measure") ends = [];
-    for (const name of ["cut", "measure"]) $(name).setAttribute("aria-pressed", String(using === name));
+    for (const name of ["cut", "measure", "round", "brush"]) $(name).setAttribute("aria-pressed", String(using === name));
     $("how").textContent = HOW[using];
     canvas.style.cursor = using ? "crosshair" : "";
     redraw();
   }
   $("how").textContent = HOW[null];
-  for (const name of ["cut", "measure"]) $(name).addEventListener("click", () => {
+  for (const name of ["cut", "measure", "round", "brush"]) $(name).addEventListener("click", () => {
     if (!active()) view.el.click();
     tool(using === name ? null : name);
   });
@@ -979,15 +1029,43 @@ function setUpSolid(view) {
         + `<text x="${(a[0] + b[0]) / 2}" y="${(a[1] + b[1]) / 2 - 8}" font-size="12">x ${d[0].toFixed(1)}  y ${d[1].toFixed(1)}  z ${d[2].toFixed(1)}</text>`;
     }
     text += at.map(p => `<circle cx="${p[0]}" cy="${p[1]}" r="5"/>`).join("");
+    (pressing() || []).forEach((p, i) => { const q = onScreen(view, p); if (q) text += `<circle cx="${q[0]}" cy="${q[1]}" r="5"/><text x="${q[0]}" y="${q[1] - 10}">${i + 1}</text>`; });
     if (marks.innerHTML || text) marks.innerHTML = text;
   }
   function sendCut() {
     // Few enough points for the program, in the picture's own measure, -1 to 1.
     const every = Math.ceil(outline.length / 300), points = outline.filter((_, i) => i % every === 0);
     const around = points.flatMap(([x, y]) => [x / canvas.clientWidth * 2 - 1, 1 - y / canvas.clientHeight * 2]);
-    if (points.length > 5) send("/cut", { view: Array.from(viewing(camera)), outline: around, version: model && model.version });
+    if (points.length > 5 && using === "round") {
+      const corners = points.map((_, i) => around.slice(2 * i, 2 * i + 2));
+      send("/edit/select", { by: "outline", how: away ? "remove" : "add", view: Array.from(viewing(camera)), outline: corners, version: model && model.version });
+    } else if (points.length > 5) send("/cut", { view: Array.from(viewing(camera)), outline: around, version: model && model.version });
     outline = [];
     redraw();
+  }
+
+  // The brush: one message at a time; what is painted meanwhile goes with the next one.
+  let lines = [], painting = false;
+  async function sendPaint() {
+    if (painting) return;
+    painting = true;
+    while (lines.length) {
+      const { points, away } = lines.shift();
+      await send("/edit/select", { by: "near", how: away ? "remove" : "add", points, radius_mm: reach() });
+    }
+    painting = false;
+  }
+  const reach = () => Math.max(0.5, Math.min(200, Number($("radius").value) || 5));
+  function paint(x, y) {
+    const point = pick(x, y), before = painted.last;
+    painted.last = point;
+    redraw();
+    if (!point) return;
+    // Over a gap or to something far behind it does not go on in one line.
+    const on = before && Math.hypot(...V.add(point, before, -1)) <= Math.max(15, 4 * reach());
+    if (on && lines.length) lines.at(-1).points.push(point);
+    else lines.push({ points: on ? [before, point] : [point], away: painted.away });
+    sendPaint();
   }
 
   let grip = null, anchor = null;
@@ -996,14 +1074,18 @@ function setUpSolid(view) {
   canvas.addEventListener("pointerdown", e => {
     if (!active()) return;
     canvas.setPointerCapture(e.pointerId);
-    if (using === "cut" && e.button === 0 && !e.shiftKey) { taken(); outline = [[e.offsetX, e.offsetY]]; return; }
+    away = e.ctrlKey || e.metaKey;
+    if ((using === "cut" || using === "round") && e.button === 0 && !e.shiftKey) { taken(); outline = [[e.offsetX, e.offsetY]]; return; }
     taken();
     const point = pick(e.offsetX, e.offsetY), all = extent();
+    // Beside the mesh there is nothing to paint on, and a drag turns the view.
+    if (using === "brush" && e.button === 0 && !e.shiftKey && point) { painted = { away, last: null }; paint(e.offsetX, e.offsetY); return; }
     grip = { from: [e.clientX, e.clientY], touched: point, x: e.clientX, y: e.clientY, pan: e.button === 1 || e.shiftKey, point: point || (all ? all.target : camera.target) };
   });
   canvas.addEventListener("pointermove", e => {
     anchor = null;
     if (outline.length) { outline.push([e.offsetX, e.offsetY]); redraw(); return; }
+    if (painted) { paint(e.offsetX, e.offsetY); return; }
     if (!grip) return;
     const dx = e.clientX - grip.x, dy = e.clientY - grip.y, { right, up, back } = axes(camera);
     [grip.x, grip.y] = [e.clientX, e.clientY];
@@ -1023,11 +1105,16 @@ function setUpSolid(view) {
     redraw();
   });
   for (const end of ["pointerup", "pointercancel"]) canvas.addEventListener(end, e => {
+    painted = null;
     if (outline.length) { if (end === "pointerup") sendCut(); else { outline = []; redraw(); } }
     // A press that did not turn the view marks a point.
     else if (using === "measure" && grip && grip.touched && end === "pointerup" && Math.hypot(e.clientX - grip.from[0], e.clientY - grip.from[1]) < 4) {
       ends = ends.length === 2 ? [grip.touched] : [...ends, grip.touched];
       redraw();
+    } else if (pressing() && grip && grip.touched && end === "pointerup" && e.button === 0 && Math.hypot(e.clientX - grip.from[0], e.clientY - grip.from[1]) < 4) {
+      if (pressing().length < 20) pressing().push(grip.touched);
+      redraw();
+      showCompared(comparison);
     }
     grip = null;
   });
@@ -1080,7 +1167,37 @@ function setUpSolid(view) {
     redraw,
     restart() { middle = null; if (!joining && !pov) auto = true; },
     // Another scan: what was measured on the last one means nothing any more.
+    // The mesh can no longer be edited.
+    leave() { if (using === "round" || using === "brush") tool(null); },
+    // What is chosen of the mesh, as it comes from the program; none of it without a head.
+    choose(head, body, at) {
+      if (!head || head.epoch !== chosenOf) { for (const p of chosen.values()) gl.deleteBuffer(p.buffer); chosen = new Map(); }
+      chosenOf = head ? head.epoch : 0;
+      gl.bindVertexArray(null);
+      for (const { key, of, triangles } of head ? head.parts : []) {
+        if (chosen.has(key)) gl.deleteBuffer(chosen.get(key).buffer);
+        chosen.delete(key);
+        if (!triangles) continue;
+        const buffer = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(body, at, triangles * 3), gl.STATIC_DRAW);
+        chosen.set(key, { of, buffer, count: triangles * 3 });
+        at += Math.ceil(triangles * 1.5) * 4;
+      }
+      redraw();
+    },
     forget() { ends = []; tool(null); place = null; redraw(); },
+    // What is compared now; another reference begins with no places, and another look may be
+    // somewhere else altogether.
+    compare(now) {
+      const before = comparison;
+      comparison = now;
+      if (!now || !before || before.id !== now.id || now.step === "done") places = { scan: [], reference: [] };
+      const looked = c => c && c.shown ? String(c.look) : "";
+      if (looked(before) !== looked(now)) { auto = true; redraw(); }
+    },
+    places: () => places,
+    unplace() { (pressing() || []).pop(); redraw(); },
     // Whether the space is the model's; changing over starts with a fresh view.
     join(now) {
       if (now === joining) return;
@@ -1186,8 +1303,30 @@ async function followModel(scan) {
   loading = false;
 }
 
+// The same for what is chosen of the mesh.
+let chosenNow = { version: 0, epoch: 0, stamp: 0 }, choosing = false;
+async function followChosen(edit) {
+  if (!solid || choosing || (edit ? edit.version : 0) <= chosenNow.version && edit) return;
+  if (!edit) {
+    if (chosenNow.version) { chosenNow = { version: 0, epoch: 0, stamp: 0 }; solid.choose(null); }
+    return;
+  }
+  choosing = true;
+  try {
+    const reply = await fetch("/edit/chosen?epoch=" + chosenNow.epoch + "&after=" + chosenNow.stamp);
+    if (reply.ok) {
+      const body = await reply.arrayBuffer(), length = new DataView(body).getUint32(0, true);
+      const head = JSON.parse(new TextDecoder().decode(new Uint8Array(body, 4, length)));
+      solid.choose(head, body, 4 + length);
+      chosenNow = { version: Math.max(head.version, edit.version), epoch: head.epoch, stamp: head.parts.length ? head.parts.at(-1).stamp : head.epoch === chosenNow.epoch ? chosenNow.stamp : 0 };
+    }
+  } catch { /* the loop below reports a lost connection */ }
+  choosing = false;
+}
+
 let scanner = true, scanStart = null;
 let refusal = { text: "", until: 0 }; // why the last press did nothing, shown for a while
+let compared = null; // what the program tells of the comparison
 const LIGHTS = { off: "Lights off", starting: "Starting", on: "Lights on", stopping: "Turning lights off", unknown: "Lights may still be on" };
 let phase = null;
 
@@ -1231,7 +1370,7 @@ const size = bytes => bytes < 1e9 ? Math.round(bytes / 1e6) + " MB" : (bytes / 1
 
 function showScan(scan) {
   scanning = scan.on;
-  const some = scan.frames > 0 || Boolean(scan.model), busy = Boolean(scan.job), model = scan.model && scan.model.corners;
+  const some = scan.frames > 0 || Boolean(scan.model), long = scan.edit && scan.edit.long, busy = Boolean(scan.job), model = scan.model && scan.model.corners;
   if (scan.start !== scanStart) { if (scanStart !== null && solid) solid.forget(); scanStart = scan.start; }
   // A model of EXStar has no frames here.
   const shown = some && !scan.frames && !scan.on;
@@ -1246,7 +1385,9 @@ function showScan(scan) {
   $("check").disabled = !scan.frames || scan.on && !scan.resting || Boolean(scan.adding);
   $("check").setAttribute("aria-pressed", String(Boolean(scan.checking)));
   $("check").textContent = scan.checking && !scan.thin ? "Looking for gaps" : "Find gaps";
-  $("cut").disabled = !model || shown;
+  // A cut is drawn on the scan, not on the model it is compared with.
+  const c = scan.compare;
+  $("cut").disabled = !model || shown || Boolean(c && c.shown && c.look !== "distance" && c.look !== "scan");
   $("measure").disabled = !model;
   $("uncut").disabled = !scan.cuts;
   $("uncut").textContent = scan.cuts > 1 ? "Undo cut (" + scan.cuts + ")" : "Undo cut";
@@ -1266,8 +1407,26 @@ function showScan(scan) {
   $("threemf").setAttribute("aria-disabled", String(!(scan.model && scan.model.triangles)));
   $("stl").setAttribute("aria-disabled", String(!(scan.model && scan.model.triangles)));
   $("stl").title = scan.result === "points" ? "STL holds triangles; choose Surface for it" : "";
-  $("job").hidden = !busy;
-  if (busy) { $("jobName").textContent = scan.job.what; $("jobShare").value = scan.job.share; }
+  const edit = scan.edit && scan.mesh && scan.mesh.current && scan.mesh.shown ? scan.edit : null;
+  $("edit").hidden = !edit;
+  if (!edit && solid) solid.leave();
+  if (edit) {
+    for (const b of $("edit").querySelectorAll("button")) b.disabled = busy || Boolean(long) || scan.on || !edit.chosen && ["grow", "shrink", "piece", "clear"].includes(b.dataset.to);
+    $("delete").disabled ||= !edit.chosen;
+    $("erase").disabled ||= !edit.chosen;
+    const found = edit.problems, some = found && found.holes + found.bad + found.loose > 0;
+    $("repair").hidden = !some;
+    $("problems").textContent = found ? some ? `${found.holes} holes, ${found.bad} bad spots, ${found.loose} loose bits` : "Nothing is wrong" : "";
+    $("meshUndo").disabled ||= !edit.done;
+    $("meshRedo").disabled ||= !edit.undone;
+    $("meshUndo").title = edit.undo ? "Takes back: " + edit.undo : "";
+    $("meshRedo").title = edit.redo ? "Does again: " + edit.redo : "";
+    $("chosen").textContent = edit.chosen ? edit.chosen.toLocaleString("en") + " triangles chosen" : "";
+  }
+  followChosen(edit);
+  const job = scan.job || long;
+  $("job").hidden = !job;
+  if (job) { $("jobName").textContent = job.what; $("jobShare").value = job.share; }
   const lost = scan.on && Boolean(scan.problem);
   $("progress").classList.toggle("lost", lost);
   const later = some && scan.next_spacing_mm !== scan.spacing_mm ? " · new detail with the next scan, or Refine" : "";
@@ -1282,7 +1441,61 @@ function showScan(scan) {
     : scan.on ? "Scanning · " + scan.frames + " frames joined" + saved + later
     : shown ? "The finished model of an EXStar project"
     : some ? (refined || "Paused · " + scan.frames + " frames joined" + saved) + later + (scan.thin && scan.thin.advice ? " · " + scan.thin.advice : "") : "";
+  $("compare").disabled = busy || scan.on || !scan.saved || !scan.frames;
+  // What was compared gives way to other tools at this place.
+  if (scan.compare) $("gauge").hidden = true;
+  if (solid) { solid.compare(scan.compare); compared = scan.compare; showCompared(compared); }
   followModel(scan);
+}
+
+// The panel that tells how a comparison goes, and asks when it is not sure.
+function showCompared(c) {
+  $("compared").hidden = !c;
+  if (!c) return;
+  const way = c.step === "way", points = c.step === "points", r = c.result, mm = (v, sign) => (sign && v > 0 ? "+" : "") + v.toFixed(2) + " mm", share = v => (v * 100).toFixed(1) + " %";
+  const { scan, reference } = solid.places();
+  $("comparedWith").textContent = "Compared with " + c.file;
+  $("comparedHow").textContent = !c.current ? "The scan has changed since. Compare it again."
+    : way ? c.why + ". Grey is the scan, blue the model. Which way is right?"
+    : points ? (c.why && !c.ways.length ? c.why + ". " : "") + "Press three places or more on the scan, then the same ones in the same order on the model."
+    : "";
+  $("comparedHow").hidden = !$("comparedHow").textContent;
+  $("comparedNumbers").hidden = $("ramp").hidden = !r || !c.current;
+  $("comparedNote").textContent = c.note || "";
+  $("comparedNote").hidden = !c.note || !r || !c.current;
+  if (r) {
+    follow1("withinNow", String(c.within_mm));
+    $("cWithin").textContent = share(r.within_share);
+    $("cHalf").textContent = mm(r.half_mm);
+    $("cMost").textContent = mm(r.most_mm);
+    $("cOutside").textContent = mm(r.outside_mm, true);
+    $("cInside").textContent = mm(r.inside_mm, true);
+    $("cSeen").textContent = share(r.seen_share);
+    $("cBeyond").textContent = share(r.beyond_share);
+    $("cBeyondLine").hidden = r.beyond_share < 0.0005;
+    $("rampLow").textContent = mm(-5 * c.within_mm);
+    $("rampHigh").textContent = mm(5 * c.within_mm, true);
+  }
+  const looks = !c.current ? [] : way ? c.ways.map((_, i) => [String(i + 1), { at: "way", way: i }, c.look === i]) : points ? [["Scan (" + scan.length + ")", { at: "scan" }, c.look === "scan"], ["Model (" + reference.length + ")", { at: "reference" }, c.look === "reference"]] : [];
+  // Made again only when they change, or a press in between would be lost.
+  if (last.looks !== JSON.stringify(looks)) {
+    last.looks = JSON.stringify(looks);
+    $("comparedWays").replaceChildren(...looks.map(([name, what, on]) => {
+      const button = document.createElement("button");
+      [button.className, button.textContent] = ["tool", name];
+      button.setAttribute("aria-pressed", String(on));
+      button.addEventListener("click", () => send("/compare/look", what));
+      return button;
+    }));
+  }
+  $("comparedWays").hidden = !looks.length;
+  $("comparedRight").hidden = !way || !c.current;
+  $("comparedPlaces").hidden = !way || !c.current;
+  $("comparedUndo").hidden = $("comparedUse").hidden = !points || !c.current;
+  $("comparedUndo").disabled = !(c.look === "reference" ? reference : scan).length;
+  $("comparedUse").disabled = scan.length < 3 || scan.length !== reference.length;
+  $("comparedReport").hidden = $("comparedShow").hidden = !r || !c.current;
+  $("comparedShow").setAttribute("aria-pressed", String(c.shown));
 }
 
 // Frames in 3 seconds.
@@ -1313,6 +1526,9 @@ for (const id of ["nearest", "farthest"]) $(id).addEventListener("change", async
 $("back").addEventListener("click", () => send("/back?" + TAKE_BACK));
 $("refine").addEventListener("click", () => send("/refine"));
 $("check").addEventListener("click", e => send("/check?" + (e.target.getAttribute("aria-pressed") === "true" ? "off" : "on")));
+for (const b of document.querySelectorAll("[data-to]")) b.addEventListener("click", () => send("/edit/change", { to: b.dataset.to }));
+for (const [id, what, asked] of [["erase", "erase", {}], ["stray", "stray", { mm: 5 }], ["find", "problems", { most: 0 }], ["repair", "repair", { what: "all" }]]) $(id).addEventListener("click", () => send("/edit/" + what, asked));
+for (const [id, what] of [["delete", "delete"], ["meshUndo", "undo"], ["meshRedo", "redo"]]) $(id).addEventListener("click", () => send("/edit/" + what, {}));
 $("cancel").addEventListener("click", () => send("/cancel"));
 $("uncut").addEventListener("click", () => send("/uncut"));
 $("table").addEventListener("change", e => send("/table?" + (e.target.checked ? "remove" : "keep")));
@@ -1325,6 +1541,25 @@ for (const [id, what] of [["exstarScan", "/exstar/open?"], ["exstarModel", "/exs
 $("toExstar").addEventListener("click", () => {
   const folder = prompt("Save as a project of EXStar in this new folder:");
   if (folder && folder.trim()) send("/exstar/save?" + encodeURIComponent(folder));
+});
+$("compare").addEventListener("click", () => $("comparer").showModal());
+$("closeComparer").addEventListener("click", () => $("comparer").close());
+$("compareNow").addEventListener("click", () => {
+  const file = $("reference").value.trim().replace(/^"|"$/g, ""), unit = $("unit").value, within_mm = Number($("within").value);
+  if (!file) return $("reference").focus();
+  $("comparer").close();
+  send("/compare/open", { file, within_mm, ...(unit && { unit }) });
+});
+$("comparedRight").addEventListener("click", () => send("/compare/place", { way: compared.look }));
+$("comparedPlaces").addEventListener("click", () => send("/compare/look", { at: "scan" }));
+$("comparedUndo").addEventListener("click", () => { solid.unplace(); showCompared(compared); });
+$("comparedUse").addEventListener("click", () => { const { scan, reference } = solid.places(); send("/compare/place", { points: scan.map((p, i) => [...p, ...reference[i]]) }); });
+$("comparedShow").addEventListener("click", () => send("/compare/look", { at: compared.shown ? "nothing" : "distance" }));
+$("comparedClose").addEventListener("click", () => send("/compare/close"));
+$("withinNow").addEventListener("change", e => send("/compare/result", { within_mm: Number(e.target.value) }));
+$("comparedReport").addEventListener("click", async () => {
+  const reply = await fetch("/command", { method: "POST", body: JSON.stringify({ id: "compare.report" }) }).then(r => r.json()).catch(() => null);
+  if (reply) $("message").textContent = (refusal = { text: reply.error || "Saved: " + reply.file, until: performance.now() + 10000 }).text;
 });
 $("closeLibrary").addEventListener("click", () => $("library").close());
 $("markers").addEventListener("click", async () => {

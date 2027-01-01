@@ -54,9 +54,10 @@ impl About {
 /// Switching off and stopping never wait for anybody.
 const ENDS: [&str; 4] = ["scanner.stop", "scan.pause", "scan.cancel", "calibration.stop"];
 
-/// That scans and projects go is asked about whatever the person allowed.
+/// That scans and projects go is asked about whatever the person allowed. What goes from a mesh
+/// can be undone.
 fn deletes(command: &Command) -> bool {
-    command.id.ends_with(".delete")
+    command.id.ends_with(".delete") && command.mark == Mark::Overwrites
 }
 
 /// Which lights are on.

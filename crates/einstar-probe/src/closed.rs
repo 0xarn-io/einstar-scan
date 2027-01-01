@@ -27,7 +27,7 @@ fn dot(a: Vec3, b: Vec3) -> f64 {
 
 /// The side of a triangle that goes on behind each side; `NONE` where the surface is open.
 /// Side k of triangle n is 3 n + k and goes from its corner k to the next one.
-fn mates(points: &[Vec3], triangles: &[[u32; 3]]) -> Vec<u32> {
+pub fn mates(points: &[Vec3], triangles: &[[u32; 3]]) -> Vec<u32> {
     let mut sides: Vec<(u32, u32, bool, u32)> = (0u32..).zip(triangles).flat_map(|(n, t)| (0..3).map(move |k| (n * 3 + k as u32, t[k], t[(k + 1) % 3]))).map(|(s, a, b)| (a.min(b), a.max(b), a > b, s)).collect();
     sides.par_sort_unstable();
     let mut mates = vec![NONE; sides.len()];

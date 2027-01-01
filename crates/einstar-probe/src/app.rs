@@ -80,6 +80,20 @@ impl Mesh for Model {
     }
 }
 
+impl einstar_app::Chosen for crate::edit::Chosen {
+    fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn patches(&self) -> Vec<einstar_app::Patch<'_>> {
+        self.patches.iter().map(|p| einstar_app::Patch { key: p.key, of: p.of, stamp: p.stamp, triangles: &p.triangles }).collect()
+    }
+}
+
 impl Program {
     fn run(&self, id: &str, params: &Value) -> Result<Value, String> {
         commands::run(&Env { shared: &self.shared, scans: &self.scans, off: &commands::never }, id, params, true).map_err(|e| e.why)
@@ -122,6 +136,15 @@ impl Host for Program {
 
     fn model(&self) -> Option<Arc<dyn Mesh>> {
         self.shared.lock().joining.drawn().cloned().map(|m| m as Arc<dyn Mesh>)
+    }
+
+    fn chosen(&self) -> Option<Arc<dyn einstar_app::Chosen>> {
+        self.shared.lock().joining.editing.chosen.clone().map(|c| c as Arc<dyn einstar_app::Chosen>)
+    }
+
+    fn problems(&self) -> Value {
+        let editing = self.shared.lock().joining.editing.clone();
+        editing.problems()
     }
 
     fn scans(&self) -> (PathBuf, Vec<(String, u64)>) {

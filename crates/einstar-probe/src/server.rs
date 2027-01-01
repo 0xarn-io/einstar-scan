@@ -73,10 +73,13 @@ pub fn state_json(s: &State) -> Value {
             })),
             // Null while no other scan is being added.
             "adding": j.adding.as_ref().map(|a| a.json()),
+            // Null while nothing is compared.
+            "compare": j.comparing.as_ref().map(|c| c.json(c.current(j))),
             "start": j.start,
             "model": j.drawn().map(|m| json!({ "version": m.version, "corners": m.corners, "triangles": m.triangles })),
             "make": j.unavailable.is_none().then(|| j.made.as_ref().map_or_else(Make::default, |m| m.make.clone()).json()),
             "mesh": j.made.as_ref().map(|m| m.json(j.mesh_current(), j.show_mesh && j.mesh_current())),
+            "edit": j.made.as_ref().filter(|_| j.mesh_current()).map(|_| j.editing.json()),
         },
         "chat": s.chat,
         "fps": s.views.each_ref().map(|v| (v.fps() * 10.0).round() / 10.0),
@@ -181,7 +184,7 @@ fn pack_parts(m: &Model, epoch: u64, stamp: u64) -> Vec<u8> {
         "version": m.version, "epoch": m.epoch, "spacing": m.spacing, "level": m.level.columns(), "bounds": m.bounds,
         "corners": m.corners, "triangles": m.triangles,
         "stamp": now.last().or(m.parts.last()).map_or(0, |p| p.stamp), "more": n < new.len(),
-        "parts": now.iter().map(|p| json!({ "key": p.key, "corners": p.corners.len(), "triangles": p.triangles.len(), "coarser": p.coarser.each_ref().map(Vec::len), "fewer": p.fewer, "span": p.span })).collect::<Vec<_>>(),
+        "parts": now.iter().map(|p| json!({ "key": p.key, "stamp": p.stamp, "corners": p.corners.len(), "triangles": p.triangles.len(), "coarser": p.coarser.each_ref().map(Vec::len), "fewer": p.fewer, "span": p.span })).collect::<Vec<_>>(),
     });
     pack(&head, room, |body| {
         for p in now {
@@ -302,6 +305,25 @@ impl Answer {
     }
 }
 
+/// What is chosen on the mesh, for the parts of the model where that changed after a stamp. After
+/// the JSON, for each of them, come its triangles, 6 bytes each, padded to 4: numbers of the
+/// corners of that part.
+fn chosen(shared: &Shared, query: &str) -> Answer {
+    let asked = |name: &str| query.split('&').find_map(|q| q.strip_prefix(name)?.strip_prefix('=')?.parse::<u64>().ok()).unwrap_or(0);
+    let all = shared.lock().joining.editing.chosen.clone().unwrap_or_default();
+    let after = if asked("epoch") == all.epoch { asked("after") } else { 0 };
+    let new = &all.patches[all.patches.partition_point(|p| p.stamp <= after)..];
+    let parts: Vec<_> = new.iter().map(|p| json!({ "key": p.key, "of": p.of, "stamp": p.stamp, "triangles": p.triangles.len() })).collect();
+    let head = json!({ "version": all.version, "epoch": all.epoch, "parts": parts });
+    Answer::ok("application/octet-stream", pack(&head, 0, |body| {
+        for p in new {
+            p.triangles.iter().flatten().for_each(|i| body.extend(i.to_le_bytes()));
+            // What comes before the data is a multiple of 4 as well.
+            body.resize(body.len().next_multiple_of(4), 0);
+        }
+    }))
+}
+
 /// The model as a file, or for the page.
 fn model(shared: &Shared, scans: &Path, path: &str, query: &str) -> Answer {
     // Files get everything; the page takes what there is.
@@ -380,6 +402,30 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
             Ok(Value::Object(settings)) => ("model.mesh", settings.into()),
             _ => return Some(Answer::no("400 Bad Request", "the settings of a mesh are a JSON object")),
         },
+        // With what the command takes as JSON.
+        _ if path.starts_with("/edit/") => {
+            let id = match &path["/edit/".len()..] {
+                "select" => "mesh.select",
+                "change" => "mesh.change_selection",
+                "delete" => "mesh.delete",
+                "undo" => "mesh.undo",
+                "redo" => "mesh.redo",
+                "problems" => "mesh.problems",
+                "repair" => "mesh.repair",
+                "stray" => "mesh.stray",
+                "erase" => "mesh.erase",
+                "fill" => "mesh.fill",
+                "bridge" => "mesh.bridge",
+                _ => return None,
+            };
+            (id, if body.is_empty() { json!({}) } else { serde_json::from_slice(body).unwrap_or_default() })
+        }
+        // With the same parameters as the commands.
+        "/compare/open" | "/compare/place" | "/compare/look" | "/compare/result" | "/compare/report" | "/compare/close" => {
+            let Ok(sent @ Value::Object(_)) = serde_json::from_slice(if body.is_empty() { b"{}" } else { body }) else { return Some(Answer::no("400 Bad Request", "this takes a JSON object")) };
+            let id = commands::COMMANDS.iter().map(|c| c.id).find(|id| id.strip_prefix("compare.") == path.strip_prefix("/compare/"))?;
+            (id, sent)
+        }
         "/detail" => ("scan.detail", json!({ "mm": number(query) })),
         "/range" => {
             let (near, far) = query.split_once('-').unwrap_or_default();
@@ -480,6 +526,11 @@ fn answer(shared: &Shared, scans: &Path, port: u16, request: &Request) -> Answer
         ("GET", "/scans") => commands::run(&Env { shared, scans, off: &commands::never }, "scan.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
         ("GET", "/markers") => commands::run(&Env { shared, scans, off: &commands::never }, "markers.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
         ("GET", "/model" | "/model/parts" | "/model.ply" | "/model.stl" | "/model.obj" | "/model.asc" | "/model.glb" | "/model.3mf") => Some(model(shared, scans, path, query)),
+        ("GET", "/edit/chosen") => Some(chosen(shared, query)),
+        ("GET", "/edit/problems") => {
+            let editing = shared.lock().joining.editing.clone();
+            Some(Answer::ok("application/json", editing.problems().to_string().into()))
+        }
         ("GET", "/commands") => command(shared, scans, path, &[]),
         ("POST", "/mcp") => {
             let sent: Value = serde_json::from_slice(&request.body).unwrap_or_default();

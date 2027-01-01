@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::camera::{dot, multiply, Axes, Camera, M4, V3};
+use crate::edit::Picked;
 use crate::hidden::Hidden;
 use crate::pictures::{spots, ColorCamera, Depth, Geometry, Spot};
 use crate::{Mesh, Piece};
@@ -37,6 +38,7 @@ pub struct Model {
     /// Where most of it is.
     pub bounds: Option<[V3; 2]>,
     cloud: bool,
+    epoch: u64,
     parts: Vec<Arc<Part>>,
     /// The stickers and tags the scan knows.
     pub spots: Vec<Spot>,
@@ -53,6 +55,8 @@ impl Model {
 }
 
 struct Part {
+    key: u32,
+    stamp: u64,
     span: [[u32; 3]; 2],
     /// The corners and after them the triangles, from fine to coarse.
     data: wgpu::Buffer,
@@ -81,8 +85,7 @@ impl Shelf {
         let (mut stamp, mut parts) = (self.stamp, self.parts.clone());
         // Whatever goes wrong here must not be taken for a mistake of the scanning, which uses the
         // same card and would stop.
-        let watched = || [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::OutOfMemory].map(|f| device.push_error_scope(f));
-        let mut scopes = watched();
+        let mut scopes = watched(device);
         let mut waiting = 0;
         for piece in mesh.since(stamp) {
             stamp = piece.stamp;
@@ -98,18 +101,23 @@ impl Shelf {
                 waiting = 0;
                 // Without room for one part, the others must not take what the scanning needs.
                 checked(scopes)?;
-                scopes = watched();
+                scopes = watched(device);
             }
         }
         queue.submit([]);
         checked(scopes)?;
         (self.stamp, self.parts) = (stamp, parts);
-        Ok(Model { version: mesh.version(), spacing: mesh.spacing(), level: mesh.level(), bounds: mesh.bounds(), cloud: mesh.cloud(), parts: self.parts.values().cloned().collect(), spots: spots(&mesh.marks()) })
+        Ok(Model { version: mesh.version(), spacing: mesh.spacing(), level: mesh.level(), bounds: mesh.bounds(), cloud: mesh.cloud(), epoch: self.epoch, parts: self.parts.values().cloned().collect(), spots: spots(&mesh.marks()) })
     }
 }
 
+/// Notes what goes wrong on the card from now on, for `checked`.
+pub fn watched(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 3] {
+    [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::OutOfMemory].map(|f| device.push_error_scope(f))
+}
+
 /// What went wrong on the card meanwhile.
-fn checked(scopes: [wgpu::ErrorScopeGuard; 3]) -> Result<(), String> {
+pub fn checked(scopes: [wgpu::ErrorScopeGuard; 3]) -> Result<(), String> {
     // The last one first, as they were put on top of each other. All must be taken off.
     let problems: Vec<_> = scopes.into_iter().rev().filter_map(|s| pollster::block_on(s.pop())).collect();
     match problems.first() {
@@ -140,7 +148,7 @@ impl Part {
             mapped_at_creation: false,
         });
         queue.write_buffer(&buffer, 0, &data);
-        Part { span: piece.span, data: buffer, corners: corners as u64, triangles, points: piece.points.map(|n| n as u32) }
+        Part { key: piece.key, stamp: piece.stamp, span: piece.span, data: buffer, corners: corners as u64, triangles, points: piece.points.map(|n| n as u32) }
     }
 
     /// How coarse this part may be drawn, from 0 to 2; None when it is not in the picture.
@@ -221,6 +229,7 @@ pub struct Scene {
     smoothly: wgpu::Sampler,
     mesh: wgpu::RenderPipeline,
     dots: wgpu::RenderPipeline,
+    chosen: wgpu::RenderPipeline,
     surface: wgpu::RenderPipeline,
     mark: wgpu::RenderPipeline,
     ground: wgpu::RenderPipeline,
@@ -232,6 +241,8 @@ pub struct Scene {
     targets: Option<Targets>,
     live: Option<Live>,
     pub model: Option<Arc<Model>>,
+    /// What is chosen of it.
+    pub picked: Option<Picked>,
     /// How it was last seen.
     camera: Option<Camera>,
     pub hidden: Hidden,
@@ -315,6 +326,7 @@ impl Scene {
         Scene {
             mesh: model("mesh", Vertex, TriangleList),
             dots: model("dot_", Instance, TriangleStrip),
+            chosen: pipeline(Plan { entries: ["chosen", "chosen_color"], group: None, corners: Some(Vertex), topology: TriangleList, depth: Some((Greater, false, 0)), targets: &[COLOR] }),
             surface: live(["live", "live_color"], TriangleList, (Greater, true, 0)),
             mark: live(["live", "live_mark"], TriangleList, (Greater, false, 4)),
             ground: pipeline(Plan { entries: ["ground", "ground_color"], group: None, corners: None, topology: TriangleStrip, depth: Some((Greater, false, 0)), targets: &[COLOR] }),
@@ -340,6 +352,7 @@ impl Scene {
             targets: None,
             live: None,
             model: None,
+            picked: None,
             camera: None,
             hidden: Hidden::default(),
             hidden_now: Hidden::default(),
@@ -465,6 +478,17 @@ impl Scene {
                     } else if let Some([from, to]) = part.triangles[..=detail].iter().rev().find(|t| t[0] < t[1]) {
                         pass.set_index_buffer(part.data.slice(part.corners..), wgpu::IndexFormat::Uint16);
                         pass.draw_indexed(*from..*to, 0, 0..1);
+                    }
+                }
+                if let Some(picked) = self.picked.as_ref().filter(|_| !m.cloud) {
+                    pass.set_pipeline(&self.chosen);
+                    for part in &m.parts {
+                        let Some(lit) = picked.of(m.epoch, part.key, part.stamp) else { continue };
+                        let Some(detail) = part.detail(&whole, size, look.camera.clip()[0], look.enough) else { continue };
+                        pass.set_vertex_buffer(0, part.data.slice(..part.corners));
+                        pass.set_index_buffer(lit.data.slice(..), wgpu::IndexFormat::Uint16);
+                        // How coarse the surface under it is drawn goes as the number of the copy.
+                        pass.draw_indexed(0..lit.count, 0, detail as u32..detail as u32 + 1);
                     }
                 }
             }

@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::{bin, frames};
+use crate::{bin, frames, history};
 
 const FILE: &str = "project.json";
 /// What a person calls a scan. It lies with the scan, so that it goes along when that moves.
 const TITLE: &str = "title.json";
 /// All that the program itself writes into the folder of a scan. Nothing else is deleted.
-const OURS: [&str; 10] = ["frames.bin", "frames.part", "frames.bin.part", "scan.json", "scan.json.new", "mesh.bin", "mesh.bin.new", "picture.png", TITLE, "title.json.new"];
+const OURS: [&str; 11] = ["frames.bin", "frames.part", "frames.bin.part", "scan.json", "scan.json.new", "mesh.bin", "mesh.bin.new", history::FILE, "picture.png", TITLE, "title.json.new"];
 const PROJECTS_OWN: [&str; 3] = [FILE, "project.json.new", "project.json.bad"];
 /// What is being deleted is called so while it is looked at, and is no scan then.
 const GOING: &str = ".deleted ";
@@ -283,7 +283,7 @@ pub fn outside(scans: &Path, dir: &Path) -> Option<String> {
 
 /// How much room a copy of this scan takes.
 pub fn weight(dir: &Path) -> u64 {
-    [frames::FRAMES, frames::NOTES, crate::make::FILE].iter().filter_map(|f| dir.join(f).metadata().ok()).map(|m| m.len()).sum()
+    [frames::FRAMES, frames::NOTES, crate::make::FILE, history::FILE].iter().filter_map(|f| dir.join(f).metadata().ok()).map(|m| m.len()).sum()
 }
 
 /// How many bytes are free on the disk of this folder, if that can be told.

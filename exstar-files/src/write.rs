@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::{is_part_of_scan, Calibration, Camera, Cloud, Frame, FIRST_FRAME, HEIGHT, PIXELS, WIDTH};
+use crate::{is_part_of_scan, Calibration, Camera, Cloud, Frame, Pose, FIRST_FRAME, HEIGHT, PIXELS, WIDTH};
 
 /// Where the checksum of a block stands, and where what it covers begins.
 const CHECKSUM: usize = 0x10;
@@ -247,11 +247,11 @@ fn escaped(text: &str) -> String {
 }
 
 /// The settings of the scan. `folder` ends in a slash.
-fn project(s: &Settings, folder: &str, frames: usize, points: usize) -> String {
+fn project(s: &Settings, name: &str, folder: &str, frames: usize, points: usize) -> String {
     let day: String = s.created.chars().take(10).filter(char::is_ascii_digit).collect();
     let bit = |on: bool| u8::from(on).to_string();
     let rows = [
-        ("NAME", format!("{SCAN}.ir_E10_prj")),
+        ("NAME", format!("{name}.ir_E10_prj")),
         ("SCANNER", "Einstar".into()),
         ("DEVICESERIES", "4".into()),
         ("DEVICESUBTYPE", "2".into()),
@@ -288,14 +288,11 @@ fn option(s: &Settings) -> &'static str {
     if s.color { "17" } else { "0" }
 }
 
-/// The group with its one scan, which is not moved.
-fn group(s: &Settings) -> String {
-    let place: String = (0..9)
-        .map(|k| (format!("rot{}{}", k / 3, k % 3), u8::from(k % 4 == 0)))
-        .chain((0..3).map(|k| (format!("tran0{k}"), 0)))
-        .map(|(name, value)| format!("\t\t\t\t<{name}>{value}</{name}>\r\n"))
-        .collect();
-    let lines = [
+/// The group with its scans, each with its place in it. In EXStar's own groups all scans have
+/// the same spacing, and all have photos or none has.
+fn group(scans: &[(Settings, Pose)]) -> String {
+    let s = &scans[0].0;
+    let mut lines = vec![
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>".to_string(),
         "<solution>".into(),
         "\t<version>0.1</version>".into(),
@@ -303,22 +300,31 @@ fn group(s: &Settings) -> String {
         "\t<scan_mode>2</scan_mode>".into(),
         format!("\t<haveTexture>{}</haveTexture>", u8::from(s.color)),
         "\t<projects>".into(),
-        "\t\t<project>".into(),
-        format!("\t\t\t<path>{SCAN}.ir_E10_prj</path>"),
-        "\t\t\t<rt>".into(),
-        format!("{place}\t\t\t</rt>"),
-        "\t\t\t<groupId>0</groupId>".into(),
-        "\t\t\t<dirty>0</dirty>".into(),
-        "\t\t</project>".into(),
-        "\t</projects>".into(),
-        format!("\t<scan_option>{}</scan_option>", option(s)),
-        "</solution>".into(),
     ];
+    for (k, (_, place)) in scans.iter().enumerate() {
+        let place: String = (0..9)
+            .map(|k| (format!("rot{}{}", k / 3, k % 3), place.r[k / 3][k % 3]))
+            .chain((0..3).map(|k| (format!("tran0{k}"), place.t[k])))
+            .map(|(name, value)| format!("\t\t\t\t<{name}>{value}</{name}>\r\n"))
+            .collect();
+        lines.extend([
+            "\t\t<project>".into(),
+            format!("\t\t\t<path>{}.ir_E10_prj</path>", scan(k)),
+            "\t\t\t<rt>".into(),
+            format!("{place}\t\t\t</rt>"),
+            "\t\t\t<groupId>0</groupId>".into(),
+            "\t\t\t<dirty>0</dirty>".into(),
+            "\t\t</project>".into(),
+        ]);
+    }
+    lines.extend(["\t</projects>".into(), format!("\t<scan_option>{}</scan_option>", option(s)), "</solution>".into()]);
     lines.iter().map(|l| format!("{l}\r\n")).collect()
 }
 
-/// The name EXStar gives the first scan of a group.
-const SCAN: &str = "Project1";
+/// The name EXStar gives the scans of a group: Project1, Project1_1, Project1_2, ...
+fn scan(k: usize) -> String {
+    if k == 0 { "Project1".into() } else { format!("Project1_{k}") }
+}
 
 /// Refuses a folder that holds a scan or lies inside one that does.
 pub fn away_from_scans(folder: &Path) -> Result<(), String> {
@@ -333,11 +339,12 @@ pub fn away_from_scans(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A scan being written, frame by frame, into a folder of its own. Unless it is finished,
-/// the folder is taken away again.
+/// A group being written, scan by scan and frame by frame, into a folder of its own. Unless it
+/// is finished, the folder is taken away again.
 pub struct Writer {
     folder: PathBuf,
-    settings: Settings,
+    /// Each with its place in the group. The last one is being written.
+    scans: Vec<(Settings, Pose)>,
     file: Option<BufWriter<File>>,
     frames: usize,
     /// The files made so far. Empty once all is done.
@@ -345,36 +352,49 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// The folder must not be there yet; the group is called like it.
+    /// Begins the first scan, which is not moved. The folder must not be there yet; the group
+    /// is called like it.
     pub fn create(folder: &Path, settings: Settings) -> Result<Self, String> {
         let folder = std::path::absolute(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         away_from_scans(&folder)?;
         if folder.file_name().is_none() {
             return Err(format!("{}: not a folder name", folder.display()));
         }
-        if settings.created.len() != 19 || !settings.created.is_ascii() {
-            return Err(format!("{}: not a time", settings.created));
-        }
+        dated(&settings)?;
         if let Some(parent) = folder.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         // Fails when there is one.
         std::fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        let mut writer = Writer { folder, settings, file: None, frames: 0, made: Vec::new() };
-        let path = writer.path("data_base");
+        let mut writer = Writer { folder, scans: Vec::new(), file: None, frames: 0, made: Vec::new() };
+        writer.begin(settings, Pose::default())?;
+        Ok(writer)
+    }
+
+    /// Begins another scan, once the one before is ended. `place` leads from its space to the
+    /// first one's.
+    pub fn begin(&mut self, settings: Settings, place: Pose) -> Result<(), String> {
+        assert!(self.file.is_none(), "one at a time");
+        dated(&settings)?;
+        self.scans.push((settings, place));
+        self.frames = 0;
+        let path = self.path("data_base");
         let start = File::create_new(&path).and_then(|mut f| {
             // The start is filled in at the end.
             f.set_len(FIRST_FRAME)?;
             f.seek(SeekFrom::Start(FIRST_FRAME))?;
             Ok(f)
         });
-        writer.made.push(path.clone());
-        writer.file = Some(BufWriter::new(start.map_err(|e| format!("{}: {e}", path.display()))?));
-        Ok(writer)
+        // Also one that could not be made whole is taken away again, but none that was there.
+        if start.as_ref().err().is_none_or(|e| e.kind() != std::io::ErrorKind::AlreadyExists) {
+            self.made.push(path.clone());
+        }
+        self.file = Some(BufWriter::new(start.map_err(|e| format!("{}: {e}", path.display()))?));
+        Ok(())
     }
 
     fn path(&self, ending: &str) -> PathBuf {
-        self.folder.join(format!("{SCAN}.{ending}"))
+        self.folder.join(format!("{}.{ending}", scan(self.scans.len() - 1)))
     }
 
     /// Adds what `frame` made.
@@ -385,11 +405,11 @@ impl Writer {
         Ok(())
     }
 
-    /// Writes everything else. Returns the group file, which is the one to open.
-    pub fn finish(mut self, points: &Cloud, cameras: &Calibration, views: &Views) -> Result<PathBuf, String> {
+    /// Ends the scan that was begun last.
+    pub fn end(&mut self, points: &Cloud, cameras: &Calibration, views: &Views) -> Result<(), String> {
         let path = self.path("data_base");
         let mut file = self.file.take().expect("only taken here");
-        let start = head(&self.settings.created, self.frames as u64);
+        let start = head(&self.settings().created, self.frames as u64);
         file.seek(SeekFrom::Start(0))
             .and_then(|_| file.write_all(&start))
             .and_then(|()| file.flush())
@@ -397,23 +417,47 @@ impl Writer {
             .map_err(|e| format!("{}: {e}", path.display()))?;
         drop(file);
 
-        let name = self.folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let folder = format!("{}/", self.folder.to_string_lossy().replace('\\', "/").trim_end_matches('/'));
-        let group_file = self.folder.join(format!("{name}.sln_E10_ir"));
         let parts = [
             (self.path("data_fusion"), cloud(points)),
             (self.path("data_cm"), calibration(cameras, views)),
-            (self.path("ir_E10_prj"), project(&self.settings, &folder, self.frames, points.points.len()).into_bytes()),
-            (group_file.clone(), group(&self.settings).into_bytes()),
+            (self.path("ir_E10_prj"), project(self.settings(), &scan(self.scans.len() - 1), &folder, self.frames, points.points.len()).into_bytes()),
         ];
-        for (path, data) in parts {
-            let mut file = File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            self.made.push(path.clone());
-            file.write_all(&data).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-        self.made.clear();
-        Ok(group_file)
+        parts.into_iter().try_for_each(|(path, data)| self.put(path, &data))
     }
+
+    fn put(&mut self, path: PathBuf, data: &[u8]) -> Result<(), String> {
+        let mut file = File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.made.push(path.clone());
+        file.write_all(data).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn settings(&self) -> &Settings {
+        &self.scans.last().expect("there is always one").0
+    }
+
+    /// Writes the group, once its last scan is ended. Returns its file, the one to open.
+    pub fn close(mut self) -> Result<PathBuf, String> {
+        assert!(self.file.is_none(), "the last scan is not ended");
+        let name = self.folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let path = self.folder.join(format!("{name}.sln_E10_ir"));
+        self.put(path.clone(), group(&self.scans).as_bytes())?;
+        self.made.clear();
+        Ok(path)
+    }
+
+    /// Ends the only scan and writes the group.
+    pub fn finish(mut self, points: &Cloud, cameras: &Calibration, views: &Views) -> Result<PathBuf, String> {
+        self.end(points, cameras, views)?;
+        self.close()
+    }
+}
+
+fn dated(settings: &Settings) -> Result<(), String> {
+    if settings.created.len() != 19 || !settings.created.is_ascii() {
+        return Err(format!("{}: not a time", settings.created));
+    }
+    Ok(())
 }
 
 impl Drop for Writer {

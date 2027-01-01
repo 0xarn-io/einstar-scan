@@ -17,17 +17,22 @@ use crate::calibration::Vec3;
 use crate::finish::{self, Cut, Holes};
 use crate::joiner::Task;
 use crate::calibrate;
+use crate::compare::{self, Ask, Comparing, Told};
 use crate::live::{Joining, Shared, State, BRIGHTNESS, VIEWS};
 use crate::make::{Make, DETAIL, TRIANGLES, WITHIN};
 use crate::parts::Model;
 use crate::mesh::{position, Mesh};
 use crate::picture::{self, Camera, Show};
+use crate::reference::{self, UNITS};
 use crate::track::Pose;
 use crate::tags::Sheet;
 use crate::{export, exstar, frames, markers, marks, project, same, server};
 
 mod projects;
 pub use projects::lost;
+
+mod editing;
+pub use editing::Editing;
 
 /// What a command works on.
 #[derive(Clone, Copy)]
@@ -757,15 +762,16 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.cancel",
         label: "Cancel",
-        doc: "Stops opening, bringing a scan into a project, joining two scans, refining, taking back, making a mesh, saving for EXStar or putting photos on a file. What is saved stays as it was before; after opening was stopped, no scan is open, and after joining two was stopped, the one from before is. Also ends adding another scan in the window while that asks how the two fit.",
+        doc: "Stops opening, bringing a scan into a project, joining two scans, refining, taking back, making a mesh, repairing or erasing on it, comparing, saving for EXStar or putting photos on a file. What is saved stays as it was before; after opening was stopped, no scan is open, and after joining two was stopped, the one from before is. Also ends adding another scan in the window while that asks how the two fit.",
         mark: Mark::Changes,
         takes: nothing,
         gives: || at_least(json!({ "cancelling": typed("boolean", "There was something to stop") })),
         run: Run::Quick(|s, _, _| {
             s.joining.cancel |= s.joining.busy();
             let baking = s.joining.baking.take().is_some();
-            let asking = !s.joining.busy() && s.joining.adding.take().is_some();
-            Ok(json!({ "cancelling": baking || asking || s.joining.busy() }))
+            let editing = s.joining.editing.stop();
+            let asking = !editing && !s.joining.busy() && s.joining.adding.take().is_some();
+            Ok(json!({ "cancelling": baking || editing || asking || s.joining.busy() }))
         }),
     },
     Command {
@@ -782,6 +788,9 @@ pub const COMMANDS: &[Command] = &[
                 return no(Kind::Conflict, "There is no mesh of the scan as it is now. Make one first", "model.mesh");
             }
             s.joining.show_mesh = mesh;
+            if let Some(c) = &mut s.joining.comparing {
+                c.shown = false;
+            }
             if !mesh {
                 s.joining.finish.points = p["as"] == "points";
             }
@@ -802,6 +811,7 @@ pub const COMMANDS: &[Command] = &[
                     "triangles": { "type": ["integer", "null"], "title": "Triangles", "minimum": TRIANGLES[0], "maximum": TRIANGLES[1], "description": "At most about so many, more of them where the surface curves. All unless given; not together with within_mm" },
                     "within_mm": { "type": ["number", "null"], "title": "Within", "minimum": WITHIN[0], "maximum": WITHIN[1], "description": "As few triangles as keep the shape within this distance" },
                     "closed": { "type": "boolean", "title": "Closed for printing", "description": "A watertight mesh: fills every hole, and leaves out loose pieces much smaller than the largest" },
+                    "lose_edits": typed("boolean", "Also when the mesh there is was edited, and the edits go with it"),
                 }),
                 &[],
             )
@@ -809,12 +819,116 @@ pub const COMMANDS: &[Command] = &[
         gives: queued,
         run: Run::Quick(|s, _, p| {
             changeable(s)?;
-            let make = Make::from_json(p).or_else(|e| no(Kind::Bad, "A mesh cannot be made this way", e))?;
+            let mut settings = p.clone();
+            settings.as_object_mut().map(|o| o.remove("lose_edits"));
+            let make = Make::from_json(&settings).or_else(|e| no(Kind::Bad, "A mesh cannot be made this way", e))?;
             if s.joining.saved.is_some() && !s.joining.busy() && s.joining.frames == 0 {
                 return no(Kind::Conflict, "There is nothing to make a mesh of yet. Scan something first", "");
             }
+            if !s.joining.busy() {
+                editing::losing(s, p)?;
+            }
             queue(s, Task::Mesh(make), "making the mesh", false)
         }),
+    },
+    Command {
+        id: "mesh.select",
+        label: "Choose on the mesh",
+        doc: "Chooses a place on the mesh that model.mesh made, to work on: with a brush, an outline, a box, or whole pieces and areas. It is tinted in the window. Everything the mesh commands do can be taken back with mesh.undo, and the scan stays as it is.",
+        mark: Mark::Changes,
+        takes: editing::select_takes,
+        gives: editing::gives,
+        run: Run::Slow(editing::select),
+    },
+    Command {
+        id: "mesh.change_selection",
+        label: "Change what is chosen",
+        doc: "Makes what is chosen on the mesh larger or smaller, turns it round, or chooses nothing.",
+        mark: Mark::Changes,
+        takes: editing::change_takes,
+        gives: editing::gives,
+        run: Run::Slow(editing::change_selection),
+    },
+    Command {
+        id: "mesh.delete",
+        label: "Delete",
+        doc: "Takes away what is chosen on the mesh. That leaves a hole.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: editing::gives,
+        run: Run::Slow(editing::delete),
+    },
+    Command {
+        id: "mesh.problems",
+        label: "Find problems",
+        doc: "Finds what is wrong with the mesh: holes, bad spots and loose bits, each with its place and a number for mesh.repair.",
+        mark: Mark::Reads,
+        takes: editing::problems_takes,
+        gives: editing::problems_gives,
+        run: Run::Slow(editing::problems),
+    },
+    Command {
+        id: "mesh.repair",
+        label: "Repair",
+        doc: "Repairs what mesh.problems found, one or all in one step: closes holes, makes bad spots anew and takes loose bits away.",
+        mark: Mark::Changes,
+        takes: editing::repair_takes,
+        gives: editing::repair_gives,
+        run: Run::Slow(editing::repair),
+    },
+    Command {
+        id: "mesh.stray",
+        label: "Choose stray bits",
+        doc: "Chooses all pieces of the mesh smaller than a size, to see what mesh.delete would then take away. Never the largest piece.",
+        mark: Mark::Changes,
+        takes: editing::stray_takes,
+        gives: editing::stray_gives,
+        run: Run::Slow(editing::stray),
+    },
+    Command {
+        id: "mesh.erase",
+        label: "Erase and fill",
+        doc: "Takes away what is chosen on the mesh, such as a bump, a sticker or a scar, and lets the surface around it go on there.",
+        mark: Mark::Changes,
+        takes: editing::erase_takes,
+        gives: editing::erase_gives,
+        run: Run::Slow(editing::erase),
+    },
+    Command {
+        id: "mesh.fill",
+        label: "Fill hole",
+        doc: "Closes one hole of the mesh: flat, on with the slope of the surface at its edge, or on with its curve.",
+        mark: Mark::Changes,
+        takes: editing::fill_takes,
+        gives: editing::gives,
+        run: Run::Slow(editing::fill),
+    },
+    Command {
+        id: "mesh.bridge",
+        label: "Bridge",
+        doc: "Lays a strip of surface across a long hole of the mesh, which leaves two smaller ones that are easier to fill well.",
+        mark: Mark::Changes,
+        takes: editing::bridge_takes,
+        gives: editing::gives,
+        run: Run::Slow(editing::bridge),
+    },
+    Command {
+        id: "mesh.undo",
+        label: "Undo",
+        doc: "Takes back the last edits of the mesh, also after the scan was closed and opened again. With all, the mesh is as it was made.",
+        mark: Mark::Changes,
+        takes: editing::steps_takes,
+        gives: editing::gives,
+        run: Run::Slow(editing::undo),
+    },
+    Command {
+        id: "mesh.redo",
+        label: "Redo",
+        doc: "Does edits again that mesh.undo took back. A new edit in between leaves nothing to do again.",
+        mark: Mark::Changes,
+        takes: editing::steps_takes,
+        gives: editing::gives,
+        run: Run::Slow(editing::redo),
     },
     Command {
         id: "model.table",
@@ -946,7 +1060,7 @@ pub const COMMANDS: &[Command] = &[
                     "from": choice(&SIDES.map(|s| s.0), "Side to look from; corner is from the front right and above, and is used unless given"),
                     "yaw": number(-360.0, 360.0, "Instead of from: degrees around, 0 front, 90 right"),
                     "pitch": number(-90.0, 90.0, "Instead of from: degrees up"),
-                    "show": choice(&["color", "shape", "seen"], "Camera colours, plain shape (used unless given), or how well each spot was seen: red a little, green well"),
+                    "show": choice(&["color", "shape", "seen", "distance"], "Camera colours, plain shape (used unless given), or how well each spot was seen: red a little, green well. distance needs compare.open: grey where the scan is right, red outside the reference, blue inside, dark where nothing of it is near; or what compare.look chose"),
                     "centre": numbers(3, "Point in the middle of the picture; the whole model fits unless given"),
                     "width_mm": number(1.0, 100_000.0, "How much fits across; smaller is closer"),
                     "size": list(whole(64, 1600, "Pixels"), 2, 2, "Width and height; 900 x 700 unless given"),
@@ -996,6 +1110,131 @@ pub const COMMANDS: &[Command] = &[
             all
         },
         run: Run::Slow(export),
+    },
+    Command {
+        id: "compare.open",
+        label: "Compare with a model",
+        doc: "Lays a model of how the thing should be, from a file, on the scan by its shape, and measures how far the scanned points are from it. Clean up first: cut away what is not the thing. Nothing of the scan is changed. Switches the lights off. Then state.wait for ready; compare under scan in the state says whether it is sure how the reference lies. Takes some seconds.",
+        mark: Mark::Changes,
+        takes: || {
+            object(
+                json!({
+                    "file": typed("string", "Full path on a drive of this computer, ending in stl, obj, ply or 3mf. STEP has to be saved as one of these first"),
+                    "unit": choice(&UNITS.map(|u| u.0), "What one unit in the file is. Left out it is mm, or what a 3MF says itself; it is never guessed"),
+                    "within_mm": tolerance(),
+                }),
+                &["file"],
+            )
+        },
+        gives: queued,
+        run: Run::Quick(|s, _, p| {
+            changeable(s)?;
+            let file = path_of(&json!({ "path": p["file"] }));
+            if s.joining.saved.is_some() && !s.joining.busy() && s.joining.frames == 0 {
+                return no(Kind::Conflict, "There is nothing to compare yet. Scan something first", "");
+            }
+            let unit = p["unit"].as_str().and_then(|name| UNITS.iter().find(|u| u.0 == name)).map(|u| u.1);
+            queue(s, Task::Compare(Ask::Open { file, unit, within: p["within_mm"].as_f64().unwrap_or(compare::WITHIN) }), "comparing", false)
+        }),
+    },
+    Command {
+        id: "compare.place",
+        label: "Say how the reference lies",
+        doc: "Says how the reference lies on the scan when that is not sure: one of the ways found, or places that are on both. The exact place is then found from there. Then state.wait for ready.",
+        mark: Mark::Changes,
+        takes: || {
+            object(
+                json!({
+                    "way": whole(0, 99, "One of the ways in the state, counted from 0"),
+                    "points": list(numbers(6, "x, y, z on the scan as it stands, and x, y, z in mm of the same place on the reference as it is in its file"), 3, 20, "Places that are on both, instead of way, far from each other and not in a line. About 5 mm off is good enough"),
+                }),
+                &[],
+            )
+        },
+        gives: queued,
+        run: Run::Quick(|s, _, p| {
+            changeable(s)?;
+            let told = match (p["way"].as_u64(), points::<6>(&p["points"])) {
+                (Some(k), points) if points.is_empty() => Told::Way(k as usize),
+                (None, points) if points.len() >= 3 => Told::Points(points.into_iter().map(|[a, b, c, x, y, z]| ([a, b, c], [x, y, z])).collect()),
+                _ => return no(Kind::Bad, "Choose one of the ways, or three places on both", "Give either way or points"),
+            };
+            let now = current(s)?;
+            if matches!(told, Told::Way(k) if now.sure() || k >= now.ways().len()) {
+                return no(Kind::Bad, "There is no such way", "compare under scan in the state lists them while it is not sure");
+            }
+            queue(s, Task::Compare(Ask::Place(told)), "laying the reference on the scan", false)
+        }),
+    },
+    Command {
+        id: "compare.look",
+        label: "Show the comparison",
+        doc: "What the window shows of a comparison: the distances as colours, one of the ways while it is not sure how the reference lies, the scan or the reference alone, or nothing of it but the model as usual.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "at": choice(&["distance", "way", "scan", "reference", "nothing"], "distance only once it is sure, way only before"), "way": whole(0, 99, "Which way, counted from 0") }), &["at"]),
+        gives: || at_least(json!({ "look": {} })),
+        run: Run::Quick(|s, _, p| {
+            let way = p["way"].as_u64().unwrap_or(0).to_string();
+            let at = p["at"].as_str().unwrap_or_default();
+            let Some(c) = &mut s.joining.comparing else { return no(Kind::Conflict, NOT_COMPARED, NOT_COMPARED_HINT) };
+            if !c.show(if at == "way" { &way } else { at }) {
+                return no(Kind::Conflict, if at == "way" { "There is no such way" } else { "It is not sure yet how the reference lies" }, "compare under scan in the state tells what there is");
+            }
+            Ok(json!({ "look": c.json(true)["look"] }))
+        }),
+    },
+    Command {
+        id: "compare.result",
+        label: "How far the scan is off",
+        doc: "How far the scanned points, without smoothing or filling, are from the nearest place of the reference: plus is outside of it, where there is too much, minus inside. Only when it is sure how the reference lies. What was not scanned was not checked: seen_share says how much of the reference was. Of something scanned mostly from one side an even error can stay hidden, as fitting takes it for a shift. A handheld scanner is no certified measurement.",
+        mark: Mark::Reads,
+        takes: || object(json!({ "within_mm": tolerance() }), &[]),
+        gives: || {
+            let at = |doc: &str| json!({ "type": ["array", "null"], "description": doc });
+            at_least(json!({
+                "seen_share": typed("number", "The share of the reference that was scanned, 0 to 1. Say this with the other numbers"),
+                "within_mm": typed("number", "The tolerance, to either side"), "within_share": typed("number", "The share of the points that is within it"),
+                "half_mm": typed("number", "Half of the points are this close or closer"), "most_mm": typed("number", "95 % are"), "worst_mm": typed("number", "The furthest. A single point that those around it do not confirm is noise and does not count"),
+                "mean_mm": typed("number", "The mean with its sign: how much too large or small it is all over"),
+                "outside_mm": typed("number", "The furthest outside"), "outside_at": at("Where that is on the scan"),
+                "inside_mm": typed("number", "The furthest inside, as a negative number"), "inside_at": at("Where that is on the scan"),
+                "points": typed("integer", "How many were compared"),
+                "beyond_share": typed("number", "The share of the scan that has nothing of the reference within reach_mm or lies past its border. It is in none of the numbers"), "reach_mm": { "type": "number" },
+                "how": typed("string", "How the reference was laid on the scan: shape, chosen from several ways, or points"),
+                "note": json!({ "type": ["string", "null"], "description": "What to bear in mind with the numbers; tell the person" }),
+            }))
+        },
+        run: Run::Slow(compared),
+    },
+    Command {
+        id: "compare.report",
+        label: "Save a report",
+        doc: "Saves a page as PDF: the numbers of compare.result, how many points are how far off, and the distances as colours from two sides. Without a path it goes into the folder exports beside the scans, under a new name.",
+        mark: Mark::Files,
+        takes: || {
+            object(
+                json!({
+                    "within_mm": tolerance(),
+                    "path": typed("string", "Full path on a drive of this computer, ending in pdf; the folder must exist"),
+                    "overwrite": typed("boolean", "Replace the file if there is one"),
+                }),
+                &[],
+            )
+        },
+        gives: || at_least(json!({ "file": { "type": "string" }, "bytes": { "type": "integer" } })),
+        run: Run::Slow(report),
+    },
+    Command {
+        id: "compare.close",
+        label: "Stop comparing",
+        doc: "Forgets the reference and shows the model again. Files stay, and so does the scan.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: || at_least(json!({ "closed": typed("boolean", "There was a comparison") })),
+        run: Run::Quick(|s, _, _| {
+            s.joining.cancel |= s.joining.comparison();
+            Ok(json!({ "closed": s.joining.comparing.take().is_some() || s.joining.cancel }))
+        }),
     },
     Command {
         id: "calibration.read",
@@ -1138,6 +1377,8 @@ fn state_schema() -> Value {
             "make": { "type": ["object", "null"], "description": "What the window offers for the next mesh: the settings of the last one, or the usual ones. Null where none can be made" },
             "adding": { "type": ["object", "null"], "description": "Another scan is being added in the window, which asks the person how the two fit. Null otherwise" },
             "mesh": { "type": ["object", "null"], "description": "The mesh last made: whether it is current and shown, and how far the scanned points are from it" },
+            "edit": { "type": ["object", "null"], "description": "What is chosen on the mesh, and how many edits of it hold and were taken back; long: an edit that takes a while, and the share done. Null while there is no current mesh" },
+            "compare": { "type": ["object", "null"], "description": "The reference the scan is compared with: whether that is of the scan as it is now, whether it is sure how it lies and if not why, the ways there are, and the result. Null while nothing is compared" },
         })),
     }))
 }
@@ -1220,6 +1461,10 @@ fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
     if j.busy() {
         return no(Kind::Conflict, BUSY, WAIT);
     }
+    // It still writes to the folder of its scan.
+    if j.editing.busy() {
+        return no(Kind::Conflict, "The mesh is still being edited", "Try again in a moment");
+    }
     let opening = task.opens();
     if !opening && j.saved.is_none() {
         return no(Kind::Conflict, "There is no saved scan to work on. Scan something or open a saved scan", "");
@@ -1237,9 +1482,9 @@ fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
         s.fresh();
     }
     let j = &mut s.joining;
-    j.putting = matches!(task, Task::Add(..));
+    (j.putting, j.matching) = (matches!(task, Task::Add(..)), matches!(task, Task::Compare(_)));
     // What refining did stays true.
-    if !matches!(task, Task::Mesh(_) | Task::Export(_) | Task::Add(..)) {
+    if !matches!(task, Task::Mesh(_) | Task::Export(_) | Task::Add(..) | Task::Compare(_)) {
         j.report = None;
     }
     j.tasks.push_back(task);
@@ -1362,6 +1607,61 @@ fn advice(env: &Env, _: &Value) -> Answer {
     }
 }
 
+const NOT_COMPARED: &str = "The scan is not being compared with anything";
+const NOT_COMPARED_HINT: &str = "compare.open begins that";
+
+fn tolerance() -> Value {
+    number(0.01, 10.0, "How far off is still right, to either side; 0.2 unless given. The scanner itself is not better than about 0.1")
+}
+
+/// The comparison must be of the scan as it is now.
+fn current(s: &State) -> Result<&Comparing, Refusal> {
+    let Some(c) = &s.joining.comparing else { return no(Kind::Conflict, NOT_COMPARED, NOT_COMPARED_HINT) };
+    if !c.current(&s.joining) {
+        return no(Kind::Conflict, "The scan has changed since it was compared. Compare it again", "compare.open");
+    }
+    Ok(c)
+}
+
+/// The comparison, if it is sure how the reference lies, with the tolerance asked for. That
+/// one counts from then on for the colours, too.
+fn settled_comparison(env: &Env, p: &Value) -> Result<(Comparing, Option<String>), Refusal> {
+    let (now, name) = {
+        let s = env.shared.lock();
+        if s.joining.busy() {
+            return no(Kind::Conflict, BUSY, WAIT);
+        }
+        (current(&s)?.clone(), name_of(&s.joining).cloned())
+    };
+    if !now.sure() {
+        return no(Kind::Conflict, format!("There are no numbers as it is not sure how the reference lies. {}", now.why.as_deref().unwrap_or_default()), "compare.place with a way or points");
+    }
+    let Some(within) = p["within_mm"].as_f64().filter(|w| *w != now.within) else { return Ok((now, name)) };
+    let new = now.with(within);
+    env.shared.update(|s| {
+        if let Some(c) = s.joining.comparing.as_mut().filter(|c| c.same(&now)) {
+            *c = c.taking(&new);
+        }
+    });
+    Ok((new, name))
+}
+
+fn compared(env: &Env, p: &Value) -> Answer {
+    let c = settled_comparison(env, p)?.0.json(true);
+    let mut told = c["result"].clone();
+    (told["how"], told["note"]) = (c["how"].clone(), c["note"].clone());
+    Ok(told)
+}
+
+fn report(env: &Env, p: &Value) -> Answer {
+    let given = asked_file(p, "pdf")?;
+    let (c, name) = settled_comparison(env, p)?;
+    let name = name.unwrap_or_else(|| "scan".into());
+    let page = c.page(&name).unwrap_or_else(|| Err(NOT_COMPARED.into())).or_else(|e| no(Kind::Conflict, e, ""))?;
+    let (bytes, files) = (page.len(), [("pdf", page)]);
+    Ok(json!({ "file": store(env, given, &format!("{name} compared"), &files, p["overwrite"] == true)?[0], "bytes": bytes }))
+}
+
 /// The model for a file of this kind, or the one that is shown; the name of its scan, and
 /// whether it is up to date.
 fn the_model(env: &Env, file: Option<&str>) -> Result<(std::sync::Arc<Model>, Option<String>, bool), Refusal> {
@@ -1468,7 +1768,11 @@ fn measure(env: &Env, p: &Value) -> Answer {
 }
 
 fn draw(env: &Env, p: &Value) -> Answer {
-    let (m, _, ready) = the_model(env, None)?;
+    let compared = if p["show"] == "distance" { Some(current(&env.shared.lock())?.clone()) } else { None };
+    let (m, _, ready) = match &compared {
+        Some(c) => (c.model().clone(), None, true),
+        None => the_model(env, None)?,
+    };
     let turned = p["yaw"].is_number() || p["pitch"].is_number();
     if turned && p["from"].is_string() {
         return no(Kind::Bad, "This does not say from which side to look", "Give either from, or yaw and pitch");
@@ -1479,13 +1783,24 @@ fn draw(env: &Env, p: &Value) -> Answer {
     let show = match p["show"].as_str() {
         Some("color") => Show::Color,
         Some("seen") => Show::Seen,
+        Some("distance") => Show::Scale,
         _ => Show::Shape,
     };
     let drawn = picture::model(&m, Camera::new(yaw, pitch, size), point(&p["centre"]), p["width_mm"].as_f64(), show).or_else(|e| no(Kind::Conflict, "This picture could not be made", e))?;
-    Ok(json!({
+    let mut told = json!({
         "picture": drawn.number, "mm_per_pixel": drawn.mm_per_pixel, "centre": drawn.camera.centre.map(round), "width_mm": round(drawn.camera.width_mm), "size": size,
         "version": m.version, "ready": ready, "images": [{ "mime": "image/png", "data": picture::base64(&drawn.png) }],
-    }))
+    });
+    if let Some(c) = compared {
+        let now = c.json(true);
+        told["look"] = now["look"].clone();
+        if now["look"] == "distance" {
+            // Grey up to the tolerance, and the strongest colours from here on.
+            told["within_mm"] = json!(c.within);
+            told["scale_mm"] = json!(round(c.within * compare::STRONGEST));
+        }
+    }
+    Ok(told)
 }
 
 fn look(env: &Env, p: &Value) -> Answer {
@@ -1687,6 +2002,10 @@ pub fn add(env: &Env, path: &str, query: &str, body: &[u8]) -> Result<(), Refusa
         // Not while everyone waits, as the disk may be asleep.
         let [first, other] = two(env.scans, &json!({ "name": name, "other": query }))?;
         env.shared.update(|s| {
+            if s.joining.comparing.as_ref().is_some_and(|c| !c.sure() && c.current(&s.joining)) || s.joining.comparison() {
+                done = no(Kind::Conflict, "The scan is being compared with a model, which is not done yet. Finish or close that first", "compare.close");
+                return;
+            }
             done = if s.joining.start == start { queue(s, Task::Add(first, other, None), "adding", false).map(|_| ()) } else { no(Kind::Conflict, "Another scan has been opened meanwhile", "") };
             if done.is_ok() {
                 s.joining.adding = None;
@@ -1894,6 +2213,7 @@ impl Command {
             (_, "model.export" | "tags.sheet") => Some("when overwrite is true"),
             (_, "model.uncut") => Some("when all is true"),
             (_, "calibration.use") => Some("unless which is factory"),
+            (_, "model.mesh") => Some("when lose_edits is true"),
             (_, "scan.new" | "scan.open" | "scan.join" | "exstar.open" | "exstar.show") => Some("when discard_unsaved is true"),
             _ => None,
         }
@@ -1909,7 +2229,7 @@ impl Command {
             "scanner.color_light" => p["on"] == true,
             "model.uncut" => p["all"] == true,
             "calibration.use" => p["which"] != "factory",
-            _ => matches!(self.mark, Mark::Lights | Mark::Overwrites) || p["overwrite"] == true || p["discard_unsaved"] == true,
+            _ => matches!(self.mark, Mark::Lights | Mark::Overwrites) || p["overwrite"] == true || p["discard_unsaved"] == true || p["lose_edits"] == true,
         }
     }
 
@@ -1954,6 +2274,11 @@ impl Command {
                 exstar::locate(&path).map(|_| ()).or_else(|e| no(Kind::Missing, e, path.display().to_string()))
             }
             "exstar.save" => new_project(&path_of(p)),
+            "compare.open" => {
+                let file = path_of(&json!({ "path": p["file"] }));
+                on_drive(&file)?;
+                reference::readable(&file).map(|_| ()).or_else(|e| no(if file.exists() { Kind::Bad } else { Kind::Missing }, e, ""))
+            }
             _ => Ok(()),
         }
     }
@@ -2046,13 +2371,13 @@ mod tests {
     use crate::smooth::Smooth;
 
     /// A state with someone watching, a model of a plate and a saved scan in a folder.
-    struct Rig {
-        shared: Shared,
-        folder: PathBuf,
+    pub(super) struct Rig {
+        pub shared: Shared,
+        pub folder: PathBuf,
     }
 
     impl Rig {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             let folder = std::env::temp_dir().join(format!("einstar-commands-{name}-{}", std::process::id()));
             std::fs::create_dir_all(folder.join("scans/one")).unwrap();
             std::fs::write(folder.join("scans/one/frames.bin"), b"EINFRM01").unwrap();
@@ -2073,7 +2398,7 @@ mod tests {
             Rig { shared, folder }
         }
 
-        fn run(&self, id: &str, params: Value, sure: bool) -> Answer {
+        pub fn run(&self, id: &str, params: Value, sure: bool) -> Answer {
             run(&Env { shared: &self.shared, scans: &self.folder.join("scans"), off: &never }, id, &params, sure).inspect_err(plain)
         }
 
@@ -2081,7 +2406,7 @@ mod tests {
             batch(&Env { shared: &self.shared, scans: &self.folder.join("scans"), off: &never }, steps.as_array().unwrap(), sure).inspect_err(|e| plain(&e.1)).map(Value::from)
         }
 
-        fn seen(&self) -> Value {
+        pub fn seen(&self) -> Value {
             let mut v = state(&self.shared.lock());
             v["seq"] = json!(0);
             v
@@ -2137,6 +2462,23 @@ mod tests {
             ("scan.pause", json!({}), vec![json!({ "x": 1 })]),
             ("scanner.stop", json!({}), vec![json!({ "x": 1 })]),
             ("model.mesh", json!({ "detail_mm": 0.5, "holes": "all", "smooth": "off", "triangles": null, "within_mm": 0.05, "closed": true }), vec![json!({ "detail_mm": 9 }), json!({ "holes": "some" }), json!({ "smooth": "more" }), json!({ "triangles": 5 }), json!({ "within_mm": 0 }), json!({ "closed": 1 }), json!({ "shine": 1 })]),
+            ("mesh.select", json!({ "by": "near", "points": [[0, 50, 55]], "radius_mm": 8 }), vec![json!({}), json!({ "by": "colour" })]),
+            ("mesh.change_selection", json!({ "to": "grow", "mm": 2 }), vec![json!({}), json!({ "to": "turn" }), json!({ "to": "clear", "mm": 2 })]),
+            ("mesh.delete", json!({}), vec![json!({ "x": 1 })]),
+            ("mesh.problems", json!({ "what": "hole" }), vec![json!({ "what": "spots" }), json!({ "most": -1 })]),
+            ("mesh.bridge", json!({ "from": [-10, 50, 55], "to": [10, 50, 55] }), vec![json!({ "from": [0, 0, 0] })]),
+            ("mesh.fill", json!({ "at": [0, 60, 55] }), vec![json!({}), json!({ "id": 3, "at": [0, 0, 0] })]),
+            ("mesh.repair", json!({ "what": "all", "most_mm": 90 }), vec![json!({}), json!({ "ids": [] }), json!({ "ids": [1], "what": "all" })]),
+            ("mesh.erase", json!({ "follow": "slope" }), vec![json!({ "follow": "me" })]),
+            ("mesh.stray", json!({ "triangles": 100 }), vec![json!({}), json!({ "mm": 0 })]),
+            ("mesh.undo", json!({ "steps": 2 }), vec![json!({ "steps": 0 })]),
+            ("mesh.redo", json!({ "all": true }), vec![json!({ "all": 1 })]),
+            ("compare.result", json!({ "within_mm": 0.3 }), vec![json!({ "within_mm": 0 }), json!({ "within_mm": 11 })]),
+            ("compare.look", json!({ "at": "nothing" }), vec![json!({}), json!({ "at": "moon" })]),
+            ("compare.report", json!({}), vec![json!({ "path": "a.pdf" }), json!({ "path": folder.join("a.ply") }), json!({ "within_mm": "x" })]),
+            ("compare.close", json!({}), vec![json!({ "x": 1 })]),
+            ("compare.place", json!({ "points": [[0, 0, 0, 0, 0, 0], [50, 0, 0, 50, 0, 0], [0, 50, 0, 0, 50, 0]] }), vec![json!({}), json!({ "way": -1 }), json!({ "points": [[0, 0, 0, 0, 0, 0]] }), json!({ "way": 0, "points": [[0, 0, 0, 0, 0, 0], [50, 0, 0, 50, 0, 0], [0, 50, 0, 0, 50, 0]] })]),
+            ("compare.open", json!({ "file": folder.join("part.stl"), "unit": "mm" }), vec![json!({}), json!({ "file": "part.stl" }), json!({ "file": "//server/share/part.stl" }), json!({ "file": folder.join("part.step") }), json!({ "file": folder.join("part.stl"), "unit": "mile" })]),
             ("scan.refine", json!({}), vec![json!({ "x": 1 })]),
             ("scan.cancel", json!({}), vec![json!({ "x": 1 })]),
             ("scan.advice", json!({}), vec![json!({ "x": 1 })]),
@@ -2189,6 +2531,9 @@ mod tests {
         let mut tried = Vec::new();
         std::fs::create_dir_all(rig.folder.join("theirs")).unwrap();
         std::fs::write(rig.folder.join("theirs/a.sln_E10_ir"), "").unwrap();
+        for part in ["part.stl", "part.step"] {
+            std::fs::write(rig.folder.join(part), "").unwrap();
+        }
         for (id, good, bad) in examples(&rig.folder) {
             let c = find(id).unwrap();
             assert!(!c.label.is_empty() && c.doc.ends_with('.') && !c.doc.contains('\n'), "{id}");
@@ -2206,8 +2551,17 @@ mod tests {
                 s.joining.tasks.clear();
                 s.joining.frames = 50;
             }
+            if matches!(id, "compare.result" | "compare.place" | "compare.open") {
+                let mut s = rig.shared.lock();
+                s.joining.tasks.clear();
+                let basis = compare::Basis::of(&s.joining);
+                s.joining.comparing = Some(compare::tests::compared(32, basis));
+            }
             if matches!(id, "scan.open" | "scan.join" | "scan.delete" | "exstar.open" | "exstar.show") {
                 rig.shared.lock().joining.tasks.clear();
+            }
+            if id == "mesh.select" {
+                editing::tests::with_mesh(&rig);
             }
             if id == "scan.advice" {
                 let mut s = rig.shared.lock();
@@ -2311,6 +2665,65 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_is_told_only_when_sure_and_current() {
+        let rig = Rig::new("compare");
+        let run = |id: &str, p: Value| rig.run(id, p, true);
+        let compare = |top: i32| {
+            let mut s = rig.shared.lock();
+            let basis = compare::Basis::of(&s.joining);
+            s.joining.comparing = Some(compare::tests::compared(top, basis));
+        };
+        for id in ["compare.result", "compare.report"] {
+            assert_eq!(run(id, json!({})).unwrap_err().hint, NOT_COMPARED_HINT);
+        }
+        assert_eq!(run("model.picture", json!({ "show": "distance" })).unwrap_err().kind, Kind::Conflict);
+        assert_eq!(run("compare.open", json!({ "file": rig.folder.join("none.stl") })).unwrap_err().kind, Kind::Missing);
+
+        // Not sure: no number leaves, but a picture of each way does.
+        compare(20);
+        let refused = run("compare.result", json!({})).unwrap_err();
+        assert!(refused.why.contains("more than one way") && refused.hint.contains("compare.place") && run("compare.report", json!({})).is_err());
+        assert!(run("compare.look", json!({ "at": "distance" })).is_err() && run("compare.look", json!({ "at": "way", "way": 9 })).is_err());
+        assert_eq!(run("compare.look", json!({ "at": "way", "way": 1 })).unwrap()["look"], 1);
+        let picture = run("model.picture", json!({ "show": "distance" })).unwrap();
+        assert!(picture["look"] == 1 && picture["scale_mm"].is_null());
+        assert_eq!(run("compare.place", json!({ "way": 9 })).unwrap_err().kind, Kind::Bad);
+        run("compare.place", json!({ "way": 1 })).unwrap();
+        assert!(matches!(rig.shared.lock().joining.tasks.pop_front(), Some(Task::Compare(Ask::Place(Told::Way(1))))));
+
+        compare(32);
+        let result = run("compare.result", json!({ "within_mm": 0.4 })).unwrap();
+        assert!(result["within_mm"] == 0.4 && result["how"] == "shape" && (result["inside_mm"].as_f64().unwrap() + 1.0).abs() < 0.05);
+        let picture = run("model.picture", json!({ "show": "distance", "from": "right" })).unwrap();
+        assert!(picture["scale_mm"] == 2.0 && picture["look"] == "distance");
+        assert_eq!(run("compare.place", json!({ "way": 0 })).unwrap_err().kind, Kind::Bad);
+        let saved = run("compare.report", json!({})).unwrap();
+        assert!(saved["file"].as_str().unwrap().ends_with("one compared.pdf") && std::fs::read(saved["file"].as_str().unwrap()).unwrap().starts_with(b"%PDF"));
+        assert_eq!(run("compare.report", json!({ "path": saved["file"] })).unwrap_err().kind, Kind::Conflict);
+        run("compare.report", json!({ "path": saved["file"], "overwrite": true })).unwrap();
+
+        // It is drawn until something else is asked for, and not once the scan has changed.
+        let drawn = || rig.shared.lock().joining.drawn().unwrap().version;
+        let colored = drawn();
+        run("compare.look", json!({ "at": "nothing" })).unwrap();
+        assert_ne!(drawn(), colored);
+        run("compare.look", json!({ "at": "distance" })).unwrap();
+        assert_eq!(drawn(), colored);
+        rig.shared.lock().joining.finish.no_table ^= true;
+        assert!(drawn() != colored && rig.seen()["scan"]["compare"]["current"] == false);
+        for (id, p) in [("compare.result", json!({})), ("compare.report", json!({})), ("model.picture", json!({ "show": "distance" })), ("compare.place", json!({ "way": 0 }))] {
+            assert_eq!(run(id, p).unwrap_err().hint, "compare.open", "{id}");
+        }
+        rig.shared.lock().joining.finish.no_table ^= true;
+        assert_eq!(drawn(), colored);
+        run("compare.close", json!({})).unwrap();
+        assert!(rig.seen()["scan"]["compare"].is_null());
+        compare(32);
+        run("scan.new", json!({ "discard_unsaved": true })).unwrap();
+        assert!(rig.shared.lock().joining.comparing.is_none());
+    }
+
+    #[test]
     fn a_model_without_photos_still_leaves_as_glb_and_3mf() {
         let rig = Rig::new("kinds");
         let glb = rig.run("model.export", json!({ "format": "glb" }), true).unwrap();
@@ -2340,7 +2753,7 @@ mod tests {
         let of = |mark: Mark| COMMANDS.iter().filter(|c| c.mark == mark).map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(of(Mark::Lights), ["scanner.start", "scanner.color_light", "scan.start", "calibration.check", "calibration.guide"]);
         assert_eq!(of(Mark::Overwrites), ["scan.delete", "project.delete", "scan.back", "scan.refine"]);
-        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.export", "tags.sheet"]);
+        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.export", "compare.report", "tags.sheet"]);
         let rig = Rig::new("marks");
         rig.shared.lock().joining.frames = 50;
         let file = rig.folder.join("a.ply");
@@ -2355,6 +2768,7 @@ mod tests {
             ("scan.refine", json!({})),
             ("scan.back", json!({ "frames": 1 })),
             ("model.uncut", json!({ "all": true })),
+            ("model.mesh", json!({ "lose_edits": true })),
             ("calibration.check", json!({})),
             ("calibration.guide", json!({ "with": "board" })),
             ("calibration.use", json!({ "which": "new" })),

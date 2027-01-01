@@ -119,10 +119,54 @@ scan of both, without the table, and keeps the two. If the `message` says that i
    refused, and the others hold only points. Two meshes of one scan, such as open and filled, need a `path` with
    a name that tells them apart. Tell the person the full file name.
 
+## Compare with a drawing or model
+
+To tell how far a part is from how it should be, as a file from a CAD program or the scan of a good part.
+1. Clean up first, as above: what is not the part must be cut away. A mesh is not needed.
+2. `compare.open {"file": "C:/.../part.stl"}`, then `wait {"for": "ready"}`. STL does not say its unit; without
+   `unit` it counts as mm. STEP has to be saved as STL or 3MF first.
+3. Read `compare` under `scan` in the state. If `sure` is false, `why` says what is missing: see
+   `references/commands.md`. There are no numbers until it is settled.
+4. Look at it from two sides: `screenshot` with `show: "distance"`. Grey is right, red is outside the reference,
+   blue inside, dark has nothing of it near. `scale_mm` is where the colours are strongest.
+5. `compare.result {"within_mm": 0.3}` with the tolerance the person named. Tell `seen_share` first: what was not
+   scanned was not checked. Then half, most and the furthest to both sides, and where; look at the picture how large
+   that spot is. Tell `note`, if there is one. Say that this is a handheld scanner, good to about 0.1 mm at best,
+   and no certified measurement.
+6. `compare.report {}` saves a page as PDF.
+
+The reference is laid where most of it fits best, not by holes or faces named in a drawing. If the whole part is
+bent or has another size, the error is spread over all of it. Of a part scanned mostly from one side, an even error
+can stay hidden, as fitting takes it for a shift: say so, or scan the other sides, too.
+
+## Repair and edit the mesh
+
+After `model.mesh`, and only when something is wrong or the person asks. Edits never change the scan, and each one can be
+taken back with `mesh.undo`, also after the scan was closed.
+
+1. `mesh.problems {}` lists holes, bad spots and loose bits with their place (`at`), size (`mm`) and `id`, and marks them
+   in the window. Tell the person what there is before you repair.
+2. `mesh.repair {"what": "loose"}` takes the loose bits away: look first that none of them is a part of the object. Then
+   `{"what": "bad"}`, and the holes last: `mesh.repair {"what": "hole", "most_mm": 30}` closes the small ones, up to
+   30 mm around, which is about 10 mm across. Larger ones one at a time with `mesh.fill {"id": ..., "follow": "curve"}`, and
+   look at each: `flat` for a flat face, `slope` or `curve` where the surface goes on. A long hole closes better after
+   `mesh.bridge`. What is filled was not measured: say so. A large part that is missing has to be scanned.
+   `failed` lists what stays as it was, and why. On a mesh of millions of triangles a repair can take half a minute;
+   `scan.cancel` stops it, and the mesh is then as it was before.
+3. To take something away, choose it first, look, then act. `mesh.select {"by": "outline", "picture": 5, "outline":
+   [[x, y], ...]}` takes only what can be seen there; `"through": true` also what is behind. `{"by": "near", "points":
+   [[x, y, z]], "radius_mm": 3}` is a brush, `{"by": "piece", ...}` a whole loose piece. `mesh.stray {"mm": 5}` chooses
+   all small pieces. Then `mesh.delete` leaves a hole; `mesh.erase` closes the place the way the surface around it goes,
+   for a sticker or a scar.
+4. Take a `screenshot` after each edit, and `model.check` at the end.
+
+Making the mesh anew loses all edits: `model.mesh` is refused then until the person agreed and you give
+`lose_edits: true`. So choose detail and smoothing first, and edit last.
+
 ## What these tools cannot do
 
 - Move the scanner, focus, or tell what is outside its view. Only the person can.
-- Make a solid with exact faces (STEP), or repair a mesh beyond filling holes.
+- Make a solid with exact faces (STEP), or put back a shape that was never scanned.
 - Undo `scan.refine` or `scan.back`; hence the copy.
 - Correct a measure by scaling. If straight things come out bent or known measures are off by the same share
   everywhere, tell the person and offer `calibration.check`.

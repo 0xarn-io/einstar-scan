@@ -42,18 +42,34 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.join` *b* | files | Makes one new scan of two and opens it, without the table; then wait for ready |
 | `scan.back` *b* | overwrites | Takes the last frames out for good |
 | `scan.refine` *b* | overwrites | Better places for all frames, then wait for ready |
-| `scan.cancel` *b* | changes | Stops opening, joining two scans, refining, taking back, making a mesh or saving for EXStar |
+| `scan.cancel` *b* | changes | Stops opening, joining two scans, refining, taking back, making a mesh, repairing or erasing on it, comparing or saving for EXStar |
 | `model.result` *b* | changes | Shows points, a quick surface, or the mesh |
 | `model.mesh` *b* | changes | Makes the finished mesh, with its own detail, holes, smoothing, number of triangles, closed for printing; then wait for ready |
 | `model.table` *b* | changes | Hides the table, or shows it again |
 | `model.holes` *b* | changes | The same for the quick surface: fills no holes, small ones or all |
 | `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth |
 | `model.uncut` *b* | changes | Takes back the last cut; `all` needs `confirm: true`, and there is no redo |
+| `mesh.select` *b* | changes | Chooses triangles of the made mesh: near points, in a box, inside an outline, a whole loose piece, a flat or a smooth area, or all; replaces, adds or removes |
+| `mesh.change_selection` *b* | changes | More, less, whole pieces, the others, or nothing |
+| `mesh.delete` *b* | changes | Takes the chosen triangles out of the mesh. The scan stays as it is |
+| `mesh.problems` *b* | reads | Lists holes, bad spots and loose bits of the made mesh, each with its place and an `id`, and marks them in the window |
+| `mesh.repair` *b* | changes | Repairs those `ids`, or `what`: all, hole, bad or loose, as one edit; holes over `most_mm` (100) around are left |
+| `mesh.stray` *b* | changes | Chooses the loose pieces under so many `triangles` or `mm`, never the largest, to look at before `mesh.delete` |
+| `mesh.erase` *b* | changes | Takes the chosen bump or scar away and closes the place the way the surface around it goes |
+| `mesh.fill` *b* | changes | Closes one hole, by `id` or `at` a place on its rim; `follow`: flat, slope or curve |
+| `mesh.bridge` *b* | changes | Lays a strip across a long hole, `from` one place on its rim `to` another |
+| `mesh.undo` *b*, `mesh.redo` *b* | changes | Takes back or does again one edit of the mesh, `steps` of them or `all`; kept with the scan |
 | `model.check` | reads | Size, how well seen, open edges |
 | `model.measure` | reads | Distance between two points |
 | `model.stickers` | reads | Stickers and tags the scan knows, and where |
 | `model.picture` | reads | The model from any side (tool `screenshot`) |
 | `model.export` | files | Saves PLY, STL, OBJ, ASC, GLB or 3MF; the mesh if there is a current one. STL and 3MF need one, or the model shown as a surface. `photos` puts the colour photos on GLB and OBJ. Needs a confirmation only to replace a file |
+| `compare.open` *b* | changes | Lays a model of how the thing should be (STL, OBJ, PLY, 3MF) on the scan and measures how far off the scan is; then wait for ready |
+| `compare.place` *b* | changes | Says how it lies when that is not sure: a `way`, or three `points` or more that are on both; then wait for ready |
+| `compare.look` *b* | changes | What the window shows of it: distances, a way, the scan or the reference alone, or nothing |
+| `compare.result` | reads | The numbers, once it is sure; `within_mm` is the tolerance |
+| `compare.report` | files | Saves them as a PDF page with two views. Needs a confirmation only to replace a file |
+| `compare.close` *b* | changes | Forgets the reference |
 | `tags.sheet` | files | Saves an A4 sheet of numbered tags to print. Needs a confirmation only to replace a file |
 | `camera.picture` | reads | What a camera sees (tool `screenshot`) |
 | `calibration.read` | reads | How a check or calibration goes, its result, which one is in use; `wait_s` waits for the end |
@@ -75,10 +91,16 @@ Good to know:
 - `scan.join` makes nothing when it is not sure how the two fit. Then `scan.fit` says why. If it gives several
   ways, show them to the person and pass the `place` of the right one. Do not take the first just because it is
   first: they fit about equally well. If there is none, pass three `points` or more that are on both.
+- `compare` under `scan` in the state tells whether it is `sure` how the reference lies. While it is not, there are
+  no numbers and `why` says what is wrong. If there are several `ways`, show them to the person (`compare.look` with
+  `at: "way"`, or `screenshot` with `show: "distance"`) and pass the right one. Do not take the first just because
+  it is first. Never try units until one fits: ask in which unit the file was saved.
 - While the person is adding a scan in the window, `adding` under `scan` in `state.read` is not null, and what would
   change the open scan is refused. Let them finish. `scan.cancel` ends it, if they ask for that.
 - Opening a scan brings its own detail, range, cuts and holes. Change settings after it is ready.
-- A picture's number goes with `model.cut` and `model.measure`. The last 12 are known.
+- `mesh.*` works on the mesh that `model.mesh` made, and shows it. Edits never change the scan. Making the mesh anew
+  loses them: `model.mesh` then needs `lose_edits: true`, which also needs `confirm: true`. Ask the person first.
+- A picture's number goes with `model.cut`, `model.measure` and `mesh.select`. The last 12 are known.
 - `scan.new` and `scan.open` refuse to leave a scan that could not be saved, for example with a full disk.
   `discard_unsaved: true` leaves it all the same and needs `confirm: true`.
 - A refusal has a `kind`: `bad` (parameters), `missing` (no such command, scan or picture), `conflict` (not

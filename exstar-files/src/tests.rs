@@ -214,6 +214,37 @@ fn what_is_written_reads_back_the_same() {
 }
 
 #[test]
+fn several_scans_lie_in_their_places() {
+    let folder = Folder::new("several");
+    let turned = Pose { r: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], t: [7.25, -8.0, 1.0 / 3.0] };
+    let views = write::Views { baseline: 160.0, apart: 600.0, known: 2 };
+    let sample = |id: u32| Frame { id, pose: Pose::default(), lens: cameras().lens, depth: vec![300.0 + id as f32; PIXELS], mask: vec![0; PIXELS], markers: Vec::new(), jpeg: None };
+    let cloud = |n: u8| Cloud { frames: u32::from(n), points: (0..n).map(point).collect() };
+    let mut writer = write::Writer::create(&folder.0.join("Both"), settings(false)).unwrap();
+    writer.add(&write::frame(&sample(1), false)).unwrap();
+    writer.end(&cloud(1), &cameras(), &views).unwrap();
+    writer.begin(settings(false), turned).unwrap();
+    writer.add(&write::frame(&sample(1), false)).unwrap();
+    writer.add(&write::frame(&sample(2), false)).unwrap();
+    writer.end(&cloud(2), &cameras(), &views).unwrap();
+    let scans = Group::open(&writer.close().unwrap()).unwrap().scans;
+    assert_eq!(scans.iter().map(|s| s.1).collect::<Vec<_>>(), [Pose::default(), turned]);
+    for (k, (scan, _)) in scans.iter().enumerate() {
+        let name = ["Project1.ir_E10_prj", "Project1_1.ir_E10_prj"][k];
+        assert_eq!((scan.setting("NAME").unwrap().unwrap().as_str(), scan.setting("FRAMES").unwrap().unwrap()), (name, (k + 1).to_string()));
+        let frames = scan.frames().unwrap();
+        assert_eq!((frames.len(), frames.read(k).unwrap().depth[0], scan.cloud().unwrap().points.len()), (k + 1, 301.0 + k as f32, k + 1));
+    }
+    // One that is not finished goes again, with all of its scans.
+    let gone = folder.0.join("Gone");
+    let mut writer = write::Writer::create(&gone, settings(false)).unwrap();
+    writer.end(&cloud(1), &cameras(), &views).unwrap();
+    writer.begin(settings(false), turned).unwrap();
+    drop(writer);
+    assert!(!gone.exists());
+}
+
+#[test]
 fn nothing_there_is_written_over() {
     let folder = Folder::new("over");
     let scan = Folder::new("over-scan");

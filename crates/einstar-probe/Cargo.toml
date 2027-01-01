@@ -1,6 +1,6 @@
 [package]
 name = "einstar-probe"
-version = "0.5.7"
+version = "0.5.9"
 edition = "2024"
 
 [dependencies]

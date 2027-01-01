@@ -18,6 +18,8 @@ use solidcraft_window_gpu::runner::{self, App, Created, Frame, RunOptions};
 
 use crate::calibrate::{self, Desk, Press, Room, Step};
 use crate::camera::{dot, M4, UPRIGHT};
+use crate::chat::Chat;
+use crate::edit;
 use crate::follow::{follow, loader, News};
 use crate::pictures::{advice, Mark, Spot};
 use crate::scene::{grid_step, Colours, Model, Scene};
@@ -28,6 +30,7 @@ use crate::view::{Tool, View};
 use crate::prefs::{self, Prefs};
 use crate::body::Body;
 use crate::navigator::{self, Act, Corner, Navigator};
+use crate::spacemouse::{self, Job};
 use crate::themes::{in_view, readable};
 use crate::{look, make, stickers, Gpu, Host, Marker};
 
@@ -169,6 +172,7 @@ struct Window {
     files: (Sender<Result<Option<String>, String>>, Receiver<Result<Option<String>, String>>),
     saving: bool,
     navigator: Navigator,
+    mouse3d: spacemouse::Mouse,
     /// The card for calibrations is open in place of the settings.
     calibrating: bool,
     /// The card for the mesh is open in place of the settings, and what was chosen on it.
@@ -178,9 +182,25 @@ struct Window {
     adding: Option<Vec<(String, u64)>>,
     places: Places,
     make: make::Settings,
+    /// The card for editing the mesh is open in place of the settings.
+    editing: bool,
+    tools: edit::Tools,
+    /// The mesh is to be made again and would lose its edits; the question is open.
+    losing: bool,
+    /// Brings what is chosen to the graphics card.
+    ask_chosen: Option<Sender<()>>,
+    chosen: Receiver<edit::Loaded>,
+    /// What is wrong with the mesh, as of the version the state told of.
+    flaws: (u64, Vec<edit::Flaw>),
+    choosing: bool,
+    /// When to ask for it again after that failed.
+    choose_again: f64,
     desk: Desk,
     room: Room,
     prefs: Prefs,
+    chat: Chat,
+    /// Something lay over its card.
+    covered: bool,
     settings_width: f32,
     pictures_width: f32,
     /// How high the two cards must be for what is in them.
@@ -208,7 +228,22 @@ impl Window {
             }
             None => (None, channel().1),
         };
+        let (ask_chosen, chosen) = match &drawing {
+            Some(d) => {
+                let (ask, chosen) = edit::loader(host.clone(), ctx.clone(), d.render.device.clone(), d.render.queue.clone());
+                (Some(ask), chosen)
+            }
+            None => (None, channel().1),
+        };
         Window {
+            tools: edit::Tools::new(host.clone(), ctx.clone()),
+            editing: false,
+            flaws: (0, Vec::new()),
+            losing: false,
+            ask_chosen,
+            chosen,
+            choosing: false,
+            choose_again: 0.0,
             news: follow(host.clone(), ctx),
             markers: host.markers(),
             tree: Tree::new(host.clone()),
@@ -243,6 +278,7 @@ impl Window {
             files: channel(),
             saving: false,
             navigator: Navigator::default(),
+            mouse3d: spacemouse::Mouse::default(),
             calibrating: false,
             making: false,
             adding: None,
@@ -251,6 +287,8 @@ impl Window {
             desk: Desk::default(),
             room: Room::default(),
             prefs,
+            chat: Chat::default(),
+            covered: false,
             settings_width: 250.0,
             pictures_width: 270.0,
             settings_height: f32::MAX,
@@ -379,6 +417,9 @@ impl Window {
             self.view.dirty |= status.scan.on != self.status.scan.on || status.phase != self.status.phase || status.scan.range != self.status.scan.range;
             self.view.join(status.some());
             self.take_desk(news.desk);
+            if let Some(chat) = news.chat {
+                self.chat.take(&chat);
+            }
             self.status = status;
             if !self.status.running() {
                 self.big = None;
@@ -419,6 +460,7 @@ impl Window {
             }
             _ => {}
         }
+        self.take_chosen(now);
         while let Ok(result) = self.files.1.try_recv() {
             self.saving = false;
             self.notice = match result {
@@ -426,6 +468,61 @@ impl Window {
                 Err(why) => Some((why, now + 10.0, true)),
             };
         }
+    }
+
+    /// Keeps what is chosen of the mesh as the program has it.
+    fn take_chosen(&mut self, now: f64) {
+        while let Ok(why) = self.tools.refused.try_recv() {
+            // That one was asked for.
+            let bad = !why.starts_with(edit::STOPPED);
+            self.notice = Some((why, now + 5.0, bad));
+        }
+        while let Ok(result) = self.chosen.try_recv() {
+            self.choosing = false;
+            let picked = match result {
+                Some(Err(why)) => {
+                    self.notice = Some((why, now + 10.0, true));
+                    self.choose_again = now + 10.0;
+                    None
+                }
+                other => other.and_then(Result::ok),
+            };
+            if let Some(d) = &mut self.drawing {
+                (d.scene.picked, self.view.dirty) = (picked, true);
+            }
+        }
+        let Some(d) = &mut self.drawing else { return };
+        let edit = self.status.scan.edit.as_ref();
+        if edit.is_none() && d.scene.picked.take().is_some() {
+            self.view.dirty = true;
+        }
+        // Until something is done to the mesh there is nothing to ask for.
+        if let Some(e) = edit && !self.choosing && now >= self.choose_again && d.scene.picked.as_ref().map_or(0, |p| p.version) < e.version {
+            self.choosing = self.ask_chosen.as_ref().is_some_and(|ask| ask.send(()).is_ok());
+        }
+        let version = self.status.scan.edit.as_ref().and_then(|e| e.problems.as_ref()).map_or(0, |p| p.version);
+        if self.flaws.0 != version {
+            self.flaws = (version, if version == 0 { Vec::new() } else { edit::Flaw::list(&self.host.problems()) });
+        }
+        // Without its mesh the card has nothing to work on.
+        if self.editing && !self.status.scan.mesh.as_ref().is_some_and(|m| m.current) {
+            self.leave_editing();
+        }
+    }
+
+    /// Closes the card for editing, and puts its tools away.
+    fn leave_editing(&mut self) {
+        self.editing = false;
+        self.tools.begun = None;
+        if self.view.tool.is_some_and(Tool::chooses) {
+            self.view.pick_up(None);
+        }
+    }
+
+    /// Whether the steps of the mesh are what Undo means now.
+    fn edited(&self) -> bool {
+        let s = &self.status.scan;
+        self.editing || s.mesh.as_ref().is_some_and(|m| m.current && m.shown) && s.edit.as_ref().is_some_and(|e| e.done + e.undone > 0)
     }
 
     fn take_desk(&mut self, desk: Desk) {
@@ -519,6 +616,10 @@ impl Window {
 
     fn act(&mut self, ctx: &egui::Context, what: &str) {
         let now = ctx.input(|i| i.time);
+        // Another card takes its place.
+        if matches!(what, "scan" | "open" | "mesh" | "add" | "calibrate") {
+            self.leave_editing();
+        }
         match what {
             "start" if !self.status.scanner => match self.stake().is_empty() {
                 true => self.host.again(),
@@ -544,6 +645,19 @@ impl Window {
                 self.making = !self.making;
                 (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
             }
+            "edit" if self.editing => self.leave_editing(),
+            "edit" => {
+                self.stop_looking(now);
+                (self.big, self.chooser, self.ticking, self.calibrating, self.making, self.adding) = (None, None, false, false, false, None);
+                self.editing = true;
+                self.view.pick_up(Some(self.tools.tool));
+                if self.status.scan.mesh.as_ref().is_some_and(|m| !m.shown) {
+                    self.send(now, "/result", "mesh");
+                }
+            }
+            "mesh undo" => self.tools.send(edit::Press::Undo),
+            "mesh redo" => self.tools.send(edit::Press::Redo),
+            "mesh delete" => self.tools.send(edit::Press::Delete),
             "add" => {
                 self.big = None;
                 self.stop_looking(now);
@@ -566,6 +680,10 @@ impl Window {
             "save" => {
                 let kind = prefs::KINDS.iter().find(|k| k.0 == self.prefs.save_as()).map_or("ply", |k| k.0);
                 self.act(ctx, kind);
+            }
+            "assistant" => {
+                let (host, notice) = (self.host.clone(), &mut self.notice);
+                self.chat.toggle(ctx, &mut |what, with| tell(&*host, notice, now, what, with));
             }
             "ply" => self.save(ctx, "ply"),
             "stl" => self.save(ctx, "stl"),
@@ -590,7 +708,7 @@ impl Window {
         match id {
             "start" if !self.status.scanner => (can(Do::Connect) && !self.saving, "Looks for the scanner again; the program starts anew for that"),
             "start" if self.desk.step == Step::Work => (false, "The calibration is being worked out"),
-            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" | "mesh" | "add" if self.desk.busy() => (false, "Finish or stop the calibration first"),
+            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" | "mesh" | "edit" | "add" if self.desk.busy() => (false, "Finish or stop the calibration first"),
             "calibrate" if self.status.scan.adding.is_some() => (false, "Finish or leave adding the other scan first"),
             "measure" if self.matching() => (false, "Mark the places on both scans first"),
             "add" if self.status.scan.on => (false, "Pause the scan first"),
@@ -605,6 +723,11 @@ impl Window {
             "mesh" if self.status.scan.on => (false, "Pause the scan first"),
             // Once open it can be closed again.
             "mesh" => (can(Do::Mesh) || self.making, "Makes one clean surface of all that was scanned"),
+            "edit" if !self.editing && !can(Do::Edit) => (false, if self.status.scan.on { "Pause the scan first" } else { "Press Mesh first: this works on the mesh you make" }),
+            "edit" => (true, "Choose parts of the mesh and take them away"),
+            "mesh undo" => (can(Do::Edit) && self.status.scan.edit.as_ref().is_some_and(|e| e.done > 0), ""),
+            "mesh redo" => (can(Do::Edit) && self.status.scan.edit.as_ref().is_some_and(|e| e.undone > 0), ""),
+            "mesh delete" => (self.editing && can(Do::Edit) && self.status.scan.edit.as_ref().is_some_and(|e| e.chosen > 0), ""),
             "cut" => (can(Do::Cut), "Draw around what should go"),
             "uncut" => (can(Do::Uncut), "Brings back what the last cut took away (Ctrl+Z)"),
             "measure" => (can(Do::Measure), "Distance between two points of the model"),
@@ -681,7 +804,15 @@ impl Window {
             };
             let control = Control::Icon { icon: "settings", size: 16.0, enabled: true };
             let mut right = content.right() - t.space_4 - app_bar::control_size(ui.ctx(), control).x;
-            let end = right - t.space_8;
+            let mut end = right - t.space_8;
+            if self.chat.there && self.prefs.now.chat.button {
+                let control = Control::Assistant { state: self.chat.sign(), open: self.chat.open };
+                let mut x = end - app_bar::control_size(ui.ctx(), control).x;
+                end = x - t.space_8;
+                if item(ui, &mut x, "assistant", control, "The assistant: ask it, or have it work the program (Ctrl+Shift+A)").clicked() {
+                    chosen = Some("assistant".to_string());
+                }
+            }
             if item(ui, &mut right, "preferences icon", control, "Preferences (Ctrl+,)").clicked() {
                 chosen = Some("preferences".to_string());
             }
@@ -767,7 +898,7 @@ impl Window {
                 group(
                     "Model",
                     "cut",
-                    self.status.scan.make.iter().map(|_| button("mesh", "Mesh", "mesh", self.making)).chain([
+                    self.status.scan.make.iter().flat_map(|_| [button("mesh", "Mesh", "mesh", self.making), button("edit", "Edit", "edit", self.editing)]).chain([
                         button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)),
                         button("uncut", &uncut, "undo", false),
                         button("measure", "Measure", "measure", self.view.tool == Some(Tool::Measure)),
@@ -1020,19 +1151,73 @@ impl Window {
         let (mut back, mut pressed) = (false, false);
         let s = &self.status.scan;
         let (ready, job) = (self.status.can(Do::Mesh) && !self.desk.busy(), s.job.as_ref().filter(|j| j.0.contains("mesh")).map(|j| j.1));
+        let edits = s.edit.as_ref().map_or(0, |e| e.done);
+        self.losing &= edits > 0 && ready;
+        let mut answer = None;
         left_card(ui, bounds, ["mesh", "Mesh", "mesh"], (&mut self.settings_width, &mut self.settings_height), |ui| {
             back = back_button(ui);
-            pressed = make::panel(ui, &mut self.make, s.mesh.as_ref(), s.spacing, ready, job);
+            if self.losing {
+                answer = edit::losing(ui, edits);
+            } else {
+                pressed = make::panel(ui, &mut self.make, s.mesh.as_ref(), s.spacing, ready, job);
+            }
         });
-        if pressed {
-            self.send_with(now, "/mesh", "", Value::Object(self.make.clone()).to_string().as_bytes());
+        if pressed && edits > 0 {
+            self.losing = true;
+        } else if pressed || answer == Some(true) {
+            let mut settings = self.make.clone();
+            if answer.is_some() {
+                settings.insert("lose_edits".into(), Value::Bool(true));
+            }
+            self.send_with(now, "/mesh", "", Value::Object(settings).to_string().as_bytes());
         }
+        self.losing &= answer.is_none() && !back;
         self.making = !back;
+    }
+
+    /// The card that works on the mesh.
+    fn edit(&mut self, ui: &mut Ui, bounds: Rect) {
+        let (mut back, mut press, mut tool) = (false, None, self.view.tool);
+        let e = self.status.scan.edit.clone().unwrap_or_default();
+        let ready = self.status.can(Do::Edit);
+        left_card(ui, bounds, ["edit", "Edit mesh", "edit"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+            back = back_button(ui);
+            press = ui.add_enabled_ui(ready, |ui| edit::panel(ui, &mut self.tools, &e, &mut tool)).inner;
+        });
+        if tool != self.view.tool {
+            self.view.pick_up(tool);
+        }
+        if let Some(press) = press {
+            self.tools.send(press);
+        }
+        if back {
+            self.leave_editing();
+        }
+    }
+
+    /// Hands on what the tools for the mesh did in the 3D view.
+    fn choose(&mut self) {
+        let (painted, pressed) = (std::mem::take(&mut self.view.painted), self.view.pressed.take());
+        // Only the mesh itself can be chosen from, not the points.
+        if !self.status.can(Do::Edit) || !self.status.scan.mesh.as_ref().is_some_and(|m| m.shown) {
+            return;
+        }
+        if !painted.is_empty() {
+            self.tools.paint(&painted, std::mem::take(&mut self.view.begins), self.view.away);
+        }
+        if let (Some(at), Some(tool)) = (pressed, self.view.tool) {
+            self.tools.press(tool, at, self.view.away);
+        }
     }
 
     fn pictures(&mut self, ui: &mut Ui, bounds: Rect) {
         let mut width = self.pictures_width;
         let mut height = self.pictures_height;
+        // Small while the assistant is under them.
+        let small = self.chat.open;
+        if small {
+            width = self.chat.width;
+        }
         let options = WorkspaceOptions { id: "pictures", title: "Live pictures", icon: "camera", bounds: snug(bounds, height), fill_height: false, compact: false, editor: false, enabled: true, header_actions: None, move_command: "" };
         let mut pointed = None;
         Panel::workspace(ui, options, &mut "right".to_string(), &mut width, |ui| {
@@ -1042,7 +1227,8 @@ impl Window {
                     return;
                 }
                 let (whole, gap) = (ui.available_width(), Tokens::get().space_8);
-                for pair in [&PICTURES[..1], &PICTURES[1..2], &PICTURES[2..]] {
+                let rows: &[&[(usize, &str)]] = if small { &[&PICTURES[..2], &PICTURES[2..]] } else { &[&PICTURES[..1], &PICTURES[1..2], &PICTURES[2..]] };
+                for &pair in rows {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         let wide = ((whole + gap) / pair.len() as f32 - gap).floor();
@@ -1064,7 +1250,50 @@ impl Window {
             });
         });
         self.pointed = pointed;
-        (self.pictures_width, self.pictures_height) = (width, height);
+        self.pictures_height = height;
+        *if small { &mut self.chat.width } else { &mut self.pictures_width } = width;
+    }
+
+    /// The assistant, with the live pictures over it while there are any.
+    fn assistant(&mut self, ui: &mut Ui, bounds: Rect) {
+        let now = ui.input(|i| i.time);
+        let mut place = bounds;
+        // The card needs room for a whole question, and for the warning under the message box.
+        let pictures = self.pictures_height.min(bounds.height() * 0.5).min(bounds.height() - 420.0);
+        if self.status.running() && pictures >= 100.0 {
+            self.pictures(ui, Rect::from_min_max(bounds.min, pos2(bounds.right(), bounds.top() + pictures)));
+            place.min.y += pictures;
+        } else {
+            self.pointed = None;
+        }
+        self.chat.view = self.view.seen();
+        let (host, notice) = (self.host.clone(), &mut self.notice);
+        let mut width = self.chat.width;
+        let chat = std::cell::RefCell::new((&mut self.chat, false));
+        let mut buttons = |ui: &mut Ui| {
+            let mut chat = chat.borrow_mut();
+            chat.1 |= chat.0.buttons(ui);
+        };
+        let options = WorkspaceOptions { id: "assistant", title: "Assistant", icon: "assistant", bounds: place, fill_height: true, compact: false, editor: false, enabled: true, header_actions: Some(&mut buttons), move_command: "" };
+        let mut tell = |what: &str, with: Value| tell(&*host, notice, now, what, with);
+        Panel::workspace(ui, options, &mut "right".to_string(), &mut width, |ui| chat.borrow_mut().0.panel(ui, &mut tell));
+        let (chat, close) = chat.into_inner();
+        if let Some(at) = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }) {
+            chat.touched = place.contains(at);
+        }
+        chat.width = width;
+        // Once the edge is let go of.
+        if chat.moved() && !ui.input(|i| i.pointer.any_down()) {
+            chat.remember(&mut tell);
+        }
+        if close {
+            chat.toggle(ui.ctx(), &mut tell);
+        }
+    }
+
+    /// How wide the cards on the right are.
+    fn right_width(&self) -> f32 {
+        if self.chat.open { self.chat.width } else { self.pictures_width }
     }
 
     fn picture(&self, ui: &mut Ui, k: usize, label: &str, width: f32) -> egui::Response {
@@ -1304,7 +1533,7 @@ impl Window {
     fn strip(&mut self, ui: &mut Ui, bounds: Rect) {
         let t = Tokens::get();
         let now = ui.input(|i| i.time);
-        let job = self.status.scan.job.clone();
+        let job = self.status.job().cloned();
         let mut cancel = false;
         Panel::bottom_strip(ui, "strip", bounds, STRIP, |ui| {
             let rect = ui.max_rect().shrink2(vec2(t.space_8, 0.0));
@@ -1312,6 +1541,10 @@ impl Window {
             let hint = match self.view.tool {
                 _ if self.calibrating && self.desk.guide.is_some() => "Drag to turn the drawing",
                 Some(Tool::Cut) => "Draw around what should go; it is cut right through. Right-drag turns, Esc ends",
+                Some(Tool::Brush) => "Paint to choose, Ctrl takes away. Right-drag turns, wheel zooms",
+                Some(Tool::Lasso) => "Draw around what you want, Ctrl takes away. Right-drag turns",
+                Some(Tool::Area | Tool::Piece) => "Press a place to choose, Ctrl takes away. Drag still turns",
+                Some(Tool::Bridge) => "Press two places at the edge of a hole. Drag still turns",
                 Some(Tool::Match) => "Press the same places on both scans. Drag still turns",
                 Some(Tool::Measure) => "Press two points of the model. Drag still turns, Esc ends",
                 None => "Drag to turn, wheel to zoom, middle-drag to move",
@@ -1388,7 +1621,19 @@ impl Window {
             self.prefs.facts.spacing = self.status.scan.spacing;
             self.prefs.facts.calibration = self.desk.in_use();
         }
+        if std::mem::take(&mut self.chat.wants) {
+            self.prefs.show_assistant(&self.status);
+        }
+        // Lent to its page.
+        std::mem::swap(&mut self.chat, &mut self.prefs.chat);
         let (asks, ask) = self.prefs.show(ctx);
+        std::mem::swap(&mut self.chat, &mut self.prefs.chat);
+        for (what, with) in std::mem::take(&mut self.prefs.told) {
+            tell(&*self.host, &mut self.notice, now, &what, with);
+        }
+        // Also when another page is shown, however one got there.
+        let (host, notice) = (self.host.clone(), &mut self.notice);
+        self.chat.settings_left(ctx, &mut |what, with| tell(&*host, notice, now, what, with));
         for (path, query) in asks.sent {
             self.send(now, path, &query);
         }
@@ -1438,10 +1683,94 @@ impl Window {
         }
     }
 
+    /// The cap of the 3D mouse and its buttons.
+    fn cap(&mut self, ctx: &egui::Context, now: f64) {
+        let open = self.prefs.open();
+        let (set, cap) = self.prefs.mouse3d();
+        if !open {
+            cap.wizard = None;
+        }
+        let push = self.mouse3d.frame(ctx, set, cap);
+        // There is nothing to move while a picture of the scanner fills the view, and nothing may
+        // while a line is being drawn.
+        let here = self.big.is_none() && !(self.calibrating && self.desk.guide.is_some()) && !self.view.drawing();
+        if let Some(d) = &self.drawing {
+            self.view.drive(push.filter(|_| here), &d.scene, now);
+        }
+        // In the settings a press finds the button in the list instead.
+        if self.busy(ctx) || !ctx.input(|i| i.focused) {
+            return;
+        }
+        let (set, cap) = self.prefs.mouse3d();
+        let Some((ids, key)) = cap.device.as_ref().map(|d| d.0).zip(cap.key()) else { return };
+        let jobs = set.jobs_of(&key, ids);
+        let wanted: Vec<Job> = cap.taps.iter().filter_map(|n| jobs.get(&n).copied()).collect();
+        for job in wanted {
+            self.job(ctx, job, here, now);
+        }
+    }
+
+    fn job(&mut self, ctx: &egui::Context, job: Job, here: bool, now: f64) {
+        let fit = self.prefs.navigator().fit;
+        let side = match job {
+            Job::Top => [0.0, 0.0, 1.0],
+            Job::Bottom => [0.0, 0.0, -1.0],
+            Job::Front => [0.0, -1.0, 0.0],
+            Job::Back => [0.0, 1.0, 0.0],
+            Job::Left => [-1.0, 0.0, 0.0],
+            Job::Right => [1.0, 0.0, 0.0],
+            Job::Corner => [1.0, -1.0, 1.0],
+            _ => [0.0; 3],
+        };
+        match job {
+            Job::Nothing => {}
+            Job::Scan => self.press(ctx, "scan"),
+            Job::Undo => self.press(ctx, "uncut"),
+            Job::Save => self.press(ctx, "save"),
+            Job::Preferences => self.prefs.open_page(&self.status, "prefs:page:SpaceMouse"),
+            Job::NoTurn => {
+                let set = self.prefs.mouse3d().0;
+                set.no_turn = !set.no_turn;
+                let what = if set.no_turn { "The SpaceMouse moves the view and no longer turns it" } else { "The SpaceMouse turns the view again" };
+                self.notice = Some((what.into(), now + 3.0, false));
+            }
+            _ if !here => {}
+            // Places are being marked on two scans, which these would end.
+            Job::Scanner | Job::PutAway if self.matching() => {}
+            Job::Fit => self.view.fit(now),
+            Job::Home => self.view.home(now),
+            Job::Scanner => self.view.hold(!self.view.held),
+            Job::PutAway => self.view.pick_up(None),
+            Job::Lean => self.view.turn_by([0.0, 0.0, std::f64::consts::FRAC_PI_2], fit, now),
+            _ => self.view.snap(side, fit, now),
+        }
+    }
+
+    /// Something is being typed or asked, or a window of its own is open.
+    fn busy(&self, ctx: &egui::Context) -> bool {
+        // Also while the project's card asks something: a button of the SpaceMouse must not act behind the question.
+        self.asking.is_some() || self.tree.asks() || self.desk.busy() || self.prefs.open() || ui_kit::Menu::any_open(ctx) || ctx.memory(|m| m.focused().is_some())
+    }
+
+    /// Does what a key or a button stands for, or says why not.
+    fn press(&mut self, ctx: &egui::Context, id: &'static str) {
+        match self.command(id) {
+            (true, _) => self.act(ctx, id),
+            // The kind of file that was chosen may not be possible yet.
+            (false, why) if id == "save" && self.status.can(Do::Save) && !self.saving => self.notice = Some((why.into(), ctx.input(|i| i.time) + 6.0, true)),
+            _ => {}
+        }
+    }
+
     /// Keys for what is done most often, unless something is being typed or asked.
     fn keys(&mut self, ctx: &egui::Context) {
         use egui::{Event, Key, Modifiers};
-        if self.asking.is_some() || self.desk.busy() || self.prefs.open() || ui_kit::Menu::any_open(ctx) || ctx.memory(|m| m.focused().is_some()) {
+        let shift = Modifiers { shift: true, ..Modifiers::COMMAND };
+        let asked = self.asking.is_some() || self.tree.asks();
+        if self.chat.there && !asked && ctx.input_mut(|i| i.consume_key(shift, Key::A)) {
+            self.act(ctx, "assistant");
+        }
+        if asked || self.busy(ctx) {
             return;
         }
         // Exactly these, and once: holding Space must not scan and pause in turn, and Alt+Space is
@@ -1449,14 +1778,26 @@ impl Window {
         let pressed = |with: Modifiers, wanted: Key| {
             ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, repeat: false, modifiers, .. } if *key == wanted && modifiers.matches_exact(with))))
         };
-        let all = [(Modifiers::NONE, Key::Space, "scan"), (Modifiers::COMMAND, Key::O, "open"), (Modifiers::COMMAND, Key::Comma, "preferences"), (Modifiers::COMMAND, Key::S, "save"), (Modifiers::COMMAND, Key::Z, "uncut")];
-        if let Some(id) = all.into_iter().find(|k| pressed(k.0, k.1)).map(|k| k.2) {
-            match self.command(id) {
-                (true, _) => self.act(ctx, id),
-                // The kind of file that was chosen may not be possible yet.
-                (false, why) if id == "save" && self.status.can(Do::Save) && !self.saving => self.notice = Some((why.into(), ctx.input(|i| i.time) + 6.0, true)),
-                _ => {}
+        for (key, by) in [(Key::OpenBracket, 0.8), (Key::CloseBracket, 1.25)] {
+            if self.view.tool == Some(Tool::Brush) && pressed(Modifiers::NONE, key) {
+                self.tools.wider(by);
             }
+        }
+        let all = [
+            (Modifiers::NONE, Key::Space, "scan"),
+            (Modifiers::COMMAND, Key::O, "open"),
+            (Modifiers::COMMAND, Key::Comma, "preferences"),
+            (Modifiers::COMMAND, Key::S, "save"),
+            (Modifiers::COMMAND, Key::Z, if self.edited() { "mesh undo" } else { "uncut" }),
+            (Modifiers::COMMAND, Key::Y, "mesh redo"),
+            (Modifiers::COMMAND | Modifiers::SHIFT, Key::Z, "mesh redo"),
+            (Modifiers::NONE, Key::Delete, "mesh delete"),
+        ];
+        // Nor does someone mean a scan who talks to the assistant and types on beside its box.
+        let other = self.chat.open && self.chat.touched;
+        let all = all.into_iter().filter(|k| !other || !matches!(k.2, "scan" | "mesh delete"));
+        if let Some(id) = all.into_iter().find(|k| pressed(k.0, k.1)).map(|k| k.2) {
+            self.press(ctx, id);
         }
     }
 
@@ -1571,6 +1912,9 @@ impl Window {
         }
         if self.tree.bringing {
             (self.chooser, self.ticking, self.calibrating, self.making, self.adding) = (None, false, false, false, None);
+            if self.editing {
+                self.leave_editing();
+            }
         }
         out.rest.unwrap_or(bounds)
     }
@@ -1668,6 +2012,17 @@ impl Window {
             p.add(Shape::closed_line(self.view.outline.clone(), beside));
             p.add(Shape::closed_line(self.view.outline.clone(), Stroke::new(2.0, blue)));
         }
+        // How far the brush reaches.
+        if let Some(over) = self.view.over.filter(|_| self.view.tool == Some(Tool::Brush))
+            && let Some(middle) = self.view.on_screen(over)
+            && let Some(edge) = self.view.on_screen(std::array::from_fn(|k| over[k] + axes.right[k] * self.tools.radius))
+        {
+            p.circle_stroke(middle, middle.distance(edge), Stroke::new(3.0, Color32::from_black_alpha(60)));
+            p.circle_stroke(middle, middle.distance(edge), Stroke::new(1.25, Color32::WHITE));
+        }
+        if let Some(from) = self.tools.begun.and_then(|b| self.view.on_screen(b)) {
+            p.circle(from, 5.0, blue, Stroke::new(1.5, Color32::WHITE));
+        }
         let at: Vec<Pos2> = self.view.ends.iter().filter_map(|e| self.view.on_screen(*e)).collect();
         if let ([a, b], Some(d)) = (&at[..], self.view.distance_between()) {
             p.line_segment([*a, *b], beside);
@@ -1689,6 +2044,47 @@ impl Window {
         }
         for a in at {
             p.circle(a, 5.0, blue, Stroke::new(1.5, Color32::WHITE));
+        }
+    }
+
+    /// Rings what is wrong with the mesh; a press on one repairs it.
+    fn mark_flaws(&mut self, ui: &mut Ui) {
+        let Some(scene) = self.drawing.as_ref().map(|d| &d.scene) else { return };
+        if !self.editing || !self.status.scan.mesh.as_ref().is_some_and(|m| m.shown) {
+            return;
+        }
+        let (axes, can) = (self.view.camera.axes(), self.status.can(Do::Edit));
+        let away = |p: [f64; 3]| -dot(std::array::from_fn(|k| p[k] - self.view.camera.target[k]), axes.back);
+        let mut pressed = None;
+        for flaw in &self.flaws.1 {
+            let Some(at) = self.view.on_screen(flaw.at) else { continue };
+            let edge = self.view.on_screen(std::array::from_fn(|k| flaw.at[k] + axes.right[k] * flaw.mm * if flaw.kind == edit::Kind::Hole { 0.16 } else { 0.5 }));
+            let radius = edge.map_or(7.0, |e| e.distance(at)).clamp(7.0, 60.0);
+            // Behind the surface it is fainter, and cannot be pressed.
+            let hidden = self.view.pick(at, scene).is_some_and(|p| away(p) < away(flaw.at) - flaw.mm.max(2.0));
+            let color = match flaw.kind {
+                _ if flaw.failed => Color32::from_rgb(160, 164, 172),
+                edit::Kind::Hole => Color32::from_rgb(110, 172, 235),
+                edit::Kind::Bad => Color32::from_rgb(232, 104, 92),
+                edit::Kind::Loose => Color32::from_rgb(226, 140, 200),
+            };
+            if hidden {
+                ui.painter().circle_stroke(at, radius, Stroke::new(1.0, color.gamma_multiply(0.35)));
+                continue;
+            }
+            // Large holes are pressed in the middle, so that the tools still reach their rim.
+            let place = Rect::from_center_size(at, vec2(1.0, 1.0) * (2.0 * radius.min(12.0)));
+            let over = ui.interact(place, Id::unique(("flaw", flaw.id)), if can { Sense::click() } else { Sense::hover() });
+            let wide = if over.hovered() { 2.5 } else { 1.5 };
+            ui.painter().circle_stroke(at, radius, Stroke::new(wide + 1.5, Color32::from_black_alpha(70)));
+            ui.painter().circle_stroke(at, radius, Stroke::new(wide, color));
+            ui.painter().circle_filled(at, 2.5, color);
+            if over.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(flaw.tip()).clicked() && !flaw.failed {
+                pressed = Some(flaw.id);
+            }
+        }
+        if let Some(id) = pressed {
+            self.tools.repair(id);
         }
     }
 
@@ -1746,9 +2142,16 @@ impl Window {
             ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
         }
         self.marks(ui);
+        self.mark_flaws(ui);
+        if self.view.tool.is_some_and(Tool::chooses) {
+            self.choose();
+        }
         if let Some(cut) = outline {
             // Of the model that the outline was drawn on; there may be a newer one already.
             let version = self.shown_version();
+            if self.view.tool == Some(Tool::Lasso) {
+                return self.tools.round(&cut, version, self.view.away);
+            }
             let body = json!({ "view": cut.view, "outline": cut.points, "version": version }).to_string();
             self.send_with(now, "/cut", "", body.as_bytes());
         }
@@ -2008,6 +2411,16 @@ fn card<R>(ui: &Ui, id: &'static str, rect: Rect, surface: Surface, add: impl Fn
     shown.inner
 }
 
+/// Has the program do what was pressed in the assistant's card, or says why it did not.
+fn tell(host: &dyn Host, notice: &mut Option<(String, f64, bool)>, now: f64, what: &str, with: Value) -> bool {
+    let done = host.chat_do(what, with);
+    let good = done.is_ok();
+    if let Err(why) = done {
+        *notice = Some((why, now + 6.0, true));
+    }
+    good
+}
+
 /// Writes a file beside its place first, so that an unfinished one never replaces an old one.
 fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut part = path.as_os_str().to_owned();
@@ -2021,6 +2434,7 @@ fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 impl App for Window {
     fn on_exit(&mut self) {
+        self.chat.instruct(&mut |what, with| self.host.chat_do(what, with).is_ok());
         self.host.closing(self.told.as_deref());
     }
 
@@ -2028,6 +2442,8 @@ impl App for Window {
         window_chrome::release_press_taken_by_os(ctx, raw);
         window_chrome::release_stale_input(ctx, raw);
         window_chrome::collapse_pointer_motion(ctx, raw);
+        let (set, cap) = self.prefs.mouse3d();
+        self.mouse3d.sift(set, cap, &mut raw.events);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &Frame<'_>) {
@@ -2044,6 +2460,25 @@ impl App for Window {
             }
         }
         self.preferences(&ctx, now);
+        self.chat.model = self.status.scan.model.is_some();
+        // A question counts as read only while nothing lies over it.
+        let over = self.prefs.open() || self.asking.is_some() || self.tree.asks() || Menu::any_open(&ctx) || egui::Popup::is_any_open(&ctx);
+        let covered = !self.chat.open || over || ctx.input(|i| i.viewport().focused == Some(false));
+        // Also in the first frame after it: there may have been none for a while.
+        if std::mem::replace(&mut self.covered, covered) || covered {
+            self.chat.unread(now);
+        }
+        {
+            // Before any card can take them for its own.
+            let (host, notice) = (self.host.clone(), &mut self.notice);
+            let mut tell = |what: &str, with: Value| tell(&*host, notice, now, what, with);
+            self.chat.keys(&ctx, !covered, &mut tell);
+            self.chat.wishes = self.prefs.now.chat;
+            if self.prefs.started() {
+                self.chat.begin(&mut tell);
+            }
+        }
+        self.cap(&ctx, now);
         let whole = ctx.content_rect();
         // On whole pixels, so that the picture is not smeared.
         let ppp = ctx.pixels_per_point();
@@ -2052,7 +2487,7 @@ impl App for Window {
         let ribbon = Rect::from_min_size(space.min + vec2(SHELL_GAP, SHELL_GAP), vec2(space.width() - 2.0 * SHELL_GAP, RIBBON));
         let cards = Rect::from_min_max(pos2(space.left(), ribbon.bottom() + SHELL_GAP), pos2(space.right(), space.bottom() - STRIP - SHELL_GAP));
         // What the cards leave free.
-        let free = Rect::from_min_max(cards.min + vec2(self.settings_width + 2.0 * SHELL_GAP, 0.0), cards.max - vec2(self.pictures_width + 2.0 * SHELL_GAP, SHELL_GAP));
+        let free = Rect::from_min_max(cards.min + vec2(self.settings_width + 2.0 * SHELL_GAP, 0.0), cards.max - vec2(self.right_width() + 2.0 * SHELL_GAP, SHELL_GAP));
         let left = if self.desk.busy() { cards } else { self.project(ui, cards) };
         let set = self.prefs.navigator();
         let (corner, half) = (set.corner, set.half());
@@ -2099,9 +2534,14 @@ impl App for Window {
             () if self.tree.bringing => self.bring(ui, left),
             () if self.calibrating => self.calibration(ui, left),
             () if self.making => self.mesh(ui, left),
+            () if self.editing => self.edit(ui, left),
             () => self.settings(ui, left),
         }
-        self.pictures(ui, cards);
+        if self.chat.open {
+            self.assistant(ui, cards);
+        } else {
+            self.pictures(ui, cards);
+        }
         if !guided {
             self.navigation(ui, free.center_bottom(), now);
         }

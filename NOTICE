@@ -34,4 +34,5 @@ libeinstar (https://github.com/hardparking/libeinstar)
 AprilTag (family 36h11)
   The patterns of the numbered tags. BSD-2-Clause. crates/einstar-probe/LICENSE-apriltag.
 
-All other Rust packages are listed in Cargo.lock, each under its own licence.
+All other Rust packages are listed in Cargo.lock. tools/licences.ps1 collects the licence texts of everything that is
+built into the program; each release has them in THIRD-PARTY-LICENSES.txt.

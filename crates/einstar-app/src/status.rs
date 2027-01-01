@@ -73,6 +73,8 @@ pub struct Scan {
     /// What the next mesh would be made with; None if this program makes none.
     pub make: Option<Map<String, Value>>,
     pub mesh: Option<Mesh>,
+    /// What was done to the mesh, and what is chosen of it.
+    pub edit: Option<crate::edit::Edit>,
     /// The scanner lies still, so the scan waits by itself.
     pub resting: bool,
     /// Where the scan should be better was asked for, and is shown as soon as it is found.
@@ -128,6 +130,7 @@ pub enum Do {
     Measure,
     Gaps,
     Mesh,
+    Edit,
     Add,
     Result,
     Table,
@@ -199,6 +202,7 @@ impl Status {
                 adds: s.get("adding").is_some(),
                 adding: adding(&s["adding"]),
                 make: s["make"].as_object().cloned(),
+                edit: crate::edit::Edit::read(&s["edit"]),
                 mesh: s["mesh"].as_object().map(|m| Mesh {
                     settings: m.get("settings").and_then(Value::as_object).cloned().unwrap_or_default(),
                     detail: number(&s["mesh"]["detail_mm"]),
@@ -245,6 +249,11 @@ impl Status {
         self.scan.model.is_some() && self.scan.frames == 0 && !self.scan.on
     }
 
+    /// What is being worked on for a while, and the share of it that is done.
+    pub fn job(&self) -> Option<&(String, f64)> {
+        self.scan.job.as_ref().or_else(|| self.scan.edit.as_ref()?.long.as_ref())
+    }
+
     pub fn can(&self, what: Do) -> bool {
         let s = &self.scan;
         let (busy, saved) = (s.job.is_some(), s.saved.is_some());
@@ -266,6 +275,7 @@ impl Status {
             Do::Measure | Do::Save => model.is_some(),
             Do::Uncut => s.cuts > 0,
             Do::Mesh => !busy && !s.on && s.make.is_some() && s.frames > 0,
+            Do::Edit => !busy && !s.on && s.edit.as_ref().is_some_and(|e| e.long.is_none()) && s.mesh.as_ref().is_some_and(|m| m.current),
             Do::Result => !self.shown(),
             Do::Table => (s.table || s.no_table) && !self.shown(),
             Do::Holes => !s.points && !self.shown(),
@@ -298,7 +308,7 @@ impl Status {
         } else if s.on {
             all.push(format!("A scan is running. It stops; its {} frames are saved.", s.frames));
         }
-        if let Some((what, _)) = &s.job {
+        if let Some((what, _)) = self.job() {
             all.push(format!("\u{201c}{what}\u{201d} is not finished. It will have to start again."));
         }
         if s.cuts > 0 {

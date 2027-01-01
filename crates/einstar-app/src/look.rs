@@ -46,6 +46,8 @@ const MASTERS: &[(&str, &str)] = &[
     ("cut", "<circle cx='17' cy='48' r='8' $/><circle cx='47' cy='48' r='8' $/><path d='M22 41L44 6M42 41L20 6' stroke='Y' stroke-width='6'/>"),
     // A body of triangles.
     ("mesh", "<path d='M32 6L56 20L56 46L32 59L8 46L8 20Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='A'/><path d='M32 6L56 20L56 46L32 59L8 46L8 20ZM32 6L32 59M8 20L32 32L56 20M8 46L32 32L56 46' stroke='Y' stroke-width='3.5'/>"),
+    // A brush over a surface.
+    ("edit", "<path d='M4 50L20 38L60 46L44 60Z' fill='B'/><path d='M12 48C18 40 30 40 34 48C28 54 18 54 12 48Z' fill='Y'/><path d='M24 34L48 4L58 12L32 40Z' fill='A'/><path d='M24 34L32 40L22 46Z' fill='Z'/>"),
     ("undo", "<path d='M12 24L38 24C60 24 60 52 38 52L22 52' %/><path d='M24 8L6 24L24 40Z' fill='L'/>"),
     ("redo", "<path d='M52 24L26 24C4 24 4 52 26 52L42 52' %/><path d='M40 8L58 24L40 40Z' fill='L'/>"),
     ("measure", "<path d='M6 24L58 24L58 46L6 46Z' fill='A'/><path d='M14 24L14 34M23 24L23 31M32 24L32 34M41 24L41 31M50 24L50 34' stroke='I' stroke-width='4'/><path d='M10 12L54 12' stroke='Y' stroke-width='4'/><path d='M14 5L4 12L14 19ZM50 5L60 12L50 19Z' fill='Y'/>"),
@@ -64,9 +66,15 @@ const MASTERS: &[(&str, &str)] = &[
     ("keys", "<path d='M6 16L58 16L58 48L6 48Z' %/><path d='M15 26L18 26M26 26L29 26M37 26L40 26M47 26L50 26M20 38L44 38' %/>"),
     ("settings", "<path d='M6 18L58 18M6 46L58 46' %/><circle cx='22' cy='18' r='8' fill='L'/><circle cx='42' cy='46' r='8' fill='L'/>"),
     ("help", "<circle cx='32' cy='32' r='26' $/><path d='M23 25C23 13 41 13 41 25C41 33 32 32 32 40' %/><circle cx='32' cy='48' r='3.5' fill='L'/>"),
+    // Three axes, and the cap of a 3D mouse on its foot.
     ("axes", "<path d='M28 38L28 12M28 38L50 50M28 38L10 50' %/><path d='M19 16L28 3L37 16ZM44 56L60 56L52 42ZM8 42L0 56L16 56Z' fill='L'/>"),
+    ("puck", "<path d='M14 24C14 14 50 14 50 24L46 40L18 40Z' fill='B'/><path d='M14 22C14 12 50 12 50 22C50 32 14 32 14 22Z' fill='A'/><path d='M8 46L56 46L60 56L4 56Z' fill='L'/>"),
     ("close", "<path d='M14 14L50 50M50 14L14 50' %/>"),
     ("plus", "<path d='M32 10L32 54M10 32L54 32' %/>"),
+    // Someone speaks, and a small star for what it can do.
+    ("assistant", "<path d='M8 12L56 12L56 46L30 46L18 58L18 46L8 46Z' fill='A'/><path d='M32 17L35 26L44 29L35 32L32 41L29 32L20 29L29 26Z' fill='Y'/>"),
+    ("send", "<path d='M32 54L32 12M14 30L32 12L50 30' %/>"),
+    ("shield", "<path d='M32 6L54 14L54 32C54 46 44 54 32 59C20 54 10 46 10 32L10 14Z' $/><path d='M32 20L32 36' stroke='Y' stroke-width='6'/><circle cx='32' cy='45' r='3.5' fill='Y'/>"),
     ("dots", "<circle cx='12' cy='32' r='5' fill='L'/><circle cx='32' cy='32' r='5' fill='L'/><circle cx='52' cy='32' r='5' fill='L'/>"),
     ("chevron", "<path d='M14 24L32 42L50 24' %/>"),
     ("chevron_right", "<path d='M24 14L42 32L24 50' %/>"),

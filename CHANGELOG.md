@@ -1,5 +1,37 @@
 # Changes
 
+## 0.5.9 (1 January 2027)
+
+- SpaceMouse: the cap moves and turns the 3D view while the window is in front, as in SolidCraft. It is noticed by
+  itself when you connect it; the driver of 3Dconnexion is not needed. Preferences has a page for it: speed, the way and
+  the speed of each axis, a level horizon, what each button does, and setting it right when the view creeps.
+- For agents and the coming project tree: the scans of an EXStar group can be opened each by itself with its place,
+  and several scans saved as one EXStar group. Nothing of it shows in the window yet.
+
+## 0.5.8 (1 January 2027)
+
+- An assistant in the window: write to Claude Code or another agent on this computer, under your own sign-in, and
+  it works the program while you hold the scanner. It asks you in its panel before the lights go on and before
+  anything is replaced, unless you choose "Do everything". Stop ends at once what it is doing. Claude Code can use
+  nothing but this program; other agents keep their own tools, and the panel says so.
+- The assistant also works with an API key of your own from Anthropic, without any other program. Windows keeps the key
+  in its Credential Manager; it is never shown again, can be removed, and is sent to Anthropic only.
+- Its panel opens with the button at the top right. In Preferences > Assistant: which agent starts, what may be done
+  without asking for each of them, what is always allowed, the key, and instructions of your own.
+- The mesh can be edited: choose parts of it by painting, drawing around them, or pressing a flat place or a loose
+  piece, then delete them. Every edit can be undone and done again, also after closing and opening the scan. The
+  scan itself never changes. Making the mesh again asks first, as the edits go with the old one.
+- Find problems marks every hole, bad spot and loose bit of the mesh. Press a mark to repair it, or repair all in
+  one step. Holes that are more than 100 mm around stay open unless you press them, as the scan may end there.
+  A long repair shows how far it is and can be cancelled; the mesh is then as it was before.
+- Erase and fill takes away a bump, a sticker or a scar you chose, and the surface around it goes on there. New
+  surface can follow the curve or the slope around it, or go straight across. A bridge splits a long hole in two.
+- Small pieces chooses all loose pieces under a size, so that you see what goes before you delete it.
+- Compare a scan with a model of how the thing should be, from an STL, OBJ, PLY or 3MF file: it is laid on the scan
+  by its shape, and the scan shows in colours how far it is off, with the numbers beside it and a page to save as
+  PDF. Where it is not sure how the model lies it gives no numbers, but asks. In the browser page and for agents;
+  the window follows.
+
 ## 0.5.7 (1 January 2027)
 
 - Projects: a project puts several scans together, such as the parts of something big, like the components of an

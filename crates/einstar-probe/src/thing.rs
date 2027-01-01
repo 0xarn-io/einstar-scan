@@ -221,6 +221,11 @@ impl Thing {
         }
     }
 
+    /// It is not clear what belongs to the object and what stood beside it.
+    pub fn mixed(&self) -> bool {
+        self.mixed
+    }
+
     /// The pixels of a frame that show it.
     pub fn seen(&self, surface: &Surface, pose: &Pose) -> Vec<bool> {
         let ([f, cx, cy], w) = (surface.lens, surface.size.0);

@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 
 use crate::calibrate;
 use crate::calibration::Calibration;
+use crate::commands::Editing;
 use crate::capture::{self, AutoExposure, Before, Frame, Signal, HEIGHT, WIDTH};
 use crate::coach::{self, Hint};
 use crate::cover::Cover;
@@ -30,6 +31,7 @@ use crate::markers::Ticked;
 use crate::marks::Count;
 use crate::parts::{Model, ASIDE};
 use crate::both::Adding;
+use crate::compare::Comparing;
 use crate::refine::Report;
 use crate::thin::{self, Thin};
 use crate::{depth, scan, server, Link};
@@ -157,10 +159,16 @@ pub struct Joining {
     pub fits: bool,
     /// It is to be shown instead of the points or the live surface.
     pub show_mesh: bool,
+    /// What is chosen on it and was done to it. Goes with it.
+    pub editing: Editing,
     /// Another scan is being added to this one, and someone has to say how they fit.
     pub adding: Option<Adding>,
     /// That is what the work there is now is for.
     pub putting: bool,
+    /// That is what the work there is now is for.
+    pub matching: bool,
+    /// The scan is compared with a reference.
+    pub comparing: Option<Comparing>,
 }
 
 impl Joining {
@@ -184,10 +192,15 @@ impl Joining {
         self.made.as_ref().filter(|_| self.show_mesh && self.mesh_current()).map(|m| &m.model)
     }
 
-    /// What is to be drawn: two scans being put together, the mesh, else the points or the
-    /// live surface.
+    /// What comparing has to show, as long as the scan is still the one that was compared.
+    fn compared(&self) -> Option<&Arc<Model>> {
+        self.comparing.as_ref().filter(|c| c.shown && c.current(self)).map(|c| c.model())
+    }
+
+    /// What is to be drawn: two scans being put together, a comparison, the mesh, else the
+    /// points or the live surface.
     pub fn drawn(&self) -> Option<&Arc<Model>> {
-        self.adding.as_ref().map(|a| &a.models[a.look]).or(self.the_mesh()).or(self.model.as_ref())
+        self.adding.as_ref().map(|a| &a.models[a.look]).or(self.compared()).or(self.the_mesh()).or(self.model.as_ref())
     }
 
     /// The model is one that EXStar made. There are no frames to it, so it cannot be built
@@ -215,7 +228,7 @@ impl Joining {
         self.drop_mesh();
         self.until = None;
         self.opening = false;
-        (self.adding, self.putting) = (None, false);
+        (self.adding, self.putting, self.comparing) = (None, false, None);
         self.tasks.clear();
         self.cancel = self.job.is_some();
     }
@@ -228,13 +241,19 @@ impl Joining {
     /// The same for a mesh, which can be newer than the model it was made of.
     pub fn drop_mesh(&mut self) {
         self.first = self.made.take().map_or(self.first, |m| self.first.max(m.model.version + 1));
-        (self.fits, self.show_mesh) = (false, false);
+        (self.fits, self.show_mesh, self.editing) = (false, false, self.editing.next());
     }
 
     /// What was drawn on this version of the model still fits the one there is. The mesh has a
     /// number of its own, and fits as long as the frames are where they were.
     pub fn stands(&self, version: u64) -> bool {
         (self.turned.max(self.first)..ASIDE).contains(&version) || self.fits && self.made.as_ref().is_some_and(|m| m.model.version == version)
+            || self.comparing.as_ref().is_some_and(|c| c.current(self) && c.stands(version))
+    }
+
+    /// The work that is going on or waiting is for a comparison.
+    pub fn comparison(&self) -> bool {
+        self.busy() && self.matching
     }
 
     /// Some work on a saved scan is going on or waiting.
@@ -457,9 +476,12 @@ impl Shared {
                 opening: false,
                 made: None,
                 adding: None,
+                comparing: None,
+                matching: false,
                 putting: false,
                 fits: false,
                 show_mesh: false,
+                editing: Editing::default(),
             },
             listed: 0,
             desk: calibrate::Desk::default(),

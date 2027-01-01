@@ -158,7 +158,7 @@ pub fn add(first: &Path, second: &Path, told: Option<&(Place, [Pose; 2])>, scans
 
 /// Dots as a model to look at, each list with its place and a colour instead of its own. They
 /// are `apart`, and drawn so big that they hide the far side, where nobody means to press.
-fn drawing(lists: &[(&[Dot], Pose, Option<[u8; 3]>)], apart: f64) -> Arc<Model> {
+pub fn drawing(lists: &[(&[Dot], Pose, Option<[u8; 3]>)], apart: f64) -> Arc<Model> {
     let points: Vec<([f32; 3], (u32, u32))> = lists.iter().flat_map(|(dots, place, color)| dots.iter().map(move |d| {
         let [r, g, b] = color.unwrap_or_else(|| d.color.map_or([175; 3], |c| c.map(|v| v.round() as u8))).map(u32::from);
         (place.apply(d.at).map(|v| v as f32), (folded(mul(&place.r, d.facing).map(|v| v as f32)), r | g << 8 | b << 16))
@@ -193,18 +193,17 @@ fn ways(first: &Side, second: &Side, progress: Progress) -> Result<Ways, String>
     if let Some(fit) = dots {
         return Ok(Ways { fits: vec![fit], how: "stickers", doubt: None });
     }
-    let mut fits = pair.places();
+    let fits = pair.places();
     if !progress("Finding how they fit", 1.0) {
         return Err(STOPPED.into());
     }
-    let best = fits.first().ok_or("The two scans have nothing in common")?;
-    if let Some(doubt) = first.thing.doubt().or(second.thing.doubt()).or(best.doubt()) {
+    // No reason to give up: someone may still see how they fit.
+    let best = fits.first().map_or(Some("The two scans have nothing in common"), Fit::doubt);
+    if let Some(doubt) = first.thing.doubt().or(second.thing.doubt()).or(best) {
         return Ok(Ways { fits: Vec::new(), how: "shape", doubt: Some(doubt) });
     }
-    // Another way with less in common can still be the right one, when it is as clean: both
-    // sides of an object may look the same.
-    let (least, clean) = (ALIKE * best.score(), CLEAN * best.clean());
-    fits.retain(|f| f.doubt().is_none() && (f.score() > least || f.clean() > clean));
+    let mut fits = alike(fits);
+    fits.retain(|f| f.doubt().is_none());
     // One tag may have been moved, but not to where the shape fits by chance.
     if let (true, Some((pose, ..))) = (fits.len() > 1, tags) {
         let by_tag = fits.iter().position(|f| pair.between(&f.pose, &pose) < 10.0);
@@ -216,8 +215,17 @@ fn ways(first: &Side, second: &Side, progress: Progress) -> Result<Ways, String>
     Ok(Ways { fits, how: "shape", doubt })
 }
 
+/// Those that fit about as well as the first one, which has to be the best. Another way with
+/// less in common can still be the right one, when it is as clean: both sides of an object may
+/// look the same.
+pub fn alike(mut fits: Vec<Fit>) -> Vec<Fit> {
+    let Some((least, clean)) = fits.first().map(|best| (ALIKE * best.score(), CLEAN * best.clean())) else { return fits };
+    fits.retain(|f| f.score() > least || f.clean() > clean);
+    fits
+}
+
 /// The place by which the second ones of these points come to lie on the first ones.
-fn by_points(points: &[(Vec3, Vec3)]) -> Result<Pose, String> {
+pub fn by_points(points: &[(Vec3, Vec3)]) -> Result<Pose, String> {
     let minus = |a: Vec3, b: Vec3| -> Vec3 { std::array::from_fn(|k| a[k] - b[k]) };
     let size = |v: Vec3| v.iter().map(|x| x * x).sum::<f64>().sqrt();
     // Seen from three points: the first one's place and the directions to the others.
@@ -524,6 +532,11 @@ pub mod tests {
         let same = fit(&a, &b, &mut |_, _| true).unwrap();
         let refused = join(&a, &b, &Place::Found, &scans, &mut |_, _| true).unwrap_err();
         let none = fit(&a, &wrong, &mut |_, _| true).unwrap();
+        // Next to nothing to go by is a question, too, and no error.
+        let (one, mut two) = (Side::open(&a, &mut |_, _| true).unwrap(), Side::open(&b, &mut |_, _| true).unwrap());
+        two.thing.spots.truncate(1);
+        let nothing = ways(&one, &two, &mut |_, _| true).unwrap();
+        assert!(nothing.fits.is_empty() && nothing.doubt.is_some());
         // Any of its ways will do when someone chose it.
         let m: Vec<f64> = same["ways"][1]["place"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
         let pose = Pose { r: std::array::from_fn(|i| std::array::from_fn(|j| m[j * 4 + i])), t: [m[12], m[13], m[14]] };

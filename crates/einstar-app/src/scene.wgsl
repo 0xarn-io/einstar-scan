@@ -84,6 +84,16 @@ fn unpacked(corner: vec4u) -> Corner {
 }
 @fragment fn mesh_color(in: Corner) -> @location(0) vec4f { return lit(in.color, normalize(in.normal)); }
 
+// What is chosen: the same surface in another colour, a little nearer to the eye than what it
+// lies on, and more so where that is drawn coarser.
+@vertex fn chosen(@location(0) corner: vec4u, @builtin(instance_index) detail: u32) -> Corner {
+    var out = unpacked(corner);
+    let nearer = out.at + scene.view * vec4f(scene.back.xyz * scene.size.w * 0.25 * f32(1u << (detail * 2)), 0);
+    if (nearer.w > 0) { out.at.z = nearer.z / nearer.w * out.at.w; }
+    return out;
+}
+@fragment fn chosen_color(in: Corner) -> @location(0) vec4f { return vec4f(lit(vec3f(0.96, 0.66, 0.22), normalize(in.normal)).rgb, 0.72); }
+
 // ---- The latest depth picture: every six vertices are one of its squares, as two triangles.
 @group(1) @binding(0) var depth: texture_2d<u32>;
 @group(1) @binding(1) var colors: texture_2d<f32>;

@@ -160,13 +160,7 @@ impl Model {
                 if cloud {
                     return vec![Part::new(0, tile.iter().map(|t| mesh.corners[t.1 as usize]).collect(), Vec::new())];
                 }
-                let mut triangles: Vec<[u32; 3]> = tile.iter().map(|t| mesh.triangles[t.1 as usize]).collect();
-                let mut used: Vec<u32> = triangles.iter().flatten().copied().collect();
-                used.sort_unstable();
-                used.dedup();
-                triangles.iter_mut().flatten().for_each(|i| *i = used.binary_search(i).expect("listed above") as u32);
-                let corners: Vec<Corner> = used.iter().map(|&i| mesh.corners[i as usize]).collect();
-                cut(0, &corners, &triangles, &mut vec![NONE; corners.len()])
+                cut_up(&mesh.corners, tile.iter().map(|t| mesh.triangles[t.1 as usize]).collect())
             })
             .collect();
         let parts: BTreeMap<u32, Arc<Part>> = (0..).zip(made.into_iter().flatten()).map(|(k, p)| (k, Arc::new(Part { key: k, stamp: u64::from(k) + 1, ..p }))).collect();
@@ -175,10 +169,30 @@ impl Model {
             epoch: now(),
             spacing,
             level,
-            bounds: bounds(&parts, mesh.corners.len(), spacing, &level),
+            bounds: bounds(parts.values(), mesh.corners.len(), spacing, &level),
             corners: mesh.corners.len(),
             triangles: mesh.triangles.len(),
             parts: parts.into_values().collect(),
+            whole: mesh.into(),
+            ..Self::default()
+        }
+    }
+
+    /// This one after an edit: `new` takes the place of the parts with the same keys and has
+    /// higher stamps than all there were; `mesh` is all of it in one piece.
+    pub fn edited(&self, new: Vec<Arc<Part>>, mesh: Mesh, version: u64) -> Self {
+        let keys: BTreeSet<u32> = new.iter().map(|p| p.key).collect();
+        let parts: Vec<Arc<Part>> = self.parts.iter().filter(|p| !keys.contains(&p.key)).cloned().chain(new).collect();
+        Model {
+            version,
+            epoch: self.epoch,
+            spacing: self.spacing,
+            level: self.level,
+            bounds: bounds(parts.iter(), mesh.corners.len(), self.spacing, &self.level),
+            corners: mesh.corners.len(),
+            triangles: mesh.triangles.len(),
+            parts,
+            stickers: self.stickers.clone(),
             whole: mesh.into(),
             ..Self::default()
         }
@@ -411,6 +425,16 @@ fn edges(draft: &Draft) -> Vec<(u32, Edge)> {
     out
 }
 
+/// Cuts some triangles of a mesh into parts, which hold them one after the other.
+pub fn cut_up(corners: &[Corner], mut triangles: Vec<[u32; 3]>) -> Vec<Part> {
+    let mut used: Vec<u32> = triangles.iter().flatten().copied().collect();
+    used.sort_unstable();
+    used.dedup();
+    triangles.iter_mut().flatten().for_each(|i| *i = used.binary_search(i).expect("listed above") as u32);
+    let corners: Vec<Corner> = used.iter().map(|&i| corners[i as usize]).collect();
+    cut(0, &corners, &triangles, &mut vec![NONE; corners.len()])
+}
+
 /// Cuts a mesh into parts with few enough corners. `number` has room for a number per corner,
 /// all of them NONE before and after.
 fn cut(key: u32, corners: &[Corner], triangles: &[[u32; 3]], number: &mut [u32]) -> Vec<Part> {
@@ -521,7 +545,7 @@ impl Part {
         Part { key, stamp: 0, span, corners, triangles, coarser, fewer }
     }
 
-    fn gone(key: u32, stamp: u64) -> Self {
+    pub fn gone(key: u32, stamp: u64) -> Self {
         Part { key, stamp, span: [[0; 3]; 2], corners: Vec::new(), triangles: Vec::new(), coarser: Default::default(), fewer: [0; 2] }
     }
 }
@@ -650,7 +674,7 @@ impl Parts {
             epoch: self.epoch,
             spacing,
             level,
-            bounds: bounds(&self.parts, corners, spacing, &level),
+            bounds: bounds(self.parts.values(), corners, spacing, &level),
             corners,
             triangles,
             parts,
@@ -779,11 +803,11 @@ fn judge(tiles: &mut BTreeMap<u32, Tile>, again: &[u32], least: u32) -> Vec<u32>
 }
 
 /// Where most of the model is; a few far bits should not decide what is shown.
-fn bounds(parts: &BTreeMap<u32, Arc<Part>>, corners: usize, spacing: f64, level: &Pose) -> Option<[[f64; 3]; 2]> {
+fn bounds<'a>(parts: impl Iterator<Item = &'a Arc<Part>>, corners: usize, spacing: f64, level: &Pose) -> Option<[[f64; 3]; 2]> {
     let every = corners / 20_000 + 1;
     let mut some = Vec::new();
     let mut skip = 0;
-    for part in parts.values() {
+    for part in parts {
         some.extend(part.corners.iter().skip(skip).step_by(every).map(|c| level.apply(position(c, spacing))));
         // On at the same pace in the next part.
         skip = (skip + every - part.corners.len() % every) % every;

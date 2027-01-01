@@ -1,5 +1,6 @@
 //! The view compass's axis ends and the area around them that takes the pointer. From SolidCraft
-//! (`crates/look/src/compass.rs`, MIT OR Apache-2.0), unchanged below this line.
+//! (`crates/look/src/compass.rs`, MIT OR Apache-2.0), unchanged below this line but for how dark the
+//! disc under a letter is.
 use egui::{Pos2, Stroke, pos2};
 use solidcraft_theme::Tokens;
 
@@ -17,6 +18,8 @@ pub fn axis_tip_scaled(painter: &egui::Painter, c: Pos2, name: &str, d: [f64; 3]
         t.axis_z
     };
     let positive = !name.starts_with('-');
+    // In some themes the letter would hardly show on the axis's own colour.
+    let col = if positive { crate::themes::readable(col, t.on_accent, 3.3) } else { col };
     let light = t.panel.r() > 128;
     // Positive shafts are the full axis colour; negative ones are a dimmed tint (and any end
     // pointing away from the viewer dims further).

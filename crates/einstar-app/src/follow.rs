@@ -4,6 +4,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::sync::Arc;
 
 use egui::ColorImage;
+use serde_json::Value;
 
 use crate::calibrate::Desk;
 use crate::camera::M4;
@@ -23,6 +24,8 @@ pub struct News {
     pub spots: Vec<Spot>,
     pub place: Option<M4>,
     pub desk: Desk,
+    /// What is new about the assistant.
+    pub chat: Option<Value>,
 }
 
 pub struct Seen {
@@ -40,6 +43,8 @@ pub fn follow(host: Arc<dyn Host>, ctx: egui::Context) -> Receiver<News> {
     std::thread::spawn(move || {
         let mut pictures = Pictures::default();
         let (mut after, mut phase, mut seen) = (0, String::new(), None);
+        // What was last heard of the assistant; None while there is none.
+        let mut heard: Option<u64> = None;
         loop {
             let next = host.next(after);
             after = next.seq;
@@ -77,6 +82,13 @@ pub fn follow(host: Arc<dyn Host>, ctx: egui::Context) -> Receiver<News> {
             seen = status.seen;
             now.status = status;
             now.desk = Desk::read(&host.calibration());
+            let said = next.state["chat"]["seq"].as_u64();
+            if said > heard || (said.is_none() && heard.is_some()) {
+                let chat = said.map_or(Value::Null, |_| host.chat(heard.unwrap_or(0)));
+                // It may have gone on since; what is asked for next time is only what came later.
+                heard = said.map(|n| chat["seq"].as_u64().unwrap_or(n));
+                now.chat = Some(chat);
+            }
             if out.send(now).is_err() {
                 return;
             }

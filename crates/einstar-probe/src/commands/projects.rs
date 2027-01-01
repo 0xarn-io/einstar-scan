@@ -46,7 +46,7 @@ fn resting(env: &Env) -> Result<(), Refusal> {
     if j.on {
         return no(Kind::Conflict, "Scanning is on. Pause first", "scan.pause");
     }
-    if j.busy() || j.baking.is_some() { no(Kind::Conflict, BUSY, super::WAIT) } else { Ok(()) }
+    if j.busy() || j.editing.busy() || j.baking.is_some() { no(Kind::Conflict, BUSY, super::WAIT) } else { Ok(()) }
 }
 
 /// Leaves the scan that is open for an empty one in this project, or in none. The thread that
@@ -57,7 +57,7 @@ fn clear(env: &Env, project: Option<String>) -> Result<u64, Refusal> {
     let mut done = Ok(0);
     env.shared.update(|s| {
         // Things may have changed since `resting`.
-        done = if s.joining.on || s.joining.busy() { no(Kind::Conflict, BUSY, super::WAIT) } else { leave(s, &Value::Null).map(|_| 0) };
+        done = if s.joining.on || s.joining.busy() || s.joining.editing.busy() { no(Kind::Conflict, BUSY, super::WAIT) } else { leave(s, &Value::Null).map(|_| 0) };
         if done.is_ok() {
             super::begin(s);
             s.joining.project = project;

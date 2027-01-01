@@ -1,6 +1,6 @@
 [package]
 name = "einstar-app"
-version = "0.5.7"
+version = "0.5.9"
 edition = "2024"
 description = "The scanner's native window, built on SolidCraft's interface kit"
 
@@ -17,3 +17,7 @@ solidcraft-ui-kit = { path = "../../vendor/solidcraft/crates/ui-kit" }
 solidcraft-theme = { path = "../../vendor/solidcraft/crates/theme" }
 solidcraft-ui-text = { path = "../../vendor/solidcraft/crates/ui-text" }
 solidcraft-window-gpu = { path = "../../vendor/solidcraft/crates/window-gpu" }
+
+[target.'cfg(windows)'.dependencies]
+hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_HumanInterfaceDevice", "Win32_Devices_Properties", "Win32_Foundation"] }

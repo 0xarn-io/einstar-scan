@@ -12,8 +12,9 @@ use solidcraft_ui_kit::prefs_appearance_themes;
 use solidcraft_ui_kit::prefs_window::{self, HostPage, Labels, Options, Page};
 use solidcraft_ui_kit::{self as ui_kit, theme_files, Button, Icon, Slider};
 
+use crate::chat::{Chat, Wishes};
 use crate::status::Status;
-use crate::{make, navigator, pages, stickers, themes, Marker};
+use crate::{make, navigator, pages, spacemouse, stickers, themes, Marker};
 
 /// Where the labels of a page begin their fields.
 const LABELS: f32 = 150.0;
@@ -44,6 +45,9 @@ pub struct Values {
     markers: Vec<String>,
     mesh: make::Settings,
     navigator: navigator::Settings,
+    /// The assistant's card.
+    pub chat: Wishes,
+    mouse3d: spacemouse::Settings,
 }
 
 impl Default for Values {
@@ -65,6 +69,8 @@ impl Default for Values {
             markers: Vec::new(),
             mesh: Map::new(),
             navigator: navigator::Settings::default(),
+            chat: Wishes::default(),
+            mouse3d: spacemouse::Settings::default(),
         }
     }
 }
@@ -93,7 +99,7 @@ impl Values {
         let look = serde_json::to_value(&self.look).unwrap_or_default();
         let all = |v: &Values, look: Value| {
             json!({ "look": look, "theme_options": v.options, "view": v.view, "grid": v.grid, "wheel_back": v.wheel_back, "reopen": v.reopen, "save_as": v.save_as, "detail_mm": v.detail, "range_mm": v.range,
-                "points": v.points, "sounds": v.sounds, "color": v.color, "brightness": v.brightness, "mesh": v.mesh, "navigator": v.navigator.write() })
+                "points": v.points, "sounds": v.sounds, "color": v.color, "brightness": v.brightness, "mesh": v.mesh, "navigator": v.navigator.write(), "assistant": v.chat.write(), "mouse3d": v.mouse3d.write() })
         };
         let usual = all(born, serde_json::to_value(&born.look).unwrap_or_default());
         let Value::Object(mut now) = all(self, look) else { return Map::new() };
@@ -121,6 +127,7 @@ impl Values {
         if let Some(sounds) = &mut self.sounds {
             flag("sounds", sounds);
         }
+        self.chat.read(&v["assistant"]);
         self.view = v["view"].as_u64().filter(|n| *n < 3).map_or(self.view, |n| n as usize);
         if let Some(kind) = v["save_as"].as_str().filter(|k| KINDS.iter().any(|kind| kind.0 == *k)) {
             self.save_as = kind.into();
@@ -134,6 +141,7 @@ impl Values {
             self.mesh.clone_from(mesh);
         }
         self.navigator.read(&v["navigator"]);
+        self.mouse3d.read(&v["mouse3d"]);
     }
 
     /// What new scans are to begin with, if that is otherwise than in `was`.
@@ -216,7 +224,12 @@ pub struct Prefs {
     /// The mesh that new ones begin with was set.
     pub mesh_set: bool,
     pub facts: Facts,
+    /// The 3D mouse that is there.
+    pub cap: spacemouse::Cap,
     ask: Option<Ask>,
+    /// The assistant, while the window is drawn, and what was pressed on its page.
+    pub chat: Chat,
+    pub told: Vec<(String, Value)>,
     /// The theme that is on.
     worn: Option<(String, AppearanceSettings, BTreeMap<String, themes::Chosen>, usize)>,
     /// What the system's own frame of the window was last told to look like.
@@ -316,8 +329,26 @@ const PAGES: &[Page<Prefs>] = &[
         // The scan that was kept for it stays, to choose it again.
         p.now.navigator = navigator::Settings { body: p.now.navigator.body.clone(), ..p.born.navigator.clone() };
     }),
+    // What was set for a device stays.
+    page("puck", "einstar.mouse3d", None, "prefs:page:SpaceMouse", mouse3d, |p| p.now.mouse3d = p.now.mouse3d.restored()),
     page("folder", "einstar.files", Some("einstar.keep"), "prefs:page:Files", files, |p| p.now.save_as = p.born.save_as.clone()),
+    // Last, as it is left out while the program has no assistant.
+    page("assistant", "einstar.assistant", Some("einstar.extend"), ASSISTANT, assistant, |p| {
+        p.now.chat = p.born.chat;
+        p.told.extend(p.chat.usual_permissions());
+    }),
 ];
+const ASSISTANT: &str = "prefs:page:Assistant";
+
+fn assistant(ui: &mut Ui, p: &mut Prefs) {
+    let Prefs { chat, told, now, .. } = p;
+    ui_kit::settings_page(ui, |ui| {
+        chat.settings(ui, &mut now.chat, &mut |what, with| {
+            told.push((what.into(), with));
+            true
+        });
+    });
+}
 
 fn general(ui: &mut Ui, p: &mut Prefs) {
     ui_kit::settings_page(ui, |ui| {
@@ -420,7 +451,10 @@ fn keys(ui: &mut Ui, p: &mut Prefs) {
                     (&["Space"], "Scan or pause"),
                     (&["Ctrl", "O"], "Open a saved scan"),
                     (&["Ctrl", "S"], "Save the model"),
-                    (&["Ctrl", "Z"], "Undo the last cut"),
+                    (&["Ctrl", "Z"], "Undo the last cut, or the last edit of the mesh"),
+                    (&["Ctrl", "Y"], "Do the edit of the mesh again"),
+                    (&["Delete"], "Delete what is chosen on the mesh"),
+                    (&["[", "]"], "Smaller and larger brush"),
                     (&["Ctrl", ","], "Preferences"),
                     (&["Ctrl", "+"], "Larger window contents"),
                     (&["Ctrl", "-"], "Smaller window contents"),
@@ -435,6 +469,10 @@ fn navigation(ui: &mut Ui, p: &mut Prefs) {
     if pages::navigation(ui, LABELS, &mut p.now.navigator) {
         p.ask = Some(Ask::UseScan);
     }
+}
+
+fn mouse3d(ui: &mut Ui, p: &mut Prefs) {
+    pages::mouse3d(ui, LABELS, &mut p.now.mouse3d, &mut p.cap);
 }
 
 fn files(ui: &mut Ui, p: &mut Prefs) {
@@ -566,6 +604,11 @@ impl Prefs {
         }
     }
 
+    /// Opens it where the assistant is set up.
+    pub fn show_assistant(&mut self, s: &Status) {
+        self.open_page(s, ASSISTANT);
+    }
+
     /// Draws the window. Returns what to ask of the program, as what is set there shows at once.
     pub fn show(&mut self, ctx: &egui::Context) -> (Asks, Option<Ask>) {
         // The keys for larger and smaller work without the window, too.
@@ -577,7 +620,9 @@ impl Prefs {
             sidebar_footer: None,
             above_page: None,
         };
-        prefs_window::show(ctx, self, PAGES, &options, |_| ());
+        let pages = if self.chat.there { PAGES } else { &PAGES[..PAGES.len() - 1] };
+        self.window.section = self.window.section.min(pages.len() - 1);
+        prefs_window::show(ctx, self, pages, &options, |_| ());
         let mut ask = self.ask.take();
         // That leaves the window, which has to agree with what is set.
         if ask == Some(Ask::Calibrate) && prefs_window::press(self, PAGES, prefs_window::Button::Ok).is_err() {
@@ -669,6 +714,11 @@ impl Prefs {
 
     pub fn navigator(&mut self) -> &mut navigator::Settings {
         &mut self.now.navigator
+    }
+
+    /// What is set for the 3D mouse, and the one that is there.
+    pub fn mouse3d(&mut self) -> (&mut spacemouse::Settings, &mut spacemouse::Cap) {
+        (&mut self.now.mouse3d, &mut self.cap)
     }
 
     pub fn save_as(&self) -> &str {
@@ -825,6 +875,9 @@ mod tests {
         p.read(Value::Null);
         p.follow(&fresh());
         p.toggle(&fresh());
+        // So that all there is to set can be read.
+        p.now.navigator.solid = true;
+        p.cap.device = Some(((0x256f, 0xc63a), "made up".into()));
         let (mut lost, mut seen) = (Vec::new(), std::collections::BTreeSet::new());
         for theme in themes::tests::all().chain(["system"]) {
             p.now.look.theme = theme.into();
@@ -850,9 +903,6 @@ mod tests {
                         let pair = format!("({:?} on {:?})", t.form_primary, t.selected_bg);
                         let kits = |what: &String| {
                             what.contains("\" 2.") && what.ends_with(&pair) || page == 1 && (what.starts_with("\"Built in") || what.starts_with("\"OK\""))
-                                // The Navigation page came in beside the themes: three of its words are faint (a letter on
-                                // an axis, a choice that is off, a note). Its own session makes them clearer.
-                                || page == 7
                         };
                         seen.extend(themes::tests::words(&drawn).into_iter().filter(|_| page == 1));
                         lost.extend(themes::tests::vanished(&drawn, 3.0).into_iter().filter(|what| !kits(what)).map(|what| format!("{theme}, page {page}: {what}")));
@@ -865,6 +915,31 @@ mod tests {
         // Nothing is offered that does nothing here.
         assert!(!seen.iter().any(|w| w.starts_with("Import")), "{seen:?}");
         assert!(lost.is_empty(), "{} words vanish:\n{}", lost.len(), lost.join("\n"));
+    }
+
+    #[test]
+    fn the_page_of_the_3d_mouse_draws_without_one_and_while_it_is_set_right() {
+        crate::look::install();
+        let ctx = egui::Context::default();
+        crate::look::fonts(&ctx);
+        let mut p = Prefs::default();
+        p.read(Value::Null);
+        p.follow(&fresh());
+        p.open_page(&fresh(), "prefs:page:SpaceMouse");
+        for there in [false, true] {
+            if there {
+                p.cap.device = Some(((0x046d, 0xc62b), "made up".into()));
+                p.cap.calibrate();
+            }
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 2400.0))), ..Default::default() };
+                let drawn = ctx.run_ui(input, |ui| {
+                    p.wear(&ui.ctx().clone());
+                    p.show(&ui.ctx().clone());
+                });
+                assert!(!drawn.shapes.is_empty());
+            }
+        }
     }
 
     #[test]

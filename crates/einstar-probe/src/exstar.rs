@@ -1,8 +1,9 @@
 //! Opens projects of EXStar, the scanner's own program, and saves scans as such. The files
 //! themselves are the business of the crate `exstar-files`; EXStar's are only ever read.
 //!
-//! A project can be opened in two ways. `import` makes a scan of our own from its frames,
-//! which can be refined and continued like any other. `finished` takes the mesh EXStar made
+//! A project can be opened in three ways. `import` makes one scan of our own from its frames,
+//! which can be refined and continued like any other. `import_each` makes one of each scan in
+//! the project, and tells where it lies. `finished` takes the mesh EXStar made
 //! of it, to look at, measure and save.
 
 use std::path::{Path, PathBuf};
@@ -113,15 +114,35 @@ fn photo(jpeg: &[u8], levels: &[[u8; 256]; 3]) -> Option<Vec<u8>> {
 
 /// One scan of a project, ready to be read.
 struct Part {
+    /// What EXStar calls it, mostly `Project1` or so.
+    name: String,
     frames: files::Frames,
+    /// Its own, but no finer than `FINEST`.
+    spacing: f64,
     /// The project's space from the scan's.
     place: Pose,
     camera: Camera,
     /// Whether that is really where the colour camera was.
     seen: bool,
-    /// Frames in the scans before it, and the highest number they can have.
-    before: usize,
-    number: u32,
+}
+
+/// The scans of a project, each with its place in it.
+fn parts(file: &Path) -> Result<Vec<Part>, String> {
+    files::Group::open(file)?.scans.into_iter().map(|(project, place)| {
+        if !sound(&place) {
+            return Err("the project does not say where its scans belong".into());
+        }
+        let frames = project.frames()?;
+        let spacing = project.setting("DIS")?.and_then(|v| v.parse::<f64>().ok()).map_or(FINEST, |own| own.max(FINEST));
+        // Without colour it is not needed, so it may be missing.
+        let color = project.calibration().ok().and_then(|c| Some((c.color.lens, c.color_from_depth()?))).filter(|(lens, seat)| lens[0] > 0.0 && lens[1] > 0.0 && sound(seat));
+        let seen = color.is_some();
+        let ([fx, fy, cx, cy], seat) = color.unwrap_or(([1.0, 1.0, 0.0, 0.0], files::Pose::default()));
+        // EXStar has already straightened its photos.
+        let camera = Camera { fx, fy, cx, cy, dist: [0.0; 5], r: seat.r, t: seat.t };
+        let name = project.file("x").file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        Ok(Part { name, frames, spacing, place: ours(&place), camera, seen })
+    }).collect()
 }
 
 /// What the scan will be called: folders of EXStar are mostly called `ProjectGroup_1` or so,
@@ -150,34 +171,71 @@ fn extent(points: &mut [[f32; 3]]) -> Option<(Vec3, Vec3)> {
 /// to look for. Also says what became of it.
 pub fn import(file: &Path, scans: &Path, whole: bool, markers: &Ticked, progress: Progress) -> Result<(PathBuf, Value), String> {
     away_from_exstar(&std::path::absolute(scans).map_err(|e| format!("{}: {e}", scans.display()))?)?;
-    let group = files::Group::open(file)?;
-    let mut parts: Vec<Part> = Vec::new();
-    let mut problems = Vec::new();
-    let mut spacing = FINEST;
-    for (project, place) in &group.scans {
-        if !sound(place) {
-            return Err("the project does not say where its scans belong".into());
-        }
-        let frames = project.frames()?;
-        problems.extend(frames.problem.clone());
-        if let Some(own) = project.setting("DIS")?.and_then(|v| v.parse::<f64>().ok()) {
-            spacing = spacing.max(own);
-        }
-        // Without colour it is not needed, so it may be missing.
-        let color = project.calibration().ok().and_then(|c| Some((c.color.lens, c.color_from_depth()?))).filter(|(lens, seat)| lens[0] > 0.0 && lens[1] > 0.0 && sound(seat));
-        let seen = color.is_some();
-        let ([fx, fy, cx, cy], seat) = color.unwrap_or(([1.0, 1.0, 0.0, 0.0], files::Pose::default()));
-        let (before, number) = match parts.last() {
-            Some(p) => (p.before + p.frames.len(), p.number + last_number(&p.frames)?),
-            None => (0, 0),
-        };
-        // EXStar has already straightened its photos.
-        let camera = Camera { fx, fy, cx, cy, dist: [0.0; 5], r: seat.r, t: seat.t };
-        parts.push(Part { frames, place: ours(place), camera, seen, before, number });
+    let parts = parts(file)?;
+    if parts.iter().all(|p| p.frames.is_empty()) {
+        return Err(NO_FRAMES.into());
     }
+    bring(&parts, scans, &name(file), whole, markers, progress).map(|(dir, _, report)| (dir, report))
+}
+
+const NO_FRAMES: &str = "this project has no frames, only what EXStar made of them";
+const NOTHING: &str = "the frames of this project show nothing";
+const NOWHERE: &str = "the project does not say where its frames belong";
+
+/// Makes a scan of our own of each scan in a project, in a folder of its own in `folder`. With
+/// each comes what EXStar calls it, and its place: from the space its poses are in to the one
+/// that all scans of the project share. It fits the poses as they are saved now: opening or
+/// refining the scan may shift them, and whoever keeps the place has to follow that. All or
+/// nothing: unless all goes well, none stays. Those with nothing to show are left out, and the
+/// report says which and why.
+#[allow(dead_code)] // Until projects open groups.
+pub fn import_each(file: &Path, folder: &Path, whole: bool, markers: &Ticked, progress: Progress) -> Result<(Vec<(PathBuf, String, Pose)>, Value), String> {
+    away_from_exstar(&std::path::absolute(folder).map_err(|e| format!("{}: {e}", folder.display()))?)?;
+    let mut parts = parts(file)?;
     let all: usize = parts.iter().map(|p| p.frames.len()).sum();
     if all == 0 {
-        return Err("this project has no frames, only what EXStar made of them".into());
+        return Err(parts.iter().find_map(|p| p.frames.problem.clone()).unwrap_or(NO_FRAMES.into()));
+    }
+    let (mut made, mut reports, mut left_out): (Vec<(PathBuf, String, Pose)>, _, _) = (Vec::new(), Vec::new(), Vec::new());
+    let mut before = 0;
+    for part in &mut parts {
+        let (n, place) = (part.frames.len(), std::mem::take(&mut part.place));
+        let share = |here: f64| (before as f64 + here * n as f64) / all as f64;
+        // Each in a space of its own.
+        let done = if n == 0 { Err(NOTHING.into()) } else { bring(std::slice::from_ref(part), folder, &part.name, whole, markers, &mut |what, here| progress(what, share(here))) };
+        match done {
+            Ok((dir, middle, mut report)) => {
+                report["name"] = json!(part.name);
+                reports.push(report);
+                made.push((dir, part.name.clone(), place.after(&middle.inverse()).cleaned()));
+            }
+            Err(e) if e == NOTHING || e == NOWHERE => left_out.push(json!({ "name": part.name, "why": part.frames.problem.as_ref().unwrap_or(&e) })),
+            Err(e) => {
+                made.iter().for_each(|m| frames::discard(&m.0));
+                return Err(e);
+            }
+        }
+        before += n;
+    }
+    if made.is_empty() {
+        return Err(left_out[0]["why"].as_str().unwrap_or(NOTHING).into());
+    }
+    Ok((made, json!({ "scans": reports, "left_out": left_out })))
+}
+
+/// Makes one scan called `name` from the frames of these. Also gives how far everything was
+/// moved to lie in the middle of the grid.
+fn bring(parts: &[Part], scans: &Path, name: &str, whole: bool, markers: &Ticked, progress: Progress) -> Result<(PathBuf, Pose, Value), String> {
+    let mut problems: Vec<String> = parts.iter().filter_map(|p| p.frames.problem.clone()).collect();
+    let mut spacing = parts.iter().map(|p| p.spacing).fold(FINEST, f64::max);
+    // For each the frames in those before it, and the highest number they can have.
+    let (mut first, mut all, mut number) = (Vec::new(), 0, 0);
+    for (k, p) in parts.iter().enumerate() {
+        first.push((all, number));
+        all += p.frames.len();
+        if k + 1 < parts.len() {
+            number += last_number(&p.frames)?;
+        }
     }
 
     let levels = camera_levels();
@@ -185,9 +243,10 @@ pub fn import(file: &Path, scans: &Path, whole: bool, markers: &Ticked, progress
     let (blind, adrift) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let some = Mutex::new(Vec::new());
     let make = |k: usize| -> Result<Option<Frame>, String> {
-        let part = &parts[parts.partition_point(|p| p.before <= k) - 1];
+        let n = first.partition_point(|f| f.0 <= k) - 1;
+        let (part, (before, number)) = (&parts[n], first[n]);
         // The last one can have been cut off by a crash; `problem` tells about those.
-        let from = part.frames.read(k - part.before)?;
+        let from = part.frames.read(k - before)?;
         let l = from.lens;
         if (l.fx - l.fy).abs() > 0.005 * l.fx {
             return Err(format!("frame {k} was taken with a lens that does not fit"));
@@ -228,7 +287,7 @@ pub fn import(file: &Path, scans: &Path, whole: bool, markers: &Ticked, progress
             rgb
         });
         Ok(Some(Frame {
-            id: part.number + from.id,
+            id: number + from.id,
             run: 0,
             pose: Some(pose),
             lens: [(l.fx + l.fy) / 2.0, l.cx + AT.0 as f64, l.cy + AT.1 as f64],
@@ -238,19 +297,21 @@ pub fn import(file: &Path, scans: &Path, whole: bool, markers: &Ticked, progress
             color,
         }))
     };
-    let mut used = 0;
+    let (mut used, mut moved) = (0, Pose::default());
     let settle = |recording: &Recording| {
         used = recording.len();
-        let (low, high) = extent(&mut some.lock().unwrap()).ok_or("the frames of this project show nothing")?;
+        let (low, high) = extent(&mut some.lock().unwrap()).ok_or(NOTHING)?;
         // The whole of it has to fit into the grid, with some room around it to go on.
         let side = (0..3).map(|k| high[k] - low[k]).fold(0.0, f64::max) * 1.05 + 20.0;
         let steps = (GRID - 1) as f64;
         spacing = spacing.max((side / steps * 10.0).ceil() / 10.0);
         let middle = Pose { t: std::array::from_fn(|k| (spacing * steps - low[k] - high[k]) / 2.0), ..Pose::default() };
+        moved = middle;
         let poses: Vec<Option<Pose>> = recording.poses(&Notes::default()).iter().map(|p| p.as_ref().map(|p| middle.after(p))).collect();
         Ok(Notes { spacing: Some(spacing), range: Some(RANGE), level: Some(stand(recording, &poses)?), markers: Some(markers.clone()), poses, ..Notes::default() })
     };
-    let dir = frames::write(scans, &name(file), all, make, settle, &mut |share| progress(READING, share))?;
+    let dir = frames::write(scans, name, all, make, settle, &mut |share| progress(READING, share))
+        .map_err(|e| if e == NOTHING && adrift.load(Ordering::Relaxed) > 0 { NOWHERE.into() } else { e })?;
     for (n, what) in [
         (unreadable.load(Ordering::Relaxed), "photos cannot be read"),
         (blind.into_inner(), "photos were left out, as the project does not say where the colour camera was"),
@@ -264,7 +325,7 @@ pub fn import(file: &Path, scans: &Path, whole: bool, markers: &Ticked, progress
         "scan": dir, "scans": parts.len(), "frames": all, "used": used, "photos": photos.into_inner(), "spacing_mm": spacing,
         "unreadable_photos": unreadable.into_inner(), "pixels_cut_away_in_exstar": cut.into_inner(), "problems": problems,
     });
-    Ok((dir, report))
+    Ok((dir, moved, report))
 }
 
 fn last_number(frames: &files::Frames) -> Result<u32, String> {
@@ -496,36 +557,92 @@ fn taken(dir: &Path) -> String {
 /// there yet. `calib` is the scanner's: a project holds its cameras. Returns the file to open
 /// in EXStar, and what was written.
 pub fn export(scan: &mut Scan, dir: &Path, calib: &Calibration, out: &Path, progress: Progress) -> Result<(PathBuf, Value), String> {
+    let (file, mut report) = export_each(scan, &[(dir.into(), String::new(), Pose::default())], calib, out, progress)?;
+    let mut only = report["scans"][0].take();
+    only["project"] = json!(file);
+    only.as_object_mut().map(|o| (o.remove("name"), o.remove("title")));
+    Ok((file, only))
+}
+
+/// Saves several of our scans as one new project of EXStar. With the folder of each comes what
+/// it is called here, for the report, and its place: from the space of its poses as they are
+/// saved to one that all share. The first one is not moved in EXStar. All or nothing.
+pub fn export_each(scan: &mut Scan, scans: &[(PathBuf, String, Pose)], calib: &Calibration, out: &Path, progress: Progress) -> Result<(PathBuf, Value), String> {
     free(out)?;
+    // In EXStar's own projects these are the same for all scans. The finest keeps all detail.
+    let (mut spacing, mut color, mut starts) = (f64::INFINITY, false, Vec::new());
+    for (dir, title, _) in scans {
+        let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
+        let poses = recording.poses(&notes);
+        spacing = spacing.min(notes.detail());
+        color |= poses.iter().enumerate().any(|(i, p)| p.is_some() && recording.has_color(i));
+        // EXStar's space of a scan is where its first frame was taken from. Read here, as
+        // building the model moves the poses.
+        starts.push(poses.into_iter().flatten().next().ok_or_else(|| match title.as_str() {
+            "" => "this scan has no frames with a place".to_string(),
+            title => format!("{title} has no frames with a place"),
+        })?);
+    }
+    let mut writer: Option<files::write::Writer> = None;
+    let (mut reports, mut first) = (Vec::new(), None);
+    for (k, (dir, title, place)) in scans.iter().enumerate() {
+        let from = place.after(&starts[k]);
+        let first: Pose = *first.get_or_insert(from);
+        let settings = files::write::Settings { created: taken(dir), spacing, color };
+        let begin = |writer: &mut Option<files::write::Writer>| -> Result<(), String> {
+            match writer {
+                Some(w) => w.begin(settings, theirs(first.inverse().after(&from).cleaned())),
+                None => files::write::Writer::create(out, settings).map(|w| *writer = Some(w)),
+            }
+        };
+        let share = |here: f64| (k as f64 + here) / scans.len() as f64;
+        let mut report = add_scan(scan, dir, calib, color, &mut writer, begin, &mut |what, here| progress(what, share(here)))?;
+        (report["name"], report["title"]) = (json!(if k == 0 { "Project1".into() } else { format!("Project1_{k}") }), json!(title));
+        reports.push(report);
+    }
+    let file = writer.ok_or("there is no scan to save")?.close()?;
+    Ok((file.clone(), json!({ "project": file, "scans": reports })))
+}
+
+fn theirs(p: Pose) -> files::Pose {
+    files::Pose { r: p.r, t: p.t }
+}
+
+/// Writes one scan into a project, which `begin` makes room for once the scan is read.
+fn add_scan(
+    scan: &mut Scan,
+    dir: &Path,
+    calib: &Calibration,
+    stickers: bool,
+    writer: &mut Option<files::write::Writer>,
+    begin: impl FnOnce(&mut Option<files::write::Writer>) -> Result<(), String>,
+    progress: Progress,
+) -> Result<Value, String> {
     let recording = Recording::open(dir)?;
     // A copy: the scan itself stays as it is.
     let mut notes = Notes::load(dir)?;
     scan.range = notes.range.unwrap_or(RANGE);
-    // As fine as EXStar's own cloud, or as large as the scan needs it.
-    let spacing = notes.detail();
     let coarse = notes.spacing.unwrap_or(1.0).max(1.0);
     // Placed in the grid as before, a frame at a time, so that nothing falls out of it.
-    refine::rebuild(scan, &recording, &mut notes, coarse, progress)?;
+    refine::rebuild(scan, &recording, &mut notes, coarse, &mut |what, share| progress(what, share / 2.0))?;
     // It may have had to be coarser.
     let coarse = scan.spacing();
     let corners = scan.corners()?;
     let placed: Vec<(usize, Pose)> = notes.poses.iter().enumerate().filter_map(|(i, p)| Some((i, (*p)?))).collect();
     let (first, start) = *placed.first().ok_or("this scan has no frames with a place")?;
-    // EXStar's space is where the first frame was taken from.
     let back = start.inverse();
-    let theirs = |p: Pose| files::Pose { r: p.r, t: p.t };
 
     let head = recording.read(first)?;
     // The colour camera as it was when the photos were taken. The scanner may have been
     // calibrated anew since.
     let taken_by = placed.iter().find(|p| recording.has_color(p.0)).map(|p| recording.read(p.0)).transpose()?.map(|f| f.camera);
     let color = taken_by.is_some();
-    let settings = files::write::Settings { created: taken(dir), spacing, color };
-    let mut writer = files::write::Writer::create(out, settings)?;
+    begin(writer)?;
+    let writer = writer.as_mut().ok_or("nothing was begun")?;
     let far = AtomicUsize::new(0);
     let (known, all, photos) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     for (n, part) in placed.chunks(64).enumerate() {
-        if !progress("Writing the EXStar project", (64 * n) as f64 / placed.len() as f64) {
+        if !progress("Writing the EXStar project", 0.5 + (32 * n) as f64 / placed.len() as f64) {
             return Err(STOPPED.into());
         }
         let blocks = refine::spread(part.len(), |k| {
@@ -554,7 +671,7 @@ pub fn export(scan: &mut Scan, dir: &Path, calib: &Calibration, out: &Path, prog
                 markers: Vec::new(),
                 jpeg,
             };
-            Ok(files::write::frame(&frame, color))
+            Ok(files::write::frame(&frame, stickers))
         });
         for block in blocks {
             writer.add(&block?)?;
@@ -562,7 +679,8 @@ pub fn export(scan: &mut Scan, dir: &Path, calib: &Calibration, out: &Path, prog
     }
 
     let points = corners.iter().map(|c| {
-        let color = if color { c[2].to_le_bytes() } else { [0; 4] };
+        // Beside scans with photos, one without would be black.
+        let color = if color { c[2].to_le_bytes() } else if stickers { [160; 4] } else { [0; 4] };
         files::Point {
             at: back.apply(position(c, coarse)).map(|v| v as f32),
             normal: mul(&back.r, direction(c).map(f64::from)).map(|v| v as f32),
@@ -573,7 +691,7 @@ pub fn export(scan: &mut Scan, dir: &Path, calib: &Calibration, out: &Path, prog
     let cloud = files::Cloud { frames: placed.len() as u32, points: points.collect() };
     let camera = |c: &Camera| files::Camera { lens: [c.fx, c.fy, c.cx, c.cy], distortion: c.dist, place: files::Pose { r: c.r, t: c.t } };
     let [f, cx, cy] = head.lens;
-    let cameras = files::Calibration {
+    let mut cameras = files::Calibration {
         lens: files::Lens { fx: 2.0 * f, fy: 2.0 * f, cx: 2.0 * (cx - AT.0 as f64), cy: 2.0 * (cy - AT.1 as f64) },
         color: match &taken_by {
             Some(c) => files::Camera { place: files::Pose { r: calib.color.r, t: calib.color.t }, ..camera(c) },
@@ -583,17 +701,19 @@ pub fn export(scan: &mut Scan, dir: &Path, calib: &Calibration, out: &Path, prog
         right: camera(&calib.ir_right),
         color_place: taken_by.as_ref().map(|c| files::Pose { r: c.r, t: c.t }),
     };
+    if stickers && !color {
+        cameras.color_place = cameras.color_from_depth();
+    }
     let [baseline, apart] = depth::views(calib)?;
     let known = known.into_inner();
     let views = files::write::Views { baseline, apart, known: known as u64 };
-    let file = writer.finish(&cloud, &cameras, &views)?;
+    writer.end(&cloud, &cameras, &views)?;
     let share = |n: usize, of: usize| (n as f64 / of.max(1) as f64 * 1000.0).round() / 1000.0;
     let all = all.into_inner();
-    let report = json!({
-        "project": file, "frames": placed.len(), "lost_frames_left_out": recording.len() - placed.len(), "photos": photos.into_inner(), "points": cloud.points.len(),
+    Ok(json!({
+        "frames": placed.len(), "lost_frames_left_out": recording.len() - placed.len(), "photos": photos.into_inner(), "points": cloud.points.len(),
         "share_of_depth_written": share(known, all), "share_beyond_what_exstar_uses": share(far.into_inner(), all),
-    });
-    Ok((file, report))
+    }))
 }
 
 /// Offline: saves a scan as a project of EXStar.
@@ -728,6 +848,55 @@ pub mod tests {
     }
 
     #[test]
+    fn several_scans_keep_their_places_through_exstar_s_files() {
+        let Some(mut model) = start() else { return };
+        let folder = Folder::new("exstar-several");
+        // One with photos and one without.
+        let dirs = [scan(&folder.0.join("a"), true), scan(&folder.0.join("b"), false)];
+        let places = [Pose { r: rotation([0.2, 0.0, 0.4]), t: [5.0, 6.0, 7.0] }, Pose { r: rotation([-0.3, 1.2, 0.0]), t: [90.0, -20.0, 30.0] }];
+        let scans: Vec<_> = dirs.iter().zip(places).enumerate().map(|(k, (dir, place))| (dir.clone(), format!("Side {k}"), place)).collect();
+        let mut told = Vec::new();
+        let (file, report) = export_each(&mut model, &scans, &scanner(), &folder.0.join("Both"), &mut |_, share| { told.push(share); true }).unwrap();
+        assert!(told.is_sorted() && [0.0, 0.25, 0.5, 0.75].iter().all(|s| told.contains(s)) && told.iter().all(|s| *s <= 1.0), "{told:?}");
+        assert!(report["scans"][1]["name"] == "Project1_1" && report["scans"][1]["title"] == "Side 1" && report["scans"][1]["frames"] == 7, "{report}");
+        let group = files::Group::open(&file).unwrap();
+        assert!(group.scans[0].1 == files::Pose::default() && group.scans.iter().all(|s| s.0.setting("TEX").unwrap().as_deref() == Some("true")));
+
+        // The one without photos is grey beside the other, and its colour camera is where it is.
+        let grey = |k: usize| { let c: files::Cloud = group.scans[k].0.cloud().unwrap(); c.points.iter().filter(|p| p.color == [160.0; 3]).count() == c.points.len() };
+        assert!(!grey(0) && grey(1));
+        let at = group.scans[1].0.calibration().unwrap().color_place.unwrap();
+        assert!((at.t[0] + 20.0).abs() < 1e-6, "{at:?}");
+
+        // Opened again, every frame lies where it was, as seen from the first one.
+        let back = folder.0.join(".new");
+        std::fs::create_dir(&back).unwrap();
+        let (made, _) = import_each(&file, &back, false, &Ticked::default(), &mut |_, _| true).unwrap();
+        let all = |dir: &Path, place: &Pose| -> Vec<Pose> {
+            Recording::open(dir).unwrap().poses(&Notes::load(dir).unwrap()).into_iter().flatten().map(|p| place.after(&p)).collect()
+        };
+        let was: Vec<Pose> = scans.iter().flat_map(|s| all(&s.0, &s.2)).collect();
+        let is: Vec<Pose> = made.iter().flat_map(|m| all(&m.0, &m.2)).collect();
+        assert_eq!((was.len(), is.len()), (14, 14));
+        for (a, b) in was.iter().zip(&is) {
+            let (far, turn) = was[0].inverse().after(a).distance(&is[0].inverse().after(b));
+            assert!(far < 1e-4 && turn < 1e-4, "{far} {turn}");
+        }
+
+        // Stopped while the second one is built or written, nothing stays.
+        let gone = folder.0.join("Gone");
+        for stop in [0.5, 0.75] {
+            assert!(export_each(&mut model, &scans, &scanner(), &gone, &mut |_, share| share < stop).is_err_and(|e| e == STOPPED) && !gone.exists());
+        }
+        // One without a single place is noticed before anything is done.
+        let lost = scan(&folder.0.join("c"), false);
+        Notes { poses: vec![None; 8], ..Notes::load(&lost).unwrap() }.save(&lost).unwrap();
+        let with = [scans[0].clone(), (lost, "Lost".into(), Pose::default())];
+        let refused = export_each(&mut model, &with, &scanner(), &gone, &mut |_, _| panic!("begun")).unwrap_err();
+        assert!(refused.starts_with("Lost has no frames") && !gone.exists(), "{refused}");
+    }
+
+    #[test]
     fn projects_are_never_written_over_others() {
         let Some(mut model) = start() else { return };
         let folder = Folder::new("exstar-safe");
@@ -802,6 +971,92 @@ pub mod tests {
         assert_eq!((&report["used"], &report["photos"], report["problems"].as_array().unwrap().len()), (&json!(2), &json!(0), 2), "{report}");
         let (recording, notes) = (Recording::open(&dir).unwrap(), Notes::load(&dir).unwrap());
         assert!(notes.poses.iter().flatten().all(sound_ours) && recording.read(1).unwrap().color.is_none());
+    }
+
+    /// A project of two scans as EXStar writes them, the second one turned and moved.
+    fn two(folder: &Path, second: &files::Pose, empty: bool) -> PathBuf {
+        let lens = files::Lens { fx: 1000.0, fy: 1000.0, cx: 300.0, cy: 250.0 };
+        let out = folder.join("Two");
+        for k in [2, 1] {
+            let to = if k == 1 { out.clone() } else { folder.join("other") };
+            let settings = files::write::Settings { created: "2026-12-31 18:00:00".into(), spacing: 0.5, color: false };
+            let mut writer = files::write::Writer::create(&to, settings).unwrap();
+            for i in 0..3 {
+                let depth = vec![if empty && k == 2 { 0.0 } else { 300.0 + 40.0 * k as f32 }; files::WIDTH * files::HEIGHT];
+                let pose = files::Pose { r: rotation([0.0, 0.1 * f64::from(i), 0.0]), t: [10.0 * f64::from(i), 5.0 * k as f64, 0.0] };
+                writer.add(&files::write::frame(&files::Frame { id: i as u32 + 1, pose, lens, mask: vec![0; depth.len()], depth, markers: Vec::new(), jpeg: None }, false)).unwrap();
+            }
+            let blind = files::Camera { lens: [0.0; 4], distortion: [0.0; 5], place: files::Pose::default() };
+            let cameras = files::Calibration { lens, color: blind, left: blind, right: blind, color_place: None };
+            writer.finish(&files::Cloud { frames: 3, points: Vec::new() }, &cameras, &files::write::Views { baseline: 1.0, apart: 1.0, known: 1 }).unwrap();
+        }
+        for entry in std::fs::read_dir(folder.join("other")).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            if let Some(ending) = name.strip_prefix("Project1.") {
+                std::fs::copy(entry.path(), out.join(format!("Project2.{ending}"))).unwrap();
+            }
+        }
+        let group = out.join("Two.sln_E10_ir");
+        let text = std::fs::read_to_string(&group).unwrap();
+        let (from, to) = (text.find("\t\t<project>").unwrap(), text.find("\t</projects>").unwrap());
+        let mut entry = text[from..to].replace("Project1", "Project2");
+        for i in 0..3 {
+            for j in 0..3 {
+                entry = entry.replace(&format!("<rot{i}{j}>{}<", u8::from(i == j)), &format!("<rot{i}{j}>{}<", second.r[i][j]));
+            }
+            entry = entry.replace(&format!("<tran0{i}>0<"), &format!("<tran0{i}>{}<", second.t[i]));
+        }
+        std::fs::write(&group, format!("{}{entry}{}", &text[..to], &text[to..])).unwrap();
+        group
+    }
+
+    #[test]
+    fn each_scan_of_a_project_comes_with_its_place() {
+        let folder = Folder::new("exstar-each");
+        let second = files::Pose { r: rotation([0.3, -0.5, 1.1]), t: [120.0, -30.0, 45.0] };
+        let file = two(&folder.0, &second, false);
+        let scans = folder.0.join(".new");
+        std::fs::create_dir(&scans).unwrap();
+        let mut told = Vec::new();
+        let (made, report) = import_each(&file, &scans, false, &Ticked::default(), &mut |_, share| { told.push(share); true }).unwrap();
+        assert_eq!(made.iter().map(|m| (m.1.as_str(), m.0 == scans.join(&m.1))).collect::<Vec<_>>(), [("Project1", true), ("Project2", true)]);
+        assert!(report["left_out"] == json!([]) && report["scans"][1]["used"] == 3 && report["scans"][1]["name"] == "Project2", "{report}");
+        assert!(told.is_sorted() && told.iter().all(|s| (0.0..=1.0).contains(s)));
+        // Put in their places, all frames lie as in the one scan made of both, but for one shift.
+        let (one, _) = import(&file, &folder.0, false, &Ticked::default(), &mut |_, _| true).unwrap();
+        let merged = Notes::load(&one).unwrap().poses;
+        let placed: Vec<Pose> = made.iter().flat_map(|(dir, _, place)| Notes::load(dir).unwrap().poses.into_iter().map(|p| place.after(&p.unwrap())).collect::<Vec<_>>()).collect();
+        assert_eq!((merged.len(), placed.len()), (6, 6));
+        let shift = merged[0].unwrap().after(&placed[0].inverse());
+        assert!(shift.distance(&Pose { t: shift.t, ..Pose::default() }).1 < 1e-9);
+        for (a, b) in merged.iter().zip(&placed) {
+            let (far, turn) = a.unwrap().distance(&shift.after(b));
+            assert!(far < 1e-6 && turn < 1e-6, "{far} {turn}");
+        }
+        // Each is a scan like any other, with its own frames.
+        assert!(made.iter().all(|m| Recording::open(&m.0).unwrap().len() == 3));
+    }
+
+    #[test]
+    fn of_single_scans_all_stay_or_none() {
+        let folder = Folder::new("exstar-none");
+        let file = two(&folder.0, &files::Pose::default(), true);
+        let scans = folder.0.join(".new");
+        std::fs::create_dir(&scans).unwrap();
+        let left = || std::fs::read_dir(&scans).unwrap().count();
+        // Stopped while the second one is read.
+        let stopped = import_each(&file, &scans, false, &Ticked::default(), &mut |_, share| share < 0.5);
+        assert!(stopped.is_err_and(|e| e == STOPPED) && left() == 0);
+        // The second one shows nothing.
+        let (made, report) = import_each(&file, &scans, false, &Ticked::default(), &mut |_, _| true).unwrap();
+        assert!(made.len() == 1 && left() == 1 && report["left_out"] == json!([{ "name": "Project2", "why": NOTHING }]), "{report}");
+        // Damaged from its first frame on is not the same as empty.
+        let data = file.with_file_name("Project2.data_base");
+        let bytes = std::fs::read(&data).unwrap();
+        std::fs::write(&data, &bytes[..bytes.len() / 6]).unwrap();
+        frames::discard(&made[0].0);
+        let (_, report) = import_each(&file, &scans, false, &Ticked::default(), &mut |_, _| true).unwrap();
+        assert!(report["left_out"][0]["why"].as_str().unwrap().contains("damaged"), "{report}");
     }
 
     fn sound_ours(p: &Pose) -> bool {

@@ -141,6 +141,11 @@ impl Tree {
         }
     }
 
+    /// A question of its own is open.
+    pub fn asks(&self) -> bool {
+        self.asking.is_some()
+    }
+
     pub fn projects(&self) -> &[Project] {
         &self.list.projects
     }

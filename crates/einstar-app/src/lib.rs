@@ -5,17 +5,23 @@ mod add;
 mod body;
 mod calibrate;
 mod camera;
+mod chat;
 mod compass;
+mod edit;
 mod follow;
+#[cfg(windows)]
+mod hid;
 mod hidden;
 mod look;
 mod make;
+mod markdown;
 mod navigator;
 mod pages;
 mod pictures;
 mod prefs;
 mod scene;
 mod sign;
+mod spacemouse;
 mod status;
 mod stickers;
 mod themes;
@@ -79,6 +85,25 @@ pub struct Piece<'a> {
     pub points: [usize; 3],
 }
 
+/// What is chosen of a model, to be drawn over it.
+pub trait Chosen: Send + Sync {
+    fn version(&self) -> u64;
+    /// That of the model it was chosen on.
+    fn epoch(&self) -> u64;
+    fn patches(&self) -> Vec<Patch<'_>>;
+}
+
+/// What is chosen in one part of a model.
+pub struct Patch<'a> {
+    pub key: u32,
+    /// The stamp of the part it was chosen on.
+    pub of: u64,
+    /// Counts the changes; every patch has another one.
+    pub stamp: u64,
+    /// Between the corners of the part.
+    pub triangles: &'a [[u16; 3]],
+}
+
 /// A kind of stickers or tags the program can look for.
 pub struct Marker {
     pub id: String,
@@ -96,6 +121,10 @@ pub trait Host: Send + Sync {
     /// Does what the web page asks for with the same words. The error says why not.
     fn send(&self, path: &str, query: &str, body: &[u8]) -> Result<(), String>;
     fn model(&self) -> Option<Arc<dyn Mesh>>;
+    /// What is chosen of the mesh; None when there is no mesh that can be edited.
+    fn chosen(&self) -> Option<Arc<dyn Chosen>>;
+    /// What is wrong with the mesh, while `scan.edit.problems` tells that it was looked for.
+    fn problems(&self) -> Value;
     /// Where scans are kept, and their names and sizes, newest first.
     fn scans(&self) -> (PathBuf, Vec<(String, u64)>);
     /// Runs one of the program's commands by its name, as a person who is sure of it. Can take long.

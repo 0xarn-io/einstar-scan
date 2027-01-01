@@ -135,6 +135,11 @@ impl Made {
         })
     }
 
+    /// The same mesh after an edit.
+    pub fn with(&self, model: Arc<Model>) -> Self {
+        Made { make: self.make.clone(), model, places: self.places.clone(), cuts: self.cuts.clone(), no_table: self.no_table, apart: self.apart, seconds: self.seconds, told: None }
+    }
+
     /// Whether the same was left out.
     pub fn cut_as(&self, finish: &Finish) -> bool {
         self.cuts == finish.cuts && self.no_table == finish.no_table
@@ -445,8 +450,14 @@ impl<'a> Tree<'a> {
 
     /// From the nearest triangle, or `most` if none is closer than that.
     pub fn distance(&self, p: Vec3, most: f64) -> f64 {
+        self.closest(p, most, |_| true).map_or(most, |c| c.0)
+    }
+
+    /// How far the nearest of the wanted triangles is, where on it, and its number, if one is
+    /// closer than `most`.
+    pub fn closest(&self, p: Vec3, most: f64, wanted: impl Fn(u32) -> bool) -> Option<(f64, Vec3, u32)> {
         let to_box = |n: usize| -> f64 { (0..3).map(|k| (self.boxes[n][0][k] - p[k]).max(p[k] - self.boxes[n][1][k]).max(0.0).powi(2)).sum() };
-        let mut best = most * most;
+        let (mut best, mut found) = (most * most, None);
         let mut stack = [(0usize, 0.0f64); 64];
         let mut left = 1;
         stack[0] = (1, to_box(1));
@@ -458,9 +469,12 @@ impl<'a> Tree<'a> {
             }
             if n >= self.leaves {
                 let first = (n - self.leaves) * LEAF;
-                for &t in &self.order[first..(first + LEAF).min(self.order.len())] {
-                    let d = minus(p, nearest(p, self.triangles[t as usize].map(|i| self.corners[i as usize])));
-                    best = best.min(d.iter().map(|v| v * v).sum());
+                for &t in self.order[first..(first + LEAF).min(self.order.len())].iter().filter(|t| wanted(**t)) {
+                    let at = nearest(p, self.triangles[t as usize].map(|i| self.corners[i as usize]));
+                    let far = minus(p, at).iter().map(|v| v * v).sum();
+                    if far < best {
+                        (best, found) = (far, Some((at, t)));
+                    }
                 }
                 continue;
             }
@@ -469,7 +483,7 @@ impl<'a> Tree<'a> {
             (stack[left], stack[left + 1]) = if a.1 < b.1 { (b, a) } else { (a, b) };
             left += 2;
         }
-        best.sqrt()
+        found.map(|(at, t)| (best.sqrt(), at, t))
     }
 }
 
