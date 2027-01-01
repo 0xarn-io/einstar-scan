@@ -36,6 +36,11 @@
 //!   einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER
 //!                            offline: saves a scan as a project of EXStar in a new folder.
 //!                            Needs the calibration of the scanner, and a graphics card
+//!   einstar-probe --export SCAN --out FILE [--photos]
+//!                            offline: saves the model of a scan as a new file; its ending,
+//!                            .ply .stl .obj .asc .glb or .3mf, tells the kind. --photos puts
+//!                            the scan's colour photos on the surface of a GLB or OBJ.
+//!                            Changes nothing in the scan. Needs a graphics card
 //!   einstar-probe --match SCAN OTHER
 //!                            Offline: where one saved scan lies in another one of the same
 //!                            object, by the numbered tags that both saw
@@ -90,6 +95,7 @@ use nusb::{DeviceInfo, Endpoint, Interface, MaybeFuture};
 use serde_json::{json, Value};
 
 mod app;
+mod bake;
 mod board;
 mod calibrate;
 mod calibration;
@@ -98,6 +104,7 @@ mod capture;
 mod client;
 mod commands;
 mod depth;
+mod export;
 mod exstar;
 mod finish;
 mod frames;
@@ -108,6 +115,7 @@ mod landmarks;
 mod guide;
 mod live;
 mod log;
+mod make;
 mod markers;
 mod marks;
 mod mcp;
@@ -528,6 +536,8 @@ struct Options {
     exstar: Option<PathBuf>,
     whole: bool,
     to_exstar: Option<PathBuf>,
+    export: Option<PathBuf>,
+    photos: bool,
     out: Option<PathBuf>,
     same: Option<(PathBuf, PathBuf)>,
     tag_sheet: Option<PathBuf>,
@@ -568,6 +578,8 @@ fn parse_args() -> Result<Options, String> {
         exstar: None,
         whole: false,
         to_exstar: None,
+        export: None,
+        photos: false,
         out: None,
         same: None,
         tag_sheet: None,
@@ -610,6 +622,8 @@ fn parse_args() -> Result<Options, String> {
             "--exstar" => o.exstar = Some(args.next().ok_or("--exstar needs a project of EXStar")?.into()),
             "--whole" => o.whole = true,
             "--to-exstar" => o.to_exstar = Some(args.next().ok_or("--to-exstar needs the folder of a scan")?.into()),
+            "--export" => o.export = Some(args.next().ok_or("--export needs the folder of a scan")?.into()),
+            "--photos" => o.photos = true,
             "--match" => {
                 let (a, b) = args.next().zip(args.next()).ok_or("--match needs the folders of two scans")?;
                 o.same = Some((a.into(), b.into()));
@@ -655,7 +669,7 @@ fn parse_args() -> Result<Options, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    let extra = !with.is_empty() || confirm || out.is_some() && o.to_exstar.is_none();
+    let extra = !with.is_empty() || confirm || out.is_some() && o.to_exstar.is_none() && o.export.is_none();
     match &mut o.job {
         Some(client::Job::Call { with: w, confirm: c, out: f, .. }) => (*w, *c, *f) = (with, confirm, out),
         _ if extra => return Err("--with, --confirm and --out go with --call".into()),
@@ -689,7 +703,10 @@ fn parse_args() -> Result<Options, String> {
     if o.whole && o.exstar.is_none() {
         return Err("--whole goes with --exstar".into());
     }
-    if o.to_exstar.is_some() != o.out.is_some() || o.to_exstar.is_some() && o.calibration.is_none() {
+    if (o.export.is_some() || o.photos) && (o.export.is_none() || o.out.is_none() || o.to_exstar.is_some()) {
+        return Err("--export needs --out, and --photos goes with both".into());
+    }
+    if o.to_exstar.is_some() && (o.out.is_none() || o.calibration.is_none()) {
         return Err("--to-exstar needs --calibration and --out".into());
     }
     let offline = o.depth.is_some() || o.join.is_some() || o.check_calibration.is_some();
@@ -704,7 +721,7 @@ fn parse_args() -> Result<Options, String> {
 
 fn main() {
     let mut opts = parse_args().unwrap_or_else(|e| {
-        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --match SCAN OTHER\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
+        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
         std::process::exit(2);
     });
     if opts.version {
@@ -793,6 +810,9 @@ fn work(opts: &Options) {
     }
     if let (Some(dir), Some(calib), Some(out)) = (&opts.to_exstar, &opts.calibration, &opts.out) {
         return finish(exstar::save(dir, calib, out));
+    }
+    if let (Some(dir), Some(out)) = (&opts.export, &opts.out) {
+        return finish(export::run(dir, out, opts.photos));
     }
     if let Some(dir) = &opts.refine {
         return finish(refine::run(dir, opts.spacing, opts.points, opts.asc));

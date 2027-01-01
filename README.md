@@ -17,8 +17,9 @@ Version: see [CHANGELOG.md](CHANGELOG.md), or run `einstar-probe --version`.
   shape is not enough. It can print the tags itself; a ready sheet is [docs/tags-20mm.pdf](docs/tags-20mm.pdf).
 - **Improve.** Refine finds better places for all frames together and builds the model again, with
   finer or coarser detail if you like. The last frames can be taken back.
-- **Clean up.** Hide the table, cut parts away, fill holes, measure.
-- **Save** as PLY, STL, OBJ or ASC (plain points).
+- **Clean up.** Hide the table, cut parts away, measure.
+- **Make a mesh** of the points that were scanned, with the detail you want and holes closed or not.
+- **Save** as PLY, STL, OBJ, ASC (plain points), GLB (with the colour photos on the surface) or 3MF (for printing).
 - **EXStar projects.** Open their frames as a scan, show the model EXStar made, or save a scan as a new
   EXStar project.
 - **Calibration.** Check it with ordinary pictures, or make a new one with the scanner's board or a
@@ -81,6 +82,7 @@ Every scan is saved while you make it, in a folder of its own in `scans`, named 
 - `frames.bin` holds all depth pictures. Scanning only adds to it. Taking frames back leaves them out of the
   model from then on.
 - `scan.json` holds what was decided afterwards: better places, cuts, holes, frames taken back.
+- `mesh.bin` is the mesh last made of it. It can be made again at any time, and a copy of a scan starts without.
 
 Calibrations made here are files in the same folder (`calibration-....json`). Models saved without a file name
 go into `exports` beside it. `program.log` says when the program started and ended. No command deletes a scan. Git leaves out `scans`, `captures` and `target`.
@@ -101,7 +103,7 @@ go into `exports` beside it. `program.log` says when the program started and end
 ## Not done yet
 
 - Joining two scans into one model, such as the top and the bottom of an object.
-- Smoothing, or limiting the number of triangles.
+- Smoothing a mesh, or limiting the number of its triangles.
 - Solid models with exact faces (STEP).
 - An installer. The program has to be built.
 - Linux and macOS are not tried.

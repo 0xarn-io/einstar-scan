@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::commands::{self, Env, Kind, Refusal};
+use crate::export;
 use crate::live::{Shared, State, DEPTH, VIEWS};
+use crate::make::Make;
 use crate::parts::{Model, Part};
 use crate::refine::between;
 
@@ -48,15 +50,19 @@ pub fn state_json(s: &State) -> Value {
             "no_table": j.finish.no_table,
             "holes": j.finish.holes.name(),
             "cuts": j.finish.cuts.len(),
+            // The kinds of files there can be now.
+            "saves": j.model.as_ref().filter(|m| m.corners > 0).map_or(Vec::new(), |m| commands::KINDS.into_iter().filter(|k| m.triangles > 0 || !matches!(*k, "stl" | "3mf")).collect()),
             "saved": j.saved.as_ref().map(|(name, bytes)| json!({ "name": name, "bytes": bytes })),
-            "job": j.job.as_ref().map(|job| json!({ "what": job.what, "share": round(job.share) })),
+            "job": j.job.as_ref().or(j.baking.as_ref().map(|b| &b.1)).map(|job| json!({ "what": job.what, "share": round(job.share) })),
             "refined": j.report.map(|r| json!({
                 "frames": r.frames, "found": r.found,
                 "apart_before_mm": round(between(r.before)), "apart_mm": round(between(r.after)),
                 "together_before": round(r.before.1), "together": round(r.after.1),
             })),
             "start": j.start,
-            "model": j.model.as_ref().map(|m| json!({ "version": m.version, "corners": m.corners, "triangles": m.triangles })),
+            "model": j.drawn().map(|m| json!({ "version": m.version, "corners": m.corners, "triangles": m.triangles })),
+            "make": j.unavailable.is_none().then(|| j.made.as_ref().map_or_else(Make::default, |m| m.make.clone()).json()),
+            "mesh": j.made.as_ref().map(|m| m.json(j.mesh_current(), j.show_mesh && j.mesh_current())),
         },
         "fps": s.views.each_ref().map(|v| (v.fps() * 10.0).round() / 10.0),
     })
@@ -279,9 +285,12 @@ impl Answer {
 }
 
 /// The model as a file, or for the page.
-fn model(shared: &Shared, path: &str, query: &str) -> Answer {
+fn model(shared: &Shared, scans: &Path, path: &str, query: &str) -> Answer {
     // Files get everything; the page takes what there is.
-    let model = if path.contains('.') { shared.model() } else { shared.lock().joining.model.clone() };
+    let model = match path.split_once('.') {
+        Some((_, kind)) => shared.filed(kind),
+        None => shared.lock().joining.drawn().cloned(),
+    };
     let name = shared.lock().joining.saved.as_ref().map_or("scan".to_string(), |s| s.0.clone());
     let Some(m) = model else { return Answer::no("404 Not Found", "no model yet") };
     let body = match path {
@@ -290,8 +299,13 @@ fn model(shared: &Shared, path: &str, query: &str) -> Answer {
             return Answer::ok("application/octet-stream", pack_parts(&m, asked("epoch"), asked("after")));
         }
         "/model" => return Answer::ok("application/octet-stream", pack_model(&m)),
-        "/model.stl" if m.triangles == 0 => return Answer::no("409 Conflict", "a point cloud has no triangles for STL; use /model.ply"),
+        "/model.stl" if m.triangles == 0 => return Answer::no("409 Conflict", "points alone have no triangles for STL: make a mesh first, or use /model.ply"),
         "/model.stl" => m.mesh().stl(m.spacing, &m.level),
+        "/model.3mf" if m.triangles == 0 => return Answer::no("409 Conflict", "a point cloud has no triangles for 3MF; use /model.ply"),
+        "/model.glb" | "/model.3mf" => match export::filed(shared, scans, &m, &path["/model.".len()..], None, &name) {
+            Ok((mut files, _)) => files.remove(0).1,
+            Err(e) => return Answer::no("409 Conflict", &e),
+        },
         "/model.obj" => m.mesh().obj(m.spacing, &m.level),
         "/model.asc" => m.mesh().asc(m.spacing, &m.level),
         _ => m.mesh().ply(m.spacing, &m.level),
@@ -299,9 +313,10 @@ fn model(shared: &Shared, path: &str, query: &str) -> Answer {
     Answer { file: Some(format!("{name}{}", &path["/model".len()..])), ..Answer::ok("application/octet-stream", body) }
 }
 
-/// The model as a file of one kind: ply, stl, obj or asc.
-pub fn file(shared: &Shared, kind: &str) -> Result<Vec<u8>, String> {
-    model(shared, &format!("/model.{kind}"), "").result()
+/// The model as a file of one kind, one of `commands::KINDS`. A GLB has the photos of the scan
+/// on it if there are any, which takes some seconds.
+pub fn file(shared: &Shared, scans: &Path, kind: &str) -> Result<Vec<u8>, String> {
+    model(shared, scans, &format!("/model.{kind}"), "").result()
 }
 
 /// Does what the page asks for with the same words.
@@ -338,6 +353,11 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
             _ => return Some(Answer::done()),
         },
         "/result" => ("model.result", json!({ "as": query })),
+        // With the settings as JSON; those left out are as usual.
+        "/mesh" => match serde_json::from_slice(if body.is_empty() { b"{}" } else { body }) {
+            Ok(Value::Object(settings)) => ("model.mesh", settings.into()),
+            _ => return Some(Answer::no("400 Bad Request", "the settings of a mesh are a JSON object")),
+        },
         "/detail" => ("scan.detail", json!({ "mm": number(query) })),
         "/range" => {
             let (near, far) = query.split_once('-').unwrap_or_default();
@@ -367,6 +387,8 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
         "/exstar/open" => ("exstar.open", json!({ "path": given(query), "discard_unsaved": true })),
         "/exstar/show" => ("exstar.show", json!({ "path": given(query), "discard_unsaved": true })),
         "/exstar/save" => ("exstar.save", json!({ "path": given(query) })),
+        // What to save and where, as for the command.
+        "/export" => ("model.export", serde_json::from_slice(body).unwrap_or_default()),
         "/refine" => ("scan.refine", json!({})),
         "/back" => ("scan.back", json!({ "frames": query.parse::<u64>().ok() })),
         "/cancel" => ("scan.cancel", json!({})),
@@ -433,7 +455,7 @@ fn answer(shared: &Shared, scans: &Path, port: u16, request: &Request) -> Answer
         ("GET", "/state") => Some(Answer::ok("application/json", state_json(&shared.lock()).to_string().into())),
         ("GET", "/scans") => commands::run(&Env { shared, scans }, "scan.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
         ("GET", "/markers") => commands::run(&Env { shared, scans }, "markers.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
-        ("GET", "/model" | "/model/parts" | "/model.ply" | "/model.stl" | "/model.obj" | "/model.asc") => Some(model(shared, path, query)),
+        ("GET", "/model" | "/model/parts" | "/model.ply" | "/model.stl" | "/model.obj" | "/model.asc" | "/model.glb" | "/model.3mf") => Some(model(shared, scans, path, query)),
         ("GET", "/commands") => command(shared, scans, path, &[]),
         ("POST", "/mcp") => {
             let sent: Value = serde_json::from_slice(&request.body).unwrap_or_default();

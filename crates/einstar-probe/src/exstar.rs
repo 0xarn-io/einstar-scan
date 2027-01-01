@@ -743,6 +743,30 @@ pub mod tests {
         assert!(locate(&folder.0).is_err() && locate(&folder.0.join("nothing")).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_link_does_not_lead_into_exstar_s_folder() {
+        let Some(mut model) = start() else { return };
+        let folder = Folder::new("exstar-link");
+        let dir = scan(&folder.0, false);
+        let (theirs, link) = (folder.0.join("EXStar"), folder.0.join("elsewhere"));
+        std::fs::create_dir_all(theirs.join("mine")).unwrap();
+        // A junction, which needs no special rights.
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&theirs).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        for out in ["new", "mine/new", "not there yet/new"] {
+            let refused = free(&link.join(out)).unwrap_err();
+            assert!(refused.contains("EXStar keeps its own projects here"), "{refused}");
+            assert!(export(&mut model, &dir, &scanner(), &link.join(out), &mut |_, _| true).is_err());
+        }
+        let project = export(&mut model, &dir, &scanner(), &folder.0.join("good"), &mut |_, _| true).unwrap().0;
+        assert!(import(&project, &link.join("scans"), false, &Ticked::default(), &mut |_, _| true).is_err());
+        let inside = |p: &Path| std::fs::read_dir(p).unwrap().count();
+        assert_eq!((inside(&theirs), inside(&theirs.join("mine"))), (1, 0));
+        // Only the link goes, not what it leads to.
+        std::fs::remove_dir(&link).unwrap();
+    }
+
     #[test]
     fn what_makes_no_sense_is_left_out_and_said() {
         let folder = Folder::new("exstar-odd");

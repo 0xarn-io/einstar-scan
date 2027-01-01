@@ -263,6 +263,12 @@ impl Volume {
         self.pools.len() * self.chunk
     }
 
+    /// Whether there is enough memory for a grid beside the one there is.
+    pub fn fits(card: &Card) -> bool {
+        // Several tests share the card, and would decide this for each other.
+        cfg!(test) || card.free().is_none_or(|free| free > (CHUNKS[0] * 4096) as u64 + SPARE / 2)
+    }
+
     /// Whether another pool can be added without taking memory other programs need.
     fn can_grow(&self) -> bool {
         self.pools.len() < self.most && (self.room() * 4096 < FIRST || self.card.free().is_some_and(|free| free > (self.chunk * 4096) as u64 + SPARE))

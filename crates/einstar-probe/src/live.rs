@@ -23,6 +23,7 @@ use crate::capture::{self, AutoExposure, Before, Frame, Signal, HEIGHT, WIDTH};
 use crate::finish::Finish;
 use crate::gpu::Card;
 use crate::joiner::{self, Task};
+use crate::make::Made;
 use crate::markers::Ticked;
 use crate::marks::Count;
 use crate::parts::Model;
@@ -87,6 +88,8 @@ pub struct Joining {
     pub unavailable: Option<String>,
     pub on: bool,
     pub frames: usize,
+    /// Pauses by itself when there are this many.
+    pub until: Option<usize>,
     /// Why the last frame was not added.
     pub problem: Option<String>,
     /// Spacing of the model there is, and for the next one.
@@ -114,15 +117,38 @@ pub struct Joining {
     pub job: Option<Job>,
     /// The job in work is no longer wanted.
     pub cancel: bool,
+    /// Photos are being put on a model for a file. Taking this away stops it; the
+    /// number tells it from a later one.
+    pub baking: Option<(u64, Job)>,
     /// What refining did.
     pub report: Option<Report>,
     /// Counts the finished tasks, each of which needs a new model.
     pub asked: u64,
     /// A saved scan is being opened, and its own settings will replace the ones here.
     pub opening: bool,
+    /// The mesh last made of this scan, and whether the frames are still where they were then.
+    pub made: Option<Arc<Made>>,
+    pub fits: bool,
+    /// It is to be shown instead of the points or the live surface.
+    pub show_mesh: bool,
 }
 
 impl Joining {
+    /// The mesh shows the scan as it is now.
+    pub fn mesh_current(&self) -> bool {
+        self.fits && self.made.as_ref().is_some_and(|m| m.cut_as(&self.finish))
+    }
+
+    /// The mesh that was made, as long as it is wanted and up to date.
+    pub fn the_mesh(&self) -> Option<&Arc<Model>> {
+        self.made.as_ref().filter(|_| self.show_mesh && self.mesh_current()).map(|m| &m.model)
+    }
+
+    /// What is to be drawn: the mesh, else the points or the live surface.
+    pub fn drawn(&self) -> Option<&Arc<Model>> {
+        self.the_mesh().or(self.model.as_ref())
+    }
+
     /// The model is one that EXStar made. There are no frames to it, so it cannot be built
     /// another way.
     pub fn shown(&self) -> bool {
@@ -139,6 +165,8 @@ impl Joining {
         self.drop_model();
         self.saved = None;
         self.report = None;
+        self.drop_mesh();
+        self.until = None;
         self.opening = false;
         self.tasks.clear();
         self.cancel = self.job.is_some();
@@ -149,9 +177,16 @@ impl Joining {
         self.first = self.model.take().map_or(self.first, |m| m.version + 1);
     }
 
-    /// What was drawn on this version of the model still fits the one there is.
+    /// The same for a mesh, which can be newer than the model it was made of.
+    pub fn drop_mesh(&mut self) {
+        self.first = self.made.take().map_or(self.first, |m| self.first.max(m.model.version + 1));
+        (self.fits, self.show_mesh) = (false, false);
+    }
+
+    /// What was drawn on this version of the model still fits the one there is. The mesh has a
+    /// number of its own, and fits as long as the frames are where they were.
     pub fn stands(&self, version: u64) -> bool {
-        version >= self.turned.max(self.first)
+        version >= self.turned.max(self.first) || self.fits && self.made.as_ref().is_some_and(|m| m.model.version == version)
     }
 
     /// Some work on a saved scan is going on or waiting.
@@ -215,7 +250,7 @@ impl State {
             if self.joining.shown() {
                 self.begin();
             }
-            self.joining.on = true;
+            (self.joining.on, self.joining.until) = (true, None);
             self.wanted = true;
         }
     }
@@ -224,6 +259,8 @@ impl State {
     pub fn begin(&mut self) {
         self.joining.forget();
         self.joining.finish.cuts.clear();
+        // Points while scanning; a mesh is made of them afterwards.
+        self.joining.finish.points = true;
         self.joining.spacing = self.joining.next_spacing;
         self.joining.markers = self.markers.clone();
     }
@@ -306,6 +343,7 @@ impl Shared {
                 unavailable: None,
                 on: false,
                 frames: 0,
+                until: None,
                 problem: None,
                 spacing: 1.0,
                 next_spacing: 1.0,
@@ -314,7 +352,7 @@ impl Shared {
                 table: false,
                 turned: 0,
                 first: 0,
-                finish: Finish::default(),
+                finish: Finish { points: true, ..Finish::default() },
                 start: 0,
                 model: None,
                 complete: false,
@@ -322,9 +360,13 @@ impl Shared {
                 tasks: VecDeque::new(),
                 job: None,
                 cancel: false,
+                baking: None,
                 report: None,
                 asked: 0,
                 opening: false,
+                made: None,
+                fits: false,
+                show_mesh: false,
             },
             desk: calibrate::Desk::default(),
         };
@@ -354,6 +396,13 @@ impl Shared {
             state = self.wait(state, Duration::from_millis(100));
         }
         state.joining.model.clone()
+    }
+
+    /// The model a file of this kind is made of: the mesh that was made if it is up to date,
+    /// whatever is shown; for points alone the points.
+    pub fn filed(&self, kind: &str) -> Option<Arc<Model>> {
+        let made = { let s = self.lock(); s.joining.made.clone().filter(|_| kind != "asc" && s.joining.mesh_current()) };
+        made.map(|m| m.model.clone()).or_else(|| self.model())
     }
 
     /// Changes the state and tells every waiting thread and page.

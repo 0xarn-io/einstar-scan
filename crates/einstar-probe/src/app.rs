@@ -95,7 +95,7 @@ impl Host for Program {
     }
 
     fn model(&self) -> Option<Arc<dyn Mesh>> {
-        self.shared.lock().joining.model.clone().map(|m| m as Arc<dyn Mesh>)
+        self.shared.lock().joining.drawn().cloned().map(|m| m as Arc<dyn Mesh>)
     }
 
     fn scans(&self) -> (PathBuf, Vec<(String, u64)>) {
@@ -103,7 +103,12 @@ impl Host for Program {
     }
 
     fn file(&self, kind: &str) -> Result<Vec<u8>, String> {
-        server::file(&self.shared, kind)
+        server::file(&self.shared, &self.scans, kind)
+    }
+
+    fn save_photos(&self, path: &Path) -> Result<(), String> {
+        // The file dialog has asked already whether a file may be replaced.
+        self.run("model.export", &json!({ "format": "obj", "photos": true, "path": path, "overwrite": true })).map(|_| ())
     }
 
     fn calibration(&self) -> Value {

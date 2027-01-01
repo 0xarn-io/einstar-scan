@@ -52,20 +52,23 @@ References, read them when you get there with `skill_reference {"file": ...}`:
    {"steps": [
      {"id": "scan.new"},
      {"id": "scan.detail", "params": {"mm": 0.5}},
-     {"id": "scan.range", "params": {"near_mm": 200, "far_mm": 600}},
-     {"id": "model.result", "params": {"as": "surface"}}
+     {"id": "scan.range", "params": {"near_mm": 200, "far_mm": 600}}
    ]}
    ```
    Detail: 0.5 for a thing that fits in a hand up to a shoe box, 1 for a chair, 2 to 3 for bigger.
+   While scanning the model is shown as points; the mesh is made at the end.
    The whole scan must fit a cube of about 2000 times the detail, so 0.5 gives about 1 m.
 4. **Look through the cameras.** Tell the person about the lights, then `scanner.start` with
    confirm, `wait {"for": "lights_on"}`, and `screenshot {"of": "depth"}`. `middle_mm` should be 280 to
    550. In `screenshot {"of": "left"}` much red means overexposed: `scanner.brightness` down; very dark: up.
    With stickers or tags, tick the kinds that are really there with `markers.tick`, and no others:
-   letters and signs are easily taken for stickers of other sizes. `seen` in the state says how many are in view. It is null while the colour
+   letters and signs are easily taken for stickers of other sizes. What is ticked stays so for the next scan,
+   so untick what an earlier one needed and this one does not have. `seen` in the state says how many are in view. It is null while no kind is ticked or the colour
    light is off, as they are found only with it.
 5. **Scan.** `scan.start` with confirm. Tell the person to begin at one side and move slowly, about
    a hand's width a second, always keeping some of what was already scanned in view.
+   Frames go on coming while you think and write, often 50 between two of your calls. For a scan of a certain
+   length give `"frames": 300`: it pauses by itself when the scan has that many.
 6. **Watch.** `wait {"for": "frames", "frames": 50}`, then 100, and so on; a scan gets about 5 to 10
    frames a second. It ends early when the scanner is lost: tell the person to go back to a place that was
    already scanned and hold still a moment. Every 100 frames or so take
@@ -89,12 +92,21 @@ stuck to the object itself show in both, `scan.match` tells how the two lie to e
 2. Clean up: `model.table {"hide": true}`; for the rest take a `screenshot`, then
    `model.cut {"picture": 3, "outline": [[x, y], ...]}` in pixels of that picture. A cut goes through the
    **whole depth**, so choose a side where nothing you want to keep lies in front or behind. Look from two
-   sides afterwards. `model.uncut` takes the last one back.
-3. Holes: `model.holes {"fill": "small"}` for a scan with specks missing. `all` closes everything, also
-   the open bottom; what is filled was not measured, so say so.
-4. Check: `model.check`, and a measure the person knows: `model.measure` with two pixels of a picture.
+   sides afterwards. To keep one thing and nothing else, draw around it and add `"keep": true`: one cut instead
+   of four. `model.uncut` takes the last one back.
+3. Make the mesh: `model.mesh {}`, then `wait {"for": "ready"}`. It closes specks that are missing;
+   `"holes": "all"` closes everything, also the open bottom, for example for printing. What is filled was not
+   measured, so say so. It only stretches a skin over what is open: a side that was never scanned does not come
+   back, and the print is wrong there. Scan that side, or say first of all that it is missing. `mesh` under `scan` in the state tells how far the scanned points are from it
+   (`apart_mm`); at the scan's own detail it goes through them, so that is 0. After more scanning, cutting or refining `current` is false: make it again.
+4. Check: `model.check`, which is of the mesh now, and a measure the person knows: `model.measure` with two
+   pixels of a picture.
 5. Save: `model.export {"format": "stl"}`. Without `path` the file goes into `exports`. PLY keeps colours
-   and normals, STL is for printing, OBJ for most other programs, ASC is the points alone as plain text. Tell the person the full file name.
+   and normals, STL is for printing, OBJ for most other programs, ASC is the points alone as plain text.
+   GLB is one file with the colour photos on the surface, for viewers and Blender. 3MF is for slicers; if it
+   reports `open_edges`, `model.holes` closes most holes, and a slicer can usually mend the rest. Without a
+   current mesh PLY and OBJ hold only points, and STL and 3MF are refused. Two meshes of one scan, such as open
+   and filled, need a `path` with a name that tells them apart. Tell the person the full file name.
 
 ## What these tools cannot do
 

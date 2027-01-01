@@ -211,6 +211,11 @@ impl Scan {
         self.volume.coarser > 0
     }
 
+    /// Some of what was seen lies beyond the sides of the grid.
+    pub fn outside(&self) -> bool {
+        self.volume.outside
+    }
+
     /// What someone should know about the room there is for the model.
     pub fn room(&self) -> Option<String> {
         let (now, times) = (self.spacing(), f64::from(1 << self.volume.coarser));
@@ -721,6 +726,11 @@ impl Scan {
     /// is always there, and with `all` everything that got more exact too.
     pub fn tiles(&mut self, all: bool) -> Result<Tiles, String> {
         self.volume.tiles(1.0, all)
+    }
+
+    /// The stickers and tags it knows, in the levelled space.
+    pub fn known(&self) -> Vec<Sticker> {
+        self.board.known().into_iter().map(|s| Sticker { at: self.level.apply(s.at), facing: mul(&self.level.r, s.facing), ..s }).collect()
     }
 
     /// Whether `tiles` left something for the next time.

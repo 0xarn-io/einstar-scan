@@ -17,12 +17,13 @@ use crate::finish::{self, Cut, Holes};
 use crate::joiner::Task;
 use crate::calibrate;
 use crate::live::{Joining, Shared, State, BRIGHTNESS, VIEWS};
+use crate::make::{Make, DETAIL};
 use crate::parts::Model;
 use crate::mesh::{position, Mesh};
 use crate::picture::{self, Camera, Show};
 use crate::track::Pose;
 use crate::tags::Sheet;
-use crate::{exstar, frames, markers, marks, same, server};
+use crate::{export, exstar, frames, markers, marks, same, server};
 
 /// What a command works on.
 #[derive(Clone, Copy)]
@@ -195,6 +196,8 @@ const BUILDING: Duration = Duration::from_secs(120);
 type Format = (&'static str, fn(&Mesh, f64, &Pose) -> Vec<u8>);
 /// The files a model can be saved as.
 pub const FORMATS: [Format; 4] = [("ply", Mesh::ply), ("stl", Mesh::stl), ("obj", Mesh::obj), ("asc", Mesh::asc)];
+/// Those and the ones `export` makes.
+pub const KINDS: [&str; 6] = ["ply", "stl", "obj", "asc", "glb", "3mf"];
 
 const SIDES: [(&str, [f64; 2]); 7] =
     [("front", [0.0, 0.0]), ("right", [90.0, 0.0]), ("back", [180.0, 0.0]), ("left", [270.0, 0.0]), ("top", [0.0, 90.0]), ("bottom", [0.0, -90.0]), ("corner", [30.0, 35.0])];
@@ -305,9 +308,10 @@ pub const COMMANDS: &[Command] = &[
         label: "Scan",
         doc: "Joins frames into the model, or goes on after a pause. Switches the lights on if they are off.",
         mark: Mark::Lights,
-        takes: nothing,
+        takes: || object(json!({ "frames": whole(1, 100_000, "Pauses by itself when the scan has this many, those from before included; the lights stay on") }), &[]),
         gives: lights,
-        run: Run::Quick(|s, _, _| {
+        run: Run::Quick(|s, _, p| {
+            let until = p["frames"].as_u64().map(|n| n as usize);
             light(s)?;
             if let Some(why) = &s.joining.unavailable {
                 return no(Kind::Conflict, format!("Scanning is not possible on this computer: {why}"), "");
@@ -315,7 +319,11 @@ pub const COMMANDS: &[Command] = &[
             if s.joining.busy() {
                 return no(Kind::Conflict, BUSY, WAIT);
             }
+            if !s.joining.shown() && until.is_some_and(|n| n <= s.joining.frames) {
+                return no(Kind::Conflict, format!("This scan has {} frames already", s.joining.frames), "Ask for more frames than that, or scan.new");
+            }
             s.scan();
+            s.joining.until = until;
             Ok(running(s))
         }),
     },
@@ -530,26 +538,58 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.cancel",
         label: "Cancel",
-        doc: "Stops opening, refining, taking back or saving for EXStar. What is saved stays as it was before; after opening was stopped, no scan is open.",
+        doc: "Stops opening, refining, taking back, making a mesh, saving for EXStar or putting photos on a file. What is saved stays as it was before; after opening was stopped, no scan is open.",
         mark: Mark::Changes,
         takes: nothing,
         gives: || at_least(json!({ "cancelling": typed("boolean", "There was something to stop") })),
         run: Run::Quick(|s, _, _| {
             s.joining.cancel |= s.joining.busy();
-            Ok(json!({ "cancelling": s.joining.busy() }))
+            let baking = s.joining.baking.take().is_some();
+            Ok(json!({ "cancelling": baking || s.joining.busy() }))
         }),
     },
     Command {
         id: "model.result",
         label: "Result",
-        doc: "Makes the model a surface of triangles or only its points.",
+        doc: "What is shown, and with it what pictures, measures and checks are of: the scanned points, a quick surface over them, or the mesh that model.mesh made. New scans show points.",
         mark: Mark::Changes,
-        takes: || object(json!({ "as": choice(&["surface", "points"], "What to make") }), &["as"]),
+        takes: || object(json!({ "as": choice(&["points", "surface", "mesh"], "mesh: only while there is one of the scan as it is now") }), &["as"]),
         gives: || at_least(json!({ "as": { "type": "string" } })),
         run: Run::Quick(|s, _, p| {
             changeable(s)?;
-            s.joining.finish.points = p["as"] == "points";
+            let mesh = p["as"] == "mesh";
+            if mesh && !s.joining.mesh_current() {
+                return no(Kind::Conflict, "There is no mesh of the scan as it is now. Make one first", "model.mesh");
+            }
+            s.joining.show_mesh = mesh;
+            if !mesh {
+                s.joining.finish.points = p["as"] == "points";
+            }
             Ok(json!({ "as": p["as"] }))
+        }),
+    },
+    Command {
+        id: "model.mesh",
+        label: "Make mesh",
+        doc: "Makes the finished mesh of the scan as it is now, without what is cut away or hidden, and shows it. Takes the place of the mesh made before; the scan stays as it is. Switches the lights off. Then state.wait for ready; mesh under scan in the state tells what came out. Scanning on, refining or cutting leaves it out of date: then make it again.",
+        mark: Mark::Changes,
+        takes: || {
+            object(
+                json!({
+                    "detail_mm": { "type": ["number", "null"], "title": "Detail", "minimum": DETAIL[0], "maximum": DETAIL[1], "description": "Distance between its points. That of the scan unless given; another one joins all frames again and takes longer" },
+                    "holes": choice(&["keep", "small", "all"], "Which holes to fill: none, those up to 40 mm around, or all. small unless given. What is filled was not scanned"),
+                }),
+                &[],
+            )
+        },
+        gives: queued,
+        run: Run::Quick(|s, _, p| {
+            changeable(s)?;
+            let make = Make::from_json(p).or_else(|e| no(Kind::Bad, "A mesh cannot be made this way", e))?;
+            if s.joining.saved.is_some() && !s.joining.busy() && s.joining.frames == 0 {
+                return no(Kind::Conflict, "There is nothing to make a mesh of yet. Scan something first", "");
+            }
+            queue(s, Task::Mesh(make), "making the mesh", false)
         }),
     },
     Command {
@@ -568,7 +608,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "model.holes",
         label: "Holes",
-        doc: "Fills holes in the surface: none, those up to 40 mm around, or all. What is filled was not scanned. Points alone have no holes to fill.",
+        doc: "Fills holes in the quick surface of model.result; a mesh has its own setting. None, those up to 40 mm around, or all. What is filled was not scanned. Points alone have no holes to fill.",
         mark: Mark::Changes,
         takes: || object(json!({ "fill": choice(&["keep", "small", "all"], "Which") }), &["fill"]),
         gives: || at_least(json!({ "fill": { "type": "string" } })),
@@ -587,6 +627,7 @@ pub const COMMANDS: &[Command] = &[
             object(
                 json!({
                     "outline": list(numbers(2, "x, y"), 3, Cut::MOST_POINTS, "Corners of the outline in turn"),
+                    "keep": typed("boolean", "Cuts away everything outside of the outline instead, to keep one thing"),
                     "picture": whole(1, i64::MAX, "Number of the picture the outline is drawn in"),
                     "view": numbers(16, "Instead of a picture: 4x4 matrix from the levelled model space in mm to the view, column by column"),
                     "version": whole(0, i64::MAX, "With view: version of the model it was drawn on"),
@@ -663,7 +704,7 @@ pub const COMMANDS: &[Command] = &[
             }))
         },
         run: Run::Slow(|env, _| {
-            let (m, _, ready) = the_model(env)?;
+            let (m, _, ready) = the_model(env, None)?;
             let mut v = marks::known(&m.stickers);
             v["ready"] = json!(ready);
             Ok(v)
@@ -708,19 +749,27 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "model.export",
         label: "Save the model",
-        doc: "Saves the model as a file in mm. STL needs a surface. Without a path it goes into the folder exports beside the scans, under a new name.",
+        doc: "Saves the model as a file, in mm except for GLB, which is always in metres: the mesh of model.mesh if it is up to date, whatever is shown, and otherwise the points or the surface. ASC always has the points. STL and 3MF need a mesh or a surface. Photos take some seconds; an OBJ with them is three files that have to stay together. Without a path it goes into the folder exports beside the scans, under a new name.",
         mark: Mark::Files,
         takes: || {
             object(
                 json!({
-                    "format": choice(&FORMATS.map(|f| f.0), "PLY has colours and normals, OBJ colours, STL only the shape, ASC only the points as text"),
+                    "format": choice(&KINDS, "PLY has colours and normals, OBJ colours, STL only the shape, ASC only the points as text, GLB all in one file for viewers and Blender, 3MF the shape for slicers"),
+                    "photos": typed("boolean", "GLB and OBJ: puts the scan's colour photos on the surface, sharper than a colour for each point. Left out, GLB has them if the scan does and OBJ does not"),
                     "path": typed("string", "Full path on a drive of this computer, ending in the format; the folder must exist"),
                     "overwrite": typed("boolean", "Replace the file if there is one"),
                 }),
                 &["format"],
             )
         },
-        gives: || at_least(json!({ "file": { "type": "string" }, "bytes": { "type": "integer" }, "points": { "type": "integer" }, "triangles": { "type": "integer" }, "ready": { "type": "boolean" } })),
+        gives: || {
+            let mut all = at_least(json!({ "file": { "type": "string" }, "bytes": { "type": "integer" }, "points": { "type": "integer" }, "triangles": typed("integer", "0 when only points were saved"), "ready": { "type": "boolean" } }));
+            // These only when there is something to say.
+            for (name, entry) in [("files", typed("array", "All that belong together, when there are several")), ("picture", typed("object", "Made of the photos: its size, how many photos, and how many triangles none of them shows")), ("without_photos", typed("string", "Why a GLB has none")), ("open_edges", typed("integer", "3MF: where the surface is not closed; slicers want none"))] {
+                all["properties"][name] = entry;
+            }
+            all
+        },
         run: Run::Slow(export),
     },
     Command {
@@ -856,6 +905,8 @@ fn state_schema() -> Value {
             "problem": { "type": ["string", "null"], "description": "Why the last frame was not joined" },
             "job": { "type": ["object", "null"], "description": "Work on the saved scan, and the share done" },
             "saved": { "type": ["object", "null"], "description": "Name and size on disk" },
+            "make": { "type": ["object", "null"], "description": "What the window offers for the next mesh: the settings of the last one, or the usual ones. Null where none can be made" },
+            "mesh": { "type": ["object", "null"], "description": "The mesh last made: whether it is current and shown, and how far the scanned points are from it" },
         })),
     }))
 }
@@ -935,7 +986,10 @@ fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
         j.markers = s.markers.clone();
         j.opening = true;
     }
-    j.report = None;
+    // What refining did stays true.
+    if !matches!(task, Task::Mesh(_) | Task::Export(_)) {
+        j.report = None;
+    }
     j.tasks.push_back(task);
     s.wanted &= lights;
     s.message = None;
@@ -964,6 +1018,8 @@ fn cut(s: &mut State, _: &Path, p: &Value) -> Answer {
     }
     changeable(s)?;
     let Some(cut) = Cut::new(&view, &outline.concat()) else { return no(Kind::Bad, "This is not an outline. Draw around what is to go", "") };
+    let cut = if p["keep"] == true { cut.around() } else { Some(cut) };
+    let Some(cut) = cut else { return no(Kind::Bad, "This outline has too many corners. Draw it with fewer", "") };
     s.joining.finish.cuts.push(cut);
     Ok(json!({ "cuts": s.joining.finish.cuts.len() }))
 }
@@ -1014,12 +1070,18 @@ fn wait(env: &Env, p: &Value) -> Answer {
     Ok(json!({ "done": done, "why": why, "waited_s": (begun.elapsed().as_secs_f64() * 10.0).round() / 10.0, "state": state(&s) }))
 }
 
-/// The model there is, the name of its scan, and whether it is up to date.
-fn the_model(env: &Env) -> Result<(std::sync::Arc<Model>, Option<String>, bool), Refusal> {
-    let model = env.shared.model();
+/// The model for a file of this kind, or the one that is shown; the name of its scan, and
+/// whether it is up to date.
+fn the_model(env: &Env, file: Option<&str>) -> Result<(std::sync::Arc<Model>, Option<String>, bool), Refusal> {
+    let mesh = || env.shared.lock().joining.the_mesh().cloned();
+    let model = match file {
+        Some(kind) => env.shared.filed(kind),
+        None => mesh().or_else(|| env.shared.model()),
+    };
     let s = env.shared.lock();
     let j = &s.joining;
     match model.filter(|_| j.model.is_some()) {
+        Some(m) if j.made.as_ref().is_some_and(|made| std::sync::Arc::ptr_eq(&made.model, &m)) => Ok((m, name_of(j).cloned(), !j.busy() && j.mesh_current())),
         // While scanning, a newer one can be there by now.
         Some(m) => Ok((m.clone(), name_of(j).cloned(), j.ready() && j.model.as_ref().is_some_and(|now| now.version == m.version))),
         None if j.busy() || j.frames > 0 => no(Kind::Conflict, BUILDS, WAIT),
@@ -1050,20 +1112,25 @@ fn round(v: f64) -> f64 {
 }
 
 fn check_model(env: &Env, _: &Value) -> Answer {
-    let (m, _, ready) = the_model(env)?;
+    let (m, _, ready) = the_model(env, None)?;
     let corners = &m.mesh().corners;
     if corners.is_empty() {
         return no(Kind::Conflict, EMPTY, EMPTY_HINT);
     }
+    // A mesh does not know how often its places were seen; the points it was made of do.
+    // EXStar does not keep this with its models.
+    let scanned = if m.frames > 0 { Some(m.clone()) } else { env.shared.lock().joining.model.clone().filter(|m| m.frames > 0) };
     let (low, high) = corners
         .par_iter()
         .map(|c| m.level.apply(position(c, m.spacing)))
         .fold(|| ([f64::MAX; 3], [f64::MIN; 3]), |(low, high), p| (std::array::from_fn(|k| f64::min(low[k], p[k])), std::array::from_fn(|k| f64::max(high[k], p[k]))))
         .reduce(|| ([f64::MAX; 3], [f64::MIN; 3]), |a, b| (std::array::from_fn(|k| f64::min(a.0[k], b.0[k])), std::array::from_fn(|k| f64::max(a.1[k], b.1[k]))));
-    let mut seen: Vec<u32> = corners.iter().map(|c| c[3] & 0xff).collect();
-    let little = seen.iter().filter(|&&v| v < 3 * 4).count() as f64 / seen.len() as f64;
-    let half = seen.len() / 2;
-    let middle = f64::from(*seen.select_nth_unstable(half).1) / 4.0;
+    let mut seen: Vec<u32> = scanned.iter().flat_map(|m| &m.mesh().corners).map(|c| c[3] & 0xff).collect();
+    let seen = (!seen.is_empty()).then(|| {
+        let little = seen.iter().filter(|&&v| v < 3 * 4).count() as f64 / seen.len() as f64;
+        let half = seen.len() / 2;
+        json!({ "middle": f64::from(*seen.select_nth_unstable(half).1) / 4.0, "little_share": round(little) })
+    });
     let place = |i: u32| position(&corners[i as usize], m.spacing);
     let mut around: Vec<f64> = finish::rims(&finish::open_edges(m.mesh()))
         .par_iter()
@@ -1074,14 +1141,13 @@ fn check_model(env: &Env, _: &Value) -> Answer {
     Ok(json!({
         "version": m.version, "ready": ready, "points": corners.len(), "triangles": m.mesh().triangles.len(), "spacing_mm": m.spacing,
         "low_mm": low.map(round), "size_mm": std::array::from_fn::<f64, 3, _>(|k| round(high[k] - low[k])),
-        // EXStar does not keep this with its models.
-        "seen": (m.frames > 0).then(|| json!({ "middle": middle, "little_share": round(little) })),
+        "seen": seen,
         "open_edges": { "count": around.len(), "longest_mm": longest },
     }))
 }
 
 fn measure(env: &Env, p: &Value) -> Answer {
-    let (m, _, ready) = the_model(env)?;
+    let (m, _, ready) = the_model(env, None)?;
     let asked: Vec<Vec3> = match (p["points"].is_null(), p["picture"].as_u64(), points::<2>(&p["pixels"])) {
         (false, None, pixels) if pixels.is_empty() => points(&p["points"]),
         (true, Some(number), pixels) if !pixels.is_empty() => {
@@ -1109,7 +1175,7 @@ fn measure(env: &Env, p: &Value) -> Answer {
 }
 
 fn draw(env: &Env, p: &Value) -> Answer {
-    let (m, _, ready) = the_model(env)?;
+    let (m, _, ready) = the_model(env, None)?;
     let turned = p["yaw"].is_number() || p["pitch"].is_number();
     if turned && p["from"].is_string() {
         return no(Kind::Bad, "This does not say from which side to look", "Give either from, or yaw and pitch");
@@ -1236,34 +1302,35 @@ fn asked_file(p: &Value, format: &str) -> Result<Option<PathBuf>, Refusal> {
     Ok(given)
 }
 
-/// Writes a file: the one given, or a new one with about this name in the folder exports.
-fn store(env: &Env, given: Option<PathBuf>, name: &str, format: &str, data: &[u8], overwrite: bool) -> Result<PathBuf, Refusal> {
-    let failed = |file: &Path, e: std::io::Error| no(Kind::Conflict, format!("The file could not be saved: {e}"), file.display().to_string());
+/// A new file with about this name in the folder exports; its ending is the first of these,
+/// and there are none yet with the others.
+fn fresh(env: &Env, name: &str, endings: &[&str]) -> Result<PathBuf, Refusal> {
+    let folder = env.scans.parent().unwrap_or(env.scans).join("exports");
+    if let Err(e) = std::fs::create_dir_all(&folder) {
+        return no(Kind::Conflict, format!("The file could not be saved: {e}"), folder.display().to_string());
+    }
+    let mut named = (1..1000).map(|n| folder.join(if n == 1 { format!("{name}.{}", endings[0]) } else { format!("{name} ({n}).{}", endings[0]) }));
+    let free = named.find(|f| !f.exists() && endings[1..].iter().all(|e| !export::beside(f, e).exists()));
+    free.ok_or(Refusal { kind: Kind::Conflict, why: "There are too many files with this name. Choose another".into(), hint: String::new() })
+}
+
+/// Writes a file: the one given, or a new one with about this name in the folder exports, and
+/// those that belong to it beside it.
+fn store(env: &Env, given: Option<PathBuf>, name: &str, files: &[(&'static str, Vec<u8>)], overwrite: bool) -> Result<Vec<PathBuf>, Refusal> {
     // One at a time, so that no two take the same name.
     static SAVING: Mutex<()> = Mutex::new(());
     let _one = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
     let file = match given {
         Some(file) => file,
-        None => {
-            let folder = env.scans.parent().unwrap_or(env.scans).join("exports");
-            if let Err(e) = std::fs::create_dir_all(&folder) {
-                return failed(&folder, e);
-            }
-            let free = (1..1000).map(|n| folder.join(if n == 1 { format!("{name}.{format}") } else { format!("{name} ({n}).{format}") })).find(|f| !f.exists());
-            free.ok_or(Refusal { kind: Kind::Conflict, why: "There are too many files with this name. Choose another".into(), hint: String::new() })?
-        }
+        None => fresh(env, name, &files.iter().map(|f| f.0).collect::<Vec<_>>())?,
     };
-    // Making what goes into it took a while.
-    if file.exists() && !overwrite {
-        return no(Kind::Conflict, TAKEN, TAKEN_HINT);
+    // What was there stays whole until the new files are.
+    let all: Vec<(PathBuf, &[u8])> = files.iter().map(|(kind, data)| (export::beside(&file, kind), data.as_slice())).collect();
+    match export::put(&all, overwrite) {
+        Ok(()) => Ok(all.into_iter().map(|f| f.0).collect()),
+        Err((_, None)) => no(Kind::Conflict, TAKEN, TAKEN_HINT),
+        Err((file, Some(e))) => no(Kind::Conflict, format!("The file could not be saved: {e}"), file.display().to_string()),
     }
-    // What was there stays whole until the new file is.
-    let part = file.with_extension(format!("{format}.part"));
-    if let Err(e) = std::fs::write(&part, data).and_then(|()| std::fs::rename(&part, &file)) {
-        std::fs::remove_file(&part).ok();
-        return failed(&file, e);
-    }
-    Ok(file)
 }
 
 fn tag_sheet(env: &Env, p: &Value) -> Answer {
@@ -1275,7 +1342,7 @@ fn tag_sheet(env: &Env, p: &Value) -> Answer {
     let data = if format == "svg" { sheet.svg().into_bytes() } else { sheet.pdf() };
     let mut told = sheet.told();
     let name = format!("tags {} mm from {}", sheet.size, sheet.first);
-    told["file"] = json!(store(env, given, &name, format, &data, p["overwrite"] == true)?);
+    told["file"] = json!(store(env, given, &name, &[(if format == "svg" { "svg" } else { "pdf" }, data)], p["overwrite"] == true)?[0]);
     told["kind"] = json!(kind.id);
     told["ticked"] = json!(env.shared.lock().joining.markers.has(&kind.id));
     Ok(told)
@@ -1306,19 +1373,47 @@ fn resting(env: &Env, name: &str) -> Result<(), Refusal> {
 
 fn export(env: &Env, p: &Value) -> Answer {
     let format = p["format"].as_str().unwrap_or_default();
-    let Some((_, write)) = FORMATS.iter().find(|f| f.0 == format) else { return no(Kind::Bad, "This kind of file is not known", "") };
+    if !KINDS.contains(&format) {
+        return no(Kind::Bad, "This kind of file is not known", "");
+    }
+    let photos = p["photos"].as_bool();
+    if photos == Some(true) && !matches!(format, "glb" | "obj") {
+        return no(Kind::Bad, "Only GLB and OBJ can take the photos", "format as glb");
+    }
     let given = asked_file(p, format)?;
     catch_up(env)?;
-    let (m, name, ready) = the_model(env)?;
+    let (m, name, ready) = the_model(env, Some(format))?;
     if m.mesh().corners.is_empty() {
         return no(Kind::Conflict, EMPTY, EMPTY_HINT);
     }
-    if format == "stl" && m.mesh().triangles.is_empty() {
-        return no(Kind::Conflict, "STL needs a surface, and this model is only points. Choose surface, or save it as PLY", "model.result as surface");
+    if matches!(format, "stl" | "3mf") && m.mesh().triangles.is_empty() {
+        return no(Kind::Conflict, format!("{} needs a mesh, and this model is only points. Make a mesh first, or save it as PLY", format.to_uppercase()), "model.mesh, then state.wait for ready");
     }
-    let data = write(m.mesh(), m.spacing, &m.level);
-    let file = store(env, given, name.as_deref().unwrap_or("scan"), format, &data, p["overwrite"] == true)?;
-    Ok(json!({ "file": file, "bytes": data.len(), "points": m.mesh().corners.len(), "triangles": m.mesh().triangles.len(), "ready": ready }))
+    // The files of an OBJ name each other.
+    let several = photos == Some(true) && format == "obj";
+    let name = name.as_deref().unwrap_or("scan");
+    let file = match given {
+        Some(file) => Some(file),
+        None if several => Some(fresh(env, name, &["obj", "mtl", "jpg"])?),
+        None => None,
+    };
+    let others = |file: &Path| ["mtl", "jpg"].map(|e| export::beside(file, e));
+    if several && p["overwrite"] != true && file.as_ref().is_some_and(|f| others(f).iter().any(|o| o.exists())) {
+        return no(Kind::Conflict, "There is a picture or material with this name already", TAKEN_HINT);
+    }
+    if several && file.as_ref().is_some_and(|f| !export::replaceable(f)) {
+        return no(Kind::Conflict, "The picture or material with this name is not from an earlier export. Choose another name", "");
+    }
+    let stem = file.as_ref().and_then(|f| f.file_stem()).map_or(name.to_string(), |s| s.to_string_lossy().into_owned());
+    let (files, mut told) = export::filed(env.shared, env.scans, &m, format, photos, &stem).or_else(|e| no(Kind::Conflict, e, ""))?;
+    let written = store(env, file, name, &files, p["overwrite"] == true)?;
+    if written.len() > 1 {
+        told["files"] = json!(written);
+    }
+    for (key, value) in [("file", json!(written[0])), ("bytes", json!(files.iter().map(|f| f.1.len()).sum::<usize>())), ("points", json!(m.mesh().corners.len())), ("triangles", json!(m.mesh().triangles.len())), ("ready", json!(ready))] {
+        told[key] = value;
+    }
+    Ok(told)
 }
 
 fn copy(env: &Env, p: &Value) -> Answer {
@@ -1575,6 +1670,8 @@ mod tests {
             {
                 let mut s = shared.lock();
                 s.viewer_seen = Some(Instant::now() + Duration::from_secs(3600));
+                // The plate is a surface.
+                s.joining.finish.points = false;
                 s.joining.model = Some(Arc::new(crate::picture::tests::plate()));
                 (s.joining.frames, s.joining.saved) = (1, Some(("one".into(), 8)));
                 s.desk.store = Some(calibrate::Store::open(&folder, "T1", calibrate::tests::factory()).0);
@@ -1626,7 +1723,7 @@ mod tests {
             ("model.measure", json!({ "points": [[100, 100, 10], [130, 140, 10]] }), vec![json!({ "points": [[0, 0, 0]] }), json!({ "points": [[0, 0], [1, 1]] })]),
             ("model.picture", json!({ "from": "top", "show": "seen", "size": [200, 200] }), vec![json!({ "from": "inside" }), json!({ "size": [1, 1] }), json!({ "width_mm": 0 })]),
             ("camera.picture", json!({ "camera": "depth" }), vec![json!({}), json!({ "camera": "front" })]),
-            ("model.export", json!({ "format": "stl" }), vec![json!({}), json!({ "format": "exe" })]),
+            ("model.export", json!({ "format": "stl" }), vec![json!({}), json!({ "format": "exe" }), json!({ "format": "ply", "photos": true })]),
             ("markers.list", json!({}), vec![json!({ "x": 1 })]),
             ("markers.tick", json!({ "kind": "tags-30", "on": true }), vec![json!({}), json!({ "kind": "tags-30" }), json!({ "kind": "tags-31", "on": true })]),
             ("model.stickers", json!({}), vec![json!({ "x": 1 })]),
@@ -1643,9 +1740,10 @@ mod tests {
             ("model.cut", json!({ "outline": square, "view": vec![1.0; 16] }), vec![json!({ "outline": square }), json!({ "outline": [[0, 0], [1, 1]], "view": vec![1.0; 16] }), json!({ "outline": square, "view": [1] })]),
             ("model.uncut", json!({ "all": true }), vec![json!({ "all": "x" })]),
             ("scanner.start", json!({}), vec![json!({ "x": 1 })]),
-            ("scan.start", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.start", json!({ "frames": 1000 }), vec![json!({ "x": 1 }), json!({ "frames": 0 })]),
             ("scan.pause", json!({}), vec![json!({ "x": 1 })]),
             ("scanner.stop", json!({}), vec![json!({ "x": 1 })]),
+            ("model.mesh", json!({ "detail_mm": 0.5, "holes": "all" }), vec![json!({ "detail_mm": 9 }), json!({ "holes": "some" }), json!({ "shine": 1 })]),
             ("scan.refine", json!({}), vec![json!({ "x": 1 })]),
             ("scan.cancel", json!({}), vec![json!({ "x": 1 })]),
             ("scan.back", json!({ "frames": 1 }), vec![json!({}), json!({ "frames": 0 }), json!({ "frames": -1 })]),
@@ -1716,6 +1814,29 @@ mod tests {
         assert_eq!(tried, all);
         assert!(rig.folder.join("scans/two/frames.bin").is_file() && rig.folder.join("exports/one.stl").is_file());
         assert!(std::fs::read(rig.folder.join("exports/tags 30 mm from 40.pdf")).unwrap().starts_with(b"%PDF"));
+    }
+
+    #[test]
+    fn a_model_without_photos_still_leaves_as_glb_and_3mf() {
+        let rig = Rig::new("kinds");
+        let glb = rig.run("model.export", json!({ "format": "glb" }), true).unwrap();
+        assert!(glb["without_photos"].is_string() && glb["picture"].is_null() && glb["file"].as_str().unwrap().ends_with(".glb"), "{glb}");
+        assert!(std::fs::read(glb["file"].as_str().unwrap()).unwrap().starts_with(b"glTF"));
+        let print = rig.run("model.export", json!({ "format": "3mf" }), true).unwrap();
+        assert!(print["open_edges"].is_u64() && std::fs::read(print["file"].as_str().unwrap()).unwrap().starts_with(b"PK"), "{print}");
+        // Asked for by name they have to be there, and then nothing is written.
+        for format in ["glb", "obj"] {
+            let file = rig.folder.join(format!("asked.{format}"));
+            let refused = rig.run("model.export", json!({ "format": format, "photos": true, "path": file }), true).unwrap_err();
+            assert!(refused.kind == Kind::Conflict && !file.exists(), "{}", refused.why);
+        }
+        // A picture that is already there is not replaced unasked.
+        let file = rig.folder.join("vase.obj");
+        std::fs::write(rig.folder.join("vase.jpg"), "a photo of mine").unwrap();
+        let refused = rig.run("model.export", json!({ "format": "obj", "photos": true, "path": file }), true).unwrap_err();
+        let over = rig.run("model.export", json!({ "format": "obj", "photos": true, "path": file, "overwrite": true }), true).unwrap_err();
+        assert!(over.why.contains("another name"), "{}", over.why);
+        assert!(refused.why.contains("picture") && std::fs::read(rig.folder.join("vase.jpg")).unwrap() == b"a photo of mine");
     }
 
     /// Whoever adds a command that switches lights on or replaces something has to add it
@@ -1939,6 +2060,68 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_is_made_shown_and_saved_while_it_is_current() {
+        let rig = Rig::new("mesh");
+        let plate = crate::picture::tests::plate;
+        let count = plate().mesh().triangles.len();
+        // The scan is points, as new ones are.
+        let mut points = Model::of(Mesh { corners: plate().mesh().corners.clone(), triangles: Vec::new() }, 1.0);
+        (points.version, points.frames) = (7, 1);
+        {
+            let mut s = rig.shared.lock();
+            s.joining.finish.points = true;
+            points.finish = s.joining.finish.clone();
+            s.joining.model = Some(Arc::new(points));
+        }
+        let export = |format: &str| rig.run("model.export", json!({ "format": format }), true);
+        assert_eq!(rig.run("model.result", json!({ "as": "mesh" }), true).unwrap_err().hint, "model.mesh");
+        assert!(export("stl").unwrap_err().hint.starts_with("model.mesh"));
+        assert_eq!(export("ply").unwrap()["triangles"], 0);
+
+        // Asked for: the lights go off and it waits for its turn, one at a time.
+        rig.shared.lock().wanted = true;
+        rig.shared.lock().joining.report = Some(crate::refine::Report { frames: 1, found: 0, before: (0.5, 0.9), after: (0.4, 0.9) });
+        rig.run("model.mesh", json!({ "detail_mm": null, "holes": "all" }), false).unwrap();
+        assert!(matches!(rig.shared.lock().joining.tasks.pop_front(), Some(Task::Mesh(Make { detail: None, holes: Holes::All, .. }))));
+        assert!(!rig.shared.lock().wanted && rig.shared.lock().joining.report.is_some());
+
+        let mut mesh = plate();
+        mesh.version = 9;
+        {
+            let mut s = rig.shared.lock();
+            (s.joining.made, s.joining.fits, s.joining.show_mesh) = (Some(Arc::new(crate::make::Made::test(mesh))), true, true);
+        }
+        let looked = |id: &str| {
+            let v = rig.run(id, json!({}), true).unwrap();
+            (v["version"].as_u64().unwrap(), v["ready"] == true)
+        };
+        assert_eq!((looked("model.picture"), looked("model.check")), ((9, true), (9, true)));
+        rig.run("model.result", json!({ "as": "points" }), true).unwrap();
+        assert_eq!(looked("model.picture").0, 7);
+        // Files have the mesh all the same, and points alone are always those scanned.
+        for (format, triangles) in [("stl", count), ("ply", count), ("obj", count), ("asc", 0)] {
+            let saved = export(format).unwrap();
+            assert!(saved["triangles"] == triangles && saved["ready"] == true, "{format}: {saved}");
+        }
+        rig.run("model.result", json!({ "as": "mesh" }), true).unwrap();
+        let seen = rig.seen();
+        assert_eq!((&seen["scan"]["mesh"]["shown"], &seen["scan"]["mesh"]["settings"]), (&json!(true), &seen["scan"]["make"]));
+
+        // Something was cut away since.
+        let picture = rig.run("model.picture", json!({ "from": "top" }), true).unwrap()["picture"].clone();
+        rig.run("model.cut", json!({ "picture": picture, "outline": [[10, 10], [20, 10], [20, 20]] }), true).unwrap();
+        assert!(rig.seen()["scan"]["mesh"]["current"] == false && looked("model.picture").0 == 7);
+        assert_eq!(rig.run("model.result", json!({ "as": "mesh" }), true).unwrap_err().hint, "model.mesh");
+        rig.run("model.uncut", json!({}), true).unwrap();
+        assert_eq!(looked("model.picture"), (9, true));
+        // Pictures of it do not go with the next scan, although it is newer than the points.
+        let picture = rig.run("model.picture", json!({ "from": "top" }), true).unwrap()["picture"].clone();
+        rig.run("scan.new", json!({ "discard_unsaved": true }), true).unwrap();
+        assert!(!rig.shared.lock().joining.stands(9));
+        rig.run("model.cut", json!({ "picture": picture, "outline": [[10, 10], [20, 10], [20, 20]] }), true).unwrap_err();
+    }
+
+    #[test]
     fn pictures_of_another_scan_are_refused() {
         let rig = Rig::new("another");
         let picture = rig.run("model.picture", json!({ "from": "top" }), true).unwrap()["picture"].clone();
@@ -1951,6 +2134,7 @@ mod tests {
         let mut model = crate::picture::tests::plate();
         model.version = 8;
         rig.shared.lock().joining.model = Some(Arc::new(model));
+        rig.shared.lock().joining.finish.points = false;
         assert!(rig.run("model.cut", cut, true).unwrap_err().hint.contains("another scan"));
         assert!(rig.run("model.measure", measure, true).unwrap_err().hint.contains("another scan"));
         assert!(rig.shared.lock().joining.finish.cuts.len() < 2);

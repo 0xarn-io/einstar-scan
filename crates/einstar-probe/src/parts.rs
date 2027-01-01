@@ -14,7 +14,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use rayon::prelude::*;
 
 use crate::depth::cores;
-use crate::finish::{patches, Finish};
+use crate::finish::{patches, unmatched, Finish};
 use crate::markers::Ticked;
 use crate::mesh::{position, root, Mesh, SMALLEST_PIECE};
 use crate::stickers::Sticker;
@@ -97,8 +97,17 @@ pub struct Model {
 /// wait for a big model otherwise. They also go first when there are too few processor cores.
 pub fn aside<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     static THREADS: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    let threads = THREADS.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(cores().div_ceil(2)).start_handler(|_| step_back()).build().expect("threads can be started"));
-    threads.install(work)
+    THREADS.get_or_init(quiet_threads).install(work)
+}
+
+/// The same for what takes many seconds, so that the model does not wait for it either.
+pub fn far_aside<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    static THREADS: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    THREADS.get_or_init(quiet_threads).install(work)
+}
+
+fn quiet_threads() -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new().num_threads(cores().div_ceil(2)).start_handler(|_| step_back()).build().expect("threads can be started")
 }
 
 /// Lets other threads go before this one.
@@ -388,9 +397,8 @@ fn edges(draft: &Draft) -> Vec<(u32, Edge)> {
         let (a, b) = (cube_of(same[0].0), cube_of(same[0].1));
         let top: [u32; 3] = std::array::from_fn(|k| a[k].max(b[k]));
         let inside = top.iter().all(|v| v % TILE as u32 != TILE as u32 - 1);
-        if !inside || same.len() == 1 {
-            out.extend(same.iter().map(|e| (tile_of(top), *e)));
-        }
+        let kept = if inside { unmatched(same) } else { same };
+        out.extend(kept.iter().map(|e| (tile_of(top), *e)));
     }
     out.sort_unstable();
     out
@@ -690,7 +698,7 @@ impl Parts {
                     all.extend(other.edges[from..].iter().take_while(|e| e.0 == home).map(|e| e.1));
                 }
                 all.sort_unstable();
-                all.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).filter(|same| same.len() == 1).map(|same| same[0]).collect()
+                all.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).flat_map(unmatched).copied().collect()
             })
             .collect();
         for (t, open) in look.iter().zip(open) {

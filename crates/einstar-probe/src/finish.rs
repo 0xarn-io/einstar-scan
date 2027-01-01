@@ -34,6 +34,16 @@ impl Cut {
         Some(Cut { view: view.try_into().ok()?, outline: outline.chunks_exact(2).map(|p| [p[0], p[1]]).collect() })
     }
 
+    /// Cuts away everything outside of the outline instead. None if it has too many corners.
+    pub fn around(mut self) -> Option<Self> {
+        // All there is, with the outline as a hole in it. The way there and back is level, and
+        // `hides` passes level lines by.
+        const FAR: f64 = 1e9;
+        let first = self.outline[0];
+        self.outline.extend([first, [-FAR, first[1]], [-FAR, -FAR], [FAR, -FAR], [FAR, FAR], [-FAR, FAR], [-FAR, first[1]]]);
+        (self.outline.len() <= Self::MOST_POINTS).then_some(self)
+    }
+
     fn hides(&self, p: Vec3) -> bool {
         let m = &self.view;
         let at = |row: usize| m[row] * p[0] + m[4 + row] * p[1] + m[8 + row] * p[2] + m[12 + row];
@@ -158,7 +168,16 @@ pub fn length(a: Vec3) -> f64 {
     dot(a, a).sqrt()
 }
 
-/// Edges that only one triangle has, turned round and sorted.
+/// Of the uses of one edge, sorted, those that no use the other way goes with. Where
+/// surfaces touch, more than two triangles have the same edge. Counted this way as many open
+/// edges lead to every corner as away from it, so that all rims close.
+pub fn unmatched<T>(same: &[(T, T, bool)]) -> &[(T, T, bool)] {
+    let back = same.iter().filter(|e| e.2).count();
+    let on = same.len() - back;
+    if on > back { &same[..on - back] } else { &same[2 * on..] }
+}
+
+/// Edges that no other triangle goes along the other way, turned round and sorted.
 pub fn open_edges(mesh: &Mesh) -> Vec<(u32, u32)> {
     // Every edge as low corner, high corner, and which way it is used.
     let mut edges: Vec<(u32, u32, bool)> = mesh
@@ -169,7 +188,7 @@ pub fn open_edges(mesh: &Mesh) -> Vec<(u32, u32)> {
         .collect();
     edges.sort_unstable();
     let mut open: Vec<(u32, u32)> =
-        edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).filter(|same| same.len() == 1).map(|same| if same[0].2 { (same[0].0, same[0].1) } else { (same[0].1, same[0].0) }).collect();
+        edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).flat_map(unmatched).map(|&(a, b, back)| if back { (a, b) } else { (b, a) }).collect();
     open.sort_unstable();
     open
 }
@@ -204,6 +223,12 @@ pub fn rims(open: &[(u32, u32)]) -> Vec<Vec<u32>> {
     rims
 }
 
+/// The same mesh with its holes closed, those up to `most` mm around.
+pub fn filled(mut mesh: Mesh, spacing: f64, most: f64) -> Mesh {
+    fill(&mut mesh, spacing, most);
+    mesh
+}
+
 /// Closes holes that are up to `most` mm around.
 fn fill(mesh: &mut Mesh, spacing: f64, most: f64) {
     let new = patches(&open_edges(mesh), &mesh.corners, spacing, most);
@@ -226,10 +251,18 @@ pub fn patches(open: &[(u32, u32)], corners: &[Corner], spacing: f64, most: f64)
     rims(open).into_par_iter().flat_map_iter(filled).collect()
 }
 
-/// Fills one rim by cutting off its sharpest corner again and again.
+/// Fills one rim, which is `around` mm long.
 fn close(rim: &[u32], corners: &[Corner], spacing: f64, around: f64, out: &mut Vec<[u32; 3]>) {
-    let n = rim.len();
     let points: Vec<Vec3> = rim.iter().map(|&i| position(&corners[i as usize], spacing)).collect();
+    let (new, _) = ears(&points, around, |i| direction(&corners[rim[i] as usize]).map(f64::from), |_, _| true);
+    out.extend(new.into_iter().map(|t| t.map(|i| rim[i])));
+}
+
+/// Fills a rim that is `around` mm long by cutting off its sharpest corner again and again.
+/// `surface` is the way the surface faces at a corner, and `may` says whether an edge can be
+/// put between two corners. Also returns what stays open when it can not.
+pub fn ears(points: &[Vec3], around: f64, surface: impl Fn(usize) -> Vec3, mut may: impl FnMut(usize, usize) -> bool) -> (Vec<[usize; 3]>, Vec<usize>) {
+    let n = points.len();
     let p = |i: usize| points[i];
     // The way the filling faces: the rim's own plane if it has one, else the surface.
     let area = (1..n - 1).fold([0.0; 3], |sum: Vec3, i| {
@@ -238,7 +271,7 @@ fn close(rim: &[u32], corners: &[Corner], spacing: f64, around: f64, out: &mut V
     });
     let flat = length(area) * 4.0 * std::f64::consts::PI / (around * around).max(1e-9);
     let facing = |i: usize| {
-        let v = if flat > 0.05 { area } else { direction(&corners[rim[i] as usize]).map(f64::from) };
+        let v = if flat > 0.05 { area } else { surface(i) };
         v.map(|x| x / length(v).max(1e-9))
     };
     let mut before: Vec<usize> = (0..n).map(|i| (i + n - 1) % n).collect();
@@ -252,14 +285,18 @@ fn close(rim: &[u32], corners: &[Corner], spacing: f64, around: f64, out: &mut V
     let rank = |v: f64| (v * 1e9) as u64;
     let mut latest = vec![0u32; n];
     let mut queue: BinaryHeap<_> = (0..n).map(|i| Reverse((rank(angle(before[i], i, after[i])), i, 0u32))).collect();
-    let mut left = n;
+    let (mut left, mut out) = (n, Vec::with_capacity(n));
     while left > 2 {
         let Some(Reverse((_, i, number))) = queue.pop() else { break };
         if number != latest[i] {
             continue;
         }
         let (a, b) = (before[i], after[i]);
-        out.push([rim[a], rim[i], rim[b]]);
+        // The last triangle needs no new edge.
+        if left > 3 && !may(a, b) {
+            continue;
+        }
+        out.push([a, i, b]);
         latest[i] = u32::MAX;
         (after[a], before[b]) = (b, a);
         left -= 1;
@@ -270,6 +307,12 @@ fn close(rim: &[u32], corners: &[Corner], spacing: f64, around: f64, out: &mut V
             }
         }
     }
+    let first = (0..n).find(|&i| latest[i] != u32::MAX).filter(|_| left > 2);
+    let mut open: Vec<usize> = first.into_iter().collect();
+    while let Some(&at) = open.last() && Some(after[at]) != first {
+        open.push(after[at]);
+    }
+    (out, open)
 }
 
 #[cfg(test)]
@@ -355,6 +398,45 @@ mod tests {
         assert_eq!(rims(&open_edges(&mesh)).iter().map(Vec::len).collect::<Vec<_>>(), [3, 3]);
         fill(&mut mesh, 1.0, 1000.0);
         assert_eq!(check(&mesh).1, 0);
+    }
+
+    #[test]
+    fn rims_close_where_surfaces_touch() {
+        // A ball with a hole, and a loose triangle that stands on one edge of the rim. That
+        // edge has three triangles then, or two that go the same way.
+        for turned in [false, true] {
+            let mut mesh = ball(|p| p[2] < -0.8);
+            let (b, a) = open_edges(&mesh)[0];
+            let far = mesh.corners.len() as u32 - 1;
+            mesh.triangles.push(if turned { [b, a, far] } else { [a, b, far] });
+            let open = open_edges(&mesh);
+            let mut ways = vec![0; mesh.corners.len()];
+            for &(from, to) in &open {
+                ways[from as usize] += 1;
+                ways[to as usize] -= 1;
+            }
+            assert!(ways.iter().all(|&w| w == 0));
+            let walked: usize = rims(&open).iter().map(Vec::len).sum();
+            assert!(walked + 2 >= open.len() && walked > 10, "{walked} of {}", open.len());
+            fill(&mut mesh, 1.0, f64::INFINITY);
+            assert!(open_edges(&mesh).len() <= 2, "{}", open_edges(&mesh).len());
+        }
+    }
+
+    #[test]
+    fn keeps_only_what_is_inside_the_outline() {
+        let mut view = [0.0; 16];
+        (view[0], view[5], view[10], view[15]) = (1.0, 1.0, 1.0, 1.0);
+        let cut = Cut::new(&view, &[-0.5, -0.5, 0.5, -0.3, 0.4, 0.5, 0.0, 0.1]).unwrap();
+        let around = cut.clone().around().unwrap();
+        for k in 0..2000 {
+            let p = [f64::from(k % 50) * 0.11 - 2.7, f64::from(k / 50) * 0.13 - 2.6, 0.0];
+            assert_ne!(cut.hides(p), around.hides(p), "{p:?}");
+        }
+        // At the height of the corner the way out starts from, too.
+        assert!(around.hides([-3.0, -0.5, 0.0]) && around.hides([3.0, -0.5, 0.0]));
+        let most = [0.1; 2 * Cut::MOST_POINTS];
+        assert!(Cut::new(&view, &most).unwrap().around().is_none());
     }
 
     #[test]

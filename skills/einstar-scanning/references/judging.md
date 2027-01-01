@@ -14,10 +14,12 @@ and a known measure decide.
 | `seen.middle` | 5 to 7 | About 3 is what 40 frames give: rough. Go over it once more, slowly |
 | `seen.little_share` | 0.25 to 0.35 | More, or red on the object itself in the picture: go over it again; the picture with `show: "seen"` tells where |
 | `open_edges.count`, `longest_mm` | One long edge at the bottom is normal for something on a table | Several long ones are holes: find them in pictures |
-| `triangles` | More than 0 for a surface | 0: the result is set to points; `model.result` changes it |
+| `triangles` | 0 for points, more for a mesh | 0 after `model.mesh`: it is out of date, or `model.result` shows points |
 
-A closed surface has `open_edges.count` 0. After `model.holes {"fill": "all"}` that says nothing about the
-scan, so judge before filling.
+Points have no edges, so `open_edges` is 0 for them: to find holes, make a mesh with `{"holes": "keep"}` first.
+A closed surface has `open_edges.count` 0, too. After filling all holes that says nothing about the scan, so judge
+before: an edge of 150 mm on a thing of 90 mm means that a whole side is missing, not a hole.
+`seen` is of the points, also while the mesh is shown, and without what was cut away.
 
 Opening a long scan takes 15 to 40 seconds and refining it about as long: give `wait` a `timeout_s` of 120 or
 more, and call it again when the time is up.
@@ -29,6 +31,7 @@ more, and call it again when the time is up.
 - `refined`, under `scan`: after refining. `apart_mm` is the mean distance between surfaces seen from different
   places; `together` the share that lies together. Around 0.4 mm and 0.94 is what the two scans measured so far gave.
   Compare with `apart_before_mm` and `together_before`: little change means that it was already well joined.
+  Refining also finds places for frames that had none, so `frames` can grow a little.
   A much larger `apart_mm` that refining does not bring down means that something moved: scan again.
 - `message`: what went wrong last. "This scan got too big for ..." means that the whole
   model is now at coarser detail and scanning goes on; "is getting too big" comes before that.
@@ -37,6 +40,8 @@ more, and call it again when the time is up.
 
 Take at least `corner`, the opposite corner (`{"yaw": 210, "pitch": 35}`) and `top`.
 
+- Surfaces are drawn from behind, too, a little as if you looked into a mould. A thing that was scanned only from
+  the front therefore looks whole from the back. Look from `top` and `bottom` as well: an open shell shows there.
 - `show: "shape"`: look for doubled surfaces (a wall that appears twice, a step where there is none). They
   mean that the scanner slipped. `scan.refine` often repairs it; otherwise scan again.
 - `show: "seen"`: red spots need another pass, green ones are done.

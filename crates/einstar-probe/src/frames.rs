@@ -21,6 +21,7 @@ use flate2::Compression;
 use serde_json::{json, Value};
 
 use crate::calibration::Camera;
+use crate::make;
 use crate::markers::Ticked;
 use crate::refine::{spread, STOPPED};
 use crate::track::Pose;
@@ -52,16 +53,16 @@ pub struct Frame {
     pub color: Option<Vec<u8>>,
 }
 
-fn pose_json(p: &Pose) -> Value {
+pub fn pose_json(p: &Pose) -> Value {
     json!(p.r.iter().flatten().chain(&p.t).collect::<Vec<_>>())
 }
 
-fn numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
+pub fn numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
     let list: Vec<f64> = v.as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?;
     list.try_into().ok()
 }
 
-fn pose_from(v: &Value) -> Option<Pose> {
+pub fn pose_from(v: &Value) -> Option<Pose> {
     let n = numbers::<12>(v)?;
     Some(Pose { r: std::array::from_fn(|i| std::array::from_fn(|j| n[i * 3 + j])), t: [n[9], n[10], n[11]] })
 }
@@ -509,7 +510,7 @@ pub fn write(
 /// Takes a scan that `write` has just made away again.
 pub fn discard(dir: &Path) {
     // Only what was made here: something else may have been put there meanwhile.
-    for file in [UNFINISHED, FRAMES, NOTES, "scan.json.new"] {
+    for file in [UNFINISHED, FRAMES, NOTES, "scan.json.new", "mesh.bin", "mesh.bin.new"] {
         _ = std::fs::remove_file(dir.join(file));
     }
     _ = std::fs::remove_dir(dir);
@@ -549,6 +550,9 @@ pub fn find(scans: &Path, name: &str) -> Option<PathBuf> {
 pub fn copy(from: &Path, to: &Path) -> std::io::Result<u64> {
     if from.join(NOTES).exists() {
         std::fs::copy(from.join(NOTES), to.join(NOTES))?;
+    }
+    if from.join(make::FILE).exists() {
+        std::fs::copy(from.join(make::FILE), to.join(make::FILE))?;
     }
     let part = to.join("frames.bin.part");
     let bytes = std::fs::copy(from.join(FRAMES), &part)?;

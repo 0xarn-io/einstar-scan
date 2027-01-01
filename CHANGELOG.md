@@ -1,5 +1,19 @@
 # Changes
 
+## 0.4.0 (1 January 2027)
+
+- A scan shows as points. When it is done, Mesh makes the surface from it, at the scan's own detail or
+  another, with holes left open, small ones closed or all of them. It is kept with the scan, and as long as
+  the scan has not changed since, it is what the files hold.
+- "Close all holes" now closes them all. Where surfaces touched, whole holes stayed open and were not counted
+  by the check either, so that a file for printing could have a side missing without a word.
+- For agents: a scan can pause by itself at a number of frames, a cut can keep what is inside the outline, and
+  the check tells how well a place was seen while the mesh is shown, too.
+- Saves models as GLB with the scan's photos on the surface, as OBJ with a picture, and as 3MF for printing.
+  On the command line: `--export SCAN --out FILE [--photos]`.
+- Saving a scan through a link that leads into EXStar's own folder is refused.
+- In a small window nothing overlaps any more: the message at the top and the scan's name make room.
+
 ## 0.3.3 (1 January 2027)
 
 - The list of saved scans shows scans from EXStar by their name, with the project group below it.

@@ -89,8 +89,10 @@ pub trait Host: Send + Sync {
     fn model(&self) -> Option<Arc<dyn Mesh>>;
     /// Where scans are kept, and their names and sizes, newest first.
     fn scans(&self) -> (PathBuf, Vec<(String, u64)>);
-    /// What goes into a file of the model. The kind is ply, stl, obj or asc.
+    /// What goes into a file of the model. The kind is ply, stl, obj or asc, or another of `scan.saves`.
     fn file(&self, kind: &str) -> Result<Vec<u8>, String>;
+    /// Saves the model as an OBJ with the colour photos on it, which is three files.
+    fn save_photos(&self, path: &Path) -> Result<(), String>;
     /// How a check or a calibration goes and what it found, as the web page gets it.
     fn calibration(&self) -> Value;
     /// A sheet with the dots of the calibration board to print, as a PDF.

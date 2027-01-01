@@ -334,7 +334,7 @@ mod tests {
         for (file, text) in FILES {
             for word in text.split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '_')) {
                 let word = word.trim_matches('.');
-                if word.split_once('.').is_some_and(|(family, name)| families.contains(&family) && !["json", "ply", "stl", "obj", "asc", "png"].contains(&name)) {
+                if word.split_once('.').is_some_and(|(family, name)| families.contains(&family) && !["json", "ply", "stl", "obj", "asc", "glb", "3mf", "png"].contains(&name)) {
                     assert!(commands::find(word).is_ok(), "{file} speaks of {word}");
                 }
             }

@@ -12,7 +12,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scanner.stop` *b* | changes | Lights off. Never needs a confirmation |
 | `scanner.brightness` *b* | changes | -3 to 3 steps, for dark or bright objects |
 | `scanner.color_light` *b* | lights | White light and colours on or off; off needs no confirmation |
-| `scan.start` *b* | lights | Scans, or goes on after a pause; adds to the scan that is open |
+| `scan.start` *b* | lights | Scans, or goes on after a pause; adds to the scan that is open. With `frames` it pauses by itself at that many |
 | `scan.pause` *b* | changes | Pauses; the lights stay on |
 | `scan.new` *b* | changes | Empty scan; the old one stays saved |
 | `scan.detail` *b* | changes | Distance between points for the next scan or refining, 0.2 to 3 mm |
@@ -28,17 +28,18 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.match` | reads | How two saved scans lie to each other, by numbered tags both saw |
 | `scan.back` *b* | overwrites | Takes the last frames out for good |
 | `scan.refine` *b* | overwrites | Better places for all frames, then wait for ready |
-| `scan.cancel` *b* | changes | Stops opening, refining, taking back or saving for EXStar |
-| `model.result` *b* | changes | Surface or points |
+| `scan.cancel` *b* | changes | Stops opening, refining, taking back, making a mesh or saving for EXStar |
+| `model.result` *b* | changes | Shows points, a quick surface, or the mesh |
+| `model.mesh` *b* | changes | Makes the finished mesh, with its own detail and holes; then wait for ready |
 | `model.table` *b* | changes | Hides the table, or shows it again |
-| `model.holes` *b* | changes | Fills no holes, small ones or all |
-| `model.cut` *b* | changes | Cuts away what is inside an outline, through the whole depth |
+| `model.holes` *b* | changes | The same for the quick surface: fills no holes, small ones or all |
+| `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth |
 | `model.uncut` *b* | changes | Takes back the last cut; `all` needs `confirm: true`, and there is no redo |
 | `model.check` | reads | Size, how well seen, open edges |
 | `model.measure` | reads | Distance between two points |
 | `model.stickers` | reads | Stickers and tags the scan knows, and where |
 | `model.picture` | reads | The model from any side (tool `screenshot`) |
-| `model.export` | files | Saves PLY, STL, OBJ or ASC. Needs a confirmation only to replace a file |
+| `model.export` | files | Saves PLY, STL, OBJ, ASC, GLB or 3MF; the mesh if there is a current one; `photos` puts the colour photos on GLB and OBJ. STL and 3MF need a mesh, or the model shown as a surface. Needs a confirmation only to replace a file |
 | `tags.sheet` | files | Saves an A4 sheet of numbered tags to print. Needs a confirmation only to replace a file |
 | `camera.picture` | reads | What a camera sees (tool `screenshot`) |
 | `calibration.read` | reads | How a check or calibration goes, its result, which one is in use; `wait_s` waits for the end |

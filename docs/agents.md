@@ -60,7 +60,7 @@ For saved scans only, no live view is needed. Add these words after `--mcp`:
   window or page is open.
 - **Your scans.** An agent cannot delete a scan. Refining and taking back frames change a saved scan; an
   agent has to confirm that too, as well as undoing all cuts at once, and is told to work on a copy.
-- **Files.** An agent can save files anywhere on this computer's drives, but only models (PLY, STL, OBJ, ASC),
+- **Files.** An agent can save files anywhere on this computer's drives, but only models (PLY, STL, OBJ, ASC, GLB, 3MF, and the material and picture of an OBJ with photos),
   sheets of tags (PDF, SVG) and new EXStar projects. It has to confirm before it replaces a file; an EXStar
   project never replaces anything. Pictures it takes from the shell never replace one.
 - **The scanner itself.** Nothing an agent can call changes the scanner's calibration, firmware or memory.

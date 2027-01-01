@@ -112,7 +112,7 @@ pub fn panel(ui: &mut Ui, s: &mut Settings, mesh: Option<&Mesh>, spacing: f64, r
     });
     ui.add_space(t.space_6);
     // Made with these settings already, it need not be made again.
-    let done = mesh.is_some_and(|m| m.current && m.settings == *s);
+    let done = mesh.is_some_and(|m| m.current && s.iter().all(|(name, v)| m.settings.get(name) == Some(v)));
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
     let label = match job {
         Some(share) => format!("Making it · {:.0} %", share * 100.0),
@@ -132,8 +132,9 @@ pub fn panel(ui: &mut Ui, s: &mut Settings, mesh: Option<&Mesh>, spacing: f64, r
         }
         ui_kit::value_row(ui, "Triangles", &count(m.triangles));
         ui_kit::value_row(ui, "Detail", &format!("{} mm", m.detail));
-        if let Some(most) = m.most {
-            ui_kit::value_row(ui, "Exactness", &format!("{most:.2} mm")).backing_on_hover_text("95 of 100 scanned points are nearer to the mesh than this");
+        // Nothing to tell when it goes through the very points of the scan.
+        if let Some(most) = m.most.filter(|m| *m >= 0.005) {
+            ui_kit::value_row(ui, "Off points", &format!("{most:.2} mm at most")).backing_on_hover_text("How far the mesh is from the scanned points; for 95 of 100 it is less than this");
         }
     }
     pressed

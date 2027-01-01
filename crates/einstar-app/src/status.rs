@@ -63,6 +63,8 @@ pub struct Scan {
     pub resting: bool,
     /// What would help now, in a few words.
     pub coach: Option<String>,
+    /// The kinds of file the model can be saved as now; None if the program does not tell.
+    pub saves: Option<Vec<String>>,
     pub thin: Option<Thin>,
 }
 
@@ -164,6 +166,7 @@ impl Status {
                 }),
                 resting: yes(&s["resting"]),
                 coach: text(&s["coach"]),
+                saves: s["saves"].as_array().map(|a| a.iter().filter_map(text).collect()),
                 thin: thin(&s["thin"]),
                 make: s["make"].as_object().cloned(),
                 mesh: s["mesh"].as_object().map(|m| Mesh {

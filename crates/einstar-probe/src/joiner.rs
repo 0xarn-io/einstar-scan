@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::calibration::{mul, Camera};
+use crate::calibration::Camera;
 use crate::capture;
 use crate::depth;
 use crate::exstar;
@@ -17,6 +17,7 @@ use crate::finish::Finish;
 use crate::frames::{self, Frame, Notes, Recorder, Recording};
 use crate::gpu::Card;
 use crate::live::{Job, Shared, DEPTH};
+use crate::make::{self, Made, Make};
 use crate::markers::Ticked;
 use crate::marks;
 use crate::parts::{aside, next_version, Parts};
@@ -51,6 +52,8 @@ pub enum Task {
     Refine(f64),
     /// Forget the last frames, as many as given.
     Back(usize),
+    /// A mesh of the scan as it stands.
+    Mesh(Make),
 }
 
 impl Task {
@@ -275,6 +278,10 @@ impl Joiner {
                 s.joining.table = table;
                 s.joining.saved = saved;
                 s.joining.problem = step.problem.map(String::from);
+                s.joining.fits &= !joined;
+                if s.joining.on && s.joining.until.is_some_and(|most| frames >= most) {
+                    s.pause();
+                }
             }
         });
         Ok(place)
@@ -396,35 +403,38 @@ impl Joiner {
             scan.upright(&some(&tiles, (count / UPRIGHT_SAMPLES).max(1)))
         };
         if let Some(better) = better {
-            let mut turned = false;
-            shared.update(|s| {
-                // Cuts were drawn on the model as it stood.
-                turned = s.joining.finish.cuts.is_empty() && s.joining.start == self.start;
-                if turned {
-                    (s.joining.table, s.joining.turned) = (better.1, u64::MAX);
-                }
-            });
-            if turned {
-                (scan.level, scan.table) = better;
-                self.turned = true;
-                self.notes.level = Some(better);
-                let saved = match &self.recorder {
-                    Some(recorder) if !self.unsaved => self.notes.save(&recorder.dir),
-                    _ => Ok(()),
-                };
-                if let Err(e) = saved {
-                    self.stop_saving(shared, &e);
-                }
-            }
+            self.turn(shared, better);
         }
         let scan = self.scan.as_ref().expect("has corners");
-        let stickers = scan.board.known().into_iter().map(|s| Sticker { at: scan.level.apply(s.at), facing: mul(&scan.level.r, s.facing), ..s }).collect();
         // When the last one is still being built, this one waits for the next turn.
-        let work = Work { start: self.start, tasks: self.tasks, spacing: scan.spacing(), level: scan.level, table: scan.table, turned: self.turned, behind, tiles, stickers, finish: self.finish.clone(), frames: scan.frames, asked: self.asked, markers: scan.markers.clone(), unchecked: self.unchecked, ticket: self.ticket.clone() };
+        let work = Work { start: self.start, tasks: self.tasks, spacing: scan.spacing(), level: scan.level, table: scan.table, turned: self.turned, behind, tiles, stickers: scan.known(), finish: self.finish.clone(), frames: scan.frames, asked: self.asked, markers: scan.markers.clone(), unchecked: self.unchecked, ticket: self.ticket.clone() };
         self.grown = self.build.try_send(work).is_err();
         self.turned &= self.grown;
         self.grown |= behind;
         Ok(())
+    }
+
+    /// Puts the scan upright another way, unless something was cut: cuts were drawn on the
+    /// model as it stood.
+    fn turn(&mut self, shared: &Shared, better: (Pose, bool)) {
+        let mut turned = false;
+        shared.update(|s| {
+            turned = s.joining.finish.cuts.is_empty() && s.joining.start == self.start;
+            if turned {
+                (s.joining.table, s.joining.turned, s.joining.fits) = (better.1, u64::MAX, false);
+            }
+        });
+        let Some(scan) = self.scan.as_mut().filter(|_| turned) else { return };
+        (scan.level, scan.table) = better;
+        self.turned = true;
+        self.notes.level = Some(better);
+        let saved = match &self.recorder {
+            Some(recorder) if !self.unsaved => self.notes.save(&recorder.dir),
+            _ => Ok(()),
+        };
+        if let Err(e) = saved {
+            self.stop_saving(shared, &e);
+        }
     }
 
     /// Does one task; `start` is the start it was asked for in.
@@ -484,12 +494,41 @@ impl Joiner {
             refine::rebuild(scan, &recording, &mut notes, spacing, &mut progress)?;
             notes.save(dir)?;
             self.finish = Finish::from_json(&notes.finish);
+            // The scan opens without the mesh, too; it can be made again.
+            let made = Made::load(dir, scan.known()).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                None
+            });
+            let fits = made.as_ref().is_some_and(|m| m.fits(&make::places(&recording, &notes, &scan.level)));
             self.notes = notes;
             self.recorder = Some(recorder);
             let (finish, range, markers) = (self.finish.clone(), scan.range, scan.markers.clone());
             shared.update(|s| {
                 if s.joining.start == start {
                     (s.joining.finish, s.joining.range, s.joining.markers) = (finish, range, markers);
+                    (s.joining.made, s.joining.fits, s.joining.show_mesh) = (made.map(Arc::new), fits, true);
+                }
+            });
+            return Ok(None);
+        }
+        if let Task::Mesh(how) = &task {
+            // It may still have to be put upright, which the next model would do otherwise.
+            let scan = self.scan.as_mut().filter(|s| self.start == start && s.frames > 0).ok_or("there is no scan to make a mesh of")?;
+            let tiles = scan.tiles(true)?;
+            let count: usize = tiles.values().map(|t| t.len()).sum();
+            if let Some(better) = scan.upright(&some(&tiles, (count / UPRIGHT_SAMPLES).max(1))) {
+                self.turn(shared, better);
+            }
+            let recorder = self.recorder.as_ref().ok_or("there is no saved scan to work on")?;
+            recorder.settle();
+            let (recording, scan) = (Recording::open(&recorder.dir)?, self.scan.as_mut().expect("used above"));
+            let finish = shared.lock().joining.finish.clone();
+            let made = Arc::new(make::make(&self.card.clone()?, scan, &recording, &self.notes, &finish, how, &mut progress)?);
+            let told = made.save(&recorder.dir).err().map(|e| format!("The mesh could not be saved with the scan: {e}")).or(made.told.clone());
+            shared.update(|s| {
+                if s.joining.start == start {
+                    (s.joining.made, s.joining.fits, s.joining.show_mesh) = (Some(made), true, true);
+                    s.message = told.or(s.message.take());
                 }
             });
             return Ok(None);
@@ -535,11 +574,12 @@ impl Joiner {
                 notes.dropped.extend((from..recording.len()).filter(|i| !notes.dropped.contains(i)).collect::<Vec<_>>());
                 refine::rebuild(scan, &recording, &mut notes, spacing, &mut progress).map(|()| None)
             }
-            Task::Open(_) | Task::Import(_) | Task::Show(_) | Task::Export(_) => unreachable!("handled above"),
+            Task::Open(_) | Task::Import(_) | Task::Show(_) | Task::Export(_) | Task::Mesh(_) => unreachable!("handled above"),
         };
         match done {
             Ok(report) => {
                 self.notes = notes;
+                shared.update(|s| s.joining.fits &= s.joining.start != start);
                 if let Err(e) = self.notes.save(&recorder.dir) {
                     self.stop_saving(shared, &e);
                 }
@@ -566,9 +606,11 @@ impl Joiner {
 
     /// Does one task and shows how it went.
     fn work(&mut self, shared: &Shared, start: u64, task: Task) {
-        let opening = task.opens();
+        // Making a mesh leaves the points and their model alone.
+        let (opening, aside) = (task.opens(), matches!(task, Task::Mesh(_)));
+        let same = aside || matches!(task, Task::Export(_));
         self.told = None;
-        self.tasks += 1;
+        self.tasks += u64::from(!aside);
         let result = self.run(shared, start, task);
         if opening && result.is_err() {
             self.close();
@@ -578,6 +620,7 @@ impl Joiner {
         }
         let closed = result.is_err() && self.scan.as_ref().is_none_or(|s| s.frames == 0);
         let (frames, spacing, table) = self.scan.as_ref().map_or((0, 1.0, false), |s| (s.frames, s.spacing(), s.table));
+        // After a mesh, too: the last model may not have been looked at, or stand another way now.
         (self.grown, self.due, self.upright_due) = (frames > 0, Instant::now(), Instant::now());
         // The next build looks at which way is up. Without a scan there is nothing to look at.
         self.unchecked = false;
@@ -589,16 +632,18 @@ impl Joiner {
             }
             (s.joining.frames, s.joining.spacing, s.joining.table, s.joining.saved) = (frames, spacing, table, saved);
             s.joining.opening = false;
-            s.joining.asked += 1;
+            s.joining.asked += u64::from(!aside);
             self.asked = s.joining.asked;
             if opening && result.is_ok() && frames > 0 {
                 s.joining.next_spacing = spacing;
             }
             if closed {
                 s.joining.drop_model();
+                s.joining.drop_mesh();
                 s.joining.finish.cuts.clear();
             }
             match result {
+                Ok(_) if same => {}
                 Ok(report) => s.joining.report = report,
                 Err(e) if e == STOPPED => {}
                 Err(e) => s.message = Some(format!("{}: {e}", if opening { "Could not open the scan" } else { "That did not work" })),
@@ -889,6 +934,61 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_is_made_kept_and_out_of_date_when_it_should_be() {
+        let Some(mut rig) = Rig::new("mesh") else { return };
+        let state = |rig: &Rig| { let s = rig.shared.lock(); (s.joining.made.as_ref().map(|m| (m.model.corners, m.model.triangles)), s.joining.mesh_current()) };
+        assert!(rig.work(Task::Mesh(Make::default())).is_some_and(|m| m.contains("no scan")));
+        rig.scan(0..20);
+        let dir = rig.folder();
+        assert_eq!((rig.work(Task::Mesh(Make::default())), state(&rig).1), (None, true));
+        let first = rig.shared.lock().joining.made.clone().unwrap();
+        println!("{} corners, {} triangles, {:?}, {:.2} s", first.model.corners, first.model.triangles, first.apart, first.seconds);
+        assert!(first.model.triangles > 1000 && first.model.spacing == 1.0 && first.apart.worst < 1e-6);
+        assert!(rig.shared.lock().joining.drawn().is_some_and(|m| m.version == first.model.version));
+        // A cut puts it out of date, and taking that back does not.
+        let mut view = [0.0; 16];
+        (view[0], view[5], view[10], view[15]) = (0.01, 0.01, 0.01, 1.0);
+        let cut = crate::finish::Cut::new(&view, &[-0.5, -0.5, 0.5, -0.5, 0.5, 0.5]).unwrap();
+        rig.shared.lock().joining.finish.cuts.push(cut);
+        assert!(!state(&rig).1 && rig.shared.lock().joining.drawn().is_none_or(|m| m.version != first.model.version));
+        rig.shared.lock().joining.finish.cuts.clear();
+        assert!(state(&rig).1);
+        // Cancelled, the one there was stays.
+        rig.cancel(true);
+        rig.work(Task::Mesh(Make { detail: Some(0.7), ..Make::default() }));
+        rig.cancel(false);
+        assert!(state(&rig).1 && rig.shared.lock().joining.made.as_ref().unwrap().model.version == first.model.version);
+        // Finer, in a grid of its own; the scan goes on in the one it had.
+        assert_eq!(rig.work(Task::Mesh(Make { detail: Some(0.7), ..Make::default() })), None);
+        let finer = rig.shared.lock().joining.made.clone().unwrap();
+        println!("{} corners, {} triangles, {:?}, {:.2} s", finer.model.corners, finer.model.triangles, finer.apart, finer.seconds);
+        assert!(finer.model.spacing == 0.7 && finer.model.corners as f64 > 1.7 * first.model.corners as f64 && finer.apart.most < 0.3);
+        // The points are sent once more, in case they were not looked at yet; a cut drawn on the
+        // mesh counts even if the scan was put upright for it.
+        assert!(rig.joiner.grown);
+        rig.shared.lock().joining.turned = u64::MAX;
+        assert!(rig.shared.lock().joining.stands(finer.model.version) && !rig.shared.lock().joining.stands(finer.model.version + 1));
+        rig.shared.lock().joining.turned = 0;
+        // The next frame finds the place again, as the scanner may have been moved meanwhile.
+        assert_eq!(rig.scan(20..23), 2);
+        assert!(!state(&rig).1);
+        assert_eq!(rig.work(Task::Mesh(Make::default())), None);
+        let before = state(&rig);
+        // It is there again when the scan is opened, and out of date once frames are taken back.
+        let (frames, off) = rig.reopened(&dir, 0.0);
+        assert!(frames == 22 && off < 0.001, "{frames} frames, {off} off");
+        assert_eq!((state(&rig), before.1), (before, true));
+        assert_eq!(rig.work(Task::Back(3)), None);
+        assert!(state(&rig).0.is_some() && !state(&rig).1);
+        // A damaged one is left alone, and the scan opens.
+        std::fs::write(dir.join("mesh.bin"), b"EINMESH1 and then nothing").unwrap();
+        rig.reopened(&dir, 0.0);
+        assert!(state(&rig).0.is_none());
+        rig.joiner.close();
+        std::fs::remove_dir_all(&rig.joiner.scans).unwrap();
+    }
+
+    #[test]
     fn cancelled_refining_after_another_range_changes_nothing() {
         let Some(mut rig) = Rig::new("range") else { return };
         rig.scan(0..20);
@@ -1003,5 +1103,53 @@ mod tests {
         let dir = rig.folder();
         let (frames, off) = rig.reopened(&dir, 0.0);
         assert!(frames == 29 && off < 0.001, "{frames} frames, {off} off");
+    }
+
+    /// `EXSTAR_PROJECT` is a project EXStar recorded. Opens it, takes its second half back and
+    /// feeds that in as if the scanner were seeing it now.
+    #[test]
+    #[ignore = "needs a project of EXStar"]
+    fn a_project_of_exstar_goes_on() {
+        let file = exstar::locate(std::path::Path::new(&std::env::var("EXSTAR_PROJECT").unwrap())).unwrap();
+        let mut rig = Rig::new("goes-on").expect("a graphics card");
+        assert_eq!(rig.work(Task::Import(file)), None);
+        let dir = rig.folder();
+        let recording = Recording::open(&dir).unwrap();
+        let theirs = Notes::load(&dir).unwrap().poses;
+        let (all, joined) = (recording.len(), rig.shared.lock().joining.frames);
+        let half = all / 2;
+        println!("{all} frames, {joined} in the model at {:.2} mm; taking back {}", rig.joiner.scan.as_ref().unwrap().spacing(), all - half);
+        let gone = theirs[half..].iter().flatten().count();
+        assert_eq!(rig.work(Task::Back(gone)), None);
+        println!("{} left", rig.shared.lock().joining.frames);
+        let level = |rig: &Rig| rig.joiner.scan.as_ref().unwrap().level;
+        let (mut shifts, mut turns, mut lost, mut why) = (Vec::new(), Vec::new(), 0, std::collections::BTreeMap::new());
+        for i in half..all {
+            let f = recording.read(i).unwrap();
+            if let Some(color) = f.color.clone() {
+                rig.shared.lock().pictures.push_back((1000 + i as u32, Arc::new(color)));
+            }
+            let found = rig.joiner.add(&rig.shared, Shot { id: 1000 + i as u32, ready: true, lens: f.lens, camera: f.camera.clone(), depth: &f.depth }).unwrap();
+            match (found, theirs[i]) {
+                (Some(place), Some(true_place)) => {
+                    let (shift, turn) = level(&rig).inverse().after(&place).distance(&true_place);
+                    shifts.push(shift);
+                    turns.push(turn);
+                }
+                (None, _) => {
+                    lost += 1;
+                    *why.entry(rig.shared.lock().joining.problem.clone()).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+        for v in [&mut shifts, &mut turns] {
+            v.sort_by(f64::total_cmp);
+        }
+        let at = |v: &[f64], share: f64| v.get((v.len() as f64 * share) as usize).copied().unwrap_or(f64::NAN);
+        println!("{} joined, {lost} not {why:?}; off by {:.3} mm typically, {:.3} mm for 9 in 10; turned {:.3} and {:.3}", shifts.len(), at(&shifts, 0.5), at(&shifts, 0.9), at(&turns, 0.5), at(&turns, 0.9));
+        let (dir, before) = (rig.folder(), rig.shared.lock().joining.frames);
+        assert_eq!(rig.work(Task::Open(dir)), None);
+        println!("opened again: {} of {before} frames", rig.shared.lock().joining.frames);
     }
 }

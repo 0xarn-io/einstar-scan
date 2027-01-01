@@ -139,7 +139,7 @@
   <i></i>
   <button class="tool" id="open">Open scan</button>
   <a class="tool" href="/calibrate" title="Check how well the cameras are calibrated, and correct it">Calibration</a>
-  <div class="group">Save <a class="tool" id="ply" href="/model.ply" download aria-disabled="true">PLY</a><a class="tool" id="stl" href="/model.stl" download aria-disabled="true">STL</a><a class="tool" id="obj" href="/model.obj" download aria-disabled="true">OBJ</a><a class="tool" id="asc" href="/model.asc" title="The points as plain text: x y z, colour and direction" download aria-disabled="true">ASC</a><button class="tool" id="toExstar" title="Saves the scan as a new project of EXStar, with all its frames" disabled>EXStar</button></div>
+  <div class="group">Save <a class="tool" id="ply" href="/model.ply" download aria-disabled="true">PLY</a><a class="tool" id="stl" href="/model.stl" download aria-disabled="true">STL</a><a class="tool" id="obj" href="/model.obj" download aria-disabled="true">OBJ</a><a class="tool" id="asc" href="/model.asc" title="The points as plain text: x y z, colour and direction" download aria-disabled="true">ASC</a><a class="tool" id="glb" href="/model.glb" title="One file with the photos on the surface, for viewers and Blender. Takes some seconds" download aria-disabled="true">GLB</a><a class="tool" id="threemf" href="/model.3mf" title="The shape, for 3D printing" download aria-disabled="true">3MF</a><button class="tool" id="toExstar" title="Saves the scan as a new project of EXStar, with all its frames" disabled>EXStar</button></div>
 </div>
 <dialog id="library" aria-labelledby="libraryTitle"><h2 id="libraryTitle">Stickers and tags to look for</h2><p>Tick only what is really there. Other things that look alike are then left alone. With nothing ticked, the program looks for none. If you untick a kind, the scan forgets where it saw them until you refine it.</p><div id="kinds"></div><button class="tool" id="closeLibrary">Close</button></dialog>
 <dialog id="chooser" aria-labelledby="chooserTitle"><h2 id="chooserTitle">Open a saved scan</h2><p id="folder"></p><div id="scans"></div><p><label for="project">Or a project of EXStar: its folder, or its file that ends in .sln_E10_ir</label></p><div id="exstar"><input id="project" placeholder="D:\EXStar\..." spellcheck="false"><button class="tool" id="exstarScan" title="Makes a scan of its frames, which can be refined and continued. The project stays as it is">Open its frames</button><button class="tool" id="exstarModel" title="Shows the finished model EXStar made, to look at, measure and save">Show its model</button></div><button class="tool" id="closeChooser">Close</button></dialog>
@@ -1256,6 +1256,8 @@ function showScan(scan) {
   $("ply").setAttribute("aria-disabled", String(!model));
   $("obj").setAttribute("aria-disabled", String(!model));
   $("asc").setAttribute("aria-disabled", String(!model));
+  $("glb").setAttribute("aria-disabled", String(!model));
+  $("threemf").setAttribute("aria-disabled", String(!(scan.model && scan.model.triangles)));
   $("stl").setAttribute("aria-disabled", String(!(scan.model && scan.model.triangles)));
   $("stl").title = scan.result === "points" ? "STL holds triangles; choose Surface for it" : "";
   $("job").hidden = !busy;

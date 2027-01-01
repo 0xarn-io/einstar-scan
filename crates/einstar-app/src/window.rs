@@ -398,11 +398,14 @@ impl Window {
         self.view.set_model(model, now);
     }
 
+    fn scan_name(&self) -> String {
+        self.status.scan.saved.as_ref().map_or("scan", |s| &s.0).to_string()
+    }
+
     /// Asks where to, then writes the model there. On a thread, as a big model takes seconds.
     fn save(&mut self, ctx: &egui::Context, kind: &'static str) {
         let host = self.host.clone();
-        let name = self.status.scan.saved.as_ref().map_or("scan", |s| &s.0).to_string();
-        self.store(ctx, name, kind, "", move |path| host.file(kind).and_then(|data| write(path, &data).map_err(|e| format!("Could not save {}: {e}", path.display()))));
+        self.store(ctx, self.scan_name(), kind, "", move |path| host.file(kind).and_then(|data| write(path, &data).map_err(|e| format!("Could not save {}: {e}", path.display()))));
     }
 
     /// Saves a sheet of tags for printing.
@@ -490,6 +493,12 @@ impl Window {
             "stl" => self.save(ctx, "stl"),
             "obj" => self.save(ctx, "obj"),
             "asc" => self.save(ctx, "asc"),
+            "3mf" => self.save(ctx, "3mf"),
+            "glb" => self.save(ctx, "glb"),
+            "photos" => {
+                let host = self.host.clone();
+                self.store(ctx, self.scan_name(), "obj", ". Its three files belong together", move |path| host.save_photos(path));
+            }
             "from exstar" => self.exstar(ctx, "/exstar/open"),
             "show exstar" => self.exstar(ctx, "/exstar/show"),
             "to exstar" => self.exstar(ctx, "/exstar/save"),
@@ -524,6 +533,10 @@ impl Window {
             "ply" | "obj" => (can(Do::Save) && !self.saving, "Saves the model as a file, with its colours"),
             "asc" => (can(Do::Save) && !self.saving, "Saves the points as plain text, one in each line"),
             "stl" if self.status.scan.points && !can(Do::SaveStl) => (false, if self.status.scan.make.is_some() { "STL holds triangles; press Mesh first" } else { "STL holds triangles; choose Surface for it" }),
+            "3mf" | "photos" if can(Do::Save) && !can(Do::SaveStl) => (false, if self.status.scan.make.is_some() { "This needs a surface; press Mesh first" } else { "This needs a surface; choose Surface for it" }),
+            "3mf" => (can(Do::SaveStl) && !self.saving, "Saves the shape for the programs of 3D printers"),
+            "glb" => (can(Do::Save) && !self.saving, "Saves the model with the scan's photos on it, all in one file, for viewers and Blender"),
+            "photos" => (can(Do::SaveStl) && !self.saving, ""),
             "stl" => (can(Do::SaveStl) && !self.saving, "Saves the model as a file for 3D printing"),
             _ => (true, ""),
         }
@@ -546,7 +559,7 @@ impl Window {
             item(ui, &mut x, "line", Control::Separator, "");
             let file = item(ui, &mut x, "file", Control::File { label: "File", enabled: true, open: false }, "");
             let entry = |id: &str, label: &str, icon: &str| Item::action(id, label, icon).on_if(self.command(id).0);
-            let items = [
+            let mut items = vec![
                 entry("new", "New scan", "fresh"),
                 entry("open", "Open a saved scan…", "folder").key("Ctrl+O"),
                 entry("from exstar", "Open an EXStar project…", "folder"),
@@ -558,6 +571,10 @@ impl Window {
                 entry("asc", "Save as ASC…", "save"),
                 entry("to exstar", "Save for EXStar…", "save"),
             ];
+            // Between the other files and EXStar.
+            let more = [("3mf", "Save as 3MF…"), ("glb", "Save as GLB with photos…"), ("photos", "Save as OBJ with photos…")];
+            let at = items.len() - 1;
+            items.splice(at..at, more.into_iter().filter(|_| self.status.scan.saves.is_some()).map(|(id, label)| entry(id, label, "save")));
             chosen = Menu::button_items(&file, &items).map(|i| i.id);
             for (id, icon, tip) in [("open", "folder", "Open a saved scan"), ("ply", "save", "Save the model as PLY"), ("uncut", "undo", "Undo the last cut")] {
                 let enabled = self.command(id).0;
@@ -565,21 +582,25 @@ impl Window {
                     chosen = Some(id.to_string());
                 }
             }
-            // The scan's name in the middle, and the lights at the end.
+            // The lights at the end, and the scan's name in the middle.
             let font = FontId::proportional(t.font_body);
-            if let Some((name, _)) = &self.status.scan.saved {
-                ui.painter().text(content.center(), Align2::CENTER_CENTER, day(name), font.clone(), t.app_bar_text);
-            }
             let color = match self.status.phase.as_str() {
                 "on" => t.agent_ok,
                 "starting" | "stopping" | "unknown" => t.warning,
                 _ => t.icon.gamma_multiply(0.6),
             };
-            let at = ui.painter().text(content.right_center() - vec2(t.space_16, 0.0), Align2::RIGHT_CENTER, self.status.lights(), font, t.app_bar_text);
+            let at = ui.painter().text(content.right_center() - vec2(t.space_16, 0.0), Align2::RIGHT_CENTER, self.status.lights(), font.clone(), t.app_bar_text);
             let dot = at.left_center() - vec2(t.space_10, 0.0);
             ui.painter().circle_filled(dot, 4.0, color);
+            let mut end = dot.x - t.space_16;
             if !self.status.version.is_empty() {
-                ui.painter().text(dot - vec2(t.space_16, 0.0), Align2::RIGHT_CENTER, format!("v{}", self.status.version), FontId::proportional(t.font_small), t.text_dim);
+                end = ui.painter().text(pos2(end, dot.y), Align2::RIGHT_CENTER, format!("v{}", self.status.version), FontId::proportional(t.font_small), t.text_dim).left() - t.space_16;
+            }
+            if let Some((name, _)) = self.status.scan.saved.as_ref().filter(|_| end - x > 60.0) {
+                let laid = ui.painter().layout_job(one_line(&day(name), font, t.app_bar_text, end - x));
+                let half = laid.size().x / 2.0;
+                let middle = pos2(content.center().x.max(x + half).min(end - half), content.center().y);
+                ui.painter().galley(middle - laid.size() / 2.0, laid, t.app_bar_text);
             }
         });
         if let Some(action) = action {
@@ -636,7 +657,11 @@ impl Window {
                         button("measure", "Measure", "measure", self.view.tool == Some(Tool::Measure)),
                     ]).collect(),
                 ),
-                group("Save", "export", vec![button("ply", "PLY", "export", false), button("stl", "STL", "export", false), button("obj", "OBJ", "export", false), button("asc", "ASC", "export", false), button("to exstar", "EXStar", "export", false)]),
+                group("Save", "export", {
+                    let more = s.scan.saves.is_some();
+                    let kinds = [("ply", "PLY", true), ("stl", "STL", true), ("3mf", "3MF", more), ("obj", "OBJ", true), ("glb", "GLB", more), ("asc", "ASC", true), ("to exstar", "EXStar", true)];
+                    kinds.into_iter().filter(|k| k.2).map(|(id, label, _)| button(id, label, "export", false)).collect()
+                }),
             ],
             labels: true,
             small_icons: false,
@@ -922,7 +947,9 @@ impl Window {
         let s = &self.status;
         if s.lost() {
             Some((s.progress(), t.error))
-        } else if s.scan.on && (s.scan.resting || !s.some()) {
+        } else if s.scan.on && s.scan.resting {
+            Some(("Pick up the scanner".into(), t.text))
+        } else if s.scan.on && !s.some() {
             Some((s.progress(), t.text))
         } else if s.scan.on {
             s.scan.coach.clone().map(|c| (c, t.text))
@@ -950,10 +977,13 @@ impl Window {
         let mut below = if found.is_some() { rect.bottom() + 8.0 } else { rect.top() };
         if let Some((next, color)) = said {
             // Seen from where one stands with the scanner.
-            let laid = p.layout(next, ui_kit::type_face::semibold(t.font_title), color, 520.0_f32.min(ui.max_rect().width() - self.settings_width - self.pictures_width - 80.0).max(160.0));
+            let widest = 2.0 * (rect.center().x - room.left()).min(room.right() - rect.center().x) - 28.0;
+            let mut job = egui::text::LayoutJob::simple(next, ui_kit::type_face::semibold(t.font_title), color, widest.clamp(120.0, 520.0));
+            job.halign = egui::Align::Center;
+            let laid = p.layout_job(job);
             let card = Rect::from_min_size(pos2(rect.center().x - laid.size().x / 2.0 - 14.0, below), laid.size() + vec2(28.0, 14.0));
             p.rect(card, t.radius_lg, t.overlay, Stroke::new(1.0, color.gamma_multiply(0.6)), StrokeKind::Inside);
-            p.galley(card.min + vec2(14.0, 7.0), laid, color);
+            p.galley(card.center_top() + vec2(0.0, 7.0), laid, color);
             below = card.bottom() + 8.0;
         }
         let Some((_, middle)) = found else { return };
@@ -1412,6 +1442,11 @@ impl Window {
     }
 }
 
+/// Text on one line, cut off where it gets too wide.
+fn one_line(text: &str, font: FontId, color: Color32, width: f32) -> egui::text::LayoutJob {
+    egui::text::LayoutJob { wrap: egui::text::TextWrapping::truncate_at_width(width), ..egui::text::LayoutJob::simple_singleline(text.into(), font, color) }
+}
+
 /// A row of a list to press, with something at its end and maybe a quieter line under it. What
 /// does not fit is left out, and told under the pointer.
 fn list_row(ui: &mut Ui, label: &str, about: &str, end: &str) -> egui::Response {
@@ -1422,11 +1457,7 @@ fn list_row(ui: &mut Ui, label: &str, about: &str, end: &str) -> egui::Response 
     }
     let (p, font) = (ui.painter(), FontId::proportional(t.font_label));
     let end = p.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, end, font.clone(), t.text_dim);
-    let line = |text: &str, font, color| {
-        let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(end.left() - rect.left() - 16.0);
-        p.layout_job(job)
-    };
+    let line = |text: &str, font, color| p.layout_job(one_line(text, font, color, end.left() - rect.left() - 16.0));
     let laid = line(label, font, if ui.is_enabled() { t.text } else { t.text_dim });
     let under = (!about.is_empty()).then(|| line(about, FontId::proportional(t.font_small), t.text_dim));
     let cut = laid.elided || under.as_ref().is_some_and(|u| u.elided);
@@ -1701,7 +1732,10 @@ impl App for Window {
             }
         }
         if !guided {
-            self.gauge(ui, Rect::from_min_max(free.min, pos2(compass.x - COMPASS - 2.0 * SHELL_GAP, free.bottom())));
+            // Beside the compass, or under it when that is too narrow.
+            let beside = Rect::from_min_max(free.min, pos2(compass.x - COMPASS - 2.0 * SHELL_GAP, free.bottom()));
+            let under = Rect::from_min_max(pos2(free.left(), compass.y + COMPASS + SHELL_GAP), free.max);
+            self.gauge(ui, if beside.width() < 200.0 { under } else { beside });
         }
         self.title_bar(ui, Rect::from_min_max(whole.min, pos2(whole.right(), top)));
         self.ribbon(ui, ribbon);
