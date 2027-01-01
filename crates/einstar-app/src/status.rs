@@ -1,7 +1,9 @@
 //! What the scanner program says about itself, and what follows from it for the window: which
 //! buttons can be pressed and what the texts say. The same rules as on the web page.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+use crate::pictures::{thin, Thin};
 
 /// The order pictures come in.
 pub const RIGHT: usize = 0;
@@ -17,6 +19,8 @@ pub struct Status {
     /// Of the program.
     pub version: String,
     pub phase: String,
+    /// Whether scanning makes sounds; None if this program makes none.
+    pub sounds: Option<bool>,
     pub color: bool,
     pub message: Option<String>,
     pub exposure_us: f64,
@@ -52,6 +56,28 @@ pub struct Scan {
     pub refined: Option<Refined>,
     pub start: u64,
     pub model: Option<Size>,
+    /// What the next mesh would be made with; None if this program makes none.
+    pub make: Option<Map<String, Value>>,
+    pub mesh: Option<Mesh>,
+    /// The scanner lies still, so the scan waits by itself.
+    pub resting: bool,
+    /// What would help now, in a few words.
+    pub coach: Option<String>,
+    pub thin: Option<Thin>,
+}
+
+/// The mesh that was made of the scan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mesh {
+    pub settings: Map<String, Value>,
+    pub detail: f64,
+    pub triangles: u64,
+    /// The scan is still as it was then.
+    pub current: bool,
+    /// It is what one sees.
+    pub shown: bool,
+    /// Within how many mm 95 of 100 points are.
+    pub most: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +106,7 @@ pub enum Do {
     Cut,
     Uncut,
     Measure,
+    Mesh,
     Result,
     Table,
     Holes,
@@ -100,6 +127,7 @@ impl Status {
             scanner: yes(&v["scanner"]),
             version: text(&v["version"]).unwrap_or_default(),
             phase: text(&v["phase"]).unwrap_or_default(),
+            sounds: v["sounds"].as_bool(),
             color: yes(&v["color"]),
             message: text(&v["message"]),
             exposure_us: number(&v["ir_exposure_us"]),
@@ -133,6 +161,18 @@ impl Status {
                     version: count(&s["model"]["version"]),
                     corners: count(&s["model"]["corners"]),
                     triangles: count(&s["model"]["triangles"]),
+                }),
+                resting: yes(&s["resting"]),
+                coach: text(&s["coach"]),
+                thin: thin(&s["thin"]),
+                make: s["make"].as_object().cloned(),
+                mesh: s["mesh"].as_object().map(|m| Mesh {
+                    settings: m.get("settings").and_then(Value::as_object).cloned().unwrap_or_default(),
+                    detail: number(&s["mesh"]["detail_mm"]),
+                    triangles: count(&s["mesh"]["triangles"]),
+                    current: yes(&s["mesh"]["current"]),
+                    shown: yes(&s["mesh"]["shown"]),
+                    most: s["mesh"]["apart_mm"]["most"].as_f64(),
                 }),
             },
         }
@@ -186,6 +226,7 @@ impl Status {
             Do::Cut => model.is_some() && !self.shown(),
             Do::Measure | Do::Save => model.is_some(),
             Do::Uncut => s.cuts > 0,
+            Do::Mesh => !busy && !s.on && s.make.is_some() && s.frames > 0,
             Do::Result => !self.shown(),
             Do::Table => (s.table || s.no_table) && !self.shown(),
             Do::Holes => !s.points && !self.shown(),
@@ -240,6 +281,12 @@ impl Status {
         }
     }
 
+    /// Where the scan should be better, while that is of the model one sees.
+    pub fn thin(&self) -> Option<&Thin> {
+        let s = &self.scan;
+        s.thin.as_ref().filter(|t| !s.on && s.model.is_some_and(|m| m.version == t.version))
+    }
+
     /// Frames are being joined but the last one did not fit.
     pub fn lost(&self) -> bool {
         self.scan.on && self.scan.problem.is_some()
@@ -254,6 +301,9 @@ impl Status {
         if s.job.is_some() {
             return String::new();
         }
+        if s.on && s.resting {
+            return "Waiting: pick up the scanner to go on".into();
+        }
         if self.shown() {
             return "The finished model of an EXStar project".into();
         }
@@ -267,6 +317,8 @@ impl Status {
                     let found = if r.found > 0 { format!(" · {} lost frames found", r.found) } else { String::new() };
                     format!("Refined · surfaces {:.2} mm apart, before {:.2}{found}{later}", r.after, r.before)
                 }
+                // The points are all there; the surface is the next step.
+                None if s.points && s.make.is_some() && s.mesh.is_none() => format!("Paused · {} frames joined{saved} · Mesh makes the surface", s.frames),
                 None => format!("Paused · {} frames joined{saved}{later}", s.frames),
             },
             (false, false) => String::new(),
@@ -307,6 +359,25 @@ pub fn day(name: &str) -> String {
     read().unwrap_or_else(|| name.to_string())
 }
 
+/// How a saved scan is called in the list, and what else its name says: one taken over from
+/// EXStar has the project and then its group.
+pub fn scan_title(name: &str) -> (String, String) {
+    let Some((from, more)) = name.split_once(" (EXStar)") else { return (day(name), String::new()) };
+    match from.split_once(" - ") {
+        Some((project, group)) => (format!("{project}{more}"), format!("EXStar, {group}")),
+        None => (format!("{from}{more}"), "EXStar".into()),
+    }
+}
+
+/// A big number as one says it.
+pub fn count(n: u64) -> String {
+    match n as f64 {
+        n if n < 1e4 => format!("{n}"),
+        n if n < 9.995e5 => format!("{:.0} thousand", n / 1e3),
+        n => format!("{:.2} million", n / 1e6),
+    }
+}
+
 pub fn size(bytes: f64) -> String {
     if bytes < 1e9 { format!("{:.0} MB", bytes / 1e6) } else { format!("{:.1} GB", bytes / 1e9) }
 }
@@ -334,9 +405,11 @@ mod tests {
         for (scan, text) in [
             (json!({}), ""),
             (json!({ "on": true }), "Point the scanner at the object"),
-            (json!({ "on": true, "problem": "Lost" }), "Lost"),
+            (json!({ "on": true, "problem": "Lost", "resting": true }), "Lost"),
+            (json!({ "on": true, "frames": 12, "resting": true }), "Waiting: pick up the scanner to go on"),
             (json!({ "on": true, "frames": 12, "saved": saved }), "Scanning · 12 frames joined · 2.3 GB saved"),
             (json!({ "frames": 12, "next_spacing_mm": 0.5 }), "Paused · 12 frames joined · new detail with the next scan, or Refine"),
+            (json!({ "frames": 12, "result": "points", "make": { "holes": "small" } }), "Paused · 12 frames joined · Mesh makes the surface"),
             (json!({ "frames": 12, "refined": { "found": 4, "apart_before_mm": 0.31, "apart_mm": 0.1 } }), "Refined · surfaces 0.10 mm apart, before 0.31 · 4 lost frames found"),
             (json!({ "frames": 12, "job": { "what": "Refining", "share": 0.5 } }), ""),
         ] {
@@ -344,6 +417,36 @@ mod tests {
         }
         let s = state(json!({}));
         assert_eq!((s.exposure().as_str(), s.engine_short(), s.lights()), ("1.5 ms (−2)", "RTX 4080", "Lights on"));
+    }
+
+    #[test]
+    fn says_which_scans_come_from_exstar() {
+        for (name, title, about) in [
+            ("2026-12-31 23-53-52", "31 Dec 2026, 23:53", ""),
+            ("Finger - ProjectGroup_3 (EXStar) (2)", "Finger (2)", "EXStar, ProjectGroup_3"),
+            ("Finger (EXStar)", "Finger", "EXStar"),
+        ] {
+            assert_eq!(scan_title(name), (title.to_string(), about.to_string()));
+        }
+    }
+
+    #[test]
+    fn shows_thin_places_only_on_their_model() {
+        let thin = json!({ "version": 4, "advice": "Go on at the back", "spots": [{ "at": [1, 2, 3], "facing": [0, 0, 1], "radius": 8, "kind": "slant" }] });
+        let of = |version: u64, on: bool| state(json!({ "frames": 12, "on": on, "thin": thin, "model": { "version": version, "corners": 9, "triangles": 0 } }));
+        let s = of(4, false);
+        assert_eq!(s.thin().map(|t| (t.advice.as_str(), t.spots[0].0.at[0], t.spots[0].1)), Some(("Go on at the back", [1.0, 2.0, 3.0], "Seen only at a slant")));
+        assert!(of(5, false).thin().is_none() && of(4, true).thin().is_none());
+    }
+
+    #[test]
+    fn reads_the_mesh_that_was_made() {
+        let make = json!({ "detail_mm": 0.5, "holes": "all" });
+        let s = state(json!({ "frames": 12, "make": make, "mesh": { "settings": make, "detail_mm": 0.5, "corners": 7, "triangles": 1_234_567, "current": true, "shown": false, "apart_mm": { "half": 0.0, "most": 0.05, "worst": 0.4 }, "seconds": 3.1 } }));
+        let m = s.scan.mesh.as_ref().unwrap();
+        assert_eq!((Some(&m.settings), m.detail, m.current, m.shown, m.most), (s.scan.make.as_ref(), 0.5, true, false, Some(0.05)));
+        assert!(s.can(Do::Mesh) && !state(json!({ "frames": 12 })).can(Do::Mesh) && !state(json!({ "frames": 12, "make": make, "on": true })).can(Do::Mesh));
+        assert_eq!([m.triangles, 999_600, 12_345, 9_000].map(count), ["1.23 million", "1.00 million", "12 thousand", "9000"]);
     }
 
     #[test]

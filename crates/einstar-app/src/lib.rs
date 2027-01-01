@@ -7,6 +7,7 @@ mod compass;
 mod follow;
 mod hidden;
 mod look;
+mod make;
 mod pictures;
 mod scene;
 mod sign;

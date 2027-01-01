@@ -1,5 +1,10 @@
 # Changes
 
+## 0.3.3 (1 January 2027)
+
+- The list of saved scans shows scans from EXStar by their name, with the project group below it.
+- The window is ready for "Make mesh" and the scan coach; both show once the program has them.
+
 ## 0.3.2 (1 January 2027)
 
 - Starts with a double click: a shortcut in the program's folder, its own icon and no console window. Starting

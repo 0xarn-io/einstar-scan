@@ -236,7 +236,7 @@ pub enum Press {
 pub fn panel(ui: &mut Ui, desk: &Desk, saving: bool) -> Option<Press> {
     let t = Tokens::get();
     let (mut press, busy) = (None, desk.busy());
-    if !busy && ui_kit::text_button(ui, "‹ Back to scanning", true).clicked() {
+    if !busy && ui_kit::text_button(ui, "‹ Back", true).clicked() {
         press = Some(Press::Leave);
     }
     let found = desk.found.as_ref().filter(|_| !busy);

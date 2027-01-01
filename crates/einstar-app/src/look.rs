@@ -43,6 +43,8 @@ const MASTERS: &[(&str, &str)] = &[
     ("back", "<path d='M14 20A22 22 0 1 1 10 36' %/><path d='M8 6L14 24L30 18Z' fill='L'/><path d='M32 20L32 34L42 40' stroke='Y' stroke-width='5'/>"),
     ("refine", "<path d='M6 48C16 28 24 60 34 40C42 24 50 44 58 30' stroke='C' stroke-width='5'/><path d='M6 34C20 22 44 22 58 14' stroke='Y' stroke-width='6'/><path d='M48 44L51 51L58 54L51 57L48 64L45 57L38 54L45 51Z' fill='X'/>"),
     ("cut", "<circle cx='17' cy='48' r='8' $/><circle cx='47' cy='48' r='8' $/><path d='M22 41L44 6M42 41L20 6' stroke='Y' stroke-width='6'/>"),
+    // A body of triangles.
+    ("mesh", "<path d='M32 6L56 20L56 46L32 59L8 46L8 20Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='A'/><path d='M32 6L56 20L56 46L32 59L8 46L8 20ZM32 6L32 59M8 20L32 32L56 20M8 46L32 32L56 46' stroke='Y' stroke-width='3.5'/>"),
     ("undo", "<path d='M12 24L38 24C60 24 60 52 38 52L22 52' %/><path d='M24 8L6 24L24 40Z' fill='L'/>"),
     ("redo", "<path d='M52 24L26 24C4 24 4 52 26 52L42 52' %/><path d='M40 8L58 24L40 40Z' fill='L'/>"),
     ("measure", "<path d='M6 24L58 24L58 46L6 46Z' fill='A'/><path d='M14 24L14 34M23 24L23 31M32 24L32 34M41 24L41 31M50 24L50 34' stroke='I' stroke-width='4'/><path d='M10 12L54 12' stroke='Y' stroke-width='4'/><path d='M14 5L4 12L14 19ZM50 5L60 12L50 19Z' fill='Y'/>"),
