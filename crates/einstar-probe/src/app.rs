@@ -128,6 +128,10 @@ impl Host for Program {
         (self.scans.clone(), frames::list(&self.scans))
     }
 
+    fn command(&self, id: &str, params: &Value) -> Result<Value, String> {
+        self.run(id, params)
+    }
+
     fn file(&self, kind: &str) -> Result<Vec<u8>, String> {
         server::file(&self.shared, &self.scans, kind)
     }

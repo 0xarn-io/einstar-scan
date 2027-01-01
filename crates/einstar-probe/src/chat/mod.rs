@@ -497,7 +497,12 @@ impl Inner {
         let scan = || { let s = self.shared.lock(); (s.joining.start, s.joining.saved.as_ref().map(|s| s.0.clone()), gate::Lit { on: s.wanted, white: s.color }) };
         let before = scan();
         let always = |id: &str| self.lock().kept.allowed(&agent, id);
-        if let Some(q) = gate::question(&who, &known, level, before.2, &always, before.1.as_deref()) {
+        if let Some(mut q) = gate::question(&who, &known, level, before.2, &always, before.1.as_deref()) {
+            for (command, params) in &known {
+                if let Some(lost) = commands::lost(command.id, &self.scans, params).map_err(|e| e.json())? {
+                    q.text += &format!(" {lost}.");
+                }
+            }
             self.ask(turn, &q)?;
             // The yes was for the scan that was open then.
             let after = scan();

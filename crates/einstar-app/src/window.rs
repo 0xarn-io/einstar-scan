@@ -22,7 +22,8 @@ use crate::follow::{follow, loader, News};
 use crate::pictures::{advice, Mark, Spot};
 use crate::scene::{grid_step, Colours, Model, Scene};
 use crate::add::{self, Places, Press as Add};
-use crate::status::{day, scan_title, size, Adding, Do, Status, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
+use crate::status::{scan_title, size, Adding, Do, Status, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
+use crate::tree::Tree;
 use crate::view::{Tool, View};
 use crate::prefs::{self, Prefs};
 use crate::body::Body;
@@ -149,6 +150,8 @@ struct Window {
     /// The range is being typed or dragged; it is sent when that is done.
     ranging: bool,
     chooser: Option<(PathBuf, Vec<(String, u64)>)>,
+    /// The scans of the open project.
+    tree: Tree,
     /// The stickers and tags on the colour picture.
     marks: Vec<Mark>,
     /// The same in the scanner's space, and where the scanner was in the model's.
@@ -208,6 +211,7 @@ impl Window {
         Window {
             news: follow(host.clone(), ctx),
             markers: host.markers(),
+            tree: Tree::new(host.clone()),
             host,
             ask_model,
             loaded,
@@ -460,7 +464,7 @@ impl Window {
     }
 
     fn scan_name(&self) -> String {
-        self.status.scan.saved.as_ref().map_or("scan", |s| &s.0).to_string()
+        self.status.scan.saved.as_ref().map_or("scan".into(), |s| s.0.replace('/', " - "))
     }
 
     /// Asks where to, then writes the model there. On a thread, as a big model takes seconds.
@@ -498,7 +502,7 @@ impl Window {
     fn exstar(&mut self, ctx: &egui::Context, what: &'static str) {
         self.saving = true;
         self.chooser = None;
-        let name = self.status.scan.saved.as_ref().map_or("scan", |s| &s.0).to_string();
+        let name = self.status.scan.saved.as_ref().map_or("scan".into(), |s| s.0.replace('/', " - "));
         let (host, out, ctx) = (self.host.clone(), self.files.0.clone(), ctx.clone());
         std::thread::spawn(move || {
             let ask = rfd::FileDialog::new();
@@ -543,7 +547,7 @@ impl Window {
             "add" => {
                 self.big = None;
                 self.stop_looking(now);
-                self.adding = if self.adding.is_some() { None } else { Some(self.host.scans().1) };
+                self.adding = if self.adding.is_some() { None } else { Some(self.tree.all()) };
                 (self.chooser, self.ticking, self.calibrating, self.making) = (None, false, false, false);
             }
             "calibrate" => {
@@ -689,7 +693,7 @@ impl Window {
                 end = ui.painter().text(pos2(end, dot.y), Align2::RIGHT_CENTER, format!("v{}", self.status.version), FontId::proportional(t.font_small), readable(t.text_dim, t.app_bar, 4.5)).left() - t.space_16;
             }
             if let Some((name, _)) = self.status.scan.saved.as_ref().filter(|_| end - x > 60.0) {
-                let laid = ui.painter().layout_job(one_line(&day(name), font, t.app_bar_text, end - x));
+                let laid = ui.painter().layout_job(one_line(&self.tree.title(name), font, t.app_bar_text, end - x));
                 let half = laid.size().x / 2.0;
                 let middle = pos2(content.center().x.max(x + half).min(end - half), content.center().y);
                 ui.painter().galley(middle - laid.size() / 2.0, laid, t.app_bar_text);
@@ -1418,7 +1422,9 @@ impl Window {
         // The last scan, as soon as nothing else is open.
         let mut last = None;
         if self.prefs.started() && self.status.scan.unavailable.is_none() && self.command("open").0 {
-            last = self.prefs.again.take().filter(|last| self.status.scan.saved.is_none() && self.host.scans().1.iter().any(|s| s.0 == *last));
+            let (folder, alone) = self.host.scans();
+            let there = |last: &String| alone.iter().any(|s| s.0 == *last) || last.contains('/') && folder.join(last).is_dir();
+            last = self.prefs.again.take().filter(|last| self.status.scan.saved.is_none() && there(last));
         }
         if last.is_some() {
             self.prefs.opens();
@@ -1557,10 +1563,30 @@ impl Window {
         }
     }
 
+    /// The card with the open project. Returns what it leaves for the one below it.
+    fn project(&mut self, ui: &mut Ui, bounds: Rect) -> Rect {
+        let out = self.tree.show(ui, bounds, &mut self.settings_width, &self.status);
+        if let Some(why) = out.failed {
+            self.notice = Some((why, ui.input(|i| i.time) + 5.0, true));
+        }
+        if self.tree.bringing {
+            (self.chooser, self.ticking, self.calibrating, self.making, self.adding) = (None, false, false, false, None);
+        }
+        out.rest.unwrap_or(bounds)
+    }
+
+    fn bring(&mut self, ui: &mut Ui, bounds: Rect) {
+        let out = self.tree.bring(ui, bounds, (&mut self.settings_width, &mut self.settings_height), &self.status);
+        if let Some(id) = out.act {
+            self.act(&ui.ctx().clone(), id);
+        }
+    }
+
     /// The card with the saved scans.
     fn chooser(&mut self, ui: &mut Ui, bounds: Rect) {
         let Some((folder, scans)) = &self.chooser else { return };
         let (mut chosen, mut back, mut exstar) = (None, false, None);
+        let (mut project, mut fresh) = (None, false);
         let projects = [("from exstar", "Open its frames as a scan…"), ("show exstar", "Show its finished model…")].map(|(id, label)| (id, label, self.command(id)));
         left_card(ui, bounds, ["chooser", "Open a saved scan", "folder"], (&mut self.settings_width, &mut self.settings_height), |ui| {
             back = back_button(ui);
@@ -1576,10 +1602,21 @@ impl Window {
                     }
                 }
             });
-            section(ui, "Saved scans");
+            section(ui, "Projects");
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for p in self.tree.projects() {
+                    let n = p.scans.len();
+                    if list_row(ui, &p.title, "", &if n == 1 { "1 scan".into() } else { format!("{n} scans") }).clicked() {
+                        project = Some(p.name.clone());
+                    }
+                }
+                fresh = list_row(ui, "New project", "", "").clicked();
+            });
+            section(ui, "Scans in no project");
             ui.spacing_mut().item_spacing.y = 2.0;
             for (name, bytes) in scans {
-                let (title, about) = scan_title(name);
+                let (title, about) = (self.tree.title(name), scan_title(name).1);
                 if list_row(ui, &title, &about, &size(*bytes as f64)).clicked() {
                     chosen = Some(name.clone());
                 }
@@ -1592,7 +1629,13 @@ impl Window {
             let now = ui.input(|i| i.time);
             self.send(now, "/open", &escaped_path(Path::new(name)));
         }
-        if back || chosen.is_some() {
+        if let Some(name) = &project {
+            self.tree.open_project(ui.ctx(), name);
+        }
+        if fresh {
+            self.tree.new_project(ui.ctx());
+        }
+        if back || chosen.is_some() || project.is_some() || fresh {
             self.chooser = None;
         }
     }
@@ -1775,7 +1818,7 @@ fn escaped(ctx: &egui::Context) -> bool {
 }
 
 /// A heading with some room above, so that it belongs to what follows.
-fn section(ui: &mut Ui, title: &str) {
+pub fn section(ui: &mut Ui, title: &str) {
     ui.add_space(Tokens::get().space_6);
     ui_kit::section_heading(ui, title);
 }
@@ -1786,7 +1829,7 @@ fn snug(bounds: Rect, height: f32) -> Rect {
 }
 
 /// A card where the settings are otherwise: its id, title and icon, and its width and height.
-fn left_card(ui: &mut Ui, bounds: Rect, [id, title, icon]: [&'static str; 3], (width, height): (&mut f32, &mut f32), add: impl FnOnce(&mut Ui)) {
+pub fn left_card(ui: &mut Ui, bounds: Rect, [id, title, icon]: [&'static str; 3], (width, height): (&mut f32, &mut f32), add: impl FnOnce(&mut Ui)) {
     let options = WorkspaceOptions { id, title, icon, bounds: snug(bounds, *height), fill_height: false, compact: false, editor: false, enabled: true, header_actions: None, move_command: "" };
     Panel::workspace(ui, options, &mut "left".to_string(), width, |ui| fitted(ui, bounds, height, add));
 }
@@ -1900,7 +1943,7 @@ fn crossing(corners: &[Pos2]) -> Option<Pos2> {
 }
 
 /// The way back to the settings, by a press or Esc.
-fn back_button(ui: &mut Ui) -> bool {
+pub fn back_button(ui: &mut Ui) -> bool {
     ui_kit::text_button(ui, "‹ Back", true).clicked() || escaped(ui.ctx())
 }
 
@@ -2010,6 +2053,7 @@ impl App for Window {
         let cards = Rect::from_min_max(pos2(space.left(), ribbon.bottom() + SHELL_GAP), pos2(space.right(), space.bottom() - STRIP - SHELL_GAP));
         // What the cards leave free.
         let free = Rect::from_min_max(cards.min + vec2(self.settings_width + 2.0 * SHELL_GAP, 0.0), cards.max - vec2(self.pictures_width + 2.0 * SHELL_GAP, SHELL_GAP));
+        let left = if self.desk.busy() { cards } else { self.project(ui, cards) };
         let set = self.prefs.navigator();
         let (corner, half) = (set.corner, set.half());
         // At the bottom it stands above the bar there when there is no room beside that.
@@ -2048,13 +2092,14 @@ impl App for Window {
             self.view.pressed = None;
         }
         match () {
-            () if self.desk.busy() => self.calibration(ui, cards),
-            () if self.adding.is_some() || self.status.scan.adding.is_some() => self.add(ui, cards),
-            () if self.chooser.is_some() => self.chooser(ui, cards),
-            () if self.ticking => self.ticks(ui, cards),
-            () if self.calibrating => self.calibration(ui, cards),
-            () if self.making => self.mesh(ui, cards),
-            () => self.settings(ui, cards),
+            () if self.desk.busy() => self.calibration(ui, left),
+            () if self.adding.is_some() || self.status.scan.adding.is_some() => self.add(ui, left),
+            () if self.chooser.is_some() => self.chooser(ui, left),
+            () if self.ticking => self.ticks(ui, left),
+            () if self.tree.bringing => self.bring(ui, left),
+            () if self.calibrating => self.calibration(ui, left),
+            () if self.making => self.mesh(ui, left),
+            () => self.settings(ui, left),
         }
         self.pictures(ui, cards);
         if !guided {

@@ -19,6 +19,7 @@ mod sign;
 mod status;
 mod stickers;
 mod themes;
+mod tree;
 mod view;
 mod window;
 
@@ -97,6 +98,10 @@ pub trait Host: Send + Sync {
     fn model(&self) -> Option<Arc<dyn Mesh>>;
     /// Where scans are kept, and their names and sizes, newest first.
     fn scans(&self) -> (PathBuf, Vec<(String, u64)>);
+    /// Runs one of the program's commands by its name, as a person who is sure of it. Can take long.
+    fn command(&self, _id: &str, _params: &Value) -> Result<Value, String> {
+        Err("This program cannot do that".into())
+    }
     /// What goes into a file of the model. The kind is ply, stl, obj or asc, or another of `scan.saves`.
     fn file(&self, kind: &str) -> Result<Vec<u8>, String>;
     /// Saves the model as an OBJ with the colour photos on it, which is three files.

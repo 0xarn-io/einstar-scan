@@ -463,10 +463,11 @@ pub fn filed(shared: &Shared, scans: &Path, m: &Model, kind: &str, photos: Optio
 const NOT_SAVED: &str = "Putting the photos on was stopped, and nothing was saved";
 
 /// Putting photos on the model that is open. One at a time: a big scan takes much memory.
-struct Baking<'a>(&'a Shared, u64, &'a (dyn Fn() -> bool + Sync));
+pub struct Baking<'a>(&'a Shared, u64, &'a (dyn Fn() -> bool + Sync));
 
 impl<'a> Baking<'a> {
-    fn start(shared: &'a Shared, off: &'a (dyn Fn() -> bool + Sync)) -> Result<Self, String> {
+    /// Also for other work beside the scan that can be cancelled.
+    pub fn start(shared: &'a Shared, off: &'a (dyn Fn() -> bool + Sync)) -> Result<Self, String> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let own = COUNT.fetch_add(1, Ordering::Relaxed);
         let mut free = false;
@@ -478,7 +479,7 @@ impl<'a> Baking<'a> {
     }
 
     /// False when it is no longer wanted.
-    fn goes_on(&self, what: &'static str, share: f64) -> bool {
+    pub fn goes_on(&self, what: &'static str, share: f64) -> bool {
         let mut on = !live::quitting() && !(self.2)();
         self.0.update(|s| {
             // Cancel takes it away, and scanning goes first.

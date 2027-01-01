@@ -1,5 +1,16 @@
 # Changes
 
+## 0.5.7 (1 January 2027)
+
+- Projects: a project puts several scans together, such as the parts of something big, like the components of an
+  assembly. The card Project at the left shows its scans. There you begin another scan, copy in a saved one or one
+  of EXStar, open, rename and delete scans. Open Scan lists the projects, too.
+- Your scans stay where and as they are. A project gets a copy, which is worked on by itself. The program says what
+  that takes on the disk, and it can be stopped.
+- Scans and projects can be deleted. They go to the Recycle Bin of Windows and can be brought back from there. The
+  program asks first, says what goes and what stays, and leaves alone any folder that holds something else. What is
+  too large for the Recycle Bin is not deleted.
+
 ## 0.5.6 (1 January 2027)
 
 - The corner of the 3D view shows the axes or a solid with a side to press for each view, arrows to turn it a quarter

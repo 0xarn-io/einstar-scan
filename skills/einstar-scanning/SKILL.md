@@ -32,7 +32,8 @@ References, read them when you get there with `skill_reference {"file": ...}`:
 3. **Saved scans.** Every scan is saved while it is made. `scan.refine` and `scan.back` change what
    is saved for good. Make a copy with `scan.copy` and work on that, unless the person says it is not
    needed. `scan.start` adds to the scan that is open, also to a saved one. `model.uncut {"all": true}` loses
-   all cuts. No command deletes a scan; do not delete scan folders by other means either.
+   all cuts. `scan.delete` and `project.delete` put scans into the Recycle Bin: only when the person asks for just
+   that, and after telling them what goes. Never delete scan folders by other means.
 4. `confirm: true` says that the person knows. Do not add it by habit or to get past a refusal.
 5. The scanner's own memory, calibration and firmware cannot be changed from here. Do not look for
    another way to do it. The `calibration` commands keep another calibration on this computer; use one only

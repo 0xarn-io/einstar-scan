@@ -24,7 +24,10 @@ use crate::mesh::{position, Mesh};
 use crate::picture::{self, Camera, Show};
 use crate::track::Pose;
 use crate::tags::Sheet;
-use crate::{export, exstar, frames, markers, marks, same, server};
+use crate::{export, exstar, frames, markers, marks, project, same, server};
+
+mod projects;
+pub use projects::lost;
 
 /// What a command works on.
 #[derive(Clone, Copy)]
@@ -222,6 +225,11 @@ fn frames_and_name() -> Value {
     at_least(json!({ "frames": { "type": "integer" }, "saved": { "type": ["string", "null"] } }))
 }
 
+/// A list of scans.
+fn listed() -> Value {
+    json!({ "type": "array", "items": at_least(json!({ "name": { "type": "string" }, "title": { "type": ["string", "null"] }, "bytes": { "type": "integer" } })) })
+}
+
 fn queued() -> Value {
     at_least(json!({ "queued": typed("string", "What was begun; state.wait for ready tells when it is done") }))
 }
@@ -360,9 +368,7 @@ pub const COMMANDS: &[Command] = &[
         gives: || at_least(json!({ "left": { "type": ["string", "null"], "description": "Name of the scan that was left" } })),
         run: Run::Quick(|s, _, p| {
             let left = leave(s, p)?;
-            s.begin();
-            // About its size; see `Scan::room`.
-            s.message.take_if(|m| m.starts_with("This scan ") || m.starts_with("What is more than "));
+            begin(s);
             Ok(json!({ "left": left }))
         }),
     },
@@ -452,14 +458,110 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.list",
         label: "Saved scans",
-        doc: "The saved scans, newest first, with their size on disk.",
+        doc: "The saved scans, newest first, with their size on disk. Those in a project have that before their name, and as project, which is null for the others. title is what a person called it, if they did.",
         mark: Mark::Reads,
         takes: nothing,
-        gives: || at_least(json!({ "folder": { "type": "string" }, "scans": { "type": "array", "items": at_least(json!({ "name": { "type": "string" }, "bytes": { "type": "integer" } })) } })),
+        gives: || at_least(json!({ "folder": { "type": "string" }, "scans": listed() })),
         run: Run::Slow(|env, _| {
-            let list: Vec<_> = frames::list(env.scans).into_iter().map(|(name, bytes)| json!({ "name": name, "bytes": bytes })).collect();
+            let all = projects::list(env, &json!({}))?;
+            let mut list: Vec<Value> = all["projects"].as_array().into_iter().flatten().chain([&all]).flat_map(|p| p["scans"].as_array().cloned().unwrap_or_default()).collect();
+            for s in &mut list {
+                s["project"] = json!(project::of(s["name"].as_str().unwrap_or_default()));
+            }
+            // Most are called by when they were begun.
+            list.sort_by_cached_key(|s| std::cmp::Reverse(s["name"].as_str().unwrap_or_default().rsplit('/').next().map(String::from)));
             Ok(json!({ "folder": env.scans, "scans": list }))
         }),
+    },
+    Command {
+        id: "scan.rename",
+        label: "Rename a scan",
+        doc: "Gives a saved scan a title for people. Its name for these commands, which is its folder, stays.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "name": typed("string", "As scan.list gives it"), "title": named("The name", typed("string", "Up to 100 letters")) }), &["name", "title"]),
+        gives: || at_least(json!({ "title": { "type": "string" } })),
+        run: Run::Slow(projects::rename_scan),
+    },
+    Command {
+        id: "scan.import",
+        label: "Bring a scan into a project",
+        doc: "Copies a saved scan into the open project, or into another one, also twice. The original stays as it is, and each copy is worked on by itself. Takes the size of the scan again on the disk, and some seconds; scan.cancel stops it. exstar.open brings in one of EXStar.",
+        mark: Mark::Files,
+        takes: || object(json!({ "name": typed("string", "As scan.list gives it"), "project": typed("string", "As project.list gives it; without it the open one") }), &["name"]),
+        gives: || at_least(json!({ "name": typed("string", "What it is called there"), "bytes": { "type": "integer" } })),
+        run: Run::Slow(projects::import),
+    },
+    Command {
+        id: "scan.delete",
+        label: "Delete a scan",
+        doc: "Puts a saved scan into the Recycle Bin, with its frames, its notes and its mesh. The person can bring it back from there in the Explorer. It is refused when the bin cannot take it. For a copy in a project, the scan it was copied from stays; copy_of in project.list names that one. A folder that holds anything else is left alone.",
+        mark: Mark::Overwrites,
+        takes: || object(json!({ "name": typed("string", "As scan.list gives it"), "bytes": typed("integer", "Its size as scan.list gives it. Nothing is deleted when that has changed since"), "copy_of": { "type": ["string", "null"], "description": "As project.list gives it. Nothing is deleted when that has changed since" } }), &["name", "bytes"]),
+        gives: || at_least(json!({ "deleted": { "type": "string" } })),
+        run: Run::Slow(projects::delete),
+    },
+    Command {
+        id: "project.list",
+        label: "Projects",
+        doc: "The projects with the scans in them, which project is open, and the scans that are in none. A project holds several scans that belong together, such as the parts of something big.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: || {
+            at_least(json!({
+                "folder": { "type": "string" }, "open": { "type": ["string", "null"], "description": "Name of the project that is open" },
+                "projects": { "type": "array", "items": at_least(json!({ "name": { "type": "string" }, "title": { "type": "string" }, "scans": listed() })) },
+                "scans": listed(), "free": { "type": ["integer", "null"], "description": "Bytes free on the disk" },
+            }))
+        },
+        run: Run::Slow(projects::list),
+    },
+    Command {
+        id: "project.new",
+        label: "New project",
+        doc: "Makes an empty project and opens it; new scans go into it. scan.import then copies scans into it.",
+        mark: Mark::Files,
+        takes: || object(json!({ "title": named("The name", typed("string", "What people call it, up to 100 letters")) }), &[]),
+        gives: || at_least(json!({ "project": typed("string", "Its name for these commands"), "title": { "type": "string" } })),
+        run: Run::Slow(projects::new),
+    },
+    Command {
+        id: "project.open",
+        label: "Open a project",
+        doc: "Opens a project with the scan that was open in it last; scan.open changes to another one. Switches the lights off if it has one. Then state.wait for ready.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "project": typed("string", "As project.list gives it") }), &["project"]),
+        gives: || at_least(json!({ "project": { "type": "string" }, "scan": { "type": ["string", "null"], "description": "Null when there are none in it yet" } })),
+        run: Run::Slow(projects::enter),
+    },
+    Command {
+        id: "project.close",
+        label: "Close the project",
+        doc: "Leaves the open project and its scan, which stay saved. New scans are on their own then.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: || at_least(json!({ "left": { "type": ["string", "null"] } })),
+        run: Run::Slow(projects::close),
+    },
+    Command {
+        id: "project.rename",
+        label: "Rename a project",
+        doc: "Gives a project another title for people. Its name for these commands, which is its folder, stays.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "project": typed("string", "As project.list gives it"), "title": named("The name", typed("string", "Up to 100 letters")) }), &["project", "title"]),
+        gives: || at_least(json!({ "title": { "type": "string" } })),
+        run: Run::Slow(projects::rename),
+    },
+    Command {
+        id: "project.delete",
+        label: "Delete a project",
+        doc: "Puts a project with all scans in it into the Recycle Bin. The person can bring it back from there in the Explorer. It is refused when the bin cannot take it. Nothing is deleted when its folder holds anything else. Scans that were copied into it stay where they were copied from.",
+        mark: Mark::Overwrites,
+        takes: || {
+            let scans = typed("integer", "How many scans project.list gives for it. Nothing is deleted when that, or the bytes, have changed since");
+            object(json!({ "project": typed("string", "As project.list gives it"), "scans": scans, "bytes": typed("integer", "The sizes of all of them together"), "only_here": typed("integer", "How many of them have no copy_of outside this project. Nothing is deleted when that has changed since") }), &["project", "scans", "bytes"])
+        },
+        gives: || at_least(json!({ "deleted": { "type": "string" } })),
+        run: Run::Slow(projects::delete_project),
     },
     Command {
         id: "scan.open",
@@ -471,7 +573,10 @@ pub const COMMANDS: &[Command] = &[
         // `Command::accept` has made sure that there is such a scan.
         run: Run::Quick(|s, scans, p| {
             leave(s, p)?;
-            queue(s, Task::Open(scans.join(p["name"].as_str().unwrap_or_default())), "opening", false)
+            let name = p["name"].as_str().unwrap_or_default();
+            let done = queue(s, Task::Open(scans.join(name)), "opening", false)?;
+            s.joining.project = project::of(name);
+            Ok(done)
         }),
     },
     Command {
@@ -546,7 +651,10 @@ pub const COMMANDS: &[Command] = &[
                 _ => return no(Kind::Bad, "Give either a place or points", ""),
             };
             let [first, other] = ["name", "other"].map(|k| scans.join(p[k].as_str().unwrap_or_default()));
-            queue(s, Task::Join(first, other, place), "joining", false)
+            let done = queue(s, Task::Join(first, other, place), "joining", false)?;
+            // The new one goes to where the first one is.
+            s.joining.project = project::of(p["name"].as_str().unwrap_or_default());
+            Ok(done)
         }),
     },
     Command {
@@ -649,7 +757,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.cancel",
         label: "Cancel",
-        doc: "Stops opening, joining two scans, refining, taking back, making a mesh, saving for EXStar or putting photos on a file. What is saved stays as it was before; after opening was stopped, no scan is open, and after joining two was stopped, the one from before is. Also ends adding another scan in the window while that asks how the two fit.",
+        doc: "Stops opening, bringing a scan into a project, joining two scans, refining, taking back, making a mesh, saving for EXStar or putting photos on a file. What is saved stays as it was before; after opening was stopped, no scan is open, and after joining two was stopped, the one from before is. Also ends adding another scan in the window while that asks how the two fit.",
         mark: Mark::Changes,
         takes: nothing,
         gives: || at_least(json!({ "cancelling": typed("boolean", "There was something to stop") })),
@@ -1091,6 +1199,12 @@ fn changeable(s: &State) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// An empty scan, without what was said about the size of the last one; see `Scan::room`.
+fn begin(s: &mut State) {
+    s.begin();
+    s.message.take_if(|m| m.starts_with("This scan ") || m.starts_with("What is more than "));
+}
+
 /// Whether the scan there is may be left. Returns its name.
 fn leave(s: &State, p: &Value) -> Result<Option<String>, Refusal> {
     let j = &s.joining;
@@ -1414,7 +1528,7 @@ fn look(env: &Env, p: &Value) -> Answer {
 }
 
 /// Windows keeps these names for devices, whatever follows the first dot.
-fn device(name: &str) -> bool {
+pub fn device(name: &str) -> bool {
     let name = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
     let numbered = |port: &str| name.strip_prefix(port).is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']));
     matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
@@ -1647,7 +1761,7 @@ fn export(env: &Env, p: &Value) -> Answer {
     }
     // The files of an OBJ name each other.
     let several = photos == Some(true) && format == "obj";
-    let name = name.as_deref().unwrap_or("scan");
+    let name = &name.map_or("scan".to_string(), |n| n.replace('/', " - "));
     let file = match given {
         Some(file) => Some(file),
         None if several => Some(fresh(env, name, &["obj", "mtl", "jpg"])?),
@@ -1681,15 +1795,23 @@ fn copy(env: &Env, p: &Value) -> Answer {
     }
     resting(env, name)?;
     called_off(env)?;
-    let target = env.scans.join(to);
-    let failed = |e: std::io::Error| no(Kind::Conflict, format!("The scan could not be copied: {e}"), target.display().to_string());
+    let _one = project::alone();
+    // Beside it, in the same project.
+    let target = from.parent().unwrap_or(env.scans).join(to);
+    let failed = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::Interrupted => no(Kind::Conflict, "Copying was stopped, and nothing of it was kept", ""),
+        _ => no(Kind::Conflict, format!("The scan could not be copied: {e}"), target.display().to_string()),
+    };
     match std::fs::create_dir(&target) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return no(Kind::Conflict, "There is a scan or folder with this name already. Choose another", ""),
         Err(e) => return failed(e),
         Ok(()) => {}
     }
-    match frames::copy(&from, &target, env.off) {
-        Ok(bytes) => Ok(json!({ "name": to, "bytes": bytes })),
+    match frames::copy(&from, &target, &mut |_| !(env.off)()) {
+        Ok(bytes) => {
+            env.shared.update(|s| s.listed += 1);
+            Ok(json!({ "name": project::name_of(env.scans, &target), "bytes": bytes }))
+        }
         Err(e) => {
             std::fs::remove_dir_all(&target).ok();
             failed(e)
@@ -1807,6 +1929,10 @@ impl Command {
             let why = takes["properties"][name]["title"].as_str().map_or("This is not possible with these values".into(), |title| format!("{title} {rest}"));
             no(Kind::Bad, why, format!("{}: {e}", self.id))
         })?;
+        // Here the question is what exactly goes.
+        if let Some(lost) = projects::lost(self.id, scans, p)? && !sure {
+            return no(Kind::Unsure, lost, format!("Ask the person first. Then give {} with confirm: true to do it", self.id));
+        }
         if self.unsure(p) && !sure {
             let what = match self.mark {
                 Mark::Lights => ("This switches lights of the scanner on", "Tell the person at the scanner first"),
@@ -1936,6 +2062,7 @@ mod tests {
                 s.viewer_seen = Some(Instant::now() + Duration::from_secs(3600));
                 // The plate is a surface.
                 s.joining.finish.points = false;
+                s.joining.kept = s.joining.finish.clone();
                 s.joining.model = Some(Arc::new(crate::picture::tests::plate()));
                 (s.joining.frames, s.joining.saved) = (1, Some(("one".into(), 8)));
                 s.desk.store = Some(calibrate::Store::open(&folder, "T1", calibrate::tests::factory()).0);
@@ -2021,6 +2148,15 @@ mod tests {
             ("scan.join", json!({ "name": "side a", "other": "side b" }), vec![json!({ "name": "side a" }), json!({ "name": "side a", "other": "side a" }), json!({ "name": "side a", "other": "side b", "place": [1] }), json!({ "name": "side a", "other": "side b", "place": vec![1.0; 16] }), json!({ "name": "side a", "other": "side b", "points": [[0, 0, 0, 0, 0, 0]] })]),
             ("scan.open", json!({ "name": "one" }), vec![json!({}), json!({ "name": 3 })]),
             ("scan.new", json!({}), vec![json!({ "discard_unsaved": 1 })]),
+            ("project.new", json!({ "title": "Bike" }), vec![json!({ "title": " " }), json!({ "title": 1 }), json!({ "title": "a\nb" })]),
+            ("project.rename", json!({ "project": "Bike", "title": "My bike" }), vec![json!({ "project": "Bike" }), json!({ "project": "Bike", "title": "" })]),
+            ("scan.import", json!({ "name": "two" }), vec![json!({}), json!({ "name": "two", "project": 1 })]),
+            ("scan.rename", json!({ "name": "Bike/two", "title": "Left side" }), vec![json!({ "name": "two" }), json!({ "name": "two", "title": "x".repeat(101) })]),
+            ("project.list", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.delete", json!({ "name": "Bike/two", "bytes": 8 }), vec![json!({}), json!({ "name": "two" }), json!({ "name": "two", "bytes": 8, "x": 1 })]),
+            ("project.open", json!({ "project": "Bike" }), vec![json!({}), json!({ "project": 1 })]),
+            ("project.close", json!({}), vec![json!({ "x": 1 })]),
+            ("project.delete", json!({ "project": "Bike", "scans": 0, "bytes": 0 }), vec![json!({}), json!({ "project": "Bike" })]),
             ("calibration.read", json!({ "wait_s": 0 }), vec![json!({ "wait_s": -1 })]),
             ("calibration.use", json!({ "which": "factory" }), vec![json!({}), json!({ "which": "best" }), json!({ "which": "made" }), json!({ "which": "new", "number": 1 })]),
             ("calibration.check", json!({}), vec![json!({ "x": 1 })]),
@@ -2070,7 +2206,7 @@ mod tests {
                 s.joining.tasks.clear();
                 s.joining.frames = 50;
             }
-            if matches!(id, "scan.open" | "scan.join" | "exstar.open" | "exstar.show") {
+            if matches!(id, "scan.open" | "scan.join" | "scan.delete" | "exstar.open" | "exstar.show") {
                 rig.shared.lock().joining.tasks.clear();
             }
             if id == "scan.advice" {
@@ -2091,6 +2227,87 @@ mod tests {
         assert_eq!(tried, all);
         assert!(rig.folder.join("scans/two/frames.bin").is_file() && rig.folder.join("exports/one.stl").is_file());
         assert!(std::fs::read(rig.folder.join("exports/tags 30 mm from 40.pdf")).unwrap().starts_with(b"%PDF"));
+    }
+
+    /// What the thread that owns the files does with a scan that is to be opened.
+    fn opened(rig: &Rig) -> Option<String> {
+        let mut s = rig.shared.lock();
+        let Some(Task::Open(dir)) = s.joining.tasks.pop_front() else { return None };
+        let name = project::name_of(&rig.folder.join("scans"), &dir);
+        (s.joining.frames, s.joining.opening, s.joining.saved) = (1, false, Some((name.clone(), 8)));
+        Some(name)
+    }
+
+    #[test]
+    fn scans_are_copied_into_projects_and_deleted() {
+        let rig = Rig::new("projects");
+        let scans = rig.folder.join("scans");
+        let run = |id: &str, p: Value| rig.run(id, p, false);
+        run("scan.copy", json!({ "name": "one", "to": "other" })).unwrap();
+        assert_eq!(run("scan.import", json!({ "name": "one" })).unwrap_err().kind, Kind::Conflict, "no project is open");
+        assert_eq!(run("project.new", json!({ "title": "Bike" })).unwrap()["project"], "Bike");
+        // The first one is opened; the next ones change nothing about what is open.
+        assert_eq!(run("scan.import", json!({ "name": "one" })).unwrap()["name"], "Bike/one");
+        assert!(opened(&rig).as_deref() == Some("Bike/one") && rig.shared.lock().joining.project.as_deref() == Some("Bike"));
+        for name in ["Bike/other", "Bike/other (2)"] {
+            assert_eq!(run("scan.import", json!({ "name": "other" })).unwrap()["name"], name);
+        }
+        assert!(opened(&rig).is_none() && rig.shared.lock().joining.baking.is_none());
+        assert!(["one", "other"].iter().all(|n| std::fs::read_dir(scans.join(n)).unwrap().count() == 1), "the originals stay as they were");
+        run("scan.rename", json!({ "name": "Bike/other", "title": " Left side " })).unwrap();
+        let all = run("project.list", json!({})).unwrap();
+        let of = |v: &Value, key: &str| v.as_array().unwrap().iter().map(|s| s[key].as_str().unwrap_or("-").to_string()).collect::<Vec<_>>();
+        let inside = &all["projects"][0]["scans"];
+        assert_eq!((of(inside, "name"), of(&all["scans"], "name")), (vec!["Bike/one".into(), "Bike/other".into(), "Bike/other (2)".into()], vec!["other".into(), "one".into()]));
+        assert!(of(inside, "title") == ["-", "Left side", "-"] && of(inside, "copy_of") == ["one", "other", "other"] && all["open"] == "Bike", "{all}");
+        let listed = run("scan.list", json!({})).unwrap();
+        let mut of_each = of(&listed["scans"], "project");
+        of_each.sort();
+        assert!(of_each == ["-", "-", "Bike", "Bike", "Bike"] && of(&listed["scans"], "name").iter().all(|n| frames::find(&scans, n).is_some()));
+
+        // Nothing comes or goes while anything is worked on or scanned.
+        let (one, all) = (json!({ "name": "Bike/other", "bytes": 8 }), json!({ "project": "Bike", "scans": 3, "bytes": 24 }));
+        let works: [fn(&mut State, bool); 2] = [|s, on| s.joining.on = on, |s, on| s.joining.baking = on.then_some((7, crate::live::Job { what: "x", share: 0.0 }))];
+        for busy in works {
+            busy(&mut rig.shared.lock(), true);
+            let before = rig.seen();
+            for (id, p) in [("project.new", json!({})), ("scan.import", json!({ "name": "one" })), ("scan.delete", one.clone()), ("project.delete", all.clone())] {
+                assert_eq!(rig.run(id, p, true).unwrap_err().kind, Kind::Conflict, "{id}");
+            }
+            assert_eq!(rig.seen(), before);
+            busy(&mut rig.shared.lock(), false);
+        }
+
+        // Deleting says what goes and what stays, and waits for a yes.
+        let asked = run("scan.delete", one.clone()).unwrap_err();
+        assert!(asked.kind == Kind::Unsure && asked.why.contains("Left side") && asked.why.contains("stays") && scans.join("Bike/other/frames.bin").is_file(), "{}", asked.why);
+        assert!(!run("scan.delete", json!({ "name": "one", "bytes": 8 })).unwrap_err().why.contains("stays"), "there is no other one");
+        // The other one is gone since the person was told that it stays.
+        assert!(rig.run("scan.delete", json!({ "name": "Bike/one", "bytes": 8, "copy_of": "two" }), true).unwrap_err().why.contains("Look at it again"));
+        assert!(rig.run("project.delete", json!({ "project": "Bike", "scans": 3, "bytes": 24, "only_here": 1 }), true).unwrap_err().why.contains("Look at it again"));
+        // It has grown since the person was asked.
+        assert!(rig.run("scan.delete", json!({ "name": "Bike/one", "bytes": 7 }), true).unwrap_err().why.contains("Look at it again"));
+        assert!(scans.join("Bike/one/frames.bin").is_file() && opened(&rig).as_deref() == Some("Bike/one"));
+        rig.run("scan.delete", json!({ "name": "Bike/one", "bytes": 8, "copy_of": "one" }), true).unwrap();
+        assert!(!scans.join("Bike/one").exists() && scans.join("one/frames.bin").is_file());
+        assert!(opened(&rig).unwrap().starts_with("Bike/other"), "another one of the project is open then");
+        rig.run("scan.delete", json!({ "name": "Bike/other (2)", "bytes": 8 }), true).unwrap();
+        opened(&rig);
+        let all = json!({ "project": "Bike", "scans": 1, "bytes": 8 });
+        let asked = run("project.delete", all.clone()).unwrap_err();
+        assert!(asked.kind == Kind::Unsure && asked.why.contains("the scan in it") && asked.why.contains("stays there"), "{}", asked.why);
+        std::fs::write(scans.join("Bike/plan.txt"), "mine").unwrap();
+        assert!(rig.run("project.delete", all.clone(), true).unwrap_err().why.contains("plan.txt"));
+        assert!(scans.join("Bike/other/frames.bin").is_file() && opened(&rig).as_deref() == Some("Bike/other"));
+        std::fs::remove_file(scans.join("Bike/plan.txt")).unwrap();
+        assert!(rig.run("project.delete", json!({ "project": "Bike", "scans": 2, "bytes": 16 }), true).unwrap_err().why.contains("Look at it again"));
+        assert!(scans.join("Bike/other/frames.bin").is_file());
+        opened(&rig);
+        rig.run("project.delete", all.clone(), true).unwrap();
+        assert!(!scans.join("Bike").exists() && scans.join("one/frames.bin").is_file() && scans.join("other/frames.bin").is_file() && rig.shared.lock().joining.project.is_none());
+        for (id, p) in [("scan.delete", json!({ "name": "../scans/one", "bytes": 8 })), ("project.delete", json!({ "project": "one", "scans": 1, "bytes": 8 })), ("project.delete", json!({ "project": "..", "scans": 1, "bytes": 8 })), ("scan.open", json!({ "name": "Bike/one" }))] {
+            assert_eq!(rig.run(id, p, true).unwrap_err().kind, Kind::Missing, "{id}");
+        }
     }
 
     #[test]
@@ -2122,8 +2339,8 @@ mod tests {
     fn marked_commands_need_a_confirmation() {
         let of = |mark: Mark| COMMANDS.iter().filter(|c| c.mark == mark).map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(of(Mark::Lights), ["scanner.start", "scanner.color_light", "scan.start", "calibration.check", "calibration.guide"]);
-        assert_eq!(of(Mark::Overwrites), ["scan.back", "scan.refine"]);
-        assert_eq!(of(Mark::Files), ["scan.copy", "scan.join", "exstar.open", "exstar.save", "model.export", "tags.sheet"]);
+        assert_eq!(of(Mark::Overwrites), ["scan.delete", "project.delete", "scan.back", "scan.refine"]);
+        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.export", "tags.sheet"]);
         let rig = Rig::new("marks");
         rig.shared.lock().joining.frames = 50;
         let file = rig.folder.join("a.ply");
@@ -2466,7 +2683,7 @@ mod tests {
             let waiting = scope.spawn(|| wait(json!({ "for": "frames", "frames": 9 })));
             // On a busy computer the other thread is there late, and has not seen that scanning was on.
             while !waiting.is_finished() {
-                rig.shared.lock().joining.on = true;
+                rig.shared.update(|s| s.joining.on = true);
                 std::thread::sleep(Duration::from_millis(200));
                 rig.run("scan.pause", json!({}), true).unwrap();
                 std::thread::sleep(Duration::from_millis(200));

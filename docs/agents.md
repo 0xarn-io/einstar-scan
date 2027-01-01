@@ -32,7 +32,7 @@ How much it may do without asking is your choice:
 |---|---|---|
 | Ask first | Looking, measuring, stopping | Every change, every file, lights, replacing |
 | Make edits | Also settings, cuts and meshes | Files (can be allowed for good), lights, replacing |
-| Do everything | Everything, also lights, files and replacing | Never |
+| Do everything | Everything else, also lights, files and replacing | Only deleting scans and projects |
 
 **Do everything** lets the agent switch the scanner's bright and infrared lights on, and overwrite, export and replace,
 without asking you. Use it only with an agent you trust. What follows holds for every choice:
@@ -100,7 +100,8 @@ For saved scans only, no live view is needed. Add these words after `--mcp`:
 - **Lights.** An agent has to confirm before it switches lights on, and it is told to warn you first. The
   lights go off when the agent leaves, or 5 minutes after it last did anything, unless the
   window or page is open.
-- **Your scans.** An agent cannot delete a scan. Refining and taking back frames change a saved scan; an
+- **Your scans.** An agent can delete scans and projects, but the assistant always asks you first, and an agent from outside
+  has to confirm. They go to the Recycle Bin, and you can bring them back from there. Refining and taking back frames change a saved scan; an
   agent has to confirm that too, as well as undoing all cuts at once, and is told to work on a copy.
 - **Files.** An agent can save files anywhere on this computer's drives, but only models (PLY, STL, OBJ, ASC, GLB, 3MF, and the material and picture of an OBJ with photos),
   sheets of tags (PDF, SVG) and new EXStar projects. It has to confirm before it replaces a file; an EXStar

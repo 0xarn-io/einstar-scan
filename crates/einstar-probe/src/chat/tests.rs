@@ -367,6 +367,26 @@ fn do_everything_asks_nothing_and_still_ends() {
 }
 
 #[test]
+fn deleting_always_asks_and_says_what_goes() {
+    let mut r = Rig::busy("deletes");
+    std::fs::create_dir(r.folder.join("other")).unwrap();
+    std::fs::copy(r.folder.join("one/frames.bin"), r.folder.join("other/frames.bin")).unwrap();
+    let delete = json!({ "id": "scan.delete", "params": { "name": "other", "bytes": 8 } });
+    for level in ["edits", "all"] {
+        r.press("permission", json!({ "value": level }));
+        let said = r.ask("/command", delete.clone(), |r, q| {
+            let text = q["text"].as_str().unwrap();
+            assert!(text.contains("the scan \u{201c}other\u{201d}") && text.contains("Recycle Bin") && !text.contains("This changes"), "{q}");
+            no(r, q);
+        });
+        assert!(said.is_err() && r.folder.join("other/frames.bin").exists(), "{level}");
+    }
+    r.worker.inner.shared.lock().joining.saved = None;
+    r.ask("/command", delete, yes).unwrap();
+    assert!(!r.folder.join("other").exists() && r.folder.join("one/frames.bin").exists());
+}
+
+#[test]
 fn stop_leaves_the_person_their_own_file() {
     let mut r = Rig::busy("own file");
     r.press("permission", json!({ "value": "all" }));
@@ -386,7 +406,7 @@ fn a_copy_that_is_stopped_leaves_nothing() {
     let mut r = Rig::busy("copy");
     let (from, to) = (r.folder.join("one"), r.folder.join("half"));
     std::fs::create_dir(&to).unwrap();
-    assert!(crate::frames::copy(&from, &to, &|| true).is_err() && !to.join("frames.bin").exists());
+    assert!(crate::frames::copy(&from, &to, &mut |_| false).is_err() && !to.join("frames.bin").exists());
     std::fs::remove_dir_all(&to).unwrap();
     r.worker.inner.shared.lock().joining.saved = None;
     r.ask("/command", json!({ "id": "scan.copy", "params": { "name": "one", "to": "two" } }), yes).unwrap();
@@ -501,7 +521,8 @@ fn a_yes_is_for_the_scan_that_was_open() {
 #[test]
 fn what_cannot_be_done_is_not_asked_about() {
     let r = Rig::busy("senseless");
-    assert_eq!(r.door("scan.delete", json!({})).unwrap_err()["kind"], "missing");
+    assert_eq!(r.door("scan.burn", json!({})).unwrap_err()["kind"], "missing");
+    assert_eq!(r.door("scan.delete", json!({ "name": "nowhere", "bytes": 8 })).unwrap_err()["kind"], "missing");
     assert!(r.door("model.export", json!({ "format": "exe" })).is_err());
     assert_eq!(r.state()["waiting"], 0);
 }

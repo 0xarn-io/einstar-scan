@@ -10,10 +10,11 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -23,13 +24,14 @@ use serde_json::{json, Value};
 use crate::calibration::Camera;
 use crate::make;
 use crate::markers::Ticked;
+use crate::project;
 use crate::refine::{spread, STOPPED};
 use crate::track::Pose;
 
 const MAGIC: &[u8; 8] = b"EINFRM01";
 const BLOCK: &[u8; 4] = b"FRAM";
-const FRAMES: &str = "frames.bin";
-const NOTES: &str = "scan.json";
+pub const FRAMES: &str = "frames.bin";
+pub const NOTES: &str = "scan.json";
 /// Frames that may wait for the disk.
 const WAITING: usize = 32;
 /// Parts longer than this are not ours; a damaged length must not fill the memory.
@@ -455,10 +457,34 @@ impl Recording {
     }
 }
 
+/// Frames that still wait for the disk, of all scans.
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+/// Waits until the frames taken so far are on disk, but not forever.
+fn settled() -> std::io::Result<()> {
+    let begun = Instant::now();
+    while QUEUED.load(Ordering::SeqCst) > 0 {
+        if begun.elapsed() > Duration::from_secs(5) {
+            return Err(std::io::Error::other("the last frames are still being written"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 enum Order {
-    Keep(Box<Frame>),
+    Keep(Box<Frame>, Waited),
     /// Answer once everything before is on disk.
     Settle(SyncSender<()>),
+}
+
+/// One of the frames in `QUEUED`, which counts until this is dropped.
+struct Waited;
+
+impl Drop for Waited {
+    fn drop(&mut self) {
+        QUEUED.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Writes frames on a thread of its own, so that tracking does not wait for the disk.
@@ -494,7 +520,7 @@ impl Recorder {
             let mut ready = false;
             for order in inbox {
                 match order {
-                    Order::Keep(frame) => {
+                    Order::Keep(frame, _waited) => {
                         // After a failed write the file ends with half a block; stop there.
                         if trouble.lock().unwrap().is_some() {
                             continue;
@@ -525,7 +551,8 @@ impl Recorder {
             return Err(e.clone());
         }
         let orders = self.orders.as_ref().expect("only taken when dropped");
-        orders.send(Order::Keep(Box::new(frame))).map_err(|_| "the writer stopped".into())
+        QUEUED.fetch_add(1, Ordering::SeqCst);
+        orders.send(Order::Keep(Box::new(frame), Waited)).map_err(|_| "the writer stopped".into())
     }
 
     /// Waits until everything is on disk.
@@ -631,40 +658,51 @@ pub fn list(scans: &Path) -> Vec<(String, u64)> {
         .flatten()
         .flatten()
         .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path().join(FRAMES).metadata().ok()?.len())))
+        // Those that are being deleted are called so.
+        .filter(|(name, _)| !name.starts_with('.'))
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0));
     found
 }
 
 /// The folder of a scan called `name`. Names come from the page, so nothing but a scan
-/// that is really there is accepted.
+/// that is really there is accepted. One in a project has that before it, as in `Bike/one`.
 pub fn find(scans: &Path, name: &str) -> Option<PathBuf> {
-    list(scans).into_iter().any(|(n, _)| n == name).then(|| scans.join(name))
+    let (folder, name) = match name.split_once('/') {
+        Some((project, name)) => (project::find(scans, project)?, name),
+        None => (scans.to_path_buf(), name),
+    };
+    list(&folder).into_iter().any(|(n, _)| n == name).then(|| folder.join(name))
 }
 
 /// Copies the frames and notes of a scan into an empty folder. It counts as a scan only
-/// when it is whole. Returns the bytes copied. Ends with an error when `off` says so.
-pub fn copy(from: &Path, to: &Path, off: &dyn Fn() -> bool) -> std::io::Result<u64> {
-    if from.join(NOTES).exists() {
-        std::fs::copy(from.join(NOTES), to.join(NOTES))?;
-    }
-    if from.join(make::FILE).exists() {
-        std::fs::copy(from.join(make::FILE), to.join(make::FILE))?;
-    }
-    let part = to.join("frames.bin.part");
-    let (mut old, mut new) = (std::fs::File::open(from.join(FRAMES))?, std::fs::File::create(&part)?);
-    let (mut bytes, mut block) = (0, vec![0; 4 << 20]);
-    loop {
-        if off() {
-            return Err(std::io::Error::other("this was stopped"));
+/// when it is whole. Returns the bytes copied.
+/// `go` is told the share that is done, and stops it by saying no.
+pub fn copy(from: &Path, to: &Path, go: &mut dyn FnMut(f64) -> bool) -> std::io::Result<u64> {
+    for file in [NOTES, make::FILE] {
+        if from.join(file).exists() {
+            std::fs::copy(from.join(file), to.join(file))?;
+            OpenOptions::new().write(true).open(to.join(file))?.sync_all()?;
         }
-        let n = std::io::Read::read(&mut old, &mut block)?;
+    }
+    settled()?;
+    let part = to.join("frames.bin.part");
+    let (mut old, mut new) = (File::open(from.join(FRAMES))?, File::create(&part)?);
+    let (all, mut bytes) = (old.metadata()?.len().max(1), 0);
+    let mut some = vec![0; 8 << 20];
+    loop {
+        if !go((bytes as f64 / all as f64).min(1.0)) {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let n = old.read(&mut some)?;
         if n == 0 {
             break;
         }
-        std::io::Write::write_all(&mut new, &block[..n])?;
+        new.write_all(&some[..n])?;
         bytes += n as u64;
     }
+    // The original may be deleted next.
+    new.sync_all()?;
     new.set_modified(old.metadata()?.modified()?)?;
     drop(new);
     std::fs::rename(&part, to.join(FRAMES)).map(|()| bytes)

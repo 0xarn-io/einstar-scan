@@ -128,6 +128,8 @@ pub struct Joining {
     /// The first model that can be of this scan; the ones before are of others.
     pub first: u64,
     pub finish: Finish,
+    /// As it is on disk, or will be with the first frame.
+    pub kept: Finish,
     /// Counts new starts, so that nothing of an old model comes back after one.
     pub start: u64,
     pub model: Option<Arc<Model>>,
@@ -135,6 +137,8 @@ pub struct Joining {
     pub complete: bool,
     /// Name and size of the scan on disk.
     pub saved: Option<(String, u64)>,
+    /// The project that is open, by its folder. New scans go into it.
+    pub project: Option<String>,
     pub tasks: VecDeque<Task>,
     pub job: Option<Job>,
     /// The job in work is no longer wanted.
@@ -294,6 +298,8 @@ pub struct State {
     /// The latest colour pictures by frame, for the model.
     pub pictures: VecDeque<(u32, Arc<Vec<u8>>)>,
     pub joining: Joining,
+    /// Counts the changes to what scans and projects there are and what they are called.
+    pub listed: u64,
     pub desk: calibrate::Desk,
     /// A few words about the assistant for the window, which asks it for the rest.
     pub chat: serde_json::Value,
@@ -332,6 +338,7 @@ impl State {
         j.finish.points = usual.points;
         (j.spacing, j.next_spacing, j.range) = (usual.spacing, usual.spacing, usual.range);
         j.markers = self.markers.clone();
+        j.kept = j.finish.clone();
     }
 
     pub fn pause(&mut self) {
@@ -435,10 +442,12 @@ impl Shared {
                 turned: 0,
                 first: 0,
                 finish: Finish { points: true, ..Finish::default() },
+                kept: Finish { points: true, ..Finish::default() },
                 start: 0,
                 model: None,
                 complete: false,
                 saved: None,
+                project: None,
                 tasks: VecDeque::new(),
                 job: None,
                 cancel: false,
@@ -452,6 +461,7 @@ impl Shared {
                 fits: false,
                 show_mesh: false,
             },
+            listed: 0,
             desk: calibrate::Desk::default(),
             chat: serde_json::Value::Null,
         };
@@ -941,6 +951,7 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
     let scans: PathBuf = std::path::absolute(scans).map_err(|e| format!("{}: {e}", scans.display()))?;
     // Also covers lights left on by a run that was killed.
     let (mut errors, mut lights_off) = source.rest();
+    let _first = crate::project::recover(&scans);
     let (store, news) = calib.map(|c| calibrate::Store::open(&scans, &source.name(), c)).unzip();
     let live = store.as_ref().map(|s| depth::Live::new(s.current().clone())).transpose()?;
 

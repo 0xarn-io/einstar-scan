@@ -36,6 +36,8 @@ pub fn state_json(s: &State) -> Value {
         "sounds": s.sounds,
         "tilt_deg": s.tilt_deg,
         "depth_on": s.engine,
+        // Another number when there are other scans or projects, or they are called otherwise.
+        "listed": s.listed,
         // What was seen long ago is not in view.
         "seen": s.seen.filter(|_| s.phase == "on" && s.color && s.views[DEPTH].fps() > 0.0).map(|n| json!({ "stickers": n.stickers, "tags": n.tags, "known": n.known })),
         "scan": {
@@ -60,6 +62,8 @@ pub fn state_json(s: &State) -> Value {
             "cuts": j.finish.cuts.len(),
             // The kinds of files there can be now.
             "saves": j.model.as_ref().filter(|m| m.corners > 0).map_or(Vec::new(), |m| commands::KINDS.into_iter().filter(|k| m.triangles > 0 || j.mesh_current() || !matches!(*k, "stl" | "3mf")).collect()),
+            // The project that is open, by its folder; null when the scan is on its own.
+            "project": j.project,
             "saved": j.saved.as_ref().map(|(name, bytes)| json!({ "name": name, "bytes": bytes })),
             "job": j.job.as_ref().or(j.baking.as_ref().map(|b| &b.1)).map(|job| json!({ "what": job.what, "share": round(job.share) })),
             "refined": j.report.map(|r| json!({
@@ -305,7 +309,7 @@ fn model(shared: &Shared, scans: &Path, path: &str, query: &str) -> Answer {
         Some((_, kind)) => shared.filed(kind),
         None => shared.lock().joining.drawn().cloned(),
     };
-    let name = shared.lock().joining.saved.as_ref().map_or("scan".to_string(), |s| s.0.clone());
+    let name = shared.lock().joining.saved.as_ref().map_or("scan".to_string(), |s| s.0.replace('/', " - "));
     let Some(m) = model else { return Answer::no("404 Not Found", "no model yet") };
     let body = match path {
         "/model/parts" => {

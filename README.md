@@ -31,7 +31,7 @@ Version: see [CHANGELOG.md](CHANGELOG.md), or run `einstar-probe --version`.
   EXStar project.
 - **Calibration.** Check it with ordinary pictures, or make a new one with the scanner's board or a
   printed sheet.
-- **Ask the assistant** (its panel in the window is not in yet; the program's side is). Write to an AI agent in the window, such as Claude Code, and it does the work in the
+- **Ask the assistant.** Write to an AI agent in the window, such as Claude Code, and it does the work in the
   program while you hold the scanner. It needs the agent installed and signed in on this computer, or an API key
   of your own from Anthropic.
 - **Work with AI agents.** Everything above can also be done by an agent or a script from outside; see
@@ -97,7 +97,7 @@ Every scan is saved while you make it, in a folder of its own in `scans`, named 
 Calibrations made here are files in the same folder (`calibration-....json`), and so is the choice of sounds
 (`sounds.json`). Models saved without a file name
 go into `exports` beside it. `assistant.json` holds what you chose for the assistant; conversations are not
-kept by this program, and an API key is not in it but in the Windows Credential Manager. `program.log` says when the program started and ended. No command deletes a scan. Git leaves out `scans`, `captures` and `target`.
+kept by this program, and an API key is not in it but in the Windows Credential Manager. `program.log` says when the program started and ended. Only Delete, which asks first, deletes a scan, and puts it into the Recycle Bin. Git leaves out `scans`, `captures` and `target`.
 
 ## What it does to the scanner
 

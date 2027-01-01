@@ -23,6 +23,7 @@ use crate::make::{self, Made, Make};
 use crate::markers::Ticked;
 use crate::marks;
 use crate::parts::{aside, next_version, Parts};
+use crate::project;
 use crate::refine::{self, Report, STOPPED};
 use crate::rest::{self, Rest};
 use crate::scan::{Scan, EARLY};
@@ -137,8 +138,9 @@ struct Shot<'a> {
 /// Joins frames into the model, and keeps them on disk.
 struct Joiner {
     card: Result<Card, String>,
-    /// New scans go into folders here.
     scans: PathBuf,
+    /// New scans go into folders here: there, or in the project that was open when they began.
+    into: PathBuf,
     scan: Option<Scan>,
     /// Which start the model in `scan` belongs to.
     start: u64,
@@ -194,6 +196,7 @@ impl Joiner {
     fn new(card: Result<Card, String>, scans: PathBuf, build: SyncSender<Work>) -> Self {
         Joiner {
             card,
+            into: scans.clone(),
             scans,
             scan: None,
             start: 0,
@@ -230,14 +233,19 @@ impl Joiner {
         Ok(self.scan.as_mut().expect("just made"))
     }
 
+    /// The folder for a scan that is made now.
+    fn place(&self, shared: &Shared) -> PathBuf {
+        shared.lock().joining.project.as_ref().map_or_else(|| self.scans.clone(), |p| self.scans.join(p))
+    }
+
     /// Adds a frame when joining is on. Returns where the scanner was in the levelled
     /// space, if that is known.
     fn add(&mut self, shared: &Shared, shot: Shot) -> Result<Option<Pose>, String> {
         let Shot { id, ready, lens, camera, depth } = shot;
-        let (on, start, spacing, range, markers, picture, colors, sounds) = {
+        let (on, start, spacing, range, markers, picture, colors, sounds, project) = {
             let s = shared.lock();
             let picture = s.pictures.iter().find(|p| p.0 == id).map(|p| p.1.clone());
-            (s.joining.on, s.joining.start, s.joining.next_spacing, s.joining.range, s.joining.markers.clone(), picture, s.color, s.sounds)
+            (s.joining.on, s.joining.start, s.joining.next_spacing, s.joining.range, s.joining.markers.clone(), picture, s.color, s.sounds, s.joining.project.clone())
         };
         self.seen = None;
         let lies = self.lies(shared, on && ready, start, depth, range);
@@ -272,6 +280,7 @@ impl Joiner {
             self.recorder = None;
             self.notes = Notes::default();
             self.unsaved = false;
+            self.into = project.map_or_else(|| self.scans.clone(), |p| self.scans.join(p));
             let told = self.told.take();
             shared.update(|s| {
                 s.joining.spacing = spacing;
@@ -392,7 +401,7 @@ impl Joiner {
     /// another one now.
     fn keep(&mut self, frame: Frame, first: Option<f64>, moved: bool) -> Result<(), String> {
         if self.recorder.is_none() {
-            self.recorder = Some(Recorder::create(&self.scans)?);
+            self.recorder = Some(Recorder::create(&self.into)?);
         }
         let recorder = self.recorder.as_ref().expect("just made");
         recorder.keep(frame)?;
@@ -422,7 +431,7 @@ impl Joiner {
     }
 
     fn saved(&self) -> Option<(String, u64)> {
-        self.recorder.as_ref().map(|r| (r.dir.file_name().unwrap_or_default().to_string_lossy().into_owned(), r.bytes()))
+        self.recorder.as_ref().map(|r| (project::name_of(&self.scans, &r.dir), r.bytes()))
     }
 
     /// Takes over which kinds of stickers and tags are looked for.
@@ -571,7 +580,7 @@ impl Joiner {
             self.finish = Finish::default();
             shared.update(|s| {
                 if s.joining.start == start {
-                    (s.joining.finish, s.joining.model) = (Finish::default(), Some(model));
+                    (s.joining.kept, s.joining.finish, s.joining.model) = (Finish::default(), Finish::default(), Some(model));
                 }
             });
             return Ok(None);
@@ -587,7 +596,7 @@ impl Joiner {
                 // The one that was open makes way first, as below.
                 self.close();
                 let markers = shared.lock().markers.clone();
-                let (dir, report) = exstar::import(&exstar::locate(&file)?, &self.scans, false, &markers, &mut progress)?;
+                let (dir, report) = exstar::import(&exstar::locate(&file)?, &self.place(shared), false, &markers, &mut progress)?;
                 self.made = Some(dir.clone());
                 if let Some(problem) = report["problems"][0].as_str() {
                     shared.update(|s| s.message = Some(format!("Not all of the project could be read: {problem}")));
@@ -597,7 +606,7 @@ impl Joiner {
             Task::Join(first, second, place) => {
                 let before = self.recorder.as_ref().map(|r| r.dir.clone());
                 self.close();
-                match both::join(&first, &second, &place, &self.scans, &mut progress) {
+                match both::join(&first, &second, &place, &self.place(shared), &mut progress) {
                     Ok((dir, told)) => {
                         (self.made, self.back_to) = (Some(dir.clone()), before);
                         made = Some(joined(&told));
@@ -657,7 +666,7 @@ impl Joiner {
             let (finish, range, markers) = (self.finish.clone(), scan.range, scan.markers.clone());
             shared.update(|s| {
                 if s.joining.start == start {
-                    (s.joining.finish, s.joining.range, s.joining.markers) = (finish, range, markers);
+                    (s.joining.kept, s.joining.finish, s.joining.range, s.joining.markers) = (finish.clone(), finish, range, markers);
                     (s.joining.made, s.joining.fits, s.joining.show_mesh) = (mesh.map(Arc::new), fits, true);
                 }
                 let said = made.or(s.message.take());
@@ -767,7 +776,8 @@ impl Joiner {
         let chosen = { let s = shared.lock(); (s.joining.start == start && self.start == start).then(|| (s.joining.finish.clone(), s.joining.markers.clone())) };
         if let Some((finish, markers)) = chosen {
             if finish != self.finish {
-                self.follow(finish);
+                self.follow(finish.clone());
+                shared.update(|s| if s.joining.start == start { s.joining.kept = finish });
             }
             self.look_for(&markers);
         }
@@ -775,7 +785,7 @@ impl Joiner {
         if let Some(r) = &self.recorder {
             r.settle();
         }
-        let done = both::add(first, second, told, &self.scans, progress);
+        let done = both::add(first, second, told, &self.place(shared), progress);
         let (mut problem, mut unwanted) = (None, None);
         shared.update(|s| {
             let j = &mut s.joining;
@@ -838,6 +848,10 @@ impl Joiner {
             s.joining.job = None;
             if s.joining.start != start {
                 return;
+            }
+            // Going back can lead to another project.
+            if let Some((name, _)) = &saved {
+                s.joining.project = project::of(name);
             }
             (s.joining.frames, s.joining.spacing, s.joining.table, s.joining.saved) = (frames, spacing, table, saved);
             s.joining.opening = false;
@@ -936,7 +950,16 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                     // Writes to disk, which nobody else should have to wait for.
                     let finish = state.joining.finish.clone();
                     drop(state);
-                    joiner.follow(finish);
+                    joiner.follow(finish.clone());
+                    let start = joiner.start;
+                    shared.update(|s| if s.joining.start == start { s.joining.kept = finish });
+                    state = shared.lock();
+                    continue;
+                }
+                // A scan that was left must not keep its folder from being moved or deleted.
+                if state.joining.start != joiner.start && joiner.recorder.is_some() {
+                    drop(state);
+                    joiner.close();
                     state = shared.lock();
                     continue;
                 }

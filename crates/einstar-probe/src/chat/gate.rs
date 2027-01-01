@@ -13,7 +13,7 @@ pub enum Level {
     Ask,
     /// Changes settings freely; asks before lights, files, and replacing.
     Edits,
-    /// Never asks, the lights included. Stop and the 5 minutes without anybody hold all the same.
+    /// Never asks, the lights included, but for deleting. Stop and the 5 minutes without anybody hold all the same.
     All,
 }
 
@@ -54,6 +54,11 @@ impl About {
 /// Switching off and stopping never wait for anybody.
 const ENDS: [&str; 4] = ["scanner.stop", "scan.pause", "scan.cancel", "calibration.stop"];
 
+/// That scans and projects go is asked about whatever the person allowed.
+fn deletes(command: &Command) -> bool {
+    command.id.ends_with(".delete")
+}
+
 /// Which lights are on.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Lit {
@@ -72,7 +77,7 @@ impl Lit {
 /// What the person has to say yes to before this runs.
 /// `always`: the person has allowed this command for good.
 pub fn asks(command: &Command, params: &Value, level: Level, always: bool) -> Option<About> {
-    if level == Level::All || command.mark == Mark::Reads || ENDS.contains(&command.id) {
+    if level == Level::All && !deletes(command) || command.mark == Mark::Reads || ENDS.contains(&command.id) {
         return None;
     }
     let about = match command.mark {
@@ -125,7 +130,8 @@ pub fn question(who: &str, steps: &[(&'static Command, &Value)], level: Level, l
         (some(&|a, c| a == About::Lights && !lit.has(c)), "The scanner's lights go on: do not look into them.".to_string()),
         (some(&|a, _| a == About::Lights) && !some(&|a, c| a == About::Lights && !lit.has(c)), "The scanner's lights are on already.".into()),
         (some(&|a, c| a == About::Replaces && calibrates(c)), "Everything is measured with another calibration from now on.".into()),
-        (some(&|a, c| a == About::Replaces && !calibrates(c) && c.mark == Mark::Overwrites), format!("This changes {scan} for good.")),
+        // What goes when something is deleted is said by whoever asks; it is not the open scan.
+        (some(&|a, c| a == About::Replaces && !calibrates(c) && !deletes(c) && c.mark == Mark::Overwrites), format!("This changes {scan} for good.")),
         (some(&|a, c| a == About::Replaces && !calibrates(c) && c.mark != Mark::Overwrites), "This replaces or loses something, and there is no way back.".into()),
         (some(&|a, _| a == About::Files), "This writes to your disk.".into()),
     ];
@@ -164,7 +170,8 @@ mod tests {
                     _ => assert_eq!(asked, None, "{}", c.id),
                 }
             }
-            assert_eq!(asks(c, &json!({ "on": true, "overwrite": true }), Level::All, false), None, "{}", c.id);
+            let gone = ["scan.delete", "project.delete"].contains(&c.id).then_some(About::Replaces);
+            assert_eq!(asks(c, &json!({ "on": true, "overwrite": true }), Level::All, true), gone, "{}", c.id);
         }
     }
 

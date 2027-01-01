@@ -20,9 +20,18 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.range` *b* | changes | Uses only what lies between two distances from the scanner |
 | `markers.list` *b* | reads | Kinds of stickers and tags, and which are looked for |
 | `markers.tick` *b* | changes | Looks for one kind, or no longer |
-| `scan.list` | reads | Saved scans |
+| `scan.list` | reads | Saved scans, those in projects as `project/scan` |
 | `scan.open` *b* | changes | Opens a saved scan; lights go off; then wait for ready |
 | `scan.copy` | files | Copies a saved scan under a new name |
+| `scan.rename` | changes | Gives a scan a title for people; its name here stays |
+| `scan.import` | files | Copies a scan into the open project or another one; the original stays as it is |
+| `scan.delete` | overwrites | Puts a scan into the Recycle Bin; `bytes` as `scan.list` gives them |
+| `project.list` | reads | Projects with their scans, the open one, and scans in none |
+| `project.new` | files | Makes an empty project and opens it |
+| `project.open` | changes | Opens a project with the scan that was open in it last; then wait for ready |
+| `project.close` | changes | Leaves the open project; new scans are on their own then |
+| `project.rename` | changes | Gives a project another title |
+| `project.delete` | overwrites | Puts a project with all its scans into the Recycle Bin; `scans` and `bytes` as `project.list` gives them |
 | `exstar.open` *b* | files | Makes a new scan from an EXStar project and opens it; then wait for ready |
 | `exstar.show` *b* | changes | Shows the finished model EXStar made of a project, to look at, measure and export |
 | `exstar.save` *b* | files | Saves the scan as a new EXStar project in a new folder; then wait for ready |
@@ -55,6 +64,9 @@ those marked with *b*; when one step is refused, none of it is done.
 | `calibration.use` | changes | The scanner's own calibration, the new one or an earlier one. All but `factory` need `confirm: true` |
 
 Good to know:
+- While a project is open, `scan.new`, `exstar.open` and scanning put new scans into it. `scan.open` of a scan
+  in another project, or in none, changes to that. What copies or deletes scans is refused while anything works.
+- A scan with `copy_of` in `project.list` is a copy; the scan named there stays when it is deleted.
 - `scan.open`, `scan.refine` and `scan.back` only begin the work. Until it is done, more work of
   this kind and exports are refused, and while opening also settings. `scan.new` and `scan.cancel` stop it. Failures of the work itself show as `message` in the state.
 - `exstar.save` needs a scanner that was connected at the start, for its cameras. Its result is the `message`

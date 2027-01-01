@@ -1,6 +1,6 @@
 [package]
 name = "einstar-probe"
-version = "0.5.6"
+version = "0.5.7"
 edition = "2024"
 
 [dependencies]
@@ -20,3 +20,8 @@ tokio = { version = "1.40", features = ["rt", "sync", "time", "macros", "net"] }
 serde_json = { version = "1.0.158", features = ["float_roundtrip"] }
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
 zune-jpeg = "0.5"
+
+# The Recycle Bin.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+windows-core = "0.62"

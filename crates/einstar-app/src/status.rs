@@ -30,6 +30,8 @@ pub struct Status {
     pub fps: [f64; 4],
     /// How many stickers and tags are in view, if they were looked for.
     pub seen: Option<[u64; 2]>,
+    /// Another number when there are other scans or projects, or they are called otherwise.
+    pub listed: u64,
     pub scan: Scan,
 }
 
@@ -60,6 +62,8 @@ pub struct Scan {
     pub no_table: bool,
     pub holes: String,
     pub cuts: u64,
+    /// The project that is open, by its folder.
+    pub project: Option<String>,
     /// Name and size on disk.
     pub saved: Option<(String, f64)>,
     pub job: Option<(String, f64)>,
@@ -153,6 +157,7 @@ impl Status {
             engine: text(&v["depth_on"]).unwrap_or_default(),
             fps: std::array::from_fn(|i| number(&v["fps"][i])),
             seen: v["seen"].is_object().then(|| [count(&v["seen"]["stickers"]), count(&v["seen"]["tags"])]),
+            listed: count(&v["listed"]),
             scan: Scan {
                 unavailable: text(&s["unavailable"]),
                 on: yes(&s["on"]),
@@ -173,6 +178,7 @@ impl Status {
                 no_table: yes(&s["no_table"]),
                 holes: text(&s["holes"]).unwrap_or_default(),
                 cuts: count(&s["cuts"]),
+                project: text(&s["project"]),
                 saved: text(&s["saved"]["name"]).map(|name| (name, number(&s["saved"]["bytes"]))),
                 job: text(&s["job"]["what"]).map(|what| (what, number(&s["job"]["share"]))),
                 refined: s["refined"].is_object().then(|| Refined {
@@ -426,6 +432,8 @@ pub fn day(name: &str) -> String {
 /// How a saved scan is called in the list, and what else its name says: one taken over from
 /// EXStar has the project and then its group.
 pub fn scan_title(name: &str) -> (String, String) {
+    // Its project comes first.
+    let name = name.rsplit('/').next().unwrap_or_default();
     let Some((from, more)) = name.split_once(" (EXStar)") else { return (day(name), String::new()) };
     match from.split_once(" - ") {
         Some((project, group)) => (format!("{project}{more}"), format!("EXStar, {group}")),
