@@ -218,6 +218,11 @@ impl Desk {
         matches!(self.step, Step::Look | Step::Guide)
     }
 
+    /// How many pictures were taken so far.
+    pub fn pictures(&self) -> usize {
+        self.shots.len()
+    }
+
     /// The pictures are there, and what they say is being worked out.
     pub fn working(&self) -> bool {
         matches!(self.step, Step::Work(_))

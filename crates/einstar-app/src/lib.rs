@@ -125,6 +125,15 @@ pub trait Host: Send + Sync {
     fn shared(&self) -> bool;
     /// Nobody looks at the window, so it must not keep the lights on.
     fn away(&self, away: bool);
+    /// The assistant: its state, and the parts of the conversation that changed after `after`.
+    /// Null when there is none.
+    fn chat(&self, _after: u64) -> Value {
+        Value::Null
+    }
+    /// What was pressed in the assistant's panel. The error says why not.
+    fn chat_do(&self, _what: &str, _with: Value) -> Result<(), String> {
+        Err("There is no assistant here".into())
+    }
     /// Ends the program and starts it again, to look for the scanner once more.
     fn again(&self);
 }

@@ -14,9 +14,11 @@ use crate::frames::{Notes, Recording};
 use crate::gpu::Card;
 use crate::landmarks::Landmarks;
 use crate::mesh::Mesh;
+use crate::rays;
 use crate::refine::spread;
 use crate::markers::Ticked;
 use crate::stickers::{self, Board, Sticker, PATTERN};
+use crate::tags::Seen;
 use crate::texture::Texture;
 use crate::track::{dot, rough, settle, Fit, Look, Pose, Probe, Surface};
 use crate::upright;
@@ -187,7 +189,12 @@ impl Scan {
 
     /// The stickers in a colour picture. `camera` is what took it, at its full size.
     pub fn stickers(color: Option<&[u8]>, camera: &Camera, surface: &Surface, markers: &Ticked) -> Vec<Sticker> {
-        color.and_then(|rgb| picture(rgb).ok()).map_or(Vec::new(), |rgb| stickers::find(rgb, PICTURE, &half_size(camera), surface, markers))
+        Self::stickers_and_tags(color, camera, surface, markers).0
+    }
+
+    /// The same, and the tags that were read where the depth image does not tell their place.
+    pub fn stickers_and_tags(color: Option<&[u8]>, camera: &Camera, surface: &Surface, markers: &Ticked) -> (Vec<Sticker>, Vec<Seen>) {
+        color.and_then(|rgb| picture(rgb).ok()).map_or_else(Default::default, |rgb| stickers::find_all(rgb, PICTURE, &half_size(camera), surface, markers))
     }
 
     /// Starts over with an empty model.
@@ -291,8 +298,10 @@ impl Scan {
             || color.map(picture).transpose().map(|c| c.map(|rgb| Arc::new(Texture::new(rgb, PICTURE, &self.camera)))),
         );
         let (mut surface, texture) = (surface?, texture?);
-        self.seen = color.map_or(Vec::new(), |rgb| stickers::find(rgb, PICTURE, &self.camera, &surface, &self.markers));
-        let (Some(middle), Some(probe)) = (surface.middle(), Probe::new(&surface, texture.as_deref(), self.seen.clone())) else {
+        let (seen, flat) = color.map_or_else(Default::default, |rgb| stickers::find_all(rgb, PICTURE, &self.camera, &surface, &self.markers));
+        let all = [seen.clone(), rays::stickers(&self.board.known(), &flat, &self.camera)].concat();
+        self.seen = seen;
+        let (Some(middle), Some(probe)) = (surface.middle(), Probe::new(&surface, texture.as_deref(), all)) else {
             // The last frame that showed something may still help when this passes soon.
             if self.lost < BLINK {
                 self.lost += 1;
@@ -315,7 +324,7 @@ impl Scan {
         } else {
             self.locate(&probe, landmarks.as_deref(), id)?
         };
-        let (seen, centre) = (probe.stickers, probe.middle);
+        let (all, centre) = (probe.stickers, probe.middle);
         // The next frame is compared with all of this one, also with what lies behind.
         let sight = surface.sight(&Pose::default(), RAY_STEP);
         if step.problem.is_none() {
@@ -325,7 +334,7 @@ impl Scan {
                 }
             }
             self.blend(&surface, middle, color)?;
-            self.board.learn(&self.pose, &seen);
+            self.board.learn(&self.pose, &self.seen);
             self.seen.retain(|s| !self.board.in_tag(&self.pose, s));
             if self.places.iter().all(|p| !near(&p.sight.from, &self.pose, 40.0, 10.0)) {
                 self.places.push(Place { sight: surface.sight(&self.pose, MEMORY), middle: centre, texture: texture.clone(), landmarks: landmarks.clone() });
@@ -333,7 +342,7 @@ impl Scan {
         } else {
             self.lost += 1;
         }
-        self.last = Some(Last { id, sight, stickers: Board::of(&seen), texture, landmarks });
+        self.last = Some(Last { id, sight, stickers: Board::of(&all), texture, landmarks });
         Ok(step)
     }
 
@@ -343,6 +352,18 @@ impl Scan {
             return Err(format!("depth images of {} x {} pixels do not fit", size.0, size.1));
         }
         Ok(Surface::new(depth, size, lens, self.range, threads))
+    }
+
+    /// Forgets what lies behind the thing if it moved since it came into the model, as `add`
+    /// does. To be called before `place`.
+    pub fn leave_out_moved(&self, surface: &mut Surface, pose: &Pose) -> Result<(), String> {
+        let Some(behind) = surface.behind().filter(|b| self.frames > 0 && b.any()) else { return Ok(()) };
+        let Some(probe) = Probe::new(surface, None, Vec::new()).filter(Probe::divided) else { return Ok(()) };
+        let sight = self.volume.look(pose)?;
+        if probe.rests(&sight, pose) && probe.loose(&sight, pose) {
+            surface.leave_out(&behind);
+        }
+        Ok(())
     }
 
     /// Adds a depth image taken from a known place.
@@ -366,7 +387,8 @@ impl Scan {
     /// stickers, if there is no doubt about it.
     pub fn find(&self, surface: &Surface, color: Option<&[u8]>, near: &[Pose]) -> Result<Option<Pose>, String> {
         let texture = color.map(picture).transpose()?.map(|rgb| Texture::new(rgb, PICTURE, &self.camera));
-        let seen = color.map_or(Vec::new(), |rgb| stickers::find(rgb, PICTURE, &self.camera, surface, &self.markers));
+        let (mut seen, flat) = color.map_or_else(Default::default, |rgb| stickers::find_all(rgb, PICTURE, &self.camera, surface, &self.markers));
+        seen.extend(rays::stickers(&self.board.known(), &flat, &self.camera));
         let Some(probe) = Probe::new(surface, texture.as_ref(), seen) else { return Ok(None) };
         if let Some(fit) = self.recognise(&probe)?.filter(|f| f.recognised) && !self.moved_tag(&probe, None, &fit)? {
             return Ok(Some(fit.pose));
@@ -405,7 +427,7 @@ impl Scan {
     pub fn look_away(&mut self) {
         self.lost += 1;
         self.motion = Pose::default();
-        (self.known, self.unsure, self.last) = (false, 0, None);
+        (self.known, self.unsure, self.doubt, self.last) = (false, 0, false, None);
     }
 
     /// The earlier look from the closest place shows the same parts in much the same light.
@@ -1147,6 +1169,14 @@ pub mod tests {
         }
         println!("place off by at most {worst:.2} mm");
         assert!(worst < 1.0, "place off by {worst:.2} mm");
+    }
+
+    #[test]
+    fn a_new_scan_starts_without_doubt() {
+        let Some(mut scan) = start() else { return };
+        scan.doubt = true;
+        scan.clear(1.0);
+        assert!(!scan.doubt);
     }
 
     #[test]

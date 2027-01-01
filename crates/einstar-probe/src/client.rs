@@ -16,6 +16,8 @@ use crate::{picture, server};
 const FORGOTTEN: Duration = Duration::from_secs(300);
 /// A viewer needs a moment to start.
 const STARTING: Duration = Duration::from_secs(30);
+/// The variable with the key that lets an agent of the assistant in.
+pub const KEY: &str = "EINSTAR_CHAT_KEY";
 /// More than the biggest picture.
 const LONGEST: usize = 64 << 20;
 
@@ -34,6 +36,8 @@ pub struct Remote {
     starting: Option<Instant>,
     /// When the last call was begun, once the lights were asked for and until they are off.
     watching: Mutex<Option<Instant>>,
+    /// Goes along with every request, as one line of its head.
+    key: String,
 }
 
 fn error(kind: &str, why: String) -> Value {
@@ -43,7 +47,10 @@ fn error(kind: &str, why: String) -> Value {
 impl Remote {
     /// `own` when this program is just starting the viewer itself, for this job.
     pub fn new(port: u16, own: bool, job: &Job) -> Arc<Self> {
-        let remote = Arc::new(Remote { port, stays: !matches!(job, Job::Call { .. }), starting: own.then(|| Instant::now() + STARTING), watching: Mutex::default() });
+        // Only the agent server is ever given one.
+        let key = std::env::var(KEY).ok().filter(|k| matches!(job, Job::Mcp) && k.bytes().all(|b| b.is_ascii_alphanumeric()));
+        let key = key.map_or(String::new(), |k| format!("X-Einstar-Key: {k}\r\n"));
+        let remote = Arc::new(Remote { port, stays: !matches!(job, Job::Call { .. }), starting: own.then(|| Instant::now() + STARTING), watching: Mutex::default(), key });
         let kept = Arc::downgrade(&remote);
         std::thread::spawn(move || {
             while let Some(remote) = kept.upgrade() {
@@ -95,7 +102,7 @@ impl Remote {
         let talk = |out: &mut TcpStream| -> std::io::Result<(u16, Vec<u8>)> {
             out.set_nodelay(true)?;
             out.set_read_timeout(Some(patience))?;
-            write!(out, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", self.port, body.len())?;
+            write!(out, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{body}", self.port, body.len(), self.key)?;
             let bad = || std::io::Error::other("not a live view");
             let mut input = BufReader::new(out);
             let mut line = String::new();
@@ -123,7 +130,7 @@ impl Remote {
 
 /// The process of the live view that runs on a port, if one does.
 pub fn process(port: u16) -> Option<u32> {
-    let remote = Remote { port, stays: false, starting: None, watching: Mutex::default() };
+    let remote = Remote { port, stays: false, starting: None, watching: Mutex::default(), key: String::new() };
     let (_, body) = remote.send("/state", "", Duration::from_secs(2)).ok()?;
     let answer: Value = serde_json::from_slice(&body).ok()?;
     answer["process"].as_u64()?.try_into().ok()

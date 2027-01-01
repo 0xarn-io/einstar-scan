@@ -49,7 +49,7 @@ impl Default for Values {
             wheel_back: false,
             reopen: false,
             save_as: "ply".into(),
-            detail: 1.0,
+            detail: 0.5,
             range: [0.0, 1000.0],
             points: true,
             sounds: None,

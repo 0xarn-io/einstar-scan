@@ -157,6 +157,61 @@ pub struct Notes {
     pub dropped: Vec<usize>,
     /// What the page wants left out or filled in, as `Finish` in `mesh` writes it.
     pub finish: Value,
+    /// All that the file held, also what only a newer version knows.
+    pub read: Value,
+}
+
+/// A place in the notes. A newer version may say more after its numbers.
+fn place_from(v: &Value) -> Option<Pose> {
+    pose_from(&json!(v.as_array()?.get(..12)?))
+}
+
+/// The place `p` where the file held `was`: with what else it said, and as it was when it is the same.
+fn place_json(was: &Value, p: Option<&Pose>) -> Value {
+    let (before, mut now) = (place_from(was).map(|p| pose_json(&p)), p.map(pose_json));
+    if before == now {
+        return was.clone();
+    }
+    if let (Some(now), Some(more)) = (now.as_mut().and_then(Value::as_array_mut), was.as_array().and_then(|w| w.get(12..))) {
+        now.extend_from_slice(more);
+    }
+    json!(now)
+}
+
+/// Whether `was` says all that `now` does.
+fn holds(was: &Value, now: &Value) -> bool {
+    match (was, now) {
+        (Value::Object(was), Value::Object(now)) => now.iter().all(|(name, v)| was.get(name).is_some_and(|w| holds(w, v))),
+        _ => was == now,
+    }
+}
+
+/// `now` with the named things that only `was` has, at every depth. In a list, such as that of
+/// the cuts, things have no names of their own: one stays whole when nothing about it is new.
+/// They keep their order, so each is looked for after the one before.
+fn over(was: &Value, now: Value) -> Value {
+    match (was, now) {
+        (Value::Object(was), Value::Object(now)) => {
+            let mut all = was.clone();
+            for (name, v) in now {
+                let v = over(&was.get(&name).cloned().unwrap_or_default(), v);
+                all.insert(name, v);
+            }
+            Value::Object(all)
+        }
+        (Value::Array(was), Value::Array(now)) => {
+            let mut from = 0;
+            let mut whole = |v: Value| match was[from..].iter().position(|w| holds(w, &v)) {
+                Some(i) => {
+                    from += i + 1;
+                    was[from - 1].clone()
+                }
+                None => v,
+            };
+            Value::Array(now.into_iter().map(|v| if v.is_object() { whole(v) } else { v }).collect())
+        }
+        (_, now) => now,
+    }
 }
 
 impl Notes {
@@ -180,21 +235,54 @@ impl Notes {
                 wanted: v["wanted_mm"].as_f64().filter(|s| (0.1..=10.0).contains(s)),
                 range: numbers(&v["range_mm"]),
                 markers: Ticked::from_json(&v["markers"]),
-                level: pose_from(&v["level"]).map(|l| (l, v["table"] == true)),
-                poses: v["poses"].as_array()?.iter().map(pose_from).collect(),
+                level: place_from(&v["level"]).map(|l| (l, v["table"] == true)),
+                poses: v["poses"].as_array()?.iter().map(place_from).collect(),
                 dropped: v["dropped"].as_array()?.iter().filter_map(|i| i.as_u64().map(|i| i as usize)).collect(),
                 finish: v["finish"].clone(),
+                read: v,
             })
         };
         read().ok_or_else(|| format!("{} is damaged; without that file the scan opens as it was first scanned", path.display()))
     }
 
-    pub fn save(&self, dir: &Path) -> Result<(), String> {
-        let v = json!({
-            "spacing_mm": self.spacing, "wanted_mm": self.wanted, "range_mm": self.range, "level": self.level.map(|l| pose_json(&l.0)),
-            "table": self.level.is_some_and(|l| l.1), "poses": self.poses.iter().map(|p| p.as_ref().map(pose_json)).collect::<Vec<_>>(),
-            "dropped": self.dropped, "finish": self.finish, "markers": self.markers.as_ref().map(Ticked::json),
+    /// What the file is to hold. What a newer version wrote that this one does not know stays.
+    fn json(&self) -> Value {
+        let was = &self.read;
+        let markers = if Ticked::from_json(&was["markers"]) == self.markers { was["markers"].clone() } else { json!(self.markers.as_ref().map(|now| {
+            let unknown = |id: &&Value| Ticked::from_json(&json!([id])).is_some_and(|t| t.none());
+            now.json().as_array().into_iter().flatten().chain(was["markers"].as_array().into_iter().flatten().filter(unknown)).cloned().collect::<Vec<_>>()
+        })) };
+        let known = json!({
+            "spacing_mm": self.spacing, "wanted_mm": self.wanted, "range_mm": self.range, "level": place_json(&was["level"], self.level.as_ref().map(|l| &l.0)),
+            "table": self.level.is_some_and(|l| l.1), "poses": self.poses.iter().enumerate().map(|(i, p)| place_json(&was["poses"][i], p.as_ref())).collect::<Vec<_>>(),
+            "dropped": self.dropped, "finish": self.finish, "markers": markers,
         });
+        over(was, known)
+    }
+
+    /// Forgets what the file said about the places of frames from `count` on: new ones will take their numbers.
+    pub fn forget_from(&mut self, count: usize) {
+        if let Some(Value::Array(poses)) = self.read.get_mut("poses") {
+            poses.truncate(count);
+        }
+    }
+
+    /// For a scan that starts over: nothing but what only a newer version knows, apart from places.
+    pub fn over_again(mut self) -> Notes {
+        self.forget_from(0);
+        if let Some(v) = self.read.get_mut("level") {
+            v.take();
+        }
+        Notes { read: self.read, ..Notes::default() }
+    }
+
+    /// Whether there is anything to save since this was read.
+    pub fn changed(&self) -> bool {
+        self.json().as_object().is_some_and(|now| now.iter().any(|(name, v)| self.read[name] != *v))
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        let v = self.json();
         // The old file stays whole until the new one is.
         let (file, new) = (dir.join(NOTES), dir.join("scan.json.new"));
         let write = || {
@@ -555,8 +643,8 @@ pub fn find(scans: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// Copies the frames and notes of a scan into an empty folder. It counts as a scan only
-/// when it is whole. Returns the bytes copied.
-pub fn copy(from: &Path, to: &Path) -> std::io::Result<u64> {
+/// when it is whole. Returns the bytes copied. Ends with an error when `off` says so.
+pub fn copy(from: &Path, to: &Path, off: &dyn Fn() -> bool) -> std::io::Result<u64> {
     if from.join(NOTES).exists() {
         std::fs::copy(from.join(NOTES), to.join(NOTES))?;
     }
@@ -564,7 +652,21 @@ pub fn copy(from: &Path, to: &Path) -> std::io::Result<u64> {
         std::fs::copy(from.join(make::FILE), to.join(make::FILE))?;
     }
     let part = to.join("frames.bin.part");
-    let bytes = std::fs::copy(from.join(FRAMES), &part)?;
+    let (mut old, mut new) = (std::fs::File::open(from.join(FRAMES))?, std::fs::File::create(&part)?);
+    let (mut bytes, mut block) = (0, vec![0; 4 << 20]);
+    loop {
+        if off() {
+            return Err(std::io::Error::other("this was stopped"));
+        }
+        let n = std::io::Read::read(&mut old, &mut block)?;
+        if n == 0 {
+            break;
+        }
+        std::io::Write::write_all(&mut new, &block[..n])?;
+        bytes += n as u64;
+    }
+    new.set_modified(old.metadata()?.modified()?)?;
+    drop(new);
     std::fs::rename(&part, to.join(FRAMES)).map(|()| bytes)
 }
 
@@ -603,6 +705,82 @@ mod tests {
             depth: (0..size.0 * size.1).map(|i| if i % 7 == 0 { 0 } else { 3000 + (i as u16 * 31) % 900 }).collect(),
             color: (id % 2 == 0).then(|| (0..300u32).map(|i| (i * i % 251) as u8).collect()),
         }
+    }
+
+    #[test]
+    fn notes_come_back_to_the_last_digit() {
+        let dir = std::env::temp_dir().join(format!("einstar-digits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Many of these are another number after a quick reading.
+        let n = |i: usize| (i as f64 * 0.7).sin() * 1967.9899660922085;
+        let pose = |i: usize| Pose { r: std::array::from_fn(|j| std::array::from_fn(|k| n(i * 12 + j * 3 + k) / 2000.0)), t: std::array::from_fn(|k| n(i * 12 + 9 + k)) };
+        let notes = Notes { spacing: Some(0.1 + 0.2), level: Some((pose(0), false)), poses: (0..200).map(|i| (i % 7 > 0).then(|| pose(i))).collect(), ..Notes::default() };
+        notes.save(&dir).unwrap();
+        let bytes = std::fs::read(dir.join(NOTES)).unwrap();
+        let back = Notes::load(&dir).unwrap();
+        let same = |a: &Option<Pose>, b: &Option<Pose>| a.map(|p| (p.r, p.t)) == b.map(|p| (p.r, p.t));
+        assert!(back.poses.iter().zip(&notes.poses).all(|(a, b)| same(a, b)) && back.spacing == notes.spacing && !back.changed());
+        back.save(&dir).unwrap();
+        assert!(std::fs::read(dir.join(NOTES)).unwrap() == bytes);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn notes_keep_what_only_a_newer_version_knows() {
+        let dir = std::env::temp_dir().join(format!("einstar-newer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let place = |x: f64| vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, x, 0.0, 0.0];
+        // After the numbers of a place it says more; one it says in a way of its own.
+        let more = |x: f64| json!(place(x).into_iter().map(Value::from).chain([json!({ "sure": 0.5 })]).collect::<Vec<_>>());
+        let cut = |x: f64| json!({ "view": [x], "outline": [[1.0, 2.0]], "depth": 3.0 });
+        let file = json!({
+            "spacing_mm": 1.0, "wanted_mm": 0.5, "range_mm": [0.0, 1000.0], "level": place(0.0), "table": true, "dropped": [], "markers": ["dots-6", "dots-99"],
+            "poses": [more(1.0), more(2.0), { "way": 1 }, null, place(5.0)], "glue": { "a": [1, 2] },
+            "finish": { "no_table": false, "holes": "keep", "points": false, "cuts": [cut(1.0), cut(2.0)], "shine": 7 },
+        });
+        std::fs::write(dir.join(NOTES), file.to_string()).unwrap();
+        let mut notes = Notes::load(&dir).unwrap();
+        assert!(!notes.changed() && notes.poses.iter().map(Option::is_some).eq([true, true, false, false, true]));
+        // The detail that was wanted is back. One place, the kinds that are looked for, and a cut less.
+        notes.wanted = None;
+        notes.poses[1] = Some(Pose { t: [9.0, 0.0, 0.0], ..Pose::default() });
+        notes.markers.as_mut().unwrap().set("tags-20", true);
+        notes.finish = json!({ "no_table": true, "holes": "keep", "points": false, "cuts": [{ "view": [2.0], "outline": [[1.0, 2.0]] }] });
+        assert!(notes.changed());
+        notes.save(&dir).unwrap();
+        let mut wanted = file.clone();
+        wanted["poses"][1] = more(9.0);
+        wanted["wanted_mm"].take();
+        (wanted["finish"]["no_table"], wanted["finish"]["cuts"]) = (json!(true), json!([cut(2.0)]));
+        let mut now: Value = serde_json::from_slice(&std::fs::read(dir.join(NOTES)).unwrap()).unwrap();
+        let markers = now["markers"].take();
+        assert!(["dots-6", "tags-20", "dots-99"].iter().all(|id| markers.as_array().unwrap().contains(&json!(id))) && markers.as_array().unwrap().len() == 3, "{markers}");
+        wanted["markers"].take();
+        assert_eq!(now, wanted);
+
+        // The level says more, and two cuts are alike but for that. A kind that is no longer looked for, a place that is none
+        // any more, and cuts that are gone do not come back.
+        let mut file = file;
+        (file["level"], file["finish"]["cuts"]) = (more(0.0), json!([cut(1.0), { "view": [1.0], "outline": [[1.0, 2.0]] }]));
+        std::fs::write(dir.join(NOTES), file.to_string()).unwrap();
+        let mut notes = Notes::load(&dir).unwrap();
+        assert!(!notes.changed() && notes.level.is_some());
+        notes.level = Some((Pose { t: [4.0, 0.0, 0.0], ..Pose::default() }, true));
+        notes.markers.as_mut().unwrap().set("dots-6", false);
+        notes.poses[0] = None;
+        notes.finish = json!({ "no_table": false, "holes": "keep", "points": false, "cuts": [] });
+        let now = notes.json();
+        assert_eq!((&now["level"], &now["markers"], &now["poses"][0], &now["finish"]["cuts"], &now["finish"]["shine"]), (&more(4.0), &json!(["dots-99"]), &Value::Null, &json!([]), &json!(7)));
+
+        // Frames that are gone take along what was said about them, also when new ones come.
+        notes.poses.truncate(1);
+        assert!(notes.changed());
+        notes.forget_from(1);
+        notes.poses.extend([None, Some(Pose::default())]);
+        assert_eq!(notes.json()["poses"], json!([null, null, place(0.0)]));
+        let again = notes.over_again().json();
+        assert_eq!((&again["glue"], &again["level"], &again["poses"]), (&file["glue"], &Value::Null, &json!([])));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -657,7 +835,7 @@ mod tests {
         // Only the last run counts, and what was taken back does not.
         let known = |notes: &Notes| r.poses(notes).iter().map(Option::is_some).collect::<Vec<_>>();
         assert_eq!(known(&Notes::default()), [false, true, false]);
-        let notes = Notes { spacing: Some(0.5), wanted: Some(0.25), range: Some([200.0, 400.0]), level: Some((place, true)), poses: vec![None, Some(place), Some(place)], dropped: vec![1], finish: json!({ "a": 1 }), markers: Some(Ticked::all()) };
+        let notes = Notes { spacing: Some(0.5), wanted: Some(0.25), range: Some([200.0, 400.0]), level: Some((place, true)), poses: vec![None, Some(place), Some(place)], dropped: vec![1], finish: json!({ "a": 1 }), markers: Some(Ticked::all()), ..Notes::default() };
         notes.save(&dir).unwrap();
         assert!(Notes::load(&dir).is_ok() && Notes::load(&scans).unwrap().poses.is_empty());
         let notes = Notes::load(&dir).unwrap();

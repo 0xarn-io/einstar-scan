@@ -73,6 +73,7 @@ pub fn state_json(s: &State) -> Value {
             "make": j.unavailable.is_none().then(|| j.made.as_ref().map_or_else(Make::default, |m| m.make.clone()).json()),
             "mesh": j.made.as_ref().map(|m| m.json(j.mesh_current(), j.show_mesh && j.mesh_current())),
         },
+        "chat": s.chat,
         "fps": s.views.each_ref().map(|v| (v.fps() * 10.0).round() / 10.0),
     })
 }
@@ -186,24 +187,26 @@ fn pack_parts(m: &Model, epoch: u64, stamp: u64) -> Vec<u8> {
     })
 }
 
-struct Request {
+pub struct Request {
     method: String,
-    path: String,
+    pub path: String,
     host: String,
-    origin: Option<String>,
+    pub origin: Option<String>,
+    /// What the assistant's tools show to be let in.
+    pub key: Option<String>,
     /// The browser says that another site is behind this.
     foreign: bool,
-    body: Vec<u8>,
+    pub body: Vec<u8>,
 }
 
-fn read_request(input: &mut impl BufRead) -> Option<Request> {
+pub fn read_request(input: &mut impl BufRead) -> Option<Request> {
     // The head is a few hundred bytes; anything longer is not from our page.
     let mut head = input.by_ref().take(16 * 1024);
     let mut line = String::new();
     head.read_line(&mut line).ok()?;
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next()?.to_string(), parts.next()?.to_string());
-    let mut request = Request { method, path, host: String::new(), origin: None, foreign: false, body: Vec::new() };
+    let mut request = Request { method, path, host: String::new(), origin: None, key: None, foreign: false, body: Vec::new() };
     let mut length = 0;
     loop {
         let mut line = String::new();
@@ -218,6 +221,7 @@ fn read_request(input: &mut impl BufRead) -> Option<Request> {
         match name.to_ascii_lowercase().as_str() {
             "host" => request.host = value.trim().to_string(),
             "origin" => request.origin = Some(value.trim().to_string()),
+            "x-einstar-key" => request.key = Some(value.trim().to_string()),
             "sec-fetch-site" => request.foreign = !matches!(value.trim(), "same-origin" | "none"),
             "content-length" => length = value.trim().parse().ok().filter(|&n| n <= LONGEST)?,
             // Not something our page sends; the next request could not be told from this one.
@@ -311,7 +315,7 @@ fn model(shared: &Shared, scans: &Path, path: &str, query: &str) -> Answer {
         "/model.stl" if m.triangles == 0 => return Answer::no("409 Conflict", "points alone have no triangles for STL: make a mesh first, or use /model.ply"),
         "/model.stl" => m.mesh().stl(m.spacing, &m.level),
         "/model.3mf" if m.triangles == 0 => return Answer::no("409 Conflict", "a point cloud has no triangles for 3MF; use /model.ply"),
-        "/model.glb" | "/model.3mf" => match export::filed(shared, scans, &m, &path["/model.".len()..], None, &name) {
+        "/model.glb" | "/model.3mf" => match export::filed(shared, scans, &m, &path["/model.".len()..], None, &name, &commands::never) {
             Ok((mut files, _)) => files.remove(0).1,
             Err(e) => return Answer::no("409 Conflict", &e),
         },
@@ -352,7 +356,7 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
     // A page that is just being opened has not asked for images yet.
     let watched = || shared.update(|s| s.viewer_seen = Some(Instant::now()));
     if path == "/add" || path.starts_with("/add/") {
-        let env = Env { shared, scans };
+        let env = Env { shared, scans, off: &commands::never };
         return Some(commands::add(&env, path, &decoded(query).unwrap_or_default(), body).map_or_else(|e| refused(&e), |()| Answer::done()));
     }
     let (id, params) = match path {
@@ -434,7 +438,7 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
         }
         _ => return None,
     };
-    Some(commands::run(&Env { shared, scans }, id, &params, true).map_or_else(|e| refused(&e), |_| Answer::done()))
+    Some(commands::run(&Env { shared, scans, off: &commands::never }, id, &params, true).map_or_else(|e| refused(&e), |_| Answer::done()))
 }
 
 impl crate::client::Viewer for Env<'_> {
@@ -447,7 +451,7 @@ impl crate::client::Viewer for Env<'_> {
 /// Any command by its name, with JSON both ways. None for unknown paths.
 fn command(shared: &Shared, scans: &Path, path: &str, body: &[u8]) -> Option<Answer> {
     let sent: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(body).unwrap_or_default() };
-    let answer = commands::ask(&Env { shared, scans }, path, &sent)?;
+    let answer = commands::ask(&Env { shared, scans, off: &commands::never }, path, &sent)?;
     let (status, body) = match answer {
         Ok(v) => ("200 OK", v),
         Err(e) => (refused(&e).status, e.json()),
@@ -467,14 +471,14 @@ fn answer(shared: &Shared, scans: &Path, port: u16, request: &Request) -> Answer
             Some(Answer::ok("application/octet-stream", next(shared, after)))
         }
         ("GET", "/state") => Some(Answer::ok("application/json", state_json(&shared.lock()).to_string().into())),
-        ("GET", "/scans") => commands::run(&Env { shared, scans }, "scan.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
-        ("GET", "/markers") => commands::run(&Env { shared, scans }, "markers.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
+        ("GET", "/scans") => commands::run(&Env { shared, scans, off: &commands::never }, "scan.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
+        ("GET", "/markers") => commands::run(&Env { shared, scans, off: &commands::never }, "markers.list", &json!({}), true).ok().map(|v| Answer::ok("application/json", v.to_string().into())),
         ("GET", "/model" | "/model/parts" | "/model.ply" | "/model.stl" | "/model.obj" | "/model.asc" | "/model.glb" | "/model.3mf") => Some(model(shared, scans, path, query)),
         ("GET", "/commands") => command(shared, scans, path, &[]),
         ("POST", "/mcp") => {
             let sent: Value = serde_json::from_slice(&request.body).unwrap_or_default();
             // Without an answer there was nothing to answer.
-            Some(crate::mcp::handle(&Env { shared, scans }, &sent).map_or(Answer { status: "202 Accepted", ..Answer::done() }, |v| Answer::ok("application/json", v.to_string().into())))
+            Some(crate::mcp::handle(&Env { shared, scans, off: &commands::never }, &sent).map_or(Answer { status: "202 Accepted", ..Answer::done() }, |v| Answer::ok("application/json", v.to_string().into())))
         }
         (_, "/mcp") => Some(Answer::no("405 Method Not Allowed", "send messages with POST")),
         ("POST", _) => command(shared, scans, path, &request.body).or_else(|| change(shared, scans, path, query, &request.body)),

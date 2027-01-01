@@ -1,18 +1,21 @@
 [package]
 name = "einstar-probe"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 
 [dependencies]
+anthropic = "=0.5.0"
 ash = { version = "0.38", default-features = false }
 einstar-app = { path = "../einstar-app" }
 exstar-files = { path = "../../exstar-files" }
 flate2 = "1.2.0"
 jpeg-encoder = "0.7"
+keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
 nusb = "0.2.11"
 png = "0.18.1"
 pollster = "1.0.1"
 rayon = "1.12.0"
+tokio = { version = "1.40", features = ["rt", "sync", "time", "macros", "net"] }
 # Cuts and places are compared after being read back.
 serde_json = { version = "1.0.158", features = ["float_roundtrip"] }
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }

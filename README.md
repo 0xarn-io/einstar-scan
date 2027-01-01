@@ -31,7 +31,10 @@ Version: see [CHANGELOG.md](CHANGELOG.md), or run `einstar-probe --version`.
   EXStar project.
 - **Calibration.** Check it with ordinary pictures, or make a new one with the scanner's board or a
   printed sheet.
-- **Work with AI agents.** Everything above can also be done by an agent or a script; see
+- **Ask the assistant** (its panel in the window is not in yet; the program's side is). Write to an AI agent in the window, such as Claude Code, and it does the work in the
+  program while you hold the scanner. It needs the agent installed and signed in on this computer, or an API key
+  of your own from Anthropic.
+- **Work with AI agents.** Everything above can also be done by an agent or a script from outside; see
   [docs/agents.md](docs/agents.md).
 
 ## What you need
@@ -93,7 +96,8 @@ Every scan is saved while you make it, in a folder of its own in `scans`, named 
 
 Calibrations made here are files in the same folder (`calibration-....json`), and so is the choice of sounds
 (`sounds.json`). Models saved without a file name
-go into `exports` beside it. `program.log` says when the program started and ended. No command deletes a scan. Git leaves out `scans`, `captures` and `target`.
+go into `exports` beside it. `assistant.json` holds what you chose for the assistant; conversations are not
+kept by this program, and an API key is not in it but in the Windows Credential Manager. `program.log` says when the program started and ended. No command deletes a scan. Git leaves out `scans`, `captures` and `target`.
 
 ## What it does to the scanner
 
@@ -102,7 +106,7 @@ go into `exports` beside it. `program.log` says when the program started and end
 - It reads the scanner's calibration and never writes to it. Nor does it write the scanner's memory or
   firmware, or restart it. A calibration made here stays on the computer, and you can always go back to the
   scanner's own.
-- The lights go on only when you start, scan or calibrate, and stay on only while the window or page is open
+- The lights go on only when you start, scan or calibrate, or an agent does it for you, and stay on only while the window or page is open
   or an agent is at work. They go off on Stop, when the program ends, and when pictures stop coming. If the
   program cannot confirm that they are off, it says so and keeps trying while it runs. Unplugging the
   scanner always turns them off.
@@ -130,13 +134,15 @@ Tests: `cargo test --release`. They need a graphics card, but no scanner. They t
 
 ## Licences of what it builds on
 
-- **SolidCraft** (window, theme, camera), egui: MIT or Apache-2.0; winit: Apache-2.0. See
+- **SolidCraft** (window, theme, camera, how the assistant talks to agents), egui: MIT or Apache-2.0; winit: Apache-2.0. See
   [vendor/solidcraft/README.md](vendor/solidcraft/README.md) and its `NOTICE`. SolidCraft's name, logo and
   icons are not covered and not used here.
 - **libeinstar**: its notes on how the scanner talks over USB. BSD-3-Clause, see
   [LICENSE-libeinstar](crates/einstar-probe/LICENSE-libeinstar).
 - **AprilTag**: the patterns of the numbered tags (family 36h11). BSD-2-Clause, see
   [LICENSE-apriltag](crates/einstar-probe/LICENSE-apriltag).
+- **anthropic**: [Anthropic's own library](https://github.com/anthropics/anthropic-sdk-rust) for its API, a public beta.
+  Apache-2.0.
 - Other Rust packages are listed in `Cargo.lock`, each under its own licence.
 
 This program itself is under MIT OR Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).

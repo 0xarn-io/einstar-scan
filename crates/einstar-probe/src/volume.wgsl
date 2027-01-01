@@ -414,13 +414,15 @@ fn blend(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) 
     }
     let pixel = u32(at.y) * params.size.x + u32(at.x);
     let d = depth[pixel];
-    let square = facing[pixel];
+    // Below 0 only the empty space well in front of the surface counts, not the surface. What is
+    // only a little off is more likely the same thing, and would be pushed back bit by bit.
+    let square = abs(facing[pixel]);
     if d <= 0.0 || square <= 0.0 {
         return;
     }
     // Distance along the ray, then across the surface.
     let away = (d - p.z) * length(p) / p.z * square;
-    if away < -cut() {
+    if away < -cut() || (facing[pixel] < 0.0 && away < max(cut(), 20.0)) {
         return;
     }
     let value = min(away / cut(), 1.0);

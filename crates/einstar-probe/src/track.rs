@@ -184,6 +184,10 @@ pub struct Behind {
 }
 
 impl Behind {
+    pub fn any(&self) -> bool {
+        self.parts.contains(&true)
+    }
+
     fn at(&self, p: &Vec3) -> usize {
         let [f, cx, cy] = self.lens;
         let at = |v: f64, c: f64, all: usize| ((v / p[2] * f + c).round().max(0.0) as usize / CELL).min(all - 1);
@@ -305,12 +309,13 @@ impl Surface {
         Some(behind)
     }
 
-    /// Forgets all that.
+    /// Forgets all that, but for the empty space in front of it. So what stood there before
+    /// and went away does not stay in the model. Nothing else goes by values below 0.
     pub fn leave_out(&mut self, behind: &Behind) {
         let w = self.size.0;
         for (i, facing) in self.facing.iter_mut().enumerate() {
             if behind.parts[i / w / CELL * behind.size.0 + i % w / CELL] {
-                *facing = 0.0;
+                *facing = -facing.abs();
             }
         }
     }
@@ -482,6 +487,27 @@ impl<'a> Probe<'a> {
             Probe { surface: self.surface, stickers: self.stickers.clone(), size: self.size, lens: self.lens, coarse: some(&self.coarse), fine, all: some(&self.all), marks, middle, reach, parts: None }
         };
         (part(true), part(false))
+    }
+
+    /// The thing itself lies on the model there.
+    pub fn rests(&self, sight: &Sight, pose: &Pose) -> bool {
+        self.parts.as_deref().is_some_and(|(near, _)| {
+            let thing = compare(near, &near.fine, sight, pose, 2.0);
+            thing.covered * 4 > near.fine.len() && thing.agree() > 0.8
+        })
+    }
+
+    /// There is enough both of the thing and of what lies far behind.
+    pub fn divided(&self) -> bool {
+        self.parts.is_some()
+    }
+
+    /// What lies far behind is in the model, too, but does not go with this place: it moved.
+    pub fn loose(&self, sight: &Sight, pose: &Pose) -> bool {
+        self.parts.as_deref().is_some_and(|(_, far)| {
+            let behind = compare(far, &far.fine, sight, pose, 2.0);
+            behind.covered * 4 > far.fine.len() && behind.agree() < 0.7
+        })
     }
 }
 
@@ -813,8 +839,7 @@ pub fn settle(probe: &Probe, sight: &Sight, look: Option<Look>, pins: &[Pin], st
         }
     }
     let p = fit?;
-    let behind = lies(far, &p);
-    Some(Fit { loose: behind.covered * 4 > far.fine.len() && behind.agree() < 0.7, ..p })
+    Some(Fit { loose: probe.loose(sight, &p.pose), ..p })
 }
 
 /// Moves `start` until the image lies on what `sight` shows. Only surfaces up to `gate`

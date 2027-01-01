@@ -14,7 +14,7 @@ use crate::commands::{self, Env};
 use crate::gpu::Card;
 use crate::live::{self, Shared};
 use crate::parts::Model;
-use crate::{frames, front, log, server, sheet};
+use crate::{chat, frames, front, log, server, sheet};
 
 /// Where the live view goes when a window is waiting for it.
 static WAITING: Mutex<Option<Sender<Program>>> = Mutex::new(None);
@@ -28,12 +28,13 @@ const KEPT: &str = "settings.json";
 /// The program is to start again once it has ended.
 static AGAIN: AtomicBool = AtomicBool::new(false);
 
-struct Program {
+pub struct Program {
     shared: Arc<Shared>,
     card: Option<Card>,
     scans: PathBuf,
     /// Nobody looks at the window.
     away: AtomicBool,
+    chat: chat::Chat,
 }
 
 impl Mesh for Model {
@@ -81,7 +82,7 @@ impl Mesh for Model {
 
 impl Program {
     fn run(&self, id: &str, params: &Value) -> Result<Value, String> {
-        commands::run(&Env { shared: &self.shared, scans: &self.scans }, id, params, true).map_err(|e| e.why)
+        commands::run(&Env { shared: &self.shared, scans: &self.scans, off: &commands::never }, id, params, true).map_err(|e| e.why)
     }
 }
 
@@ -194,6 +195,14 @@ impl Host for Program {
         self.away.store(away, Ordering::SeqCst);
     }
 
+    fn chat(&self, after: u64) -> Value {
+        self.chat.state(after)
+    }
+
+    fn chat_do(&self, what: &str, with: Value) -> Result<(), String> {
+        self.chat.press(what, with)
+    }
+
     fn again(&self) {
         AGAIN.store(true, Ordering::SeqCst);
         live::quit();
@@ -203,7 +212,7 @@ impl Host for Program {
 /// Hands the live view to the window, if there is to be one.
 pub fn show(shared: &Arc<Shared>, card: Option<&Card>, scans: &Path) {
     if let Some(window) = WAITING.lock().unwrap().take() {
-        let _unused = window.send(Program { shared: shared.clone(), card: card.cloned(), scans: scans.to_path_buf(), away: AtomicBool::new(false) });
+        let _unused = window.send(Program { shared: shared.clone(), card: card.cloned(), scans: scans.to_path_buf(), away: AtomicBool::new(false), chat: chat::Chat::new(shared.clone(), scans.to_path_buf()) });
     }
 }
 
@@ -267,6 +276,7 @@ pub fn run(port: u16, work: impl FnOnce() + Send + 'static) {
         if LOST.load(Ordering::SeqCst) {
             complain("The graphics card stopped working, so the program has to end. The scan is saved; start the program again.");
         }
+        chat::end();
         // The lights are off by now. A message must be read and a file be whole before the end.
         let _read = SPEAKING.lock();
         let _whole = einstar_app::settle();
@@ -304,12 +314,20 @@ pub fn run(port: u16, work: impl FnOnce() + Send + 'static) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// What a window would get once the live view runs.
+    pub fn wait_for_window() -> std::sync::mpsc::Receiver<Program> {
+        let (window, program) = channel();
+        *WAITING.lock().unwrap() = Some(window);
+        program
+    }
 
     #[test]
     fn the_window_gets_what_the_page_gets() {
-        let p = Program { shared: Arc::new(Shared::new()), card: None, scans: "no such folder".into(), away: AtomicBool::new(false) };
+        let shared = Arc::new(Shared::new());
+        let p = Program { chat: chat::Chat::new(shared.clone(), "no such folder".into()), shared, card: None, scans: "no such folder".into(), away: AtomicBool::new(false) };
         p.shared.show(2, 7, (2, 1), vec![1; 6], Value::Null);
         let next = p.next(0);
         assert_eq!((next.pictures.len(), next.pictures[0].view, next.pictures[0].size), (1, 2, [2, 1]));
@@ -331,6 +349,13 @@ mod tests {
     fn a_new_scan_begins_as_usual() {
         let shared = Shared::new();
         let mut s = shared.lock();
+        // Where nothing was chosen, the finest the window offers; what was chosen counts.
+        let detail = |s: &live::State| (s.usual.spacing, s.joining.spacing, s.joining.next_spacing);
+        assert_eq!(detail(&s), (0.5, 0.5, 0.5));
+        usually(&mut s, &json!({ "range_mm": [0, 1000] }));
+        assert_eq!(detail(&s), (0.5, 0.5, 0.5));
+        usually(&mut s, &json!({ "detail_mm": 1 }));
+        assert_eq!(detail(&s), (1.0, 1.0, 1.0));
         usually(&mut s, &json!({ "detail_mm": 0.5, "range_mm": [200, 600], "points": false, "markers": ["tags-20"] }));
         let now = |s: &live::State| (s.joining.spacing, s.joining.next_spacing, s.joining.range, s.joining.finish.points, s.joining.markers.json());
         let usual = (0.5, 0.5, [200.0, 600.0], false, json!(["tags-20"]));
@@ -349,7 +374,8 @@ mod tests {
     #[test]
     fn keeps_the_settings_beside_the_scans() {
         let scans = std::env::temp_dir().join(format!("einstar-kept-{}", std::process::id()));
-        let p = Program { shared: Arc::new(Shared::new()), card: None, scans: scans.clone(), away: AtomicBool::new(false) };
+        let shared = Arc::new(Shared::new());
+        let p = Program { chat: chat::Chat::new(shared.clone(), scans.clone()), shared, card: None, scans: scans.clone(), away: AtomicBool::new(false) };
         assert_eq!(p.kept(), Value::Null);
         p.keep(&json!({ "grid": false })).unwrap();
         p.keep(&json!({ "grid": true })).unwrap();

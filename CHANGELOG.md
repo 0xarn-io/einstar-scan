@@ -1,5 +1,20 @@
 # Changes
 
+## 0.5.4 (1 January 2027)
+
+- Scanning over shiny paper with numbered tags keeps its place where the paper itself cannot be measured: the
+  tags in the picture are enough. Refine uses them too, so a scan that slid there can be put right with Refine.
+- Someone who moves behind the object is left out of the model also by Refine, when a scan is opened again or
+  frames are taken back, and by Mesh with another detail. Until now only scanning itself left them out.
+- Someone who stood behind the object at first and then went away no longer stays in the model.
+- A new scan no longer starts out distrustful because of how the last one ended.
+- A new scan begins with 0.5 mm detail, the finest the window offers. Before it was 1 mm. What is chosen in Preferences
+  still counts.
+- Opening a scan no longer writes its file again when nothing changed. From this version on, what a newer version
+  wrote into that file stays there.
+- Prepared for the assistant (a chat with Claude Code or another agent, or with an API key of your own): the
+  program's side of it is in. Its panel in the window comes with a later version; until then nothing of it shows.
+
 ## 0.5.3 (1 January 2027)
 
 - A scan opened while other programs fill the graphics card has less detail only until it is opened again. Before, it

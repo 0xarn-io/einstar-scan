@@ -4,7 +4,49 @@ An AI agent such as Claude Code can run the scanner program for you: start and p
 the scanner, tell you what is missing, then refine, clean up, measure and save the model. It uses the same
 commands as the buttons, and you see everything it does in the live view.
 
-## Connect Claude Code
+There are two ways: the assistant in the program's window, or an agent outside that you connect to it.
+
+## The assistant in the window
+
+The program looks for agents on this computer and talks to the one you choose, under the sign-in that agent
+already has. Claude Code needs a small helper beside it, once:
+
+```powershell
+npm install -g @agentclientprotocol/claude-agent-acp
+```
+
+If it is not signed in, the panel shows the command for that. Codex, Google Antigravity, OpenCode, Grok,
+GitHub Copilot, Qwen Code, goose and Mistral Vibe can be chosen, too, as well as any other program that speaks the
+Agent Client Protocol. So far only Claude Code was tried here.
+
+**With an API key instead.** Choose "Claude with an API key" and enter a key from the
+[Claude Console](https://platform.claude.com). No other program is needed. Anthropic bills the key for what is used, apart
+from any Claude subscription. Claude Opus 5.6 is used unless you choose another model; Anthropic keeps what is sent to that
+model for 30 days. The key is kept in the Windows Credential Manager, is never shown again, is sent to
+Anthropic only, and can be removed in the same place. Programs that run under your Windows account could read it
+there, and so could an agent with tools of its own.
+
+How much it may do without asking is your choice:
+
+| | Runs at once | Asks you first |
+|---|---|---|
+| Ask first | Looking, measuring, stopping | Every change, every file, lights, replacing |
+| Make edits | Also settings, cuts and meshes | Files (can be allowed for good), lights, replacing |
+| Do everything | Everything, also lights, files and replacing | Never |
+
+**Do everything** lets the agent switch the scanner's bright and infrared lights on, and overwrite, export and replace,
+without asking you. Use it only with an agent you trust. What follows holds for every choice:
+
+- **Stop** ends at once what it is doing. Lights it switched on for that message go off, and what was scanned is kept.
+- Lights it switched on go off when nothing has happened for 5 minutes, also while the window is open.
+- A question nobody answers within 4 minutes counts as no.
+- **Its own tools.** Claude Code and Claude with an API key get none here: no files, no shell, no web, no other connections of yours. Other
+  agents keep theirs, which follow their own settings and not the table above; they could also reach the
+  scanner without asking here. The panel says so for each.
+- **What goes where.** The conversation, the pictures it takes and the names of your scans go to the agent you
+  chose, under your own account or key, and nowhere else. An agent may keep conversations itself, as it does elsewhere.
+
+## Connect Claude Code from outside
 
 Start the live view as usual. Then, once, in PowerShell in the folder of this repository:
 
@@ -17,7 +59,7 @@ with me", or "Open the last scan, hide the table and save it as STL".
 
 To take it out again: `claude mcp remove --scope user einstar`.
 
-## Connect other agents
+## Connect other agents from outside
 
 In the lines below, put the folder of this repository in place of `C:/path/to/einstar-scan`.
 

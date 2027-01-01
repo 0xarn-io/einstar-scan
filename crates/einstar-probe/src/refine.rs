@@ -11,15 +11,17 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use crate::calibration::{mul, Vec3};
+use crate::calibration::{mul, Camera, Vec3};
 use crate::depth::cores;
 use crate::finish::Finish;
 use crate::frames::{Notes, Recorder, Recording};
 use crate::gpu::Card;
 use crate::markers::Ticked;
 use crate::planes::cross;
-use crate::scan::{Scan, LITTLE};
-use crate::stickers::{distance, Pin, Sticker, PATTERN, TAG};
+use crate::rays;
+use crate::scan::{half_size, Scan, LITTLE};
+use crate::stickers::{distance, Board, Pin, Sticker, PATTERN, TAG};
+use crate::tags::Seen;
 use crate::track::{Pose, Surface};
 
 /// Called with what is going on and how far it is, 0 to 1. Answers false to stop.
@@ -83,6 +85,8 @@ struct View {
     middle: Vec3,
     reach: f64,
     stickers: Vec<Sticker>,
+    /// Tags its picture shows where there is no depth, and the camera that saw them.
+    flat: Option<(Vec<Seen>, Camera)>,
     /// Which of the scans it is from, when two are refined together.
     part: usize,
     /// The pixels that show the object, which is all that two scans have in common, 64 each.
@@ -116,6 +120,7 @@ impl View {
             middle,
             reach,
             stickers,
+            flat: None,
             part: 0,
             own: Vec::new(),
         }
@@ -525,11 +530,21 @@ fn settle(scan: &Scan, recording: &Recording, poses: &mut [Option<Pose>], from: 
     let read = |i: usize, pose: Pose| {
         let frame = recording.read(i)?;
         let surface = scan.surface(&frame.depth, frame.size, frame.lens, 1)?;
-        let stickers = Scan::stickers(frame.color.as_deref(), &frame.camera, &surface, &scan.markers);
-        Ok(View::new(i, pose, &surface, stickers))
+        let (stickers, flat) = Scan::stickers_and_tags(frame.color.as_deref(), &frame.camera, &surface, &scan.markers);
+        Ok(View { flat: Some((flat, half_size(&frame.camera))), ..View::new(i, pose, &surface, stickers) })
     };
     let placed: Vec<usize> = (0..poses.len()).filter(|&i| poses[i].is_some()).collect();
     let mut views = look(&[&placed], poses, &read, progress)?;
+    // Tags that other frames saw well tell where a frame was even if its depth image does
+    // not show them.
+    let mut board = Board::default();
+    views.iter().for_each(|v| board.learn(&v.pose, &v.stickers));
+    let known = board.known();
+    for v in &mut views {
+        if let Some((flat, camera)) = v.flat.take() {
+            v.stickers.extend(rays::stickers(&known, &flat, &camera));
+        }
+    }
     let result = improve(&mut views, from, &mut |share| progress("Refining", share))?;
     follow(&views, &placed, poses);
     Ok(result)
@@ -664,8 +679,9 @@ fn build(scan: &mut Scan, recording: &Recording, mut poses: Vec<Option<Pose>>, n
             Ok::<_, String>((frame, surface))
         });
         for (&i, frame) in part.iter().zip(read) {
-            let (frame, surface) = frame?;
+            let (frame, mut surface) = frame?;
             scan.aim(frame.lens, &frame.camera);
+            scan.leave_out_moved(&mut surface, &poses[i].unwrap())?;
             scan.place(&surface, poses[i].unwrap(), frame.color.as_deref())?;
         }
         scan.wait()?;
@@ -797,7 +813,54 @@ mod tests {
     use super::*;
     use crate::depth::rotation;
     use crate::frames::Frame;
+    use crate::mesh::Mesh;
     use crate::scan::tests::{photograph, place, scene, start, with_someone_behind, LENS};
+
+    /// Someone stands behind the thing at first and then goes away, and what is there is a wall.
+    #[test]
+    fn who_went_away_does_not_stay_in_the_model() {
+        let Some(mut scan) = start() else { return };
+        let scans = std::env::temp_dir().join(format!("einstar-gone-{}", std::process::id()));
+        let recorder = Recorder::create(&scans).unwrap();
+        let camera = crate::calibration::Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
+        let w = crate::depth::Live::SIZE.0;
+        let mut live = start().unwrap();
+        let lumpy = |p: Vec3| 15.0 * (p[0] / 25.0).sin() * (p[1] / 25.0).sin() * (p[2] / 25.0).cos();
+        // To and fro, so that all of it is seen again later.
+        let truth: Vec<Pose> = (0..40).map(|i| place(f64::from((i % 12i32 - 6).abs()) * 0.5)).collect();
+        let mut first = Pose::default();
+        for (i, at) in truth.iter().enumerate() {
+            let far = if i < 6 { 400.0 } else { 520.0 };
+            let mut depth = photograph(at, true, i as u32);
+            let behind = crate::scan::tests::look(at, 330.0, 100 + i as u32, |p| 0.6 * (far - dot(p, p).sqrt() + lumpy(p)));
+            for (k, z) in depth.iter_mut().enumerate().filter(|(k, _)| k % w > w * 11 / 20) {
+                *z = if k % w > w * 11 / 20 + 16 { behind[k] } else { 0 };
+            }
+            let step = live.add(i as u32, &depth, None).unwrap();
+            if i == 0 {
+                first = step.pose.after(&at.inverse());
+            }
+            recorder.keep(Frame { id: i as u32, run: 0, pose: Some(first.after(at)), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth, color: None }).unwrap();
+        }
+        let dir = recorder.dir.clone();
+        drop(recorder);
+        let recording = Recording::open(&dir).unwrap();
+        let mut notes = Notes::default();
+        rebuild(&mut scan, &recording, &mut notes, 1.0, &mut |_, _| true).unwrap();
+        drop(recording);
+        std::fs::remove_dir_all(&scans).unwrap();
+        let back = first.inverse();
+        let left = |scan: &mut Scan| {
+            let points: Vec<Vec3> = Mesh::new(scan.corners().unwrap(), 1.0).positions(1.0).into_iter().map(|p| back.apply(p)).collect();
+            let far = |p: &Vec3| dot(*p, *p).sqrt() - lumpy(*p);
+            // The table reaches out there, too.
+            let all: Vec<&Vec3> = points.iter().filter(|p| p[1] < -15.0).collect();
+            (all.iter().filter(|p| (far(p) - 400.0).abs() < 10.0).count(), all.iter().filter(|p| (far(p) - 520.0).abs() < 10.0).count())
+        };
+        let (rebuilt, scanned) = (left(&mut scan), left(&mut live));
+        println!("points of who went away and of the wall: {rebuilt:?} rebuilt, {scanned:?} while scanning");
+        assert!(rebuilt.0 < 2000 && scanned.0 < 2000, "{rebuilt:?} {scanned:?}");
+    }
 
     #[test]
     fn a_scan_that_went_on_further_out_when_coarser_stays_so() {
@@ -897,6 +960,22 @@ mod tests {
         std::fs::remove_dir_all(&scans).unwrap();
         println!("places off by at most {off:.2} mm");
         assert!(off < 0.5, "{off} mm off");
+        // The model shows where they stood when it began, as it has to, and no more of them.
+        let (mut live, mut live_first) = (start().unwrap(), Pose::default());
+        for (i, at) in truth.iter().enumerate() {
+            let step = live.add(i as u32, &with_someone_behind(at, i as u32), None).unwrap();
+            if i == 0 {
+                live_first = step.pose;
+            }
+        }
+        let extra = |scan: &mut Scan, from: &Pose| {
+            let back = from.after(&truth[0].inverse()).inverse();
+            let points: Vec<Vec3> = Mesh::new(scan.corners().unwrap(), 1.0).positions(1.0).into_iter().map(|p| back.apply(p)).collect();
+            points.iter().filter(|p| scene(**p, true) > 15.0).count()
+        };
+        let (rebuilt, scanned) = (extra(&mut scan, &notes.poses[0].unwrap()), extra(&mut live, &live_first));
+        println!("points of someone behind: {rebuilt} rebuilt, {scanned} while scanning");
+        assert!(rebuilt < scanned * 5 / 4, "{rebuilt} against {scanned}");
     }
 
     /// Frames of a bare table that slid along it, which only its stickers can tell.

@@ -47,7 +47,7 @@ fn taken(id: &str) -> Value {
     commands::find(id).map(|c| (c.takes)()).unwrap_or_default()
 }
 
-fn tools() -> Vec<Value> {
+pub fn tools() -> Vec<Value> {
     let object = |entries: Value, required: &[&str]| json!({ "type": "object", "properties": entries, "required": required, "additionalProperties": false });
     let mut picture = taken("model.picture");
     picture["properties"]["of"] = json!({ "type": "string", "enum": ["model", "left", "right", "color", "depth"], "description": "The model, or what a camera sees now; the rest goes with model only" });
@@ -66,6 +66,11 @@ fn tools() -> Vec<Value> {
         tool("skill_reference", "How to scan", "Explains how to run a scan with a person, judge it, clean it up and save it. Read SKILL.md first.",
             object(json!({ "file": { "type": "string", "enum": FILES.map(|f| f.0), "description": "SKILL.md unless given" } }), &[]), true),
     ]
+}
+
+/// What the tools are called.
+pub fn names() -> Vec<String> {
+    tools().iter().filter_map(|t| t["name"].as_str().map(String::from)).collect()
 }
 
 /// The commands that fit the words best, the best first.
@@ -283,7 +288,7 @@ mod tests {
     impl Viewer for Listed {
         fn ask(&self, path: &str, body: &Value) -> Result<Value, Value> {
             let shared = crate::live::Shared::new();
-            let env = commands::Env { shared: &shared, scans: std::path::Path::new("no such folder") };
+            let env = commands::Env { shared: &shared, scans: std::path::Path::new("no such folder"), off: &commands::never };
             commands::ask(&env, path, body).unwrap().map_err(|e| e.json())
         }
     }

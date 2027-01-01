@@ -236,6 +236,10 @@ impl Joining {
     }
 }
 
+/// Distance between the points of a new scan in mm, unless something else was chosen: the finest
+/// the window offers.
+pub const DETAIL: f64 = 0.5;
+
 /// What new scans begin with, beside the kinds of stickers and tags. The one that is open may have
 /// come with others.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -282,6 +286,8 @@ pub struct State {
     pub pictures: VecDeque<(u32, Arc<Vec<u8>>)>,
     pub joining: Joining,
     pub desk: calibrate::Desk,
+    /// A few words about the assistant for the window, which asks it for the rest.
+    pub chat: serde_json::Value,
 }
 
 impl State {
@@ -390,7 +396,7 @@ impl Shared {
             seen: None,
             markers: Ticked::default(),
             // Points while scanning; a mesh is made of them afterwards.
-            usual: Usual { spacing: 1.0, range: scan::RANGE, points: true },
+            usual: Usual { spacing: DETAIL, range: scan::RANGE, points: true },
             sounds: false,
             engine: String::new(),
             session: 0,
@@ -408,8 +414,8 @@ impl Shared {
                 hint: None,
                 cover: None,
                 thin: None,
-                spacing: 1.0,
-                next_spacing: 1.0,
+                spacing: DETAIL,
+                next_spacing: DETAIL,
                 left: None,
                 range: scan::RANGE,
                 markers: Ticked::default(),
@@ -435,6 +441,7 @@ impl Shared {
                 show_mesh: false,
             },
             desk: calibrate::Desk::default(),
+            chat: serde_json::Value::Null,
         };
         Shared { state: Mutex::new(state), changed: Condvar::new() }
     }

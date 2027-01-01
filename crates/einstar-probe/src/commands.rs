@@ -32,6 +32,17 @@ pub struct Env<'a> {
     pub shared: &'a Shared,
     /// The folder with the saved scans.
     pub scans: &'a Path,
+    /// Whether whoever asked does not want it any more. Only what takes its time looks.
+    pub off: &'a (dyn Fn() -> bool + Sync),
+}
+
+/// For those who wait for what they asked.
+pub fn never() -> bool {
+    false
+}
+
+fn called_off(env: &Env) -> Result<(), Refusal> {
+    if (env.off)() { no(Kind::Conflict, "This was stopped", "") } else { Ok(()) }
 }
 
 /// What a command can do to the scanner or to files.
@@ -961,7 +972,7 @@ fn calibration(env: &Env, p: &Value) -> Answer {
     loop {
         let now = s.desk.json();
         let left = deadline.saturating_duration_since(Instant::now());
-        if s.quit || left.is_zero() || now["step"] == "idle" || now["step"] == "done" {
+        if s.quit || (env.off)() || left.is_zero() || now["step"] == "idle" || now["step"] == "done" {
             return Ok(now);
         }
         s = env.shared.wait(s, left.min(Duration::from_millis(500)));
@@ -1169,8 +1180,8 @@ fn wait(env: &Env, p: &Value) -> Answer {
         if let Some(over) = over {
             break over;
         }
-        if s.quit {
-            break (false, "the program ends".into());
+        if s.quit || (env.off)() {
+            break (false, if s.quit { "the program ends" } else { "this was stopped" }.into());
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -1231,6 +1242,7 @@ fn catch_up(env: &Env) -> Result<(), Refusal> {
     let begun = Instant::now();
     let mut s = env.shared.lock();
     loop {
+        called_off(env)?;
         if s.joining.busy() {
             return no(Kind::Conflict, BUSY, WAIT);
         }
@@ -1461,6 +1473,7 @@ fn store(env: &Env, given: Option<PathBuf>, name: &str, files: &[(&'static str, 
         Some(file) => file,
         None => fresh(env, name, &files.iter().map(|f| f.0).collect::<Vec<_>>())?,
     };
+    called_off(env)?;
     // What was there stays whole until the new files are.
     let all: Vec<(PathBuf, &[u8])> = files.iter().map(|(kind, data)| (export::beside(&file, kind), data.as_slice())).collect();
     match export::put(&all, overwrite) {
@@ -1504,7 +1517,7 @@ fn fit_scans(env: &Env, p: &Value) -> Answer {
     for k in ["name", "other"] {
         resting(env, p[k].as_str().unwrap_or_default())?;
     }
-    both::fit(&first, &other, &mut |_, _| true).or_else(|e| no(Kind::Conflict, e, ""))
+    both::fit(&first, &other, &mut |_, _| !(env.off)()).or_else(|e| no(Kind::Conflict, e, ""))
 }
 
 /// The folders of the two scans asked for.
@@ -1618,7 +1631,7 @@ fn export(env: &Env, p: &Value) -> Answer {
         return no(Kind::Conflict, "The picture or material with this name is not from an earlier export. Choose another name", "");
     }
     let stem = file.as_ref().and_then(|f| f.file_stem()).map_or(name.to_string(), |s| s.to_string_lossy().into_owned());
-    let (files, mut told) = export::filed(env.shared, env.scans, &m, format, photos, &stem).or_else(|e| no(Kind::Conflict, e, ""))?;
+    let (files, mut told) = export::filed(env.shared, env.scans, &m, format, photos, &stem, env.off).or_else(|e| no(Kind::Conflict, e, ""))?;
     let written = store(env, file, name, &files, p["overwrite"] == true)?;
     if written.len() > 1 {
         told["files"] = json!(written);
@@ -1637,6 +1650,7 @@ fn copy(env: &Env, p: &Value) -> Answer {
         return no(Kind::Bad, "This name cannot be used. Take a short one without signs such as : / ? * and without a dot at either end", "");
     }
     resting(env, name)?;
+    called_off(env)?;
     let target = env.scans.join(to);
     let failed = |e: std::io::Error| no(Kind::Conflict, format!("The scan could not be copied: {e}"), target.display().to_string());
     match std::fs::create_dir(&target) {
@@ -1644,7 +1658,7 @@ fn copy(env: &Env, p: &Value) -> Answer {
         Err(e) => return failed(e),
         Ok(()) => {}
     }
-    match frames::copy(&from, &target) {
+    match frames::copy(&from, &target, env.off) {
         Ok(bytes) => Ok(json!({ "name": to, "bytes": bytes })),
         Err(e) => {
             std::fs::remove_dir_all(&target).ok();
@@ -1733,7 +1747,12 @@ impl Command {
         }
     }
 
-    fn unsure(&self, p: &Value) -> bool {
+    /// Works on something or waits, before it answers; the others only set or begin something.
+    pub fn lasts(&self) -> bool {
+        matches!(self.run, Run::Slow(_)) && matches!(self.mark, Mark::Reads | Mark::Files)
+    }
+
+    pub fn unsure(&self, p: &Value) -> bool {
         match self.id {
             "scanner.color_light" => p["on"] == true,
             "model.uncut" => p["all"] == true,
@@ -1750,7 +1769,7 @@ impl Command {
     }
 
     /// Whether it may run with these parameters.
-    fn accept(&self, scans: &Path, p: &Value, sure: bool) -> Result<(), Refusal> {
+    pub fn accept(&self, scans: &Path, p: &Value, sure: bool) -> Result<(), Refusal> {
         let takes = (self.takes)();
         check(&takes, p, "").or_else(|e| {
             // What a person can get wrong has a title.
@@ -1898,11 +1917,11 @@ mod tests {
         }
 
         fn run(&self, id: &str, params: Value, sure: bool) -> Answer {
-            run(&Env { shared: &self.shared, scans: &self.folder.join("scans") }, id, &params, sure).inspect_err(plain)
+            run(&Env { shared: &self.shared, scans: &self.folder.join("scans"), off: &never }, id, &params, sure).inspect_err(plain)
         }
 
         fn batch(&self, steps: Value, sure: bool) -> Result<Value, (usize, Refusal)> {
-            batch(&Env { shared: &self.shared, scans: &self.folder.join("scans") }, steps.as_array().unwrap(), sure).inspect_err(|e| plain(&e.1)).map(Value::from)
+            batch(&Env { shared: &self.shared, scans: &self.folder.join("scans"), off: &never }, steps.as_array().unwrap(), sure).inspect_err(|e| plain(&e.1)).map(Value::from)
         }
 
         fn seen(&self) -> Value {
@@ -2221,8 +2240,8 @@ mod tests {
             assert_eq!((step, e.kind), (1, kind));
             assert_eq!(rig.seen(), before);
         }
-        let done = rig.batch(json!([{ "id": "scan.detail", "params": { "mm": 0.5 } }, { "id": "model.holes", "params": { "fill": "all" } }]), false).unwrap();
-        assert_eq!(done, json!([{ "next_mm": 0.5, "now_mm": 1.0 }, { "fill": "all" }]));
+        let done = rig.batch(json!([{ "id": "scan.detail", "params": { "mm": 2.0 } }, { "id": "model.holes", "params": { "fill": "all" } }]), false).unwrap();
+        assert_eq!(done, json!([{ "next_mm": 2.0, "now_mm": 0.5 }, { "fill": "all" }]));
     }
 
     #[test]
@@ -2414,8 +2433,13 @@ mod tests {
         assert_eq!(rig.run("state.wait", json!({ "for": "ready" }), true).unwrap_err().kind, Kind::Conflict);
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| wait(json!({ "for": "frames", "frames": 9 })));
-            std::thread::sleep(Duration::from_millis(200));
-            rig.run("scan.pause", json!({}), true).unwrap();
+            // On a busy computer the other thread is there late, and has not seen that scanning was on.
+            while !waiting.is_finished() {
+                rig.shared.lock().joining.on = true;
+                std::thread::sleep(Duration::from_millis(200));
+                rig.run("scan.pause", json!({}), true).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            }
             assert_eq!(waiting.join().unwrap()["why"], "scanning stopped");
         });
         rig.shared.lock().joining.on = true;

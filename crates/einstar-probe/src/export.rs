@@ -411,8 +411,9 @@ pub fn zip(files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
 
 /// What goes into the file or files of one kind, and what there is to say about them.
 /// `photos` puts the colour photos of the scan on the surface of a GLB or OBJ; when that is
-/// left open, a GLB has them if it can. `name` is the file's, without its ending.
-pub fn filed(shared: &Shared, scans: &Path, m: &Model, kind: &str, photos: Option<bool>, name: &str) -> Result<(Files, Value), String> {
+/// left open, a GLB has them if it can. `name` is the file's, without its ending. `off` says when
+/// it is not wanted any more.
+pub fn filed(shared: &Shared, scans: &Path, m: &Model, kind: &str, photos: Option<bool>, name: &str, off: &(dyn Fn() -> bool + Sync)) -> Result<(Files, Value), String> {
     if photos == Some(true) && !matches!(kind, "glb" | "obj") {
         return Err("Only GLB and OBJ can take the photos".into());
     }
@@ -436,7 +437,7 @@ pub fn filed(shared: &Shared, scans: &Path, m: &Model, kind: &str, photos: Optio
     let baked = match photos {
         Some(false) => None,
         // Stopped or not the time for it: then there is no file either.
-        _ => match pictured(shared, scans, m, &plain)? {
+        _ => match pictured(shared, scans, m, &plain, off)? {
             Ok(b) => Some(b),
             Err(e) if photos.is_some() => return Err(e),
             Err(e) => {
@@ -462,10 +463,10 @@ pub fn filed(shared: &Shared, scans: &Path, m: &Model, kind: &str, photos: Optio
 const NOT_SAVED: &str = "Putting the photos on was stopped, and nothing was saved";
 
 /// Putting photos on the model that is open. One at a time: a big scan takes much memory.
-struct Baking<'a>(&'a Shared, u64);
+struct Baking<'a>(&'a Shared, u64, &'a (dyn Fn() -> bool + Sync));
 
 impl<'a> Baking<'a> {
-    fn start(shared: &'a Shared) -> Result<Self, String> {
+    fn start(shared: &'a Shared, off: &'a (dyn Fn() -> bool + Sync)) -> Result<Self, String> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let own = COUNT.fetch_add(1, Ordering::Relaxed);
         let mut free = false;
@@ -473,12 +474,12 @@ impl<'a> Baking<'a> {
             free = s.joining.baking.is_none();
             s.joining.baking.get_or_insert((own, Job { what: "Reading the photos", share: 0.0 }));
         });
-        if free { Ok(Self(shared, own)) } else { Err("Photos are being put on a model already. Wait for it or cancel it".into()) }
+        if free { Ok(Self(shared, own, off)) } else { Err("Photos are being put on a model already. Wait for it or cancel it".into()) }
     }
 
     /// False when it is no longer wanted.
     fn goes_on(&self, what: &'static str, share: f64) -> bool {
-        let mut on = !live::quitting();
+        let mut on = !live::quitting() && !(self.2)();
         self.0.update(|s| {
             // Cancel takes it away, and scanning goes first.
             on &= s.joining.baking.as_ref().is_some_and(|b| b.0 == self.1) && !s.joining.on && !s.quit;
@@ -508,7 +509,7 @@ fn places(made: &Made, frames: usize) -> Vec<Option<Pose>> {
 /// The picture for the model that is open, or why there can be none for it. The outer error
 /// is for what may go well at another time. As long as the second part is kept it can be
 /// cancelled.
-fn pictured<'a>(shared: &'a Shared, scans: &Path, m: &Model, plain: &Plain) -> Result<Result<(Baked, Baking<'a>), String>, String> {
+fn pictured<'a>(shared: &'a Shared, scans: &Path, m: &Model, plain: &Plain, off: &'a (dyn Fn() -> bool + Sync)) -> Result<Result<(Baked, Baking<'a>), String>, String> {
     if plain.triangles.is_empty() {
         return Ok(Err("Photos need a surface, and this model is only points. Make a mesh first".into()));
     }
@@ -517,7 +518,7 @@ fn pictured<'a>(shared: &'a Shared, scans: &Path, m: &Model, plain: &Plain) -> R
     if on {
         return Err("Pause the scan first: photos are put on when it rests".into());
     }
-    let baking = Baking::start(shared)?;
+    let baking = Baking::start(shared, off)?;
     let (recording, notes) = (Recording::open(&dir)?, Notes::load(&dir)?);
     // What was read has to belong to this model and not to what came after it: after Refine
     // the old one stays for a moment.
@@ -857,11 +858,11 @@ mod tests {
     #[test]
     fn a_cancelled_picture_does_not_come_back() {
         let shared = Shared::new();
-        let first = Baking::start(&shared).unwrap();
-        assert!(first.goes_on("a", 0.1) && Baking::start(&shared).is_err() && first.goes_on("a", 0.2));
+        let first = Baking::start(&shared, &|| false).unwrap();
+        assert!(first.goes_on("a", 0.1) && Baking::start(&shared, &|| false).is_err() && first.goes_on("a", 0.2));
         // What Cancel does; then the next one begins before the first has noticed.
         shared.update(|s| s.joining.baking = None);
-        let second = Baking::start(&shared).unwrap();
+        let second = Baking::start(&shared, &|| false).unwrap();
         assert!(!first.goes_on("a", 0.3) && second.goes_on("b", 0.1));
         drop(first);
         assert!(second.goes_on("b", 0.2));

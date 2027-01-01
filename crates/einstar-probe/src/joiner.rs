@@ -400,7 +400,7 @@ impl Joiner {
             // Also when the scan started over by itself, or had no room for its first frame.
             let scan = self.scan.as_ref().expect("has frames");
             let wanted = Some(wanted).filter(|w| *w < scan.spacing());
-            self.notes = Notes { spacing: Some(scan.spacing()), wanted, range: Some(scan.range), markers: Some(scan.markers.clone()), level: Some((scan.level, scan.table)), finish: self.finish.json(), ..Notes::default() };
+            self.notes = Notes { spacing: Some(scan.spacing()), wanted, range: Some(scan.range), markers: Some(scan.markers.clone()), level: Some((scan.level, scan.table)), finish: self.finish.json(), ..std::mem::take(&mut self.notes).over_again() };
             self.notes.save(&recorder.dir)?;
         } else if moved {
             self.notes.range = self.scan.as_ref().map(|s| s.range);
@@ -641,7 +641,10 @@ impl Joiner {
                 // Says it all, so the next model need not.
                 self.told = scan.room();
             }
-            notes.save(dir)?;
+            if notes.changed() {
+                notes.save(dir)?;
+            }
+            notes.forget_from(recording.len());
             self.finish = Finish::from_json(&notes.finish);
             // The scan opens without the mesh, too; it can be made again.
             let mesh = Made::load(dir, scan.known()).unwrap_or_else(|e| {
@@ -1055,7 +1058,12 @@ mod tests {
             let scans = std::env::temp_dir().join(format!("einstar-joiner-{name}-{}", std::process::id()));
             let (build, work) = std::sync::mpsc::sync_channel(1);
             let shared = Shared::new();
-            shared.lock().joining.on = true;
+            {
+                // Coarser than usual, which is enough here and quicker.
+                let mut s = shared.lock();
+                s.joining.on = true;
+                (s.usual.spacing, s.joining.spacing, s.joining.next_spacing) = (1.0, 1.0, 1.0);
+            }
             Some(Rig { joiner: Joiner::new(Ok(card), scans, build), shared, work })
         }
 
@@ -1522,6 +1530,36 @@ mod tests {
     }
 
     #[test]
+    fn opening_writes_only_what_is_new() {
+        let Some(mut rig) = Rig::new("untouched") else { return };
+        rig.scan(0..30);
+        let (dir, other) = (rig.folder(), rig.joiner.scans.join("other"));
+        assert_eq!(rig.work(Task::Refine(1.0)), None);
+        let file = |dir: &std::path::Path| { let f = dir.join("scan.json"); (std::fs::read(&f).unwrap(), f.metadata().unwrap().modified().unwrap()) };
+        // Something only a newer version knows.
+        let mut v: serde_json::Value = serde_json::from_slice(&file(&dir).0).unwrap();
+        v["glue"] = serde_json::json!([1]);
+        std::fs::write(dir.join("scan.json"), v.to_string()).unwrap();
+        let before = file(&dir);
+        for _ in 0..2 {
+            assert_eq!(rig.work(Task::Open(dir.clone())), None);
+            (rig.joiner.grown, rig.joiner.due) = (true, Instant::now());
+            rig.joiner.send(&rig.shared).unwrap();
+            rig.joiner.close();
+            assert!(file(&dir) == before);
+        }
+        // As it came from the scanner, its places are written down once.
+        std::fs::create_dir(&other).unwrap();
+        std::fs::copy(dir.join("frames.bin"), other.join("frames.bin")).unwrap();
+        assert_eq!(rig.work(Task::Open(other.clone())), None);
+        let before = file(&other);
+        assert_eq!(rig.work(Task::Open(other.clone())), None);
+        assert!(file(&other) == before);
+        rig.joiner.close();
+        std::fs::remove_dir_all(&rig.joiner.scans).unwrap();
+    }
+
+    #[test]
     fn another_scan_is_added_with_some_help() {
         let Some(mut rig) = Rig::new("add") else { return };
         let scans = rig.joiner.scans.clone();
@@ -1574,7 +1612,7 @@ mod tests {
         };
         assert!(!advised());
         shared.lock().quit = false;
-        let why = crate::commands::run(&crate::commands::Env { shared, scans: &scans }, "scan.advice", &json!({}), true).unwrap_err().why;
+        let why = crate::commands::run(&crate::commands::Env { shared, scans: &scans, off: &crate::commands::never }, "scan.advice", &json!({}), true).unwrap_err().why;
         assert!(why.contains("being added"), "{why}");
         let asking = shared.lock().joining.adding.take();
         assert!(advised());

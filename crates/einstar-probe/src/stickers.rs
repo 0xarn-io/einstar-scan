@@ -223,7 +223,7 @@ fn genuine(rgb: &[u8], (w, h): (usize, usize), ring: &Ring) -> bool {
 }
 
 /// The direction in the camera's view that ends up at a pixel.
-fn direction(c: &Camera, [x, y]: [f64; 2]) -> Vec3 {
+pub fn direction(c: &Camera, [x, y]: [f64; 2]) -> Vec3 {
     let goal = [(x - c.cx) / c.fx, (y - c.cy) / c.fy];
     let mut at = goal;
     for _ in 0..8 {
@@ -245,9 +245,14 @@ fn square(corners: &[Vec3], facing: Vec3, id: u16) -> Option<[Sticker; 4]> {
 /// Finds the stickers and tags. `camera` is the colour camera for pictures of this size, relative
 /// to the view of `surface`.
 pub fn find(rgb: &[u8], size: (usize, usize), camera: &Camera, surface: &Surface, ticked: &Ticked) -> Vec<Sticker> {
+    find_all(rgb, size, camera, surface, ticked).0
+}
+
+/// The same, and the tags that were read where the depth image does not tell their place.
+pub fn find_all(rgb: &[u8], size: (usize, usize), camera: &Camera, surface: &Surface, ticked: &Ticked) -> (Vec<Sticker>, Vec<tags::Seen>) {
     const CELL: usize = 8;
     if ticked.none() {
-        return Vec::new();
+        return Default::default();
     }
     // Tags are found in any case, as the squares in them are no dots.
     let grey: Vec<u8> = rgb.chunks_exact(3).map(|p| p[1]).collect();
@@ -264,7 +269,7 @@ pub fn find(rgb: &[u8], size: (usize, usize), camera: &Camera, surface: &Surface
     let dots = rings.len();
     rings.extend(tags.iter().map(|t| Ring { middle: [0, 1].map(|k| t.corners.iter().map(|c| c[k]).sum::<f64>() / 4.0), edge: t.corners.to_vec() }));
     if rings.is_empty() {
-        return Vec::new();
+        return Default::default();
     }
     // Which parts of the depth image can be seen where in the picture.
     let (w, h) = (size.0.div_ceil(CELL), size.1.div_ceil(CELL));
@@ -304,7 +309,7 @@ pub fn find(rgb: &[u8], size: (usize, usize), camera: &Camera, surface: &Surface
     }
     let back = transpose(&camera.r);
     let eye = mul(&back, camera.t.map(|v| -v));
-    rings.iter().enumerate().filter_map(|(i, r)| {
+    let out: Vec<Sticker> = rings.iter().enumerate().filter_map(|(i, r)| {
         let far = reach(r);
         let (xs, ys) = area(r);
         let near: Vec<Vec3> = ys.flat_map(|y| xs.clone().map(move |x| y * w + x)).flat_map(|c| &cells[c])
@@ -325,7 +330,9 @@ pub fn find(rgb: &[u8], size: (usize, usize), camera: &Camera, surface: &Surface
                 square(&edge, facing, tags[t].id).filter(|_| ticked.tag(wide))?.to_vec()
             }
         })
-    }).flatten().collect()
+    }).flatten().collect();
+    tags.retain(|t| out.iter().all(|s| s.code.is_none_or(|c| c / 4 != t.id)));
+    (out, tags)
 }
 
 /// The plane through points, without the few that lie far off: a point and the direction
@@ -828,7 +835,7 @@ impl Board {
 }
 
 /// A frame with its origin at `a`, x towards `b` and z about along `up`.
-fn frame(a: Vec3, b: Vec3, up: Vec3) -> Pose {
+pub fn frame(a: Vec3, b: Vec3, up: Vec3) -> Pose {
     let x = normalize(std::array::from_fn(|k| b[k] - a[k]));
     let y = normalize(cross(up, x));
     Pose { r: transpose(&[x, y, cross(x, y)]), t: a }
