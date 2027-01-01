@@ -172,7 +172,7 @@ pub fn thin(v: &Value) -> Option<Thin> {
             "slant" => "Seen only at a slant",
             _ => "Seen too little",
         };
-        Some((Spot { at: vec![numbers(&s["at"])?], facing: numbers(&s["facing"])?, radius: s["radius"].as_f64()?, id: None, known: true }, why))
+        Some((Spot { at: vec![numbers(&s["at"])?], facing: numbers(&s["facing"])?, radius: s["radius_mm"].as_f64()?, id: None, known: true }, why))
     });
     Some(Thin { version: v["version"].as_u64()?, advice: v["advice"].as_str()?.into(), spots: spots.collect() })
 }

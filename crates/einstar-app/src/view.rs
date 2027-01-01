@@ -14,6 +14,8 @@ use crate::scene::{Colours, Look, Model, Scene};
 pub enum Tool {
     Cut,
     Measure,
+    /// Marks places on two scans.
+    Match,
 }
 
 struct Grip {
@@ -42,6 +44,10 @@ pub struct View {
     pub outline: Vec<Pos2>,
     /// The points measured between.
     pub ends: Vec<V3>,
+    /// A place of the model that was pressed with `Match` in hand, until it is taken.
+    pub pressed: Option<V3>,
+    /// The model has colours that tell its parts apart.
+    pub tinted: bool,
     /// Looks from where the scanner is.
     pub held: bool,
     /// The space is the model's rather than the scanner's.
@@ -79,6 +85,8 @@ impl View {
             tool: None,
             outline: Vec::new(),
             ends: Vec::new(),
+            pressed: None,
+            tinted: false,
             held: false,
             joining: false,
             place: None,
@@ -148,6 +156,19 @@ impl View {
         self.hold(false);
         self.auto = true;
         self.go(self.framed((self.camera.yaw, self.camera.pitch)), now, 0.35);
+    }
+
+    /// Something else is drawn from now on: what is being pressed does not count on it, and the
+    /// next model is put in full view.
+    pub fn changed(&mut self) {
+        self.hold(false);
+        (self.auto, self.moving) = (true, None);
+        self.drop_press();
+    }
+
+    /// Forgets a press that was meant for another model.
+    pub fn drop_press(&mut self) {
+        (self.grip, self.pressed) = (None, None);
     }
 
     pub fn snap(&mut self, direction: V3, now: f64) {
@@ -239,6 +260,9 @@ impl View {
         {
             self.ends.clear();
             self.outline.clear();
+        }
+        if self.tool == Some(Tool::Match) {
+            self.drop_press();
         }
         self.model = model;
         self.dirty = true;
@@ -342,12 +366,16 @@ impl View {
             }
             if pointer.button_down(grip.button) {
                 self.grip = Some(grip);
-            } else if self.tool == Some(Tool::Measure) && !grip.pan && grip.button == PointerButton::Primary && grip.from.distance(at) < 4.0 && let Some(point) = grip.touched {
+            } else if matches!(self.tool, Some(Tool::Measure | Tool::Match)) && !grip.pan && grip.button == PointerButton::Primary && grip.from.distance(at) < 4.0 && let Some(point) = grip.touched {
                 // A press that did not turn the view marks a point.
-                if self.ends.len() == 2 {
-                    self.ends.clear();
+                if self.tool == Some(Tool::Match) {
+                    self.pressed = Some(point);
+                } else {
+                    if self.ends.len() == 2 {
+                        self.ends.clear();
+                    }
+                    self.ends.push(point);
                 }
-                self.ends.push(point);
             }
         }
         if over {
@@ -396,7 +424,7 @@ impl View {
                 self.dirty = true;
             }
         }
-        if pressed(Key::Escape) && self.tool.is_some() {
+        if pressed(Key::Escape) && self.tool.is_some_and(|t| t != Tool::Match) {
             self.pick_up(None);
         }
     }
@@ -434,7 +462,7 @@ impl View {
             self.moved = now;
         }
         // Measuring needs the exact points.
-        let measuring = self.tool == Some(Tool::Measure);
+        let measuring = matches!(self.tool, Some(Tool::Measure | Tool::Match));
         let coarse = !measuring && (scan.0 || now - self.moved < 0.2);
         let enough = if measuring { 0.0 } else if coarse { 2.6 } else { 1.3 };
         self.dirty |= enough < self.enough;
@@ -444,7 +472,7 @@ impl View {
             let live = if self.joining { self.place.filter(|_| self.following) } else { Some(UPRIGHT) };
             scene.draw(&Look {
                 camera: &self.camera,
-                colours: self.colours,
+                colours: if self.tinted { Colours::Camera } else { self.colours },
                 size,
                 live: live.as_ref().filter(|_| !marking || lights),
                 marking,

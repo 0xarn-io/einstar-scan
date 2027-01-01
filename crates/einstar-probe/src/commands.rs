@@ -1410,7 +1410,7 @@ fn export(env: &Env, p: &Value) -> Answer {
     if written.len() > 1 {
         told["files"] = json!(written);
     }
-    for (key, value) in [("file", json!(written[0])), ("bytes", json!(files.iter().map(|f| f.1.len()).sum::<usize>())), ("points", json!(m.mesh().corners.len())), ("triangles", json!(m.mesh().triangles.len())), ("ready", json!(ready))] {
+    for (key, value) in [("file", json!(written[0])), ("bytes", json!(files.iter().map(|f| f.1.len()).sum::<usize>())), ("points", json!(m.mesh().corners.len())), ("triangles", json!(if format == "asc" { 0 } else { m.mesh().triangles.len() })), ("ready", json!(ready))] {
         told[key] = value;
     }
     Ok(told)

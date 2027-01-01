@@ -1,6 +1,7 @@
 //! The scanner's own window, in the look of SolidCraft and built with its interface kit. The
 //! program it belongs to is behind [`Host`]; this crate knows nothing of scanners.
 
+mod add;
 mod calibrate;
 mod camera;
 mod compass;

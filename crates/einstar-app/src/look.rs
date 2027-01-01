@@ -39,6 +39,7 @@ const MASTERS: &[(&str, &str)] = &[
     ("lamp", "<circle cx='32' cy='32' r='12' fill='Y'/><path d='M32 4L32 12M32 52L32 60M4 32L12 32M52 32L60 32M12 12L18 18M46 46L52 52M52 12L46 18M18 46L12 52' stroke='Y' stroke-width='5'/>"),
     ("target", "<circle cx='32' cy='32' r='21' $/><circle cx='32' cy='32' r='8' fill='Y'/><path d='M32 3L32 17M32 47L32 61M3 32L17 32M47 32L61 32' %/>"),
     ("stop", "<path d='M14 14L50 14L50 50L14 50Z' fill='Y'/>"),
+    ("add", "<path d='M8 26L34 26L34 56L8 56Z' fill='B'/><path d='M20 8L46 8L46 38L20 38Z' fill='A'/><path d='M50 40L50 60M40 50L60 50' stroke='Z' stroke-width='6'/>"),
     ("fresh", "<path d='M12 6L38 6L52 20L52 58L12 58Z' fill='A'/><path d='M38 6L52 20L38 20Z' fill='C'/><path d='M32 27L32 49M21 38L43 38' stroke='Z' stroke-width='6'/>"),
     ("back", "<path d='M14 20A22 22 0 1 1 10 36' %/><path d='M8 6L14 24L30 18Z' fill='L'/><path d='M32 20L32 34L42 40' stroke='Y' stroke-width='5'/>"),
     ("refine", "<path d='M6 48C16 28 24 60 34 40C42 24 50 44 58 30' stroke='C' stroke-width='5'/><path d='M6 34C20 22 44 22 58 14' stroke='Y' stroke-width='6'/><path d='M48 44L51 51L58 54L51 57L48 64L45 57L38 54L45 51Z' fill='X'/>"),

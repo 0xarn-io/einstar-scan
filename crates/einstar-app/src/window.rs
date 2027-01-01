@@ -22,7 +22,8 @@ use crate::camera::{dot, M4, UPRIGHT};
 use crate::follow::{follow, loader, News};
 use crate::pictures::{advice, Mark, Spot};
 use crate::scene::{grid_step, Colours, Model, Scene};
-use crate::status::{day, scan_title, size, Do, Status, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
+use crate::add::{self, Places, Press as Add};
+use crate::status::{day, scan_title, size, Adding, Do, Status, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
 use crate::view::{Tool, View};
 use crate::{look, make, stickers, Gpu, Host, Marker};
 
@@ -168,6 +169,10 @@ struct Window {
     calibrating: bool,
     /// The card for the mesh is open in place of the settings, and what was chosen on it.
     making: bool,
+    /// The card that adds another scan, with the saved ones to choose from, and the places
+    /// pressed on both.
+    adding: Option<Vec<(String, u64)>>,
+    places: Places,
     make: make::Settings,
     desk: Desk,
     room: Room,
@@ -230,6 +235,8 @@ impl Window {
             compass: Drag::default(),
             calibrating: false,
             making: false,
+            adding: None,
+            places: Places::default(),
             make: make::Settings::new(),
             desk: Desk::default(),
             room: Room::default(),
@@ -279,6 +286,30 @@ impl Window {
                 self.view.forget();
             }
             self.start = Some(status.scan.start);
+            // What is drawn while another scan is added has colours of its own, and places to press.
+            let asked = status.scan.adding.as_ref();
+            self.view.tinted = asked.is_some_and(|a| !a.points);
+            if asked.is_some_and(|a| a.points) != (self.view.tool == Some(Tool::Match)) {
+                self.view.pick_up(asked.filter(|a| a.points).map(|_| Tool::Match));
+            }
+            let was = self.status.scan.adding.as_ref();
+            let name = |s: &Status| s.scan.saved.as_ref().map(|s| s.0.clone());
+            // Done, or left. When the program was sure it asked nothing, and there is another scan.
+            if asked.is_none() && (was.is_some() || name(&status) != name(&self.status)) {
+                (self.adding, self.places) = (None, Places::default());
+            }
+            if asked.is_some() && asked.map(|a| &a.other) != was.map(|a| &a.other) {
+                self.places = Places::default();
+            }
+            // The two scans stand in spaces of their own; the ways are all in the same one.
+            let drawn = |a: Option<&Adding>| a.map(|a| (a.points, if a.points { a.look } else { 0 }));
+            if drawn(asked) != drawn(was) {
+                self.view.changed();
+            }
+            // What is drawn then is not the scan, and must not be cut.
+            if asked.is_some() && self.view.tool == Some(Tool::Cut) {
+                self.view.pick_up(None);
+            }
             if let Some(make) = status.scan.make.as_ref().filter(|m| self.status.scan.make.as_ref() != Some(*m)) {
                 self.make.clone_from(make);
             }
@@ -373,7 +404,7 @@ impl Window {
         }
         // An agent or the web page may have begun it.
         if desk.busy() && !self.desk.busy() {
-            (self.calibrating, self.chooser, self.ticking) = (true, None, false);
+            (self.calibrating, self.chooser, self.ticking, self.adding) = (true, None, false, None);
         }
         self.desk = desk;
     }
@@ -462,7 +493,7 @@ impl Window {
             "start" => self.send(now, if self.status.running() { "/stop" } else { "/start" }, ""),
             "scan" => {
                 self.calibrating &= self.desk.busy();
-                (self.chooser, self.ticking, self.making) = (None, false, false);
+                (self.chooser, self.ticking, self.making, self.adding) = (None, false, false, None);
                 self.send(now, "/scan", if self.status.scan.on { "off" } else { "on" });
             }
             "new" => self.send(now, "/scan", "new"),
@@ -471,15 +502,19 @@ impl Window {
             "uncut" => self.send(now, "/uncut", ""),
             "open" => {
                 self.chooser = if self.chooser.is_some() { None } else { Some(self.host.scans()) };
-                (self.ticking, self.calibrating, self.making) = (false, false, false);
+                (self.ticking, self.calibrating, self.making, self.adding) = (false, false, false, None);
             }
             "mesh" => {
                 self.making = !self.making;
-                (self.chooser, self.ticking, self.calibrating) = (None, false, false);
+                (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
+            }
+            "add" => {
+                self.adding = if self.adding.is_some() { None } else { Some(self.host.scans().1) };
+                (self.chooser, self.ticking, self.calibrating, self.making) = (None, false, false, false);
             }
             "calibrate" => {
                 self.calibrating = !self.calibrating;
-                (self.big, self.chooser, self.ticking, self.making) = (None, None, false, false);
+                (self.big, self.chooser, self.ticking, self.making, self.adding) = (None, None, false, false, None);
                 if !self.calibrating && self.desk.busy() {
                     self.send(now, "/calibrate/stop", "");
                 }
@@ -512,7 +547,11 @@ impl Window {
         match id {
             "start" if !self.status.scanner => (can(Do::Connect) && !self.saving, "Looks for the scanner again; the program starts anew for that"),
             "start" if self.desk.step == Step::Work => (false, "The calibration is being worked out"),
-            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" | "mesh" if self.desk.busy() => (false, "Finish or stop the calibration first"),
+            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" | "mesh" | "add" if self.desk.busy() => (false, "Finish or stop the calibration first"),
+            "calibrate" if self.status.scan.adding.is_some() => (false, "Finish or leave adding the other scan first"),
+            "measure" if self.matching() => (false, "Mark the places on both scans first"),
+            "add" if self.status.scan.on => (false, "Pause the scan first"),
+            "add" => (can(Do::Add) || self.adding.is_some(), "Makes one model of this scan and another one of the same object, such as of its other side"),
             "start" => (can(Do::Start), "Turns the scanner's lights and cameras on or off"),
             "scan" => (can(Do::Scan), "Space, or the middle button on the scanner: once to look, again to scan, again to pause; hold it to turn everything off"),
             "new" => (can(Do::New), "Starts a new scan; the last one stays saved"),
@@ -640,13 +679,15 @@ impl Window {
                 group(
                     "Scan",
                     "scan",
-                    vec![
+                    [
                         button("scan", s.scan_label(), if s.scan.on { "pause" } else { "scan" }, s.scan.on),
                         button("back", "Take Back", "back", false),
                         button("refine", "Refine", "refine", false),
-                        button("new", "New Scan", "fresh", false),
-                        button("open", "Open Scan", "open", self.chooser.is_some()),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(s.scan.adds.then(|| button("add", "Add Scan", "add", self.adding.is_some() || s.scan.adding.is_some())))
+                    .chain([button("new", "New Scan", "fresh", false), button("open", "Open Scan", "open", self.chooser.is_some())])
+                    .collect(),
                 ),
                 group(
                     "Model",
@@ -817,6 +858,60 @@ impl Window {
                 self.store(ui.ctx(), "calibration sheet".into(), "pdf", ". Print it at 100 % and lay it flat", move |path| write(path, &host.board_sheet()).map_err(|e| failed(path, e)));
             }
             Some(Press::Leave) => self.calibrating = false,
+            None => {}
+        }
+    }
+
+    /// Places are being marked on two scans.
+    fn matching(&self) -> bool {
+        self.status.scan.adding.as_ref().is_some_and(|a| a.points)
+    }
+
+    /// Which scan's places are marked now, once it is the one on the screen: 0 for this one.
+    fn marked(&self) -> Option<usize> {
+        let drawn = self.shown_version().is_some() && self.shown_version() == self.status.scan.model.map(|m| m.version);
+        self.status.scan.adding.as_ref().filter(|a| a.points && drawn).map(|a| a.look.min(1))
+    }
+
+    /// The card that adds another scan.
+    fn add(&mut self, ui: &mut Ui, bounds: Rect) {
+        let now = ui.input(|i| i.time);
+        let (mut back, mut press) = (false, None);
+        let (asked, job) = (self.status.scan.adding.clone(), self.status.scan.job.is_some());
+        if let (Some(at), Some(k)) = (self.view.pressed.take(), self.marked()) {
+            let places = &mut self.places[k];
+            // A double click is one place.
+            let again = places.last().is_some_and(|p| crate::camera::length(crate::camera::add(*p, at, -1.0)) < 1.0);
+            if !job && !again && places.len() < add::MOST {
+                places.push(at);
+            }
+        }
+        let ready = !job && (asked.is_some() || self.status.can(Do::Add));
+        let this = self.status.scan.saved.as_ref().map(|s| s.0.as_str());
+        left_card(ui, bounds, ["add", "Add another scan", "add"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+            // Esc does not throw away what was pressed.
+            back = if asked.is_some() { ui_kit::text_button(ui, "‹ Leave it", true).clicked() } else { back_button(ui) };
+            press = ui.add_enabled_ui(ready, |ui| match (&asked, &self.adding) {
+                (Some(a), _) => add::panel(ui, a, &self.places),
+                (None, Some(scans)) => add::choose(ui, scans, this),
+                _ => None,
+            }).inner;
+        });
+        if back {
+            press = asked.is_some().then_some(Add::Stop);
+            self.adding = None;
+        }
+        match press {
+            Some(Add::Scan(name)) => {
+                self.places = Places::default();
+                self.send(now, "/add", &escaped_path(Path::new(&name)));
+            }
+            Some(Add::Look(which)) => self.send(now, "/add/look", which),
+            Some(Add::LookWay(k)) => self.send(now, "/add/look", &k.to_string()),
+            Some(Add::Way(k)) => self.send(now, "/add/way", &k.to_string()),
+            Some(Add::Points) => self.send_with(now, "/add/points", "", json!({ "points": add::pairs(&self.places) }).to_string().as_bytes()),
+            Some(Add::Undo) => drop(self.places[asked.map_or(0, |a| a.look.min(1))].pop()),
+            Some(Add::Stop) => self.send(now, "/add/stop", ""),
             None => {}
         }
     }
@@ -1066,13 +1161,14 @@ impl Window {
                     match id {
                         "home" => self.view.home(now),
                         "fit" => self.view.fit(now),
+                        _ if self.matching() => {}
                         _ if self.view.held => self.view.home(now),
                         _ => self.view.hold(true),
                     }
                 }
             }
         });
-        if self.big.is_none() && self.view.colours == Colours::Quality && self.view.joining && self.status.scan.model.is_some() {
+        if self.big.is_none() && self.view.colours == Colours::Quality && !self.view.tinted && self.view.joining && self.status.scan.model.is_some() {
             self.legend(ui, rect.center_top() - vec2(0.0, 22.0));
         }
     }
@@ -1099,6 +1195,7 @@ impl Window {
             let hint = match self.view.tool {
                 _ if self.calibrating && self.desk.guide.is_some() => "Drag to turn the drawing",
                 Some(Tool::Cut) => "Draw around what should go; it is cut right through. Right-drag turns, Esc ends",
+                Some(Tool::Match) => "Press the same places on both scans. Drag still turns",
                 Some(Tool::Measure) => "Press two points of the model. Drag still turns, Esc ends",
                 None => "Drag to turn, wheel to zoom, middle-drag to move",
             };
@@ -1197,7 +1294,7 @@ impl Window {
                 (text.clone(), *bad)
             }
             (None, Some(message)) => {
-                let bad = !message.starts_with("Saved for EXStar");
+                let bad = !["Saved for EXStar", "Made one scan of both"].iter().any(|good| message.starts_with(good));
                 (message, bad)
             }
             (None, None) => return,
@@ -1332,7 +1429,9 @@ impl Window {
         let (p, blue) = (ui.painter(), Color32::from_rgb(110, 172, 235));
         let axes = self.view.camera.axes();
         let Some(scene) = self.drawing.as_ref().map(|d| &d.scene) else { return };
-        for (k, spot) in scene.model.iter().flat_map(|m| &m.spots).enumerate() {
+        // Stickers say nothing about how two scans fit, and may belong to the other one.
+        let plain = self.status.scan.adding.is_some();
+        for (k, spot) in scene.model.iter().filter(|_| !plain).flat_map(|m| &m.spots).enumerate() {
             // Only those that face the eye, with nothing in front.
             if dot(spot.facing, axes.back) <= 0.0 || scene.hidden.is(k) {
                 continue;
@@ -1361,6 +1460,12 @@ impl Window {
             p.rect(card, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
             p.galley(pos2(card.center().x - far.size().x / 2.0, card.top() + 6.0), far.clone(), t.text);
             p.galley(pos2(card.center().x - parts.size().x / 2.0, card.top() + 6.0 + far.size().y), parts, t.text);
+        }
+        for (k, place) in self.marked().iter().flat_map(|&k| &self.places[k]).enumerate() {
+            if let Some(at) = self.view.on_screen(*place) {
+                p.circle(at, 10.0, blue, Stroke::new(1.5, Color32::WHITE));
+                p.text(at, Align2::CENTER_CENTER, k + 1, ui_kit::type_face::semibold(Tokens::get().font_label), Color32::from_rgb(20, 28, 40));
+            }
         }
         for a in at {
             p.circle(a, 5.0, blue, Stroke::new(1.5, Color32::WHITE));
@@ -1449,7 +1554,7 @@ fn one_line(text: &str, font: FontId, color: Color32, width: f32) -> egui::text:
 
 /// A row of a list to press, with something at its end and maybe a quieter line under it. What
 /// does not fit is left out, and told under the pointer.
-fn list_row(ui: &mut Ui, label: &str, about: &str, end: &str) -> egui::Response {
+pub fn list_row(ui: &mut Ui, label: &str, about: &str, end: &str) -> egui::Response {
     let t = Tokens::get();
     let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), if about.is_empty() { 30.0 } else { 44.0 }), Sense::click());
     if row.hovered() || row.has_focus() {
@@ -1740,6 +1845,8 @@ impl App for Window {
         self.title_bar(ui, Rect::from_min_max(whole.min, pos2(whole.right(), top)));
         self.ribbon(ui, ribbon);
         match () {
+            () if self.desk.busy() => self.calibration(ui, cards),
+            () if self.adding.is_some() || self.status.scan.adding.is_some() => self.add(ui, cards),
             () if self.chooser.is_some() => self.chooser(ui, cards),
             () if self.ticking => self.ticks(ui, cards),
             () if self.calibrating => self.calibration(ui, cards),

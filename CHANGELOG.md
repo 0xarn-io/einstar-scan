@@ -1,5 +1,14 @@
 # Changes
 
+## 0.4.2 (1 January 2027)
+
+- 3MF files leave out triangles that lie back to back where holes were filled, and saving as ASC no longer
+  reports triangles.
+- Ready for adding another scan of the same object to this one, such as of its other side: a button "Add Scan",
+  a choice where it fits in more than one way, and numbered places to press on both where it cannot tell.
+  It shows once the program can do it.
+- Mesh tells how far off most of the surface is from what was measured, next to half of it.
+
 ## 0.4.1 (1 January 2027)
 
 - GLB and OBJ with photos can be saved of a mesh, also one with another detail than the scan's. They were refused

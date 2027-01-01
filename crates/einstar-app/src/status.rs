@@ -63,6 +63,10 @@ pub struct Scan {
     pub resting: bool,
     /// What would help now, in a few words.
     pub coach: Option<String>,
+    /// Whether the program can make one scan of this one and another.
+    pub adds: bool,
+    /// The other scan is being added, and the person has to say how.
+    pub adding: Option<Adding>,
     /// The kinds of file the model can be saved as now; None if the program does not tell.
     pub saves: Option<Vec<String>>,
     pub thin: Option<Thin>,
@@ -78,8 +82,8 @@ pub struct Mesh {
     pub current: bool,
     /// It is what one sees.
     pub shown: bool,
-    /// Within how many mm 95 of 100 points are.
-    pub most: Option<f64>,
+    /// Within how many mm half and 95 of 100 of the scanned points are.
+    pub apart: Option<[f64; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,6 +113,7 @@ pub enum Do {
     Uncut,
     Measure,
     Mesh,
+    Add,
     Result,
     Table,
     Holes,
@@ -165,9 +170,12 @@ impl Status {
                     triangles: count(&s["model"]["triangles"]),
                 }),
                 resting: yes(&s["resting"]),
-                coach: text(&s["coach"]),
+                // The gauge shows the distance, and the problem says when it is lost.
+                coach: text(&s["hint"]["say"]).filter(|_| s["hint"]["name"] == "done"),
                 saves: s["saves"].as_array().map(|a| a.iter().filter_map(text).collect()),
                 thin: thin(&s["thin"]),
+                adds: s.get("adding").is_some(),
+                adding: adding(&s["adding"]),
                 make: s["make"].as_object().cloned(),
                 mesh: s["mesh"].as_object().map(|m| Mesh {
                     settings: m.get("settings").and_then(Value::as_object).cloned().unwrap_or_default(),
@@ -175,7 +183,7 @@ impl Status {
                     triangles: count(&s["mesh"]["triangles"]),
                     current: yes(&s["mesh"]["current"]),
                     shown: yes(&s["mesh"]["shown"]),
-                    most: s["mesh"]["apart_mm"]["most"].as_f64(),
+                    apart: s["mesh"]["apart_mm"]["half"].as_f64().zip(s["mesh"]["apart_mm"]["most"].as_f64()).map(|(half, most)| [half, most]),
                 }),
             },
         }
@@ -219,7 +227,12 @@ impl Status {
         let s = &self.scan;
         let (busy, saved) = (s.job.is_some(), s.saved.is_some());
         let model = s.model.filter(|m| m.corners > 0);
+        // What is drawn then is not the scan.
+        if s.adding.is_some() && !matches!(what, Do::Start | Do::Measure | Do::Add) && !(what == Do::Scan && s.on) {
+            return false;
+        }
         match what {
+            Do::Add => s.adds && !busy && !s.on && saved && s.frames > 0,
             Do::Start => self.scanner && self.phase != "stopping",
             Do::Connect => !self.scanner && self.phase == "off" && !busy,
             Do::Scan => self.scanner && self.phase != "stopping" && s.unavailable.is_none() && !busy,
@@ -315,6 +328,7 @@ impl Status {
         match (s.on, self.some()) {
             (true, false) => "Point the scanner at the object".into(),
             (true, true) => format!("Scanning · {} frames joined{saved}{later}", s.frames),
+            (false, true) if s.adding.is_some() => "Adding another scan to this one".into(),
             (false, true) => match s.refined {
                 Some(r) => {
                     let found = if r.found > 0 { format!(" · {} lost frames found", r.found) } else { String::new() };
@@ -345,6 +359,36 @@ impl Status {
         let name = ["NVIDIA GeForce ", "AMD Radeon ", "Intel(R) "].iter().find_map(|maker| self.engine.strip_prefix(maker)).unwrap_or(&self.engine);
         name.split(" (").next().unwrap_or(name)
     }
+}
+
+/// One of the ways in which two scans fit, as far as it is known.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Way {
+    pub overlap: Option<f64>,
+    pub apart: Option<f64>,
+}
+
+/// What the program asks while another scan is added to this one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Adding {
+    pub other: String,
+    /// It needs the same places on both; otherwise one of the ways.
+    pub points: bool,
+    pub why: Option<String>,
+    pub ways: Vec<Way>,
+    /// What is drawn: the number of the way, or 0 for this scan and 1 for the other.
+    pub look: usize,
+}
+
+fn adding(v: &Value) -> Option<Adding> {
+    let ways = v["ways"].as_array().into_iter().flatten().map(|w| Way { overlap: w["overlap"].as_f64(), apart: w["apart_mm"].as_f64() });
+    Some(Adding {
+        other: v["other"].as_str()?.into(),
+        points: v["step"] == "points",
+        why: v["why"].as_str().map(str::to_string),
+        ways: ways.collect(),
+        look: if v["look"] == "other" { 1 } else { v["look"].as_u64().unwrap_or(0) as usize },
+    })
 }
 
 /// The name of a scan, which is when it was begun, as people write it.
@@ -434,8 +478,26 @@ mod tests {
     }
 
     #[test]
+    fn asks_how_another_scan_fits() {
+        let of = |adding: Value| state(json!({ "frames": 12, "saved": { "name": "a", "bytes": 5 }, "model": { "version": 1, "corners": 9, "triangles": 0 }, "adding": adding }));
+        assert!(!state(json!({ "frames": 12, "saved": { "name": "a", "bytes": 5 } })).can(Do::Add) && of(Value::Null).can(Do::Add) && of(Value::Null).can(Do::Cut));
+        let s = of(json!({ "other": "b", "step": "way", "why": "It looks the same turned round", "ways": [{ "overlap": 0.4, "apart_mm": 0.1 }, { "overlap": 0.3, "apart_mm": 0.2 }], "look": 1 }));
+        assert!(s.can(Do::Add) && !s.can(Do::Cut) && !s.can(Do::Open) && !s.can(Do::Save));
+        let a = s.scan.adding.unwrap();
+        assert_eq!((a.points, a.look, a.ways[1]), (false, 1, Way { overlap: Some(0.3), apart: Some(0.2) }));
+        let a = of(json!({ "other": "b", "step": "points", "look": "other" })).scan.adding.unwrap();
+        assert_eq!((a.points, a.look, a.why), (true, 1, None));
+    }
+
+    #[test]
+    fn says_only_what_the_gauge_does_not() {
+        let said = |name: &str| state(json!({ "frames": 12, "on": true, "hint": { "name": name, "say": "So it is" } })).scan.coach;
+        assert_eq!([said("done"), said("near"), said("lost")], [Some("So it is".into()), None, None]);
+    }
+
+    #[test]
     fn shows_thin_places_only_on_their_model() {
-        let thin = json!({ "version": 4, "advice": "Go on at the back", "spots": [{ "at": [1, 2, 3], "facing": [0, 0, 1], "radius": 8, "kind": "slant" }] });
+        let thin = json!({ "version": 4, "advice": "Go on at the back", "spots": [{ "at": [1, 2, 3], "facing": [0, 0, 1], "radius_mm": 8, "kind": "slant" }] });
         let of = |version: u64, on: bool| state(json!({ "frames": 12, "on": on, "thin": thin, "model": { "version": version, "corners": 9, "triangles": 0 } }));
         let s = of(4, false);
         assert_eq!(s.thin().map(|t| (t.advice.as_str(), t.spots[0].0.at[0], t.spots[0].1)), Some(("Go on at the back", [1.0, 2.0, 3.0], "Seen only at a slant")));
@@ -447,7 +509,7 @@ mod tests {
         let make = json!({ "detail_mm": 0.5, "holes": "all" });
         let s = state(json!({ "frames": 12, "make": make, "mesh": { "settings": make, "detail_mm": 0.5, "corners": 7, "triangles": 1_234_567, "current": true, "shown": false, "apart_mm": { "half": 0.0, "most": 0.05, "worst": 0.4 }, "seconds": 3.1 } }));
         let m = s.scan.mesh.as_ref().unwrap();
-        assert_eq!((Some(&m.settings), m.detail, m.current, m.shown, m.most), (s.scan.make.as_ref(), 0.5, true, false, Some(0.05)));
+        assert_eq!((Some(&m.settings), m.detail, m.current, m.shown, m.apart), (s.scan.make.as_ref(), 0.5, true, false, Some([0.0, 0.05])));
         assert!(s.can(Do::Mesh) && !state(json!({ "frames": 12 })).can(Do::Mesh) && !state(json!({ "frames": 12, "make": make, "on": true })).can(Do::Mesh));
         assert_eq!([m.triangles, 999_600, 12_345, 9_000].map(count), ["1.23 million", "1.00 million", "12 thousand", "9000"]);
     }

@@ -1,6 +1,6 @@
 [package]
 name = "einstar-app"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "The scanner's native window, built on SolidCraft's interface kit"
 

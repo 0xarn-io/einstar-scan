@@ -133,8 +133,9 @@ pub fn panel(ui: &mut Ui, s: &mut Settings, mesh: Option<&Mesh>, spacing: f64, r
         ui_kit::value_row(ui, "Triangles", &count(m.triangles));
         ui_kit::value_row(ui, "Detail", &format!("{} mm", m.detail));
         // Nothing to tell when it goes through the very points of the scan.
-        if let Some(most) = m.most.filter(|m| *m >= 0.005) {
-            ui_kit::value_row(ui, "Off points", &format!("{most:.2} mm at most")).backing_on_hover_text("How far the mesh is from the scanned points; for 95 of 100 it is less than this");
+        if let Some([half, most]) = m.apart.filter(|a| a[1] >= 0.005) {
+            let tip = format!("How far the mesh is from the scanned points: half of them are nearer than {half:.2} mm, and 95 of 100 nearer than {most:.2} mm");
+            ui_kit::value_row(ui, "Off points", &format!("{half:.2} mm, most {most:.2}")).backing_on_hover_text(tip);
         }
     }
     pressed

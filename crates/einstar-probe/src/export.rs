@@ -203,10 +203,36 @@ pub struct Sound {
     pub open: usize,
 }
 
+/// Without triangles that are flat, and without those that lie back to back on another one,
+/// together with that: filling holes folds the skin there, and nothing is in between. What was
+/// closed stays closed.
+fn without_doubles(triangles: &[[u32; 3]]) -> Vec<[u32; 3]> {
+    // Each from its lowest point on, so that only the way round is left to tell them apart.
+    let mut order: Vec<([u32; 3], bool, u32)> = triangles
+        .par_iter()
+        .enumerate()
+        .filter(|(_, t)| t[0] != t[1] && t[1] != t[2] && t[2] != t[0])
+        .map(|(i, t)| {
+            let low = (0..3).min_by_key(|&k| t[k]).unwrap_or(0);
+            let [a, b, c] = [0, 1, 2].map(|k| t[(low + k) % 3]);
+            ([a, b.min(c), b.max(c)], b < c, i as u32)
+        })
+        .collect();
+    order.par_sort_unstable();
+    let mut left: Vec<u32> = Vec::with_capacity(order.len());
+    for same in order.chunk_by(|a, b| a.0 == b.0) {
+        let (one, other) = same.split_at(same.partition_point(|t| !t.1));
+        let gone = one.len().min(other.len());
+        left.extend(one[gone..].iter().chain(&other[gone..]).map(|t| t.2));
+    }
+    left.par_sort_unstable();
+    left.iter().map(|&i| triangles[i as usize]).collect()
+}
+
 /// Where surfaces touch along an edge or in a point, each gets points of its own. Programs
 /// for printing call a model broken otherwise.
 pub fn apart(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> Sound {
-    let triangles: Vec<[u32; 3]> = triangles.iter().copied().filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).collect();
+    let triangles = without_doubles(triangles);
     // Low point, high point, and the corner it starts at.
     let mut edges: Vec<(u32, u32, u32)> = triangles
         .par_iter()
@@ -309,6 +335,9 @@ pub fn apart(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> Sound {
 /// 3MF for slicers: only the shape, in mm.
 pub fn threemf(plain: &Plain, level: &Pose) -> Result<(Vec<u8>, usize), String> {
     let sound = apart(&plain.points, &plain.triangles);
+    if sound.triangles.is_empty() {
+        return Err("This mesh encloses nothing that could be printed".into());
+    }
     let points: Vec<[f64; 3]> = sound.points.iter().map(|p| level.apply(p.map(f64::from))).collect();
     let low = points.iter().fold([f64::MAX; 3], |l, p| std::array::from_fn(|k| l[k].min(p[k])));
     // On the plate, and not beside it.
@@ -670,6 +699,19 @@ mod tests {
         let used = uses(&sound.triangles);
         assert!(used.iter().all(|e| e.2 <= 2));
         assert_eq!(used.iter().filter(|e| e.2 == 1).count(), sound.open);
+    }
+
+    #[test]
+    fn folds_with_nothing_in_between_are_left_out() {
+        let (mut points, cube) = cubes(&[[0, 0, 0]]);
+        points.push([3.0, 3.0, 3.0]);
+        let [a, b, _] = cube[0];
+        // A triangle that hangs on the cube, its back, and one without an area.
+        let sound = apart(&points, &[&cube[..], &[[a, b, 8], [8, b, a], [a, a, b]]].concat());
+        assert_eq!((sound.points.len(), sound.triangles.len(), sound.open), (8, 12, 0));
+        // Without its back it stays, and is open.
+        assert!(apart(&points, &[&cube[..], &[[a, b, 8]]].concat()).open > 0);
+        assert!(without_doubles(&[[0, 1, 2], [2, 1, 0]]).is_empty());
     }
 
     #[test]
