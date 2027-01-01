@@ -527,6 +527,7 @@ impl Window {
                 self.send(now, "/scan", if self.status.scan.on { "off" } else { "on" });
             }
             "new" => self.send(now, "/scan", "new"),
+            "gaps" => self.send(now, "/check", if self.status.scan.checking { "off" } else { "on" }),
             "back" => self.send(now, "/back", &TAKE_BACK.to_string()),
             "refine" => self.send(now, "/refine", ""),
             "uncut" => self.send(now, "/uncut", ""),
@@ -594,6 +595,8 @@ impl Window {
             "scan" => (can(Do::Scan), "Space, or the middle button on the scanner: once to look, again to scan, again to pause; hold it to turn everything off"),
             "new" => (can(Do::New), "Starts a new scan; the last one stays saved"),
             "back" => (can(Do::Back), "Forgets the last 3 seconds of the scan"),
+            "gaps" if self.status.scan.on && !self.status.scan.resting => (false, "Pause the scan first"),
+            "gaps" => (can(Do::Gaps) || self.status.scan.checking, "Marks where too little was seen, and says where to go on. Press again to hide it"),
             "refine" => (can(Do::Refine), "Finds better places for all frames of this scan together, then builds the model again with the detail chosen"),
             "mesh" if self.status.scan.on => (false, "Pause the scan first"),
             // Once open it can be closed again.
@@ -734,6 +737,7 @@ impl Window {
                     [
                         button("scan", s.scan_label(), if s.scan.on { "pause" } else { "scan" }, s.scan.on),
                         button("back", "Take Back", "back", false),
+                        button("gaps", "Find Gaps", "gaps", s.scan.checking),
                         button("refine", "Refine", "refine", false),
                     ]
                     .into_iter()
@@ -1113,16 +1117,28 @@ impl Window {
         let s = &self.status;
         if s.lost() {
             Some((s.progress(), t.error))
+        } else if let Some(said) = self.gaps() {
+            Some((said, t.text))
         } else if s.scan.on && s.scan.resting {
             Some(("Pick up the scanner".into(), t.text))
         } else if s.scan.on && !s.some() {
             Some((s.progress(), t.text))
-        } else if s.scan.on {
-            s.scan.coach.clone().map(|c| (c, t.text))
-        } else if !s.some() && !self.calibrating {
+        } else if !s.scan.on && !s.some() && !self.calibrating {
             Some(("Press Scan, or the middle button on the scanner".into(), t.text))
         } else {
-            s.thin().filter(|_| !self.calibrating && !self.making).map(|t| t.advice.clone()).filter(|a| !a.is_empty()).map(|a| (a, t.text))
+            None
+        }
+    }
+
+    /// What was found out about gaps in the scan, once someone asked.
+    fn gaps(&self) -> Option<String> {
+        let s = &self.status;
+        match s.thin() {
+            _ if !s.scan.checking || self.calibrating || self.making => None,
+            Some(thin) => Some(thin.advice.clone()).filter(|a| !a.is_empty()),
+            // On a large scan this takes some seconds.
+            None if s.scan.thin.is_none() => Some("Looking for gaps…".into()),
+            None => None,
         }
     }
 
@@ -1131,7 +1147,7 @@ impl Window {
         let t = Tokens::get();
         let said = self.say(&t);
         let found = self.found.filter(|_| self.status.phase == "on");
-        if found.is_none() && (said.is_none() || !self.status.scan.on && self.status.thin().is_none()) {
+        if found.is_none() && (said.is_none() || !self.status.scan.on && self.gaps().is_none()) {
             return;
         }
         let width = room.width().clamp(120.0, 360.0);

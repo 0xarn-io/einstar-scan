@@ -15,8 +15,6 @@ pub enum Hint {
     Lost,
     Near,
     Far,
-    /// What is in view has been seen often and well.
-    Done,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,7 +31,6 @@ impl Hint {
             Hint::Lost => ("lost", "Lost: go back to a part that is already scanned"),
             Hint::Near => ("near", "Too near: move back a little"),
             Hint::Far => ("far", "Too far: go closer"),
-            Hint::Done => ("done", "This area is done: go on to the next"),
         };
         json!({ "name": name, "say": say })
     }
@@ -63,10 +60,6 @@ const NEAR: [f64; 2] = [210.0, 225.0];
 const FAR: [f64; 2] = [700.0, 650.0];
 /// So long it has to last before it is told. One bad frame passes by itself.
 const LASTS: Duration = Duration::from_millis(600);
-/// Going along slowly, one area after the other is done; that is not worth a tone each time.
-const SELDOM: Duration = Duration::from_secs(6);
-/// How long the light shows that an area is done.
-const SHOWN: Duration = Duration::from_millis(1200);
 
 /// How far away what the scanner points at is, in mm: the middle of what there is in the
 /// middle quarter of a depth image. None when hardly anything is there.
@@ -92,16 +85,12 @@ pub struct Coach {
     away: Option<f64>,
     /// It was lost, or lay still, and has not found its place since.
     lost: bool,
-    /// An area was done, and nothing new has come into view since.
-    done: bool,
-    /// When an area was last told to be done.
-    praised: Option<Instant>,
 }
 
 impl Coach {
-    /// How the next frame went: whether it found its place, how far away things are, and how
-    /// much of what is in view is done. Returns what to tell now.
-    pub fn look(&mut self, placed: bool, away: Option<f64>, done: f64, now: Instant) -> Option<Cue> {
+    /// How the next frame went: whether it found its place, and how far away things are.
+    /// Returns what to tell now.
+    pub fn look(&mut self, placed: bool, away: Option<f64>, now: Instant) -> Option<Cue> {
         let was = self.hint;
         let [near, far] = [(NEAR, Hint::Near, 1.0), (FAR, Hint::Far, -1.0)].map(|(edge, hint, sign)| {
             let edge = edge[usize::from(was == Some(hint))];
@@ -126,19 +115,13 @@ impl Coach {
             (self.lost, self.hint) = (false, None);
             return Some(Cue::Found);
         }
-        self.done &= !placed || done > 0.6;
         if sure && seems.is_some() && seems != was {
             self.hint = seems;
             self.lost |= seems == Some(Hint::Lost);
             return seems.map(Cue::Hint);
         }
-        if seems.is_none() {
-            if !self.done && done > 0.92 && sure && self.praised.is_none_or(|t| now.duration_since(t) > SELDOM) {
-                (self.done, self.hint, self.seems, self.praised) = (true, Some(Hint::Done), Some((None, now)), Some(now));
-                return Some(Cue::Hint(Hint::Done));
-            }
-            let passed = now.duration_since(since) >= if was == Some(Hint::Done) { SHOWN } else { LASTS };
-            self.hint = was.filter(|_| !passed);
+        if seems.is_none() && sure {
+            self.hint = None;
         }
         None
     }
@@ -178,7 +161,6 @@ mod sound {
             Cue::Found => &[(523.0, 0.09), (784.0, 0.16)],
             Cue::Hint(Hint::Near) => &[(988.0, 0.06), (0.0, 0.05), (988.0, 0.06), (0.0, 0.05), (988.0, 0.06)],
             Cue::Hint(Hint::Far) => &[(247.0, 0.12), (0.0, 0.07), (247.0, 0.12)],
-            Cue::Hint(Hint::Done) => &[(1047.0, 0.45)],
         }
     }
 
@@ -247,27 +229,27 @@ mod sound {
 mod tests {
     use super::*;
 
-    /// Frames every 90 ms: whether they were placed, the distance, and the share that is done.
-    fn tell(coach: &mut Coach, clock: &mut Instant, frames: impl IntoIterator<Item = (bool, Option<f64>, f64)>) -> Vec<Cue> {
+    /// Frames every 90 ms: whether they were placed, and the distance.
+    fn tell(coach: &mut Coach, clock: &mut Instant, frames: impl IntoIterator<Item = (bool, Option<f64>)>) -> Vec<Cue> {
         let mut told = Vec::new();
-        for (placed, away, done) in frames {
+        for (placed, away) in frames {
             *clock += Duration::from_millis(90);
-            told.extend(coach.look(placed, away, done, *clock));
+            told.extend(coach.look(placed, away, *clock));
         }
         told
     }
 
-    fn times(n: usize, placed: bool, away: impl Into<Option<f64>>, done: f64) -> impl Iterator<Item = (bool, Option<f64>, f64)> {
-        std::iter::repeat_n((placed, away.into(), done), n)
+    fn times(n: usize, placed: bool, away: impl Into<Option<f64>>) -> impl Iterator<Item = (bool, Option<f64>)> {
+        std::iter::repeat_n((placed, away.into()), n)
     }
 
     #[test]
     fn tells_once_what_lasts() {
         let (mut coach, mut now) = (Coach::default(), Instant::now());
-        let good = |n| times(n, true, 400.0, 0.1);
+        let good = |n| times(n, true, 400.0);
         // A few frames without a place are nothing to tell.
-        assert!(tell(&mut coach, &mut now, good(10).chain(times(4, false, 400.0, 0.0)).chain(good(10))).is_empty());
-        assert_eq!(tell(&mut coach, &mut now, times(60, false, 400.0, 0.0)), [Cue::Hint(Hint::Lost)]);
+        assert!(tell(&mut coach, &mut now, good(10).chain(times(4, false, 400.0)).chain(good(10))).is_empty());
+        assert_eq!(tell(&mut coach, &mut now, times(60, false, 400.0)), [Cue::Hint(Hint::Lost)]);
         assert_eq!(coach.hint(), Some(Hint::Lost));
         assert_eq!(tell(&mut coach, &mut now, good(20)), [Cue::Found]);
         assert_eq!(coach.hint(), None);
@@ -277,46 +259,35 @@ mod tests {
     fn near_and_far_do_not_flutter() {
         let (mut coach, mut now) = (Coach::default(), Instant::now());
         // To and fro across the edge.
-        let edge = (0..60).map(|i| (true, Some(if i % 16 < 8 { 205.0 } else { 215.0 }), 0.0));
+        let edge = (0..60).map(|i| (true, Some(if i % 16 < 8 { 205.0 } else { 215.0 })));
         assert_eq!(tell(&mut coach, &mut now, edge), [Cue::Hint(Hint::Near)]);
         // Closer still nothing is seen at all, which is no other trouble.
-        assert!(tell(&mut coach, &mut now, times(20, false, None, 0.0)).is_empty());
-        assert!(tell(&mut coach, &mut now, times(20, true, 400.0, 0.0)).is_empty());
+        assert!(tell(&mut coach, &mut now, times(20, false, None)).is_empty());
+        assert!(tell(&mut coach, &mut now, times(20, true, 400.0)).is_empty());
         assert_eq!(coach.hint(), None);
-        assert_eq!(tell(&mut coach, &mut now, times(20, true, 750.0, 0.0)), [Cue::Hint(Hint::Far)]);
+        assert_eq!(tell(&mut coach, &mut now, times(20, true, 750.0)), [Cue::Hint(Hint::Far)]);
         // Far away and lost.
-        assert_eq!(tell(&mut coach, &mut now, times(20, false, 400.0, 0.0)), [Cue::Hint(Hint::Lost)]);
+        assert_eq!(tell(&mut coach, &mut now, times(20, false, 400.0)), [Cue::Hint(Hint::Lost)]);
     }
 
     /// The scanner put down on a desk sees it from 225 mm, and many good scans begin there.
     #[test]
     fn a_usual_distance_is_not_too_near() {
         let (mut coach, mut now) = (Coach::default(), Instant::now());
-        assert!(tell(&mut coach, &mut now, times(60, true, 225.0, 0.0)).is_empty());
-    }
-
-    #[test]
-    fn an_area_is_done_once() {
-        let (mut coach, mut now) = (Coach::default(), Instant::now());
-        let grows = (0..100).map(|i| (true, Some(400.0), (f64::from(i) / 50.0).min(1.0)));
-        assert_eq!(tell(&mut coach, &mut now, grows), [Cue::Hint(Hint::Done)]);
-        assert_eq!(coach.hint(), None, "shown for a moment");
-        assert!(tell(&mut coach, &mut now, times(20, true, 400.0, 0.8).chain(times(20, true, 400.0, 1.0))).is_empty());
-        now += SELDOM;
-        assert_eq!(tell(&mut coach, &mut now, times(5, true, 400.0, 0.3).chain(times(5, true, 400.0, 1.0))), [Cue::Hint(Hint::Done)]);
+        assert!(tell(&mut coach, &mut now, times(60, true, 225.0)).is_empty());
     }
 
     #[test]
     fn says_when_it_goes_on_after_lying_still() {
         let (mut coach, mut now) = (Coach::default(), Instant::now());
         coach.woken();
-        assert_eq!(tell(&mut coach, &mut now, times(3, false, 400.0, 0.0).chain(times(9, true, 400.0, 0.0))), [Cue::Found]);
+        assert_eq!(tell(&mut coach, &mut now, times(3, false, 400.0).chain(times(9, true, 400.0))), [Cue::Found]);
     }
 
     /// Short, quiet, and no two alike. With `SOUNDS` set to a folder it writes them there.
     #[test]
     fn sounds_are_short_quiet_and_distinct() {
-        let all = [Cue::Hint(Hint::Lost), Cue::Found, Cue::Hint(Hint::Near), Cue::Hint(Hint::Far), Cue::Hint(Hint::Done)];
+        let all = [Cue::Hint(Hint::Lost), Cue::Found, Cue::Hint(Hint::Near), Cue::Hint(Hint::Far)];
         let files = all.map(sound::wav);
         for (cue, file) in all.iter().zip(&files) {
             let samples: Vec<i32> = file[44..].chunks(2).map(|b| i32::from(i16::from_le_bytes([b[0], b[1]]))).collect();
@@ -327,6 +298,6 @@ mod tests {
                 std::fs::write(std::path::Path::new(&folder).join(format!("{cue:?}.wav").replace(['(', ')'], "")), file).unwrap();
             }
         }
-        assert!((0..5).all(|i| (0..i).all(|k| files[i] != files[k])));
+        assert!((0..4).all(|i| (0..i).all(|k| files[i] != files[k])));
     }
 }

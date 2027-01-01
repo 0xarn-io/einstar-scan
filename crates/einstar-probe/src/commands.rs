@@ -404,7 +404,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.sounds",
         label: "Sounds",
-        doc: "Short quiet tones from this computer while scanning, for eyes that are on the object: lost, found again, too near, too far, and this area is done. The light on the scanner shows the same. The choice is kept.",
+        doc: "Short quiet tones from this computer while scanning, for eyes that are on the object: lost, found again, too near and too far. The light on the scanner shows the same. The choice is kept.",
         mark: Mark::Changes,
         takes: || object(json!({ "on": { "type": "boolean" } }), &["on"]),
         gives: || at_least(json!({ "on": { "type": "boolean" } })),
@@ -591,7 +591,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.advice",
         label: "What to scan again",
-        doc: "Where another pass would help: holes, and places seen only from far away, at a slant or briefly, the one most worth it first. Looked for while the scan is paused or the scanner lies still; the line for the person is also in the state. Waits some seconds for it after a pause.",
+        doc: "Where another pass would help: holes, and places seen only from far away, at a slant or briefly, the one most worth it first. Looked for only when asked, while the scan is paused or the scanner lies still; may take some seconds. The person does not see it; scan.check shows it to them.",
         mark: Mark::Reads,
         takes: nothing,
         gives: || {
@@ -605,6 +605,23 @@ pub const COMMANDS: &[Command] = &[
             }))
         },
         run: Run::Slow(advice),
+    },
+    Command {
+        id: "scan.check",
+        label: "Find gaps",
+        doc: "Shows the person on the model where another pass would help, with one line on what to do, or puts that away again. It goes away by itself when scanning goes on or another scan is opened. Nothing is looked for or shown unless someone asks. For the places themselves use scan.advice.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "on": { "type": "boolean" } }), &["on"]),
+        gives: || at_least(json!({ "on": { "type": "boolean" } })),
+        run: Run::Quick(|s, _, p| {
+            if p["on"] == true {
+                checkable(s)?;
+                s.joining.checking = true;
+            } else {
+                s.joining.put_away();
+            }
+            Ok(json!({ "on": s.joining.checking }))
+        }),
     },
     Command {
         id: "scan.back",
@@ -1005,8 +1022,9 @@ fn state_schema() -> Value {
             "on": typed("boolean", "Frames are being joined"), "frames": typed("integer", "Joined so far"),
             "problem": { "type": ["string", "null"], "description": "Why the last frame was not joined" },
             "resting": typed("boolean", "The scanner lies still, so the scan waits by itself with less light, and goes on when the scanner is picked up"),
-            "hint": { "type": ["object", "null"], "description": "What the person who scans should know now, also told with sounds and the light on the scanner: its name is lost, near, far or done, and say has the words for it" },
-            "thin": { "type": ["object", "null"], "description": "Where another pass would help, while scanning waits; as scan.advice gives it" },
+            "hint": { "type": ["object", "null"], "description": "What the person who scans should know now, also told with sounds and the light on the scanner: its name is lost, near or far, and say has the words for it" },
+            "checking": typed("boolean", "Someone asked to see where another pass would help; see scan.check"),
+            "thin": { "type": ["object", "null"], "description": "Where another pass would help, as scan.advice gives it. Null when nobody asked to see it, and while it is still being looked for" },
             "job": { "type": ["object", "null"], "description": "Work on the saved scan, and the share done" },
             "saved": { "type": ["object", "null"], "description": "Name and size on disk" },
             "make": { "type": ["object", "null"], "description": "What the window offers for the next mesh: the settings of the last one, or the usual ones. Null where none can be made" },
@@ -1193,22 +1211,34 @@ fn wait(env: &Env, p: &Value) -> Answer {
     Ok(json!({ "done": done, "why": why, "waited_s": (begun.elapsed().as_secs_f64() * 10.0).round() / 10.0, "state": state(&s) }))
 }
 
-/// It is looked for once the model is ready, so whoever waited for that comes a little early.
+/// Whether there is something in which to look for places that need another pass.
+fn checkable(s: &State) -> Result<(), Refusal> {
+    alone(s)?;
+    if s.joining.on && !s.joining.still {
+        return no(Kind::Conflict, "This is looked for when scanning waits", "scan.pause first");
+    }
+    if s.joining.frames == 0 {
+        return no(Kind::Conflict, "Nothing was scanned yet", "scan.start, or scan.open for a saved scan");
+    }
+    Ok(())
+}
+
 fn advice(env: &Env, _: &Value) -> Answer {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut s = env.shared.lock();
     loop {
-        alone(&s)?;
-        let j = &s.joining;
-        if j.on && !j.still {
-            return no(Kind::Conflict, "This is looked for when scanning waits", "scan.pause first");
-        }
-        if j.frames == 0 {
-            return no(Kind::Conflict, "Nothing was scanned yet", "scan.start, or scan.open for a saved scan");
-        }
+        checkable(&s)?;
+        let j = &mut s.joining;
         // Not that of the model before.
         if let Some(thin) = j.thin.as_ref().filter(|t| j.model.as_ref().is_some_and(|m| m.version == t.version)) {
-            return Ok(thin.json());
+            let told = thin.json();
+            j.advising = false;
+            return Ok(told);
+        }
+        if !j.advising {
+            drop(s);
+            env.shared.update(|s| s.joining.advising = true);
+            s = env.shared.lock();
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || s.quit {
@@ -1983,6 +2013,7 @@ mod tests {
             ("scan.refine", json!({}), vec![json!({ "x": 1 })]),
             ("scan.cancel", json!({}), vec![json!({ "x": 1 })]),
             ("scan.advice", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.check", json!({ "on": true }), vec![json!({}), json!({ "on": 1 })]),
             ("scan.back", json!({ "frames": 1 }), vec![json!({}), json!({ "frames": 0 }), json!({ "frames": -1 })]),
             ("exstar.save", json!({ "path": folder.join("new") }), vec![json!({}), json!({ "path": "new" }), json!({ "path": "//server/share/new" }), json!({ "path": folder.join("nul") })]),
             ("exstar.show", json!({ "path": theirs }), vec![json!({}), json!({ "path": "theirs" })]),

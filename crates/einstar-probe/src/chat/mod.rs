@@ -323,13 +323,14 @@ impl Talk {
     }
 
     /// Open questions get this answer, and what still ran is over.
-    fn close(&mut self, answer: &str) {
+    /// Nothing waits for an answer or is under way any more. `left` is what became of a step that was.
+    fn close(&mut self, left: &str) {
         for n in 0..self.items.len() {
             let b = &self.items[n].body;
             if b["kind"] == "ask" && b["answer"].is_null() {
-                self.edit(n, |b| b["answer"] = json!(answer));
+                self.edit(n, |b| b["answer"] = json!("gone"));
             } else if b["kind"] == "tool" && matches!(b["status"].as_str(), Some("running" | "waiting")) {
-                self.edit(n, |b| b["status"] = json!("failed"));
+                self.edit(n, |b| b["status"] = json!(left));
             }
         }
     }
@@ -657,26 +658,35 @@ impl Inner {
         Arc::new(Inner { shared, scans, talk: Mutex::new(talk), changed: Condvar::new(), todo: Mutex::new(todo), safe })
     }
 
-    /// Ends the message at once: from here on nothing the agent asks for is done.
+    /// The person ends the message: from here on nothing the agent asks for is done.
     fn stop(&self) {
+        self.halt("Stopped.", "stopped");
+    }
+
+    /// Ends the message at once and what was begun in it. `said` is told in any case, the rest
+    /// only if something had to be ended.
+    fn halt(&self, said: &str, left: &str) {
         let mut t = self.lock();
         t.last = Instant::now();
         if t.set_turn(None).is_none() {
             return;
         }
         t.stopped = true;
-        t.close("no");
+        t.close(left);
         let began = std::mem::take(&mut t.began);
         t.lit &= !began.lit;
         // While this is held no command of the agent can begin anything.
         self.undo(began);
         let more = match began {
-            Goes { lit: true, .. } => " The lights go off; what was scanned is kept.",
-            Goes { scans: true, .. } => " Scanning is paused.",
-            Goes { calibrates: true, .. } => " Calibrating has ended.",
+            Goes { lit: true, .. } => "The lights go off; what was scanned is kept.",
+            Goes { scans: true, .. } => "Scanning is paused.",
+            Goes { calibrates: true, .. } => "Calibrating has ended.",
             _ => "",
         };
-        t.say(&format!("Stopped.{more}"), false);
+        let all = format!("{said} {more}");
+        if !all.trim().is_empty() {
+            t.say(all.trim(), false);
+        }
         drop(t);
         self.changed.notify_all();
     }
@@ -815,7 +825,7 @@ impl Worker {
         }
         let mut t = self.inner.lock();
         t.set_turn(None);
-        t.close("gone");
+        t.close("failed");
         (t.choices, t.sign_ins, t.used) = (Vec::new(), Vec::new(), None);
         t.touch();
         drop(t);
@@ -823,7 +833,7 @@ impl Worker {
     }
 
     fn fail(&mut self, state: &'static str, why: &str) {
-        self.inner.stop();
+        self.inner.halt("", "failed");
         self.leave();
         let mut t = self.inner.lock();
         (t.state, t.why) = (state, Some(why.into()));
@@ -1343,11 +1353,14 @@ impl Worker {
                     *given = input;
                 }
                 let text = words(known.as_deref().unwrap_or("A tool"), given);
+                // The person said no, which is no fault. Our own tools say so; for one of the agent's
+                // the question stands right behind it.
+                let refused = output.as_ref().is_some_and(|o| o.contains(r#""kind":"declined""#)) || t.items.get(*n + 1).is_some_and(|i| i.body["kind"] == "ask" && matches!(i.body["answer"].as_str(), Some("no" | "gone")));
                 let shown = given.is_object().then(|| acp::cut(&format!("{given:#}"), LONGEST_TEXT));
                 t.edit(*n, |b| {
                     (b["text"], b["input"]) = (json!(text), json!(shown));
                     if let Some(status) = status {
-                        b["status"] = json!(match status { Status::Running => "running", Status::Done => "done", Status::Failed => "failed" });
+                        b["status"] = json!(match status { Status::Running => "running", Status::Done => "done", Status::Failed if refused => "refused", Status::Failed => "failed" });
                     }
                     if output.is_some() {
                         b["output"] = json!(output);
@@ -1369,7 +1382,7 @@ impl Worker {
             }
             Event::Done { why } => {
                 let stopped = t.set_turn(None).is_none();
-                t.close("gone");
+                t.close("failed");
                 t.state = "ready";
                 t.touch();
                 if let Some(why) = why.filter(|_| !stopped) {
@@ -1383,11 +1396,11 @@ impl Worker {
             Event::SignIn(ways) => {
                 // What was begun must not go on without anybody.
                 drop(t);
-                self.inner.stop();
+                self.inner.halt("", "failed");
                 let mut t = self.inner.lock();
                 let name = t.chosen().map_or("The agent".into(), |a| a.name.clone());
                 t.set_turn(None);
-                t.close("gone");
+                t.close("failed");
                 (t.state, t.why, t.sign_ins) = ("auth", Some(format!("{name} is not signed in. Sign in, then try again.")), ways);
                 t.touch();
                 drop(t);

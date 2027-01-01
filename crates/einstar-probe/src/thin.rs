@@ -1,5 +1,5 @@
 //! Where another pass would make the model better: places that were seen only from far away,
-//! at a slant or briefly, and holes. Looked for while scanning waits.
+//! at a slant or briefly, and holes. Looked for only when someone asks.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -277,7 +277,7 @@ fn facing(c: &Cell) -> Vec3 {
     unit(c.facing.map(f64::from))
 }
 
-/// Looks again whenever scanning waits and there is a new model.
+/// Looks when someone asks while scanning waits, and again when the model is another one.
 pub fn work_loop(shared: &Shared) {
     let mut done: Option<(u64, Arc<Cover>)> = None;
     loop {
@@ -289,8 +289,11 @@ pub fn work_loop(shared: &Shared) {
                 }
                 let j = &mut state.joining;
                 let waits = (!j.on || j.still) && j.adding.is_none();
+                if !waits || !(j.checking || j.advising) {
+                    j.put_away();
+                }
                 let due = match (&j.cover, &j.model) {
-                    (Some(cover), Some(model)) if waits && model.frames > 0 && !model.behind => Some((cover.clone(), model.clone())),
+                    (Some(cover), Some(model)) if model.frames > 0 && !model.behind => Some((cover.clone(), model.clone())),
                     _ => None,
                 };
                 if due.is_none() {
@@ -399,7 +402,7 @@ pub mod tests {
         let model = Model::finished(crate::mesh::Mesh { corners: Vec::new(), triangles: Vec::new() }, 1.0, Pose::default(), 1);
         let mut cover = Cover::default();
         let mut looks = |x: f64| {
-            (0..3 * ENOUGH).for_each(|_| { cover.add(&surface, &Pose { t: [x, 0.0, 0.0], ..Pose::default() }); });
+            (0..3 * ENOUGH).for_each(|_| cover.add(&surface, &Pose { t: [x, 0.0, 0.0], ..Pose::default() }));
             find(&cover, &model).advice()
         };
         // A hand that holds it still trembles.

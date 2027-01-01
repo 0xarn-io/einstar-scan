@@ -140,8 +140,6 @@ pub struct Scan {
     pub table: bool,
     /// How often and how well each place was seen.
     pub cover: Cover,
-    /// The share of what the last frame in the model pointed at that was seen often and well.
-    pub done: f64,
     /// Counts how often the scan started over by itself.
     pub run: u32,
     /// Only what lies between these distances from the scanner is used, in mm.
@@ -173,7 +171,6 @@ impl Scan {
             seen: Vec::new(),
             table: false,
             cover: Cover::default(),
-            done: 0.0,
             run: 0,
             range: RANGE,
             markers: Ticked::default(),
@@ -202,7 +199,6 @@ impl Scan {
         self.volume.spacing = spacing;
         self.volume.clear();
         self.cover.clear();
-        self.done = 0.0;
         self.frames = 0;
         self.look_away();
         self.lost = 0;
@@ -418,7 +414,7 @@ impl Scan {
         });
         let picture = balanced.as_ref().map(|rgb| Picture { size: PICTURE, rgb, camera: &self.camera });
         self.volume.blend(&self.pose, &surface.depth, &surface.facing, picture.as_ref())?;
-        self.done = self.cover.add(surface, &self.pose);
+        self.cover.add(surface, &self.pose);
         self.frames += 1;
         Ok(())
     }

@@ -45,7 +45,8 @@ pub fn state_json(s: &State) -> Value {
             "problem": j.problem,
             "resting": j.resting(),
             "hint": j.hint.map(Hint::json),
-            "thin": j.thin.as_ref().map(|t| t.json()),
+            "checking": j.checking,
+            "thin": j.thin.as_ref().filter(|_| j.checking).map(|t| t.json()),
             "spacing_mm": j.spacing,
             "next_spacing_mm": j.next_spacing,
             "range_mm": j.range,
@@ -415,6 +416,7 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
         }
         "/brightness" => ("scanner.brightness", json!({ "steps": query.parse::<i64>().ok() })),
         "/color" => ("scanner.color_light", json!({ "on": query == "on" })),
+        "/check" => ("scan.check", json!({ "on": query == "on" })),
         "/sounds" => ("scan.sounds", json!({ "on": query == "on" })),
         "/stop" => ("scanner.stop", json!({})),
         "/calibrate/check" => {

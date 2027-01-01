@@ -69,6 +69,7 @@ const MASTERS: &[(&str, &str)] = &[
     ("dots", "<circle cx='12' cy='32' r='5' fill='L'/><circle cx='32' cy='32' r='5' fill='L'/><circle cx='52' cy='32' r='5' fill='L'/>"),
     ("chevron", "<path d='M14 24L32 42L50 24' %/>"),
     ("chevron_right", "<path d='M24 14L42 32L24 50' %/>"),
+    ("gaps", "<path d='M6 20L32 6L58 20L58 46L32 58L6 46Z' fill='A'/><circle cx='32' cy='32' r='14' fill='O'/><circle cx='32' cy='32' r='14' stroke='Y' stroke-width='5' stroke-dasharray='8 6'/>"),
     ("zoom", "<circle cx='27' cy='27' r='17' %/><path d='M40 40L57 57' stroke='L' stroke-width='7'/>"),
     ("turn_around", "<path d='M14 20A22 22 0 1 1 10 36' %/><path d='M8 6L14 24L30 18Z' fill='L'/>"),
     ("delete", "<path d='M10 16L54 16M24 16L24 8L40 8L40 16' $/><path d='M14 20L50 20L46 58L18 58Z' fill='B'/>"),

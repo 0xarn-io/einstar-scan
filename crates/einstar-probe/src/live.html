@@ -113,7 +113,7 @@
   <div class="group"><button class="tool first" id="toggle" disabled>Start</button><button class="tool first" id="scan" disabled>Scan</button><button class="tool" id="fresh" disabled>New scan</button></div>
   <span id="lights" role="status">Connecting</span>
   <label><input type="checkbox" role="switch" id="color" checked disabled>Colour light</label>
-  <label title="Short tones while scanning: lost, found again, too near, too far, area done"><input type="checkbox" role="switch" id="sounds">Sounds</label>
+  <label title="Short tones while scanning: lost, found again, too near, too far"><input type="checkbox" role="switch" id="sounds">Sounds</label>
   <dl>
     <div><dt>Distance</dt><dd id="distance">–</dd></div>
     <div><dt>Depth found</dt><dd id="found">–</dd></div>
@@ -130,6 +130,7 @@
   <i></i>
   <button class="tool" id="back" title="Forgets the last 3 seconds of the scan" disabled>Take back 3 s</button>
   <button class="tool" id="refine" title="Finds better places for all frames of this scan together, then builds the model again with the detail chosen" disabled>Refine</button>
+  <button class="tool" id="check" aria-pressed="false" title="Tells where another pass would make the scan better" disabled>Find gaps</button>
   <i></i>
   <button class="tool" id="cut" aria-pressed="false" title="Draw around what should go" disabled>Cut</button>
   <button class="tool" id="uncut" disabled>Undo cut</button>
@@ -1242,6 +1243,9 @@ function showScan(scan) {
   $("toExstar").disabled = busy || scan.on || !scan.saved || !scan.frames;
   $("back").disabled = busy || !scan.saved || scan.frames <= TAKE_BACK;
   $("refine").disabled = busy || !scan.saved || scan.frames < 3;
+  $("check").disabled = !scan.frames || scan.on && !scan.resting || Boolean(scan.adding);
+  $("check").setAttribute("aria-pressed", String(Boolean(scan.checking)));
+  $("check").textContent = scan.checking && !scan.thin ? "Looking for gaps" : "Find gaps";
   $("cut").disabled = !model || shown;
   $("measure").disabled = !model;
   $("uncut").disabled = !scan.cuts;
@@ -1308,6 +1312,7 @@ for (const id of ["nearest", "farthest"]) $(id).addEventListener("change", async
 });
 $("back").addEventListener("click", () => send("/back?" + TAKE_BACK));
 $("refine").addEventListener("click", () => send("/refine"));
+$("check").addEventListener("click", e => send("/check?" + (e.target.getAttribute("aria-pressed") === "true" ? "off" : "on")));
 $("cancel").addEventListener("click", () => send("/cancel"));
 $("uncut").addEventListener("click", () => send("/uncut"));
 $("table").addEventListener("change", e => send("/table?" + (e.target.checked ? "remove" : "keep")));

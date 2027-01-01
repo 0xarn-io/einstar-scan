@@ -4,7 +4,7 @@ Pause and `wait {"for": "ready"}` first; otherwise you judge an old model (`read
 
 ## Where to go again: `scan.advice`
 
-After a pause it tells which places were seen only from far away, at a slant or briefly, and where holes are, the
+It looks only when asked, while the scan is paused, and tells which places were seen only from far away, at a slant or briefly, and where holes are, the
 one most worth it first. Tell the person in your own words where to go and how to hold the scanner, then
 `scan.start`. The sides are as seen from where the scanner was last. For something on a table it also says when a
 whole side was never seen; otherwise it cannot know of that, so look at the pictures, too.

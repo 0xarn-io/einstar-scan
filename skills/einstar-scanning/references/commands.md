@@ -12,7 +12,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scanner.stop` *b* | changes | Lights off. Never needs a confirmation |
 | `scanner.brightness` *b* | changes | -3 to 3 steps, for dark or bright objects |
 | `scanner.color_light` *b* | lights | White light and colours on or off; off needs no confirmation |
-| `scan.sounds` *b* | changes | Tones while scanning: lost, found again, too near, too far, area done |
+| `scan.sounds` *b* | changes | Tones while scanning: lost, found again, too near, too far |
 | `scan.start` *b* | lights | Scans, or goes on after a pause; adds to the scan that is open. With `frames` it pauses by itself at that many |
 | `scan.pause` *b* | changes | Pauses; the lights stay on |
 | `scan.new` *b* | changes | Empty scan; the old one stays saved |
@@ -28,6 +28,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `exstar.save` *b* | files | Saves the scan as a new EXStar project in a new folder; then wait for ready |
 | `scan.match` | reads | How two saved scans lie to each other, by numbered tags both saw |
 | `scan.advice` | reads | Holes and places seen badly, worst first, and what to do about them; while paused |
+| `scan.check` *b* | changes | Shows that to the person on the model, or puts it away. Only when they ask |
 | `scan.fit` | reads | How two scans of one object lie on each other, also when it was turned over; takes some seconds |
 | `scan.join` *b* | files | Makes one new scan of two and opens it, without the table; then wait for ready |
 | `scan.back` *b* | overwrites | Takes the last frames out for good |

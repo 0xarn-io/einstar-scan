@@ -103,9 +103,13 @@ pub struct Joining {
     pub still: bool,
     /// What someone who scans should know now.
     pub hint: Option<Hint>,
-    /// How well each place was seen, as of when scanning last waited.
+    /// Someone wants to see where another pass would help.
+    pub checking: bool,
+    /// An agent waits to be told that. Nobody else sees it.
+    pub advising: bool,
+    /// How well each place was seen, as of when that was asked for.
     pub cover: Option<Arc<Cover>>,
-    /// What another pass could do, while scanning waits.
+    /// What another pass could do. Only looked for when it is asked for.
     pub thin: Option<Arc<Thin>>,
     /// What was chosen about the scan that was left, and its start. It may have been chosen during
     /// a long job, and then is not in its folder yet.
@@ -161,6 +165,11 @@ impl Joining {
         self.on && self.still
     }
 
+    /// Nobody wants to know any more where another pass would help.
+    pub fn put_away(&mut self) {
+        (self.checking, self.advising, self.cover, self.thin) = (false, false, None, None);
+    }
+
     /// The mesh shows the scan as it is now.
     pub fn mesh_current(&self) -> bool {
         self.fits && self.made.as_ref().is_some_and(|m| m.cut_as(&self.finish))
@@ -191,7 +200,7 @@ impl Joining {
         }
         self.start += 1;
         (self.still, self.hint) = (false, None);
-        (self.cover, self.thin) = (None, None);
+        self.put_away();
         self.frames = 0;
         self.problem = None;
         self.table = false;
@@ -304,6 +313,7 @@ impl State {
                 self.begin();
             }
             self.joining.adding = None;
+            self.joining.put_away();
             (self.joining.on, self.joining.until) = (true, None);
             self.wanted = true;
         }
@@ -357,12 +367,12 @@ impl State {
     }
 
     /// What the light on the scanner should show: green while frames find their place, red
-    /// when they do not, blue when not scanning and for a moment when an area is done. Too near
-    /// or too far it goes to and fro between red and green.
+    /// when they do not, blue when not scanning. Too near or
+    /// too far it goes to and fro between red and green.
     pub fn signal(&self) -> Signal {
         match &self.joining {
             _ if self.desk.guiding() => self.desk.signal(),
-            j if !j.on || j.still || j.hint == Some(Hint::Done) => Signal::Blue,
+            j if !j.on || j.still => Signal::Blue,
             j if matches!(j.hint, Some(Hint::Near | Hint::Far)) => if coach::blink() { Signal::Green } else { Signal::Red },
             j if j.problem.is_some() => Signal::Red,
             _ => Signal::Green,
@@ -412,6 +422,8 @@ impl Shared {
                 problem: None,
                 still: false,
                 hint: None,
+                checking: false,
+                advising: false,
                 cover: None,
                 thin: None,
                 spacing: DETAIL,

@@ -71,8 +71,8 @@ pub struct Scan {
     pub mesh: Option<Mesh>,
     /// The scanner lies still, so the scan waits by itself.
     pub resting: bool,
-    /// What would help now, in a few words.
-    pub coach: Option<String>,
+    /// Where the scan should be better was asked for, and is shown as soon as it is found.
+    pub checking: bool,
     /// Whether the program can make one scan of this one and another.
     pub adds: bool,
     /// The other scan is being added, and the person has to say how.
@@ -122,6 +122,7 @@ pub enum Do {
     Cut,
     Uncut,
     Measure,
+    Gaps,
     Mesh,
     Add,
     Result,
@@ -186,8 +187,7 @@ impl Status {
                     triangles: count(&s["model"]["triangles"]),
                 }),
                 resting: yes(&s["resting"]),
-                // The gauge shows the distance, and the problem says when it is lost.
-                coach: text(&s["hint"]["say"]).filter(|_| s["hint"]["name"] == "done"),
+                checking: yes(&s["checking"]),
                 saves: s["saves"].as_array().map(|a| a.iter().filter_map(text).collect()),
                 thin: thin(&s["thin"]),
                 adds: s.get("adding").is_some(),
@@ -256,6 +256,7 @@ impl Status {
             Do::Back => !busy && saved && s.frames > TAKE_BACK,
             Do::Refine => !busy && saved && s.frames >= 3,
             Do::Cut => model.is_some() && !self.shown(),
+            Do::Gaps => s.frames > 0 && !busy && (!s.on || s.resting),
             Do::Measure | Do::Save => model.is_some(),
             Do::Uncut => s.cuts > 0,
             Do::Mesh => !busy && !s.on && s.make.is_some() && s.frames > 0,
@@ -316,7 +317,7 @@ impl Status {
     /// Where the scan should be better, while that is of the model one sees.
     pub fn thin(&self) -> Option<&Thin> {
         let s = &self.scan;
-        s.thin.as_ref().filter(|t| !s.on && s.model.is_some_and(|m| m.version == t.version))
+        s.thin.as_ref().filter(|t| s.checking && (!s.on || s.resting) && s.model.is_some_and(|m| m.version == t.version))
     }
 
     /// Frames are being joined but the last one did not fit.
@@ -506,18 +507,23 @@ mod tests {
     }
 
     #[test]
-    fn says_only_what_the_gauge_does_not() {
-        let said = |name: &str| state(json!({ "frames": 12, "on": true, "hint": { "name": name, "say": "So it is" } })).scan.coach;
-        assert_eq!([said("done"), said("near"), said("lost")], [Some("So it is".into()), None, None]);
+    fn looks_for_gaps_while_scanning_waits() {
+        let can = |scan| state(scan).can(Do::Gaps);
+        assert!(can(json!({ "frames": 12 })) && can(json!({ "frames": 12, "on": true, "resting": true })));
+        assert!(!can(json!({})) && !can(json!({ "frames": 12, "on": true })) && !can(json!({ "frames": 12, "job": { "what": "x", "share": 0 } })));
     }
 
     #[test]
     fn shows_thin_places_only_on_their_model() {
         let thin = json!({ "version": 4, "advice": "Go on at the back", "spots": [{ "at": [1, 2, 3], "facing": [0, 0, 1], "radius_mm": 8, "kind": "slant" }] });
-        let of = |version: u64, on: bool| state(json!({ "frames": 12, "on": on, "thin": thin, "model": { "version": version, "corners": 9, "triangles": 0 } }));
+        let of = |version: u64, on: bool| state(json!({ "frames": 12, "on": on, "checking": true, "thin": thin, "model": { "version": version, "corners": 9, "triangles": 0 } }));
         let s = of(4, false);
         assert_eq!(s.thin().map(|t| (t.advice.as_str(), t.spots[0].0.at[0], t.spots[0].1)), Some(("Go on at the back", [1.0, 2.0, 3.0], "Seen only at a slant")));
         assert!(of(5, false).thin().is_none() && of(4, true).thin().is_none());
+        // Nor unless someone asked.
+        let mut unasked = of(4, false);
+        unasked.scan.checking = false;
+        assert!(unasked.thin().is_none());
     }
 
     #[test]

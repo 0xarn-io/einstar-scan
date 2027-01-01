@@ -14,8 +14,8 @@ Version: see [CHANGELOG.md](CHANGELOG.md), or run `einstar-probe --version`.
 - **Scan.** Live pictures and depth, and a 3D model that grows as you move. The buttons and the light on
   the scanner work, too. Start, pause and go on, also with a saved scan.
 - **Guide you** without looking at the screen: short sounds and the scanner's light tell when it is lost, too
-  near or too far, and when an area is done. Put the scanner down and the scan waits. After a pause the model
-  shows where another pass would help.
+  near or too far. Put the scanner down and the scan waits. When you ask, the model shows where another pass would
+  help.
 - **Keep its place.** It follows the shape of the object, and round stickers or printed numbered tags where
   shape is not enough. It can print the tags itself; a ready sheet is [docs/tags-20mm.pdf](docs/tags-20mm.pdf).
 - **Improve.** Refine finds better places for all frames together and builds the model again, with

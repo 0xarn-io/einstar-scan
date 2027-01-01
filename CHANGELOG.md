@@ -1,5 +1,14 @@
 # Changes
 
+## 0.5.5 (1 January 2027)
+
+- Gaps and places that need another pass are looked for only when you press Find Gaps. Before, every pause and every
+  opened scan put marks on the model and a line over it. They go away with the next press, when scanning goes on, and
+  when another scan is opened.
+- "This area is done" is no longer told, neither with a sound nor with the blue light. Blue means that the scan waits.
+- For agents: `scan.check` shows the advice to the person or puts it away, and `checking` in the state says whether it
+  is shown. `scan.advice` still looks when asked, without showing anything in the window.
+
 ## 0.5.4 (1 January 2027)
 
 - Scanning over shiny paper with numbered tags keeps its place where the paper itself cannot be measured: the

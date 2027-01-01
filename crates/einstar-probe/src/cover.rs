@@ -1,5 +1,5 @@
 //! How often and how well each place of the model was seen, in small cells of space. Tells
-//! when an area is done, and where another pass would help.
+//! where another pass would help.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -80,14 +80,12 @@ impl Cover {
         *self = Cover::default();
     }
 
-    /// Counts what a depth image taken from there shows. Returns the share of what it points
-    /// at, the middle of the image, that has been seen well often enough.
-    pub fn add(&mut self, surface: &Surface, pose: &Pose) -> f64 {
+    /// Counts what a depth image taken from there shows.
+    pub fn add(&mut self, surface: &Surface, pose: &Pose) {
         self.frame += 1;
         self.last = Some(*pose);
         self.moved = self.moved.max(length(minus(pose.t, *self.first.get_or_insert(pose.t))));
         let ((w, h), [f, cx, cy]) = (surface.size, surface.lens);
-        let (mut all, mut done) = (0usize, 0usize);
         for y in (STEP / 2..h).step_by(STEP) {
             for x in (STEP / 2..w).step_by(STEP) {
                 let i = y * w + x;
@@ -108,20 +106,14 @@ impl Cover {
                     let n = mul(&pose.r, surface.normals[i].map(f64::from));
                     (0..3).for_each(|k| cell.facing[k] += n[k] as f32);
                 }
-                if (w / 4..w * 3 / 4).contains(&x) && (h / 4..h * 3 / 4).contains(&y) {
-                    all += 1;
-                    done += usize::from(cell.well >= ENOUGH);
-                    if cell.pointed != self.frame {
-                        cell.pointed = self.frame;
-                        cell.aimed = cell.aimed.saturating_add(1);
-                    }
+                // The middle of the image is what the scanner points at.
+                if (w / 4..w * 3 / 4).contains(&x) && (h / 4..h * 3 / 4).contains(&y) && cell.pointed != self.frame {
+                    cell.pointed = self.frame;
+                    cell.aimed = cell.aimed.saturating_add(1);
                 }
             }
         }
-        // A few specks are no area.
-        if all * 10 < w / 2 * h / 2 / (STEP * STEP) { 0.0 } else { done as f64 / all as f64 }
     }
-
 
     /// The middle of every cell, and what is known about it.
     pub fn cells(&self) -> impl Iterator<Item = (Vec3, &Cell)> {
@@ -153,16 +145,21 @@ mod tests {
     }
 
     #[test]
-    fn an_area_is_done_after_enough_good_looks() {
+    fn counts_good_looks() {
         let mut cover = Cover::default();
-        let shares: Vec<f64> = (0..40).map(|i| cover.add(&surface(&place(f64::from(i) * 0.1), i), &place(f64::from(i) * 0.1))).collect();
-        assert!(shares[13] == 0.0 && shares[39] > 0.6, "{shares:?}");
+        let mut add = |i: u32, at: f64| {
+            cover.add(&surface(&place(at), i), &place(at));
+            let aimed = cover.cells().filter(|(_, c)| c.pointed == cover.frame);
+            let (all, done) = aimed.fold((0, 0), |(all, done), (_, c)| (all + 1, done + usize::from(c.well >= ENOUGH)));
+            done as f64 / f64::from(all)
+        };
+        let shares: Vec<f64> = (0..40).map(|i| add(i, f64::from(i) * 0.1)).collect();
+        assert!(shares[13] == 0.0 && shares[39] > 0.5, "{shares:?}");
+        // From the other side it is new.
+        assert!(add(99, 150.0) < 0.6);
         // The table was seen from 320 mm, facing up, which is where y gets less.
         let (_, cell) = cover.cells().filter(|(p, c)| p[1].abs() < CELL && c.looks > 10).max_by_key(|c| c.1.looks).unwrap();
         assert!((150.0..420.0).contains(&cell.away) && cell.facing[1] < 0.0, "{} {:?}", cell.away, cell.facing);
-        // From the other side it is new.
-        let other = place(150.0);
-        assert!(cover.add(&surface(&other, 99), &other) < 0.6);
     }
 
     /// It is done with every frame.
@@ -170,7 +167,7 @@ mod tests {
     fn takes_little_time() {
         let (mut cover, seen) = (Cover::default(), surface(&place(0.0), 1));
         let begun = std::time::Instant::now();
-        (0..100).for_each(|i| { cover.add(&seen, &place(f64::from(i))); });
+        (0..100).for_each(|i| cover.add(&seen, &place(f64::from(i))));
         let each = begun.elapsed().as_secs_f64() * 10.0;
         println!("{each:.2} ms a frame, {} cells", cover.len());
         assert!(each < 5.0, "{each} ms");

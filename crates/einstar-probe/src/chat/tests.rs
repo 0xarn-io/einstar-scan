@@ -695,3 +695,40 @@ fn with_claude_code() {
     live.join().unwrap();
     note("ended".into());
 }
+
+#[test]
+fn a_no_is_no_fault_and_only_the_person_stops() {
+    let mut r = Rig::busy("not-a-fault");
+    let step = |r: &mut Rig, id: &str, more: Value| {
+        let mut update = json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": "mcp__einstar__call_command", "status": "in_progress", "rawInput": { "id": "scan.start" } });
+        update.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        r.news(update);
+    };
+    let ended = |text: &str| json!({ "sessionUpdate": "tool_call_update", "status": "failed", "content": [{ "type": "content", "content": { "type": "text", "text": text } }] });
+    let status = |r: &Rig| r.state()["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "tool").map(|i| i["status"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    step(&mut r, "a", json!({}));
+    let said = r.ask("/command", json!({ "id": "scan.start" }), no).unwrap_err().to_string();
+    r.news(ended(&said).as_object().unwrap().clone().into_iter().chain([("toolCallId".to_string(), json!("a"))]).collect());
+    step(&mut r, "b", json!({}));
+    r.news(ended("There is no such scan").as_object().unwrap().clone().into_iter().chain([("toolCallId".to_string(), json!("b"))]).collect());
+    assert_eq!(status(&r), ["refused", "failed"]);
+    step(&mut r, "c", json!({}));
+    r.ask("/command", json!({ "id": "scan.start" }), |r, _| r.press("stop", json!({}))).unwrap_err();
+    assert_eq!(status(&r), ["refused", "failed", "stopped"]);
+    let answers = |r: &Rig| r.state()["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "ask").map(|i| i["answer"].clone()).collect::<Vec<_>>();
+    assert_eq!(answers(&r), ["no", "gone"], "nobody said no to the second one");
+
+    // Nobody stopped this one; but lights that went off for it are told.
+    let notes = |r: &Rig| r.state()["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "note").map(|i| i["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    for lit in [false, true] {
+        let mut r = Rig::busy("signed-out");
+        if lit {
+            r.ask("/command", json!({ "id": "scan.start" }), yes).unwrap();
+        }
+        let id = r.wire.last("session/prompt")["id"].clone();
+        r.hear(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "Authentication required" } }));
+        assert_eq!(r.state()["state"], "auth");
+        assert!(!r.lit());
+        assert_eq!(notes(&r), if lit { vec!["The lights go off; what was scanned is kept."] } else { vec![] });
+    }
+}

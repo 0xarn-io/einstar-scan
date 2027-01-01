@@ -291,7 +291,7 @@ impl Joiner {
         let now = scan.spacing();
         let joined = step.problem.is_none();
         let place = joined.then(|| scan.level.after(&step.pose));
-        let (frames, table, run, done) = (scan.frames, scan.table, scan.run, scan.done);
+        let (frames, table, run) = (scan.frames, scan.table, scan.run);
         let seen = picture.as_ref().filter(|_| !markers.none()).map(|_| scan.seen.iter().map(|s| (*s, scan.board.knows(joined.then_some(&step.pose), s))).collect());
         self.seen = seen;
         self.grown |= joined;
@@ -327,7 +327,7 @@ impl Joiner {
         }
         let saved = self.saved();
         // Before the first frame there is no place to lose.
-        if let Some(cue) = self.coach.look(joined || frames == 0, coach::distance(depth, range), if joined { done } else { 0.0 }, rest::now()).filter(|_| sounds) {
+        if let Some(cue) = self.coach.look(joined || frames == 0, coach::distance(depth, range), rest::now()).filter(|_| sounds) {
             coach::play(cue);
         }
         let hint = self.coach.hint();
@@ -940,9 +940,9 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                     state = shared.lock();
                     continue;
                 }
-                if (!state.joining.on || state.joining.still) && state.joining.start == joiner.start {
+                if (state.joining.checking || state.joining.advising) && state.joining.start == joiner.start {
                     let now = joiner.scan.as_ref().filter(|s| s.frames > 0).map(|s| (joiner.start, joiner.tasks, s.run, s.frames));
-                    if now.is_some() && now != joiner.covered {
+                    if now.is_some() && (now != joiner.covered || state.joining.cover.is_none()) {
                         joiner.covered = now;
                         drop(state);
                         let cover = joiner.scan.as_ref().map(|s| Arc::new(s.cover.clone()));
@@ -1595,11 +1595,11 @@ mod tests {
         let second = shared.lock().joining.drawn().unwrap().clone();
         assert!(first.version != second.version && first.epoch != second.epoch && second.corners > 5000 && !shared.lock().joining.stands(second.version));
         // Advice is about the one scan, and the picture shows two.
-        let advised = || {
+        let advised = |asked: bool| {
             // Nobody builds the scan's own model here.
             let mut model = crate::picture::tests::plate();
             model.frames = 1;
-            shared.update(|s| (s.joining.model, s.joining.cover, s.joining.thin) = (Some(Arc::new(model)), Some(Arc::default()), None));
+            shared.update(|s| (s.joining.model, s.joining.cover, s.joining.thin, s.joining.checking) = (Some(Arc::new(model)), Some(Arc::default()), None, asked));
             std::thread::scope(|t| {
                 t.spawn(|| crate::thin::work_loop(shared));
                 let found = (0..30).any(|_| {
@@ -1610,12 +1610,15 @@ mod tests {
                 found
             })
         };
-        assert!(!advised());
+        assert!(!advised(true) && !shared.lock().joining.checking);
         shared.lock().quit = false;
         let why = crate::commands::run(&crate::commands::Env { shared, scans: &scans, off: &crate::commands::never }, "scan.advice", &json!({}), true).unwrap_err().why;
         assert!(why.contains("being added"), "{why}");
         let asking = shared.lock().joining.adding.take();
-        assert!(advised());
+        // Nor does anyone look before being asked.
+        assert!(!advised(false));
+        shared.lock().quit = false;
+        assert!(advised(true));
         shared.update(|s| (s.quit, s.joining.adding, s.joining.model) = (false, asking, None));
         // The brick is 40 mm high, whichever way both lie together.
         for m in [&first, &second] {
