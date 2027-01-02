@@ -120,7 +120,8 @@ impl Change {
         out.0
     }
 
-    fn read(data: &[u8]) -> Option<Self> {
+    /// Of a mesh with so many triangles.
+    fn read(data: &[u8], triangles: usize) -> Option<Self> {
         let mut from = In(data);
         let length = from.word()? as usize;
         let (name, rest) = from.0.split_at_checked(length)?;
@@ -128,7 +129,12 @@ impl Change {
         let name = String::from_utf8(name.to_vec()).ok()?;
         let mut gone = Vec::new();
         for [first, count] in from.lots::<2>()? {
-            gone.extend(first..first.checked_add(count)?);
+            let end = first.checked_add(count)?;
+            // Nothing that is not there can go, nor anything twice. Otherwise a few bytes could ask for all the memory.
+            if end as usize > triangles || count as usize > triangles - gone.len() {
+                return None;
+            }
+            gone.extend(first..end);
         }
         let (corners, triangles) = (from.lots::<4>()?, from.lots::<3>()?);
         let moved = from.lots::<5>()?.into_iter().map(|[i, a, b, c, d]| (i, [a, b, c, d])).collect();
@@ -202,7 +208,7 @@ impl History {
                 (sum(inside, u64::from(kind)).to_le_bytes() == check).then_some(())?;
                 if kind == EDIT {
                     let (mut corners, mut triangles) = sizes[holds];
-                    let edit = Change::read(inside).filter(|e| e.fits(&mut corners, &mut triangles))?;
+                    let edit = Change::read(inside, triangles).filter(|e| e.fits(&mut corners, &mut triangles))?;
                     history.edits.truncate(holds);
                     sizes.truncate(holds + 1);
                     history.edits.push(edit);
@@ -272,6 +278,19 @@ mod tests {
 
     fn change(name: &str, gone: &[u32]) -> Change {
         Change { name: name.into(), gone: gone.to_vec(), corners: vec![[1, 2, 3, 4]], triangles: vec![[0, 1, 10]], moved: vec![(3, [9, 8, 7, 6])] }
+    }
+
+    #[test]
+    fn no_few_bytes_ask_for_all_the_memory() {
+        let good = Change { gone: vec![1, 2, 3, 9], ..change("One", &[]) }.bytes();
+        assert!(Change::read(&good, 20).is_some() && Change::read(&good, 9).is_none());
+        // The first of the runs, 1 to 3, comes after the name and how many runs there are.
+        let at = good.windows(8).position(|w| w == [1, 0, 0, 0, 3, 0, 0, 0]).unwrap();
+        for run in [[0, u32::MAX], [0, 20], [u32::MAX, 2]] {
+            let mut bad = good.clone();
+            bad[at..at + 8].copy_from_slice(&run.map(u32::to_le_bytes).concat());
+            assert!(Change::read(&bad, 20).is_none(), "{run:?}");
+        }
     }
 
     #[test]

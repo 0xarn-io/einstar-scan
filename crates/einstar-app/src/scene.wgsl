@@ -18,6 +18,7 @@ struct All {
     line: vec4f,        // colour of the scanner's lines
     fine: vec4f,        // colours of the grid; w: how high it lies
     coarse: vec4f,
+    cut: vec4f,         // the half left out to look inside: along xyz farther than w
 }
 @group(0) @binding(0) var<uniform> scene: All;
 
@@ -49,6 +50,13 @@ struct Corner {
     @builtin(position) at: vec4f,
     @location(0) normal: vec3f,
     @location(1) color: vec3f,
+    @location(2) world: vec3f,
+}
+fn left_out(p: vec3f) -> bool { return dot(scene.cut.xyz, p) > scene.cut.w; }
+// While one looks inside, what is seen from behind has another colour.
+fn seen(in: Corner) -> vec3f {
+    let behind = any(scene.cut.xyz != vec3f(0)) && dot(in.normal, scene.back.xyz) < 0;
+    return select(in.color, mix(in.color, vec3f(0.86, 0.52, 0.3), 0.6), behind);
 }
 // How well a point was seen, from once to twenty times squarely from 300 mm.
 fn rating(seen: f32) -> vec3f {
@@ -71,7 +79,9 @@ fn unpacked(corner: vec4u) -> Corner {
     else if (mode == 5) { out.color = vec3f(vec3u(corner.z, corner.z >> 8, corner.z >> 16) & vec3u(0xff)) / 255; }
     else if (mode == 1) { out.color = lifted(vec3f(vec3u(corner.z, corner.z >> 8, corner.z >> 16) & vec3u(0xff)) / 255); }
     else { out.color = PLAIN; }
-    out.at = scene.view * scene.level * vec4f(p, 1);
+    let world = scene.level * vec4f(p, 1);
+    out.world = world.xyz;
+    out.at = scene.view * world;
     return out;
 }
 @vertex fn mesh(@location(0) corner: vec4u) -> Corner { return unpacked(corner); }
@@ -84,8 +94,9 @@ fn unpacked(corner: vec4u) -> Corner {
     return out;
 }
 @fragment fn mesh_color(in: Corner) -> @location(0) vec4f {
+    if (left_out(in.world)) { discard; }
     if (i32(scene.back.w) == 5) { return vec4f(in.color * min(0.6 + 0.45 * abs(dot(normalize(in.normal), scene.back.xyz)), 1.0), 1); }
-    return lit(in.color, normalize(in.normal));
+    return lit(seen(in), normalize(in.normal));
 }
 
 // What is chosen: the same surface in another colour, a little nearer to the eye than what it
@@ -96,7 +107,10 @@ fn unpacked(corner: vec4u) -> Corner {
     if (nearer.w > 0) { out.at.z = nearer.z / nearer.w * out.at.w; }
     return out;
 }
-@fragment fn chosen_color(in: Corner) -> @location(0) vec4f { return vec4f(lit(vec3f(0.96, 0.66, 0.22), normalize(in.normal)).rgb, 0.72); }
+@fragment fn chosen_color(in: Corner) -> @location(0) vec4f {
+    if (left_out(in.world)) { discard; }
+    return vec4f(lit(vec3f(0.96, 0.66, 0.22), normalize(in.normal)).rgb, 0.72);
+}
 
 // ---- The latest depth picture: every six vertices are one of its squares, as two triangles.
 @group(1) @binding(0) var depth: texture_2d<u32>;
@@ -260,7 +274,8 @@ fn eye_point(pixel: vec2f) -> vec3f {
         let angle = f32(i) * 2.399963 + turn * 6.2831853;
         let v = eye_point(at.xy + vec2f(cos(angle), sin(angle)) * share * size) - p;
         let far = dot(v, v);
-        let rise = dot(v, n) - 0.0025 * p.z;
+        // In a flat view the eye is far away, whatever the size of things.
+        let rise = dot(v, n) - min(0.0025 * p.z, 0.0015 * scene.grid.w);
         sum += max(rise, 0.0) / (far + 0.01 * radius * radius) * max(0.0, 1 - far / (radius * radius)) * radius;
     }
     return vec4f(clamp(1 - sum / 24 * 1.3, 0.0, 1.0));

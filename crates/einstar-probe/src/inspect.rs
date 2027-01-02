@@ -51,18 +51,7 @@ pub struct Dimension {
     pub wanted: Option<Wanted>,
 }
 
-/// A table for a page, each cell as it is to be read, with its unit.
-#[allow(dead_code, reason = "the report does not print them yet")]
-#[derive(Clone, Debug, PartialEq)]
-pub struct Table {
-    pub title: String,
-    pub head: Vec<String>,
-    /// With whether it is as it should be, which the page says in a column of its own. None
-    /// where that was not asked, or cannot be told.
-    pub rows: Vec<(Vec<String>, Option<bool>)>,
-    /// To be read with it.
-    pub note: String,
-}
+pub use crate::report::Table;
 
 /// All that is measured on a scan.
 #[derive(Clone, Default)]
@@ -220,7 +209,6 @@ impl Kept {
 
     /// The same for a page to print: the dimensions, and the shapes they are of. Without what
     /// there is none of. Only signs that the fonts of a PDF have.
-    #[allow(dead_code, reason = "the report does not print them yet")]
     pub fn tables(&self, level: &Pose) -> Vec<Table> {
         let first = |word: &str| word.chars().take(1).flat_map(char::to_uppercase).chain(word.chars().skip(1)).collect::<String>();
         let heads = |all: &[&str]| all.iter().map(|h| h.to_string()).collect::<Vec<_>>();
@@ -300,6 +288,10 @@ impl Kept {
             let shapes = v["shapes"].as_array()?.iter().map(Shape::read).collect::<Option<Vec<_>>>()?;
             // A file from before there were dimensions has none.
             let dimensions = v["dimensions"].as_array().into_iter().flatten().map(Dimension::read).collect::<Option<Vec<_>>>()?;
+            // Each is worked out again and again, so more than can be made here would stop everything.
+            if shapes.len() > MOST || dimensions.len() > MOST || dimensions.iter().any(|d| d.of.len() > 2) {
+                return None;
+            }
             Some(Kept { version: 1, of: None, next: v["next"].as_u64()?, shapes, dimensions })
         };
         match serde_json::from_slice(&text).ok().and_then(read) {
@@ -369,5 +361,23 @@ impl Kept {
 
     pub fn told(&self, m: &Model) -> Value {
         json!({ "version": self.version, "current": self.current(m), "shapes": self.shapes.iter().map(|s| s.json(&m.level)).collect::<Vec<_>>(), "dimensions": self.dimensions.iter().map(|d| self.told_of(d, &m.level)).collect::<Vec<_>>() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn more_than_can_be_made_here_is_put_aside() {
+        let dir = std::env::temp_dir().join(format!("einstar-inspect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = |of: usize| json!({ "id": 1, "name": "D", "what": "diameter", "of": vec![1; of], "nominal": null, "limits": null });
+        for (dimensions, good) in [(vec![one(1); MOST], true), (vec![one(1); MOST + 1], false), (vec![one(3)], false)] {
+            std::fs::write(dir.join(FILE), json!({ "next": 2, "shapes": [], "dimensions": dimensions }).to_string()).unwrap();
+            assert_eq!(Kept::load(&dir).is_ok(), good);
+            assert_eq!(dir.join(FILES[2]).exists(), !good);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

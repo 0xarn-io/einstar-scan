@@ -50,6 +50,8 @@ pub struct Project {
     pub name: String,
     pub title: String,
     pub scans: Vec<Scan>,
+    /// The last step with the places of its scans, if it can be taken back.
+    undo: Option<String>,
 }
 
 impl Project {
@@ -90,6 +92,11 @@ fn waits(status: &Status, working: bool) -> Option<&'static str> {
     }
 }
 
+/// The question how two scans fit together is open.
+fn asks(status: &Status) -> Option<&'static str> {
+    status.scan.adding.as_ref().map(|_| "Finish or leave adding the other scan first")
+}
+
 /// How a scan was put in place, in a few words.
 fn place(v: &Value) -> Option<String> {
     let apart = v["apart_mm"].as_f64().unwrap_or(0.0);
@@ -111,7 +118,7 @@ impl List {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let scans = |v: &Value| v.as_array().into_iter().flatten().map(|s| Scan { name: text(&s["name"]), title: s["title"].as_str().map(String::from), bytes: s["bytes"].as_f64().unwrap_or(0.0), hidden: s["hidden"] == true, copy_of: s["copy_of"].as_str().map(String::from), place: place(&s["place"]), mesh: s["mesh"].as_f64() }).collect();
         List {
-            projects: v["projects"].as_array().into_iter().flatten().map(|p| Project { name: text(&p["name"]), title: text(&p["title"]), scans: scans(&p["scans"]) }).collect(),
+            projects: v["projects"].as_array().into_iter().flatten().map(|p| Project { name: text(&p["name"]), title: text(&p["title"]), scans: scans(&p["scans"]), undo: p["undo"].as_str().map(String::from) }).collect(),
             alone: scans(&v["scans"]),
             free: v["free"].as_f64(),
         }
@@ -143,6 +150,8 @@ pub struct Out {
     pub act: Option<&'static str>,
     /// The points or the mesh of the open scan were pressed.
     pub show: Option<Show>,
+    /// A project or a scan to be saved as a file, as the command takes it, and its title.
+    pub save: Option<(Value, String)>,
 }
 
 /// What of a scan is to be seen.
@@ -178,6 +187,8 @@ pub struct Tree {
     /// How often the list is still being read, and whether it was.
     reading: usize,
     read: bool,
+    /// It could not be read.
+    again: bool,
     /// What the list was asked for last: it is read again when this changes.
     known: Option<(u64, Option<String>, Option<String>)>,
     news: (Sender<News>, Receiver<News>),
@@ -234,6 +245,7 @@ impl Tree {
             list: List::default(),
             reading: 0,
             read: false,
+            again: false,
             known: None,
             news: channel(),
             working: false,
@@ -315,7 +327,7 @@ impl Tree {
         let project = self.list.projects.iter().find(|p| Some(&p.name) == status.scan.project.as_ref()).filter(|p| p.scans.len() > 1);
         let project = project.ok_or("Open a project with at least two scans first")?;
         let next = project.next(status.scan.saved.as_ref().map(|s| s.0.as_str())).ok_or("All scans of this project are in place")?;
-        waits(status, self.working).map_or(Ok(next), Err)
+        asks(status).or(waits(status, self.working)).map_or(Ok(next), Err)
     }
 
     /// Finds where that one lies.
@@ -331,7 +343,17 @@ impl Tree {
         if placed < 3 {
             return Err("Put at least three scans of the project in place first");
         }
-        waits(status, self.working).map_or(Ok(()), Err)
+        asks(status).or(waits(status, self.working)).map_or(Ok(()), Err)
+    }
+
+    /// The last step with the places in the open project, and why it cannot be taken back now.
+    pub fn undoes(&self, status: &Status) -> Option<(&str, Option<&'static str>)> {
+        let project = self.list.projects.iter().find(|p| Some(&p.name) == status.scan.project.as_ref())?;
+        Some((project.undo.as_deref()?, asks(status).or(waits(status, self.working))))
+    }
+
+    pub fn undo(&mut self, ctx: &Context) {
+        self.run(ctx, vec![("project.undo", json!({}))]);
     }
 
     pub fn settle(&mut self, ctx: &Context) {
@@ -373,8 +395,9 @@ impl Tree {
             match news {
                 News::List(list) => {
                     self.reading -= 1;
-                    if let Some(list) = list {
-                        (self.list, self.read) = (list, true);
+                    match list {
+                        Some(list) => (self.list, self.read) = (list, true),
+                        None => self.again = true,
                     }
                 }
                 News::Done(done) => {
@@ -384,13 +407,16 @@ impl Tree {
             }
         }
         let now = (status.listed, status.scan.project.clone(), status.scan.saved.as_ref().map(|s| s.0.clone()));
-        if self.known.as_ref() != Some(&now) {
+        if self.known.as_ref() != Some(&now) || std::mem::take(&mut self.again) {
             self.known = Some(now);
             self.reading += 1;
             let (host, news, ctx) = (self.host.clone(), self.news.0.clone(), ctx.clone());
             // The disk may be asleep.
             std::thread::spawn(move || {
                 let list = host.command("project.list", &json!({})).ok();
+                if list.is_none() {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
                 _ = news.send(News::List(list.as_ref().map(List::read)));
                 ctx.request_repaint();
             });
@@ -420,7 +446,7 @@ impl Tree {
             status.some().then(|| Scan { name: open.unwrap_or_default().into(), title, bytes: 0.0, hidden: false, copy_of: None, place: None, mesh: None })
         });
         // Scans only come and go while nothing works on them.
-        let waits = waits(status, self.working);
+        let waits = asks(status).or(waits(status, self.working));
         let (rests, why) = (waits.is_none(), waits.unwrap_or_default());
         let mut events = Vec::new();
         let (mut begin, mut bring, mut gather, mut fresh, mut put) = (false, false, false, false, None);
@@ -442,7 +468,7 @@ impl Tree {
                 }
             });
         } else if let Some(scan) = &alone {
-            events = self.row_alone(ui, scan, status);
+            events = self.row_alone(ui, scan, status, why);
             ui.add_space(t.space_6);
             if scan.bytes > 0.0 {
                 ui_kit::status_line(ui, "This scan is in no project. A project puts several scans together, such as the parts of something big.", StatusTone::Dim);
@@ -467,6 +493,11 @@ impl Tree {
         self.bringing |= bring;
         let scans = project.as_ref().map_or(alone.as_slice(), |p| &p.scans);
         for event in events {
+            if let Event::Action { id: which, action, .. } = &event && action == "save file" {
+                let scan = scans.iter().find(|s| id(&s.name) == *which).map(|s| (json!({ "scan": s.name }), s.title()));
+                out.save = scan.or_else(|| project.as_ref().map(|p| (json!({ "project": p.name }), p.title.clone())));
+                continue;
+            }
             if let Some(to) = self.pressed(&ctx, event, project.as_ref(), scans) {
                 out.show = Some(to);
             }
@@ -475,10 +506,11 @@ impl Tree {
     }
 
     /// The open scan, when it is in no project.
-    fn row_alone(&mut self, ui: &mut Ui, scan: &Scan, status: &Status) -> Vec<Event> {
+    fn row_alone(&mut self, ui: &mut Ui, scan: &Scan, status: &Status, why: &str) -> Vec<Event> {
         let (top, title, tip, saved) = (id(&scan.name), scan.title(), size(scan.bytes), scan.bytes > 0.0);
         let (unfolded, selected) = (self.folds.get(&top).copied().unwrap_or(true), self.selected);
-        let menu = || vec![Item::action("rename", "Rename", "").on_if(saved)];
+        let why = if saved { why } else { "Nothing is saved yet" };
+        let menu = || vec![Item::action("rename", "Rename", "").on_if(saved), Item::action("save file", "Save as a file\u{2026}", "save").off_because(Some(why.to_string()).filter(|w| !w.is_empty()))];
         let browser = Browser::new(&mut self.rows, Style::default(), top).scroll(false).keyboard(true);
         let shown = browser.show(ui, |rows| {
             let row = Row { fold: Some(unfolded), icon: "scan", label: &title, name: true, selected: selected == Some(top), tip: saved.then_some(&*tip), ..Row::default() };
@@ -504,9 +536,13 @@ impl Tree {
                 open.is_none().then_some("Open one of its scans first")
             };
             let to_exstar = Item::action("project to exstar", "Save for EXStar\u{2026}", "save").off_because(why_not.map(String::from));
+            let empty = project.scans.is_empty().then_some("There is no scan in it yet");
+            let save = Item::action("save file", "Save project as\u{2026}", "save").off_because((!rests).then_some(why).or(empty).map(String::from));
             let few = (project.placed() < 3).then(|| "Put at least three of its scans in place first".to_string());
             let settle = entry("settle", "Fit all together", "").off_because(few);
-            vec![Item::action("rename", "Rename", ""), entry("close project", "Close project", ""), settle, to_exstar, Item::sep(), danger]
+            let undo = project.undo.as_ref().map(|step| entry("undo", &format!("Undo: {step}"), "undo"));
+            let first = [Item::action("rename", "Rename", ""), entry("close project", "Close project", ""), settle];
+            first.into_iter().chain(undo).chain([save, to_exstar, Item::sep(), danger]).collect()
         };
         let (folded, selected, folds) = (self.folded, self.selected, &self.folds);
         let browser = Browser::new(&mut self.rows, Style::default(), top).scroll(false).keyboard(true);
@@ -526,7 +562,7 @@ impl Tree {
                         let ways = vec![entry("place", "The surest way", ""), entry("place tags", "By numbered tags", ""), entry("place stickers", "By plain stickers", ""), entry("place surfaces", "By the surfaces", "")];
                         Item::submenu("ways", "Put in place", "", ways).on_if(rests && project.scans.len() > 1)
                     };
-                    vec![entry("open", "Open", "").on_if(rests && !here), lies, Item::action("rename", "Rename", ""), Item::sep(), Item { danger: true, ..entry("delete", label, "delete") }]
+                    vec![entry("open", "Open", "").on_if(rests && !here), lies, Item::action("rename", "Rename", ""), entry("save file", "Save as a file\u{2026}", "save"), Item::sep(), Item { danger: true, ..entry("delete", label, "delete") }]
                 };
                 let lies = match &scan.place {
                     Some(how) => format!(". {how}"),
@@ -593,6 +629,7 @@ impl Tree {
             Event::Action { id: which, action, .. } => match (action.as_str(), scan(which)) {
                 ("rename", _) => self.rows.request_rename(which),
                 ("settle", _) => self.settle(ctx),
+                ("undo", _) => self.undo(ctx),
                 ("close project", _) => self.run(ctx, vec![("project.close", json!({}))]),
                 ("project to exstar", _) => self.to_exstar(ctx, project),
                 ("delete project", _) => self.asking = project.cloned().map(Ask::DeleteProject),

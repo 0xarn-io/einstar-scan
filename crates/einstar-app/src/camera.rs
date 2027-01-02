@@ -55,6 +55,9 @@ pub const HOME_LIVE: (f64, f64) = (-0.3, 0.2);
 pub const TOP: f64 = PI / 2.0 - 1e-4;
 /// Closest and farthest the eye may be from what it looks at.
 const DISTANCE: std::ops::RangeInclusive<f64> = 8.0..=5000.0;
+/// A flat view is one from so many times as far away, through a lens as much longer. What lies as far
+/// behind the middle as the view is high looks a third of a percent smaller then.
+const LONG: f64 = 200.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Axes {
@@ -102,6 +105,8 @@ pub struct Camera {
     pub roll: f64,
     pub distance: f64,
     pub held: Option<Held>,
+    /// Without perspective, as a drawing. The scanner's own view always has it.
+    pub flat: bool,
 }
 
 /// What the scanner's own view needs to know.
@@ -120,7 +125,7 @@ pub struct Sight<'a> {
 
 impl Camera {
     pub fn new() -> Self {
-        Camera { target: [0.0, 300.0, 0.0], yaw: HOME.0, pitch: HOME.1, roll: 0.0, distance: 600.0, held: None }
+        Camera { target: [0.0, 300.0, 0.0], yaw: HOME.0, pitch: HOME.1, roll: 0.0, distance: 600.0, held: None, flat: false }
     }
 
     pub fn axes(&self) -> Axes {
@@ -192,14 +197,24 @@ impl Camera {
         to
     }
 
+    fn is_flat(&self) -> bool {
+        self.flat && self.held.is_none()
+    }
+
+    /// How far the eye is from what it looks at.
+    pub fn away(&self) -> f64 {
+        if self.is_flat() { self.distance * LONG } else { self.distance }
+    }
+
     pub fn eye(&self) -> V3 {
-        add(self.target, self.axes().back, self.distance)
+        add(self.target, self.axes().back, self.away())
     }
 
     /// Half the width and height of the view at distance 1, for its width over its height.
     pub fn slope(&self, aspect: f64) -> [f64; 2] {
         let t = match self.held {
             Some(h) => h.half[1].max(h.half[0] / aspect) * 1.08,
+            None if self.flat => (FOV / 2.0).tan() / LONG,
             None => (FOV / 2.0).tan(),
         };
         [t * aspect, t]
@@ -207,7 +222,8 @@ impl Camera {
 
     /// The nearest and farthest distance that is drawn.
     pub fn clip(&self) -> [f64; 2] {
-        [self.distance * 0.02, self.distance * 20.0 + 1000.0]
+        let far = self.distance * 20.0 + 1000.0;
+        if self.is_flat() { [self.away() - far, self.away() + far] } else { [self.distance * 0.02, far] }
     }
 
     /// From the world to the picture, −1 to 1 across and up. Depth runs from 1 at the nearest
@@ -251,9 +267,17 @@ impl Camera {
     /// parts of the view's height, y down.
     pub fn pan(&mut self, dx: f64, dy: f64, gripped: V3) {
         let a = self.axes();
-        let away = (self.distance - dot(add(gripped, self.target, -1.0), a.back)).max(self.distance * 0.02);
+        let away = (self.away() - dot(add(gripped, self.target, -1.0), a.back)).max(self.distance * 0.02);
         let size = 2.0 * self.slope(1.0)[1] * away;
         self.target = add(add(self.target, a.right, -dx * size), a.up, dy * size);
+    }
+
+    /// The point as far away as the one it looks at, but so much beside the middle of the picture,
+    /// to the right and down in parts of its height.
+    pub fn amid(&self, [right, down]: [f64; 2]) -> V3 {
+        let mut there = *self;
+        there.pan(-right, -down, self.target);
+        there.target
     }
 
     /// Comes closer to a point, or goes away from it.
@@ -273,13 +297,13 @@ impl Camera {
 
     /// Looks at a ball so that all of it is in the picture.
     pub fn framed((yaw, pitch): (f64, f64), middle: V3, radius: f64, aspect: f64) -> Self {
-        Camera { target: middle, yaw, pitch, roll: 0.0, distance: radius / (FOV / 2.0).sin() * (1.0 / aspect).max(1.0) * 0.95, held: None }
+        Camera { target: middle, yaw, pitch, roll: 0.0, distance: radius / (FOV / 2.0).sin() * (1.0 / aspect).max(1.0) * 0.95, held: None, flat: false }
     }
 
     /// Looks at a point so that `width` mm fit across.
     pub fn at_spot((yaw, pitch): (f64, f64), spot: V3, width: f64, aspect: f64) -> Self {
         let distance = width / 2.0 / ((FOV / 2.0).tan() * aspect);
-        Camera { target: spot, yaw, pitch, roll: 0.0, distance: distance.clamp(*DISTANCE.start(), *DISTANCE.end()), held: None }
+        Camera { target: spot, yaw, pitch, roll: 0.0, distance: distance.clamp(*DISTANCE.start(), *DISTANCE.end()), held: None, flat: false }
     }
 
     /// Leaves the scanner's view, staying where it was but upright.
@@ -320,7 +344,7 @@ impl Camera {
         let over = (1.0 - along * along).sqrt();
         let half = [(along * w + over * h) / 2.0 / s.f, (over * w + along * h) / 2.0 / s.f];
         let axes = Axes { right, up: cross(b, right), back: b };
-        *self = Camera { target: add(e, b, -distance), distance, held: Some(Held { axes, half }), yaw: 0.0, pitch: 0.0, roll: 0.0 };
+        *self = Camera { target: add(e, b, -distance), distance, held: Some(Held { axes, half }), yaw: 0.0, pitch: 0.0, roll: 0.0, flat: self.flat };
         length(add(eye, e, -1.0)) > 0.1 || dot(b, back) < 0.999_999
     }
 }
@@ -374,6 +398,7 @@ impl Move {
             roll: 0.0,
             distance: a.distance * (b.distance / a.distance).powf(k),
             held: None,
+            flat: b.flat,
         };
         if let Some((axis, angle)) = self.whole {
             camera.set_axes(&a.axes().turned(axis, angle * k));
@@ -406,12 +431,33 @@ mod tests {
 
     #[test]
     fn a_point_in_the_picture_is_found_again() {
-        let c = Camera { target: [10.0, -20.0, 30.0], yaw: 0.7, pitch: 0.4, roll: 0.3, distance: 250.0, held: None };
+        let c = Camera { target: [10.0, -20.0, 30.0], yaw: 0.7, pitch: 0.4, roll: 0.3, distance: 250.0, held: None, flat: false };
         let p = c.along([0.3, -0.6], 180.0, 1.5);
         let s = on_screen(&c, p, 1.5);
         near(&s[..2], &[0.3, -0.6]);
         near(&[c.depth(s[2]).unwrap()], &[180.0]);
         assert_eq!(c.depth(0.0), None);
+    }
+
+    #[test]
+    fn a_flat_view_shows_equal_lengths_equally_long() {
+        let c = Camera { flat: true, ..Camera::new() };
+        let long = |c: &Camera, back: f64| {
+            let p = add(c.target, c.axes().back, back);
+            on_screen(c, add(p, c.axes().right, 100.0), 1.5)[0] - on_screen(c, p, 1.5)[0]
+        };
+        assert!((long(&c, 200.0) / long(&c, -200.0) - 1.0).abs() < 0.005);
+        // As large as with perspective in the middle.
+        near(&[long(&c, 0.0)], &[long(&Camera { flat: false, ..c }, 0.0)]);
+        let p = c.along([0.3, -0.6], c.away() - 50.0, 1.5);
+        let s = on_screen(&c, p, 1.5);
+        near(&s[..2], &[0.3, -0.6]);
+        assert!((c.depth(s[2]).unwrap() - c.away() + 50.0).abs() < 1e-6 && (dot(add(p, c.target, -1.0), c.axes().back) - 50.0).abs() < 1e-6);
+        // At both ends of the wheel what is there is drawn.
+        for distance in [8.0, 5000.0] {
+            let [n, f] = Camera { distance, ..c }.clip();
+            assert!(n > 0.0 && n < distance * (LONG - 1.0) && f > distance * (LONG + 1.0));
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::calibration::Vec3;
 use crate::depth::cores;
 use crate::mesh::{direction, position, Mesh};
+use crate::picture::{base64, from_base64};
 use crate::planes::cross;
 use crate::stray::Places;
 use crate::track::Pose;
@@ -68,6 +69,142 @@ pub struct Outline {
     /// From the levelled space to the screen, -1 to 1 both ways; column by column.
     view: [f64; 16],
     outline: Vec<[f64; 2]>,
+    /// Only what was seen there goes, not what lies behind it.
+    front: Option<Front>,
+}
+
+/// How far the surface went that was seen when an outline was drawn: squares laid over the outline,
+/// each with a depth. It is found once, so that the cut stays the same however the scan grows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Front {
+    /// Where the squares begin in the picture, and how large they are.
+    from: [f64; 2],
+    square: [f64; 2],
+    size: [usize; 2],
+    /// Depths in mm: the least, and how much each step is. `NOTHING` where nothing was seen.
+    least: f64,
+    step: f64,
+    steps: Arc<Vec<u16>>,
+    /// What was left out to look inside was not seen either: what lies farther along the first
+    /// three than the last.
+    open: Option<[f64; 4]>,
+}
+
+/// A depth in mm along the way one looks, for any view. Pictures without perspective do not hold it;
+/// then it is square to right and up.
+fn sight(m: &[f64; 16]) -> [f64; 4] {
+    let row = |k: usize| [m[k], m[4 + k], m[8 + k]];
+    let (way, from) = if length(row(3)) > 1e-12 { (row(3), m[15]) } else { (cross(row(1), row(0)), 0.0) };
+    let long = length(way);
+    [way[0] / long, way[1] / long, way[2] / long, from / long]
+}
+
+impl Front {
+    /// Most squares along each side.
+    const MOST: usize = 128;
+    const NOTHING: u16 = u16::MAX;
+
+    /// None if nothing of the model is there. `all` are its points in the levelled space, `apart`
+    /// how far they are from each other.
+    fn new<I: ParallelIterator<Item = Vec3>>(view: &[f64; 16], outline: &[[f64; 2]], all: impl Fn() -> I, apart: f64, open: Option<[f64; 4]>) -> Option<Self> {
+        let end = |pick: fn(f64, f64) -> f64, k: usize| outline.iter().map(|p| p[k].clamp(-4.0, 4.0)).reduce(pick).unwrap_or(0.0);
+        let (low, high) = ([0, 1].map(|k| end(f64::min, k)), [0, 1].map(|k| end(f64::max, k)));
+        let (sight, wide) = (sight(view), [0, 1].map(|k| high[k] - low[k]));
+        if !sight.iter().all(|v| v.is_finite()) || wide.iter().any(|w| *w <= 0.0) {
+            return None;
+        }
+        // Where a point is in the picture, in parts of the outline's box, how deep, and its `w`.
+        let there = |p: Vec3| {
+            let (x, y, w) = on_picture(view, p)?;
+            let part = [(x - low[0]) / wide[0], (y - low[1]) / wide[1]];
+            let seen = part.iter().all(|v| (0.0..1.0).contains(v)) && !beyond(open, p);
+            seen.then(|| (part, dot([sight[0], sight[1], sight[2]], p) + sight[3], w))
+        };
+        let (count, sum) = all().filter_map(|p| there(p)).map(|t| (1_u64, t.2)).reduce(|| (0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+        if count == 0 {
+            return None;
+        }
+        let w = sum / count as f64;
+        // How many mm go across the box, and squares that several points fall into.
+        let mm = [0, 1].map(|k| wide[k] * w / length([view[k], view[4 + k], view[8 + k]]));
+        let size = mm.map(|mm| ((mm / (2.5 * apart)) as usize).clamp(1, Self::MOST));
+        let square = (mm[0] / size[0] as f64).max(mm[1] / size[1] as f64);
+        let [columns, rows] = size;
+        let nearest = all()
+            .filter_map(|p| there(p))
+            .fold(|| vec![f64::INFINITY; columns * rows], |mut near, (part, depth, _)| {
+                let at = (part[1] * rows as f64) as usize * columns + (part[0] * columns as f64) as usize;
+                near[at] = near[at].min(depth);
+                near
+            })
+            .reduce(|| vec![f64::INFINITY; columns * rows], |a, b| a.iter().zip(&b).map(|(a, b)| a.min(*b)).collect());
+        let around = |near: &[f64], at: usize| -> Vec<f64> {
+            let (x, y) = (at % columns, at / columns);
+            let (xs, ys) = (x.saturating_sub(1)..(x + 2).min(columns), y.saturating_sub(1)..(y + 2).min(rows));
+            ys.flat_map(|y| xs.clone().map(move |x| y * columns + x)).filter(|k| *k != at).map(|k| near[k]).collect()
+        };
+        // A gap between the points is no window to what lies behind them.
+        let closed: Vec<f64> = (0..nearest.len())
+            .map(|at| {
+                let mut nearer: Vec<f64> = around(&nearest, at).into_iter().filter(|n| *n < nearest[at] - 4.0 * square).collect();
+                nearer.sort_by(f64::total_cmp);
+                if nearer.len() > 4 { nearer[nearer.len() / 2] } else { nearest[at] }
+            })
+            .collect();
+        // As deep as the surface goes on within a square, more where it leans.
+        let limits: Vec<f64> = (0..closed.len())
+            .map(|at| {
+                let lean = around(&closed, at).into_iter().map(|n| n - closed[at]).filter(|d| *d <= 8.0 * square).fold(0.0, f64::max);
+                closed[at] + 2.0 * square + 2.0 * apart + lean
+            })
+            .collect();
+        let of = |pick: fn(f64, f64) -> f64| limits.iter().copied().filter(|l| l.is_finite()).reduce(pick);
+        let least = of(f64::min)?;
+        let step = ((of(f64::max)? - least) / f64::from(Self::NOTHING - 1)).max(0.01);
+        let steps = limits.iter().map(|l| if l.is_finite() { (((l - least) / step).round() as u16).min(Self::NOTHING - 1) } else { Self::NOTHING }).collect();
+        Some(Front { from: low, square: [wide[0] / columns as f64, wide[1] / rows as f64], size, least, step, steps: Arc::new(steps), open })
+    }
+
+    /// It was seen, or lies so little behind that it belongs to what was.
+    fn shows(&self, view: &[f64; 16], x: f64, y: f64, p: Vec3) -> bool {
+        let at = [(x - self.from[0]) / self.square[0], (y - self.from[1]) / self.square[1]];
+        if at[0] < 0.0 || at[1] < 0.0 || at[0] >= self.size[0] as f64 || at[1] >= self.size[1] as f64 || beyond(self.open, p) {
+            return false;
+        }
+        let steps = self.steps[at[1] as usize * self.size[0] + at[0] as usize];
+        let s = sight(view);
+        steps != Self::NOTHING && dot([s[0], s[1], s[2]], p) + s[3] <= self.least + f64::from(steps) * self.step
+    }
+
+    fn json(&self) -> Value {
+        let bytes: Vec<u8> = self.steps.iter().flat_map(|s| s.to_le_bytes()).collect();
+        json!({ "from": self.from, "square": self.square, "size": self.size, "least": self.least, "step": self.step, "steps": base64(&bytes), "open": self.open })
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        let front = Front {
+            from: serde_json::from_value(v["from"].clone()).ok()?,
+            square: serde_json::from_value(v["square"].clone()).ok()?,
+            size: serde_json::from_value(v["size"].clone()).ok()?,
+            least: v["least"].as_f64()?,
+            step: v["step"].as_f64()?,
+            steps: Arc::new(from_base64(v["steps"].as_str()?)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()),
+            open: serde_json::from_value(v["open"].clone()).ok()?,
+        };
+        let good = front.size.iter().all(|n| (1..=Self::MOST).contains(n)) && front.steps.len() == front.size[0] * front.size[1] && front.square.iter().all(|s| *s > 0.0);
+        good.then_some(front)
+    }
+}
+
+fn beyond(open: Option<[f64; 4]>, p: Vec3) -> bool {
+    open.is_some_and(|[x, y, z, most]| dot([x, y, z], p) > most)
+}
+
+/// Where a point is in a picture, and its `w`; None behind the eye.
+fn on_picture(m: &[f64; 16], p: Vec3) -> Option<(f64, f64, f64)> {
+    let at = |row: usize| m[row] * p[0] + m[4 + row] * p[1] + m[8 + row] * p[2] + m[12 + row];
+    let w = at(3);
+    (w > 0.0).then(|| (at(0) / w, at(1) / w, w))
 }
 
 impl Cut {
@@ -81,7 +218,15 @@ impl Cut {
         if outline.len() % 2 != 0 || !(3..=Self::MOST_POINTS).contains(&points) || view.iter().chain(outline).any(|v| !v.is_finite()) {
             return None;
         }
-        Some(Cut::Outline(Outline { view: view.try_into().ok()?, outline: outline.chunks_exact(2).map(|p| [p[0], p[1]]).collect() }))
+        Some(Cut::Outline(Outline { view: view.try_into().ok()?, outline: outline.chunks_exact(2).map(|p| [p[0], p[1]]).collect(), front: None }))
+    }
+
+    /// Cuts away only what of a model is seen in that view, and leaves what lies behind it. None if
+    /// nothing of it is there. What lies farther along `open` than its last number is not looked at.
+    pub fn seen<I: ParallelIterator<Item = Vec3>>(self, all: impl Fn() -> I, apart: f64, open: Option<[f64; 4]>) -> Option<Self> {
+        let Cut::Outline(mut cut) = self else { return None };
+        cut.front = Some(Front::new(&cut.view, &cut.outline, all, apart, open)?);
+        Some(Cut::Outline(cut))
     }
 
     /// Cuts away everything outside of the outline instead. None if it has too many corners.
@@ -105,7 +250,10 @@ impl Cut {
 
     fn json(&self) -> Value {
         match self {
-            Cut::Outline(cut) => json!({ "view": cut.view, "outline": cut.outline }),
+            Cut::Outline(cut) => match &cut.front {
+                None => json!({ "view": cut.view, "outline": cut.outline }),
+                Some(front) => json!({ "view": cut.view, "outline": cut.outline, "front": front.json() }),
+            },
             Cut::Pieces(places) => json!({ "pieces": places.json() }),
             Cut::Strokes(all) => json!({ "strokes": all.iter().map(|s| json!({ "radius": s.radius, "line": s.line })).collect::<Vec<_>>() }),
         }
@@ -114,13 +262,7 @@ impl Cut {
 
 impl Outline {
     fn hides(&self, p: Vec3) -> bool {
-        let m = &self.view;
-        let at = |row: usize| m[row] * p[0] + m[4 + row] * p[1] + m[8 + row] * p[2] + m[12 + row];
-        let w = at(3);
-        if w <= 0.0 {
-            return false;
-        }
-        let (x, y) = (at(0) / w, at(1) / w);
+        let Some((x, y, _)) = on_picture(&self.view, p) else { return false };
         let mut inside = false;
         let mut b = self.outline[self.outline.len() - 1];
         for &a in &self.outline {
@@ -129,7 +271,7 @@ impl Outline {
             }
             b = a;
         }
-        inside
+        inside && self.front.as_ref().is_none_or(|f| f.shows(&self.view, x, y, p))
     }
 }
 
@@ -190,11 +332,19 @@ impl Finish {
             let one = |s: &Value| Stroke::new(s["radius"].as_f64()?, numbers(&s["line"]).chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect());
             Some(Cut::Strokes(v.as_array()?.iter().map(one).collect::<Option<_>>()?))
         };
+        let outline = |v: &Value| -> Option<Cut> {
+            let Cut::Outline(mut cut) = Cut::new(&numbers(&v["view"]), &numbers(&v["outline"]))? else { return None };
+            if !v["front"].is_null() {
+                // Without it, more would go than was meant.
+                cut.front = Some(Front::from_json(&v["front"])?);
+            }
+            Some(Cut::Outline(cut))
+        };
         Finish {
             no_table: v["no_table"] == true,
             holes: v["holes"].as_str().and_then(Holes::named).unwrap_or_default(),
             points: v["points"] == true,
-            cuts: v["cuts"].as_array().into_iter().flatten().filter_map(|c| if c["strokes"].is_array() { strokes(&c["strokes"]) } else if c["pieces"].is_object() { Places::from_json(&c["pieces"]).map(|p| Cut::Pieces(Arc::new(p))) } else { Cut::new(&numbers(&c["view"]), &numbers(&c["outline"])) }).collect(),
+            cuts: v["cuts"].as_array().into_iter().flatten().filter_map(|c| if c["strokes"].is_array() { strokes(&c["strokes"]) } else if c["pieces"].is_object() { Places::from_json(&c["pieces"]).map(|p| Cut::Pieces(Arc::new(p))) } else { outline(c) }).collect(),
         }
     }
 
@@ -530,6 +680,33 @@ pub mod tests {
         assert!(around.hides([-3.0, -0.5, 0.0]) && around.hides([3.0, -0.5, 0.0]));
         let most = [0.1; 2 * Cut::MOST_POINTS];
         assert!(Cut::new(&view, &most).unwrap().around().is_none());
+    }
+
+    #[test]
+    fn only_what_is_seen_goes_and_not_what_lies_behind() {
+        // Two sheets, 40 mm apart, of which the upper one is half as wide; one point each mm.
+        let sheet = |wide: i32, z: f64| (0..wide * 60).map(move |k| [f64::from(k % wide), f64::from(k / wide), z]);
+        let all: Vec<Vec3> = sheet(30, 40.0).chain(sheet(60, 0.0)).collect();
+        // From above: without perspective, as in the program's pictures, and with it from 300 mm.
+        let level = [0.02, 0.0, 0.0, 0.0, 0.0, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.6, -0.6, 0.0, 1.0];
+        let deep = [3.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -90.0, -90.0, 0.0, 300.0];
+        for view in [level, deep] {
+            let drawn = Cut::new(&view, &[-0.9, -0.9, 0.9, -0.9, 0.9, 0.9, -0.9, 0.9]).unwrap();
+            assert!(drawn.hides([10.0, 30.0, 40.0]) && drawn.hides([10.0, 30.0, 0.0]));
+            let cut = drawn.clone().seen(|| all.par_iter().copied(), 1.0, None).unwrap();
+            assert!(cut.hides([10.0, 30.0, 40.0]) && !cut.hides([10.0, 30.0, 0.0]) && cut.hides([50.0, 30.0, 0.0]), "{view:?}");
+            assert!(!cut.hides([50.0, 30.0, -20.0]));
+            let finish = Finish { cuts: vec![cut], ..Finish::default() };
+            assert_eq!(Finish::from_json(&serde_json::from_str(&finish.json().to_string()).unwrap()), finish);
+            // The upper sheet is left out to look inside: then the lower one is seen, and the upper one stays.
+            let inside = drawn.clone().seen(|| all.par_iter().copied(), 1.0, Some([0.0, 0.0, 1.0, 20.0])).unwrap();
+            assert!(!inside.hides([10.0, 30.0, 40.0]) && inside.hides([10.0, 30.0, 0.0]));
+            assert!(drawn.seen(|| all.par_iter().map(|p| [p[0] + 900.0, p[1], p[2]]), 1.0, None).is_none());
+        }
+        let mut broken = json!({ "cuts": [{ "view": level, "outline": [[0, 0], [1, 0], [1, 1]], "front": { "size": [2, 2] } }] });
+        assert!(Finish::from_json(&broken).cuts.is_empty());
+        broken["cuts"][0]["front"] = Value::Null;
+        assert_eq!(Finish::from_json(&broken).cuts.len(), 1);
     }
 
     #[test]

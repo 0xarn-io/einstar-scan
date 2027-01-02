@@ -420,6 +420,10 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
         let env = Env { shared, scans, off: &commands::never };
         return Some(commands::add(&env, path, &decoded(query).unwrap_or_default(), body).map_or_else(|e| refused(&e), |()| Answer::done()));
     }
+    // From a second start of the program, which a double click on a project file is.
+    if path == "/given" {
+        return Some(crate::app::give(shared, given(query).into()).map_or_else(|why| Answer::no("400 Bad Request", why), |()| Answer::done()));
+    }
     let (id, params) = match path {
         "/scan" => match query {
             "on" => {
@@ -488,8 +492,10 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
             if sent["version"].is_u64() {
                 params["version"] = sent["version"].clone();
             }
-            if !sent["keep"].is_null() {
-                params["keep"] = sent["keep"].clone();
+            for key in ["keep", "only_seen", "open"] {
+                if !sent[key].is_null() {
+                    params[key] = sent[key].clone();
+                }
             }
             ("model.cut", params)
         }

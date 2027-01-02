@@ -20,6 +20,7 @@ mod features;
 mod measure;
 mod navigator;
 mod opened;
+mod packs;
 mod pages;
 mod panels;
 mod pictures;
@@ -44,6 +45,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 pub use egui::ColorImage;
+pub use packs::{is_one, ENDING};
 pub use pictures::Raw;
 pub use window::NAME;
 
@@ -216,6 +218,10 @@ pub trait Host: Send + Sync {
     /// What was pressed in the assistant's panel. The error says why not.
     fn chat_do(&self, _what: &str, _with: Value) -> Result<(), String> {
         Err("There is no assistant here".into())
+    }
+    /// A project file the program was given since this was last asked, as by a double click on it.
+    fn given(&self) -> Option<PathBuf> {
+        None
     }
     /// Ends the program and starts it again, to look for the scanner once more.
     fn again(&self);

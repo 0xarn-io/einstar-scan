@@ -28,6 +28,8 @@ pub struct Facts<'a> {
     /// The scan that is open, if one is.
     pub scan: Option<&'a str>,
     pub scanner: bool,
+    /// How saving what is open as one file is called.
+    pub save_file: &'static str,
     /// What went wrong.
     pub problem: Option<&'a str>,
     /// Whether a command can be used now.
@@ -55,8 +57,8 @@ impl StartPage {
         self.pictures.clear();
     }
 
-    /// Draws the page; `picture` reads the picture of a scan. Returns what was pressed.
-    pub fn draw(&mut self, ui: &mut Ui, facts: &Facts, picture: impl Fn(&str) -> Option<ColorImage>) -> Option<Press> {
+    /// Draws the page; `picture` reads the picture of a scan, `called` tells what a person calls it. Returns what was pressed.
+    pub fn draw(&mut self, ui: &mut Ui, facts: &Facts, picture: impl Fn(&str) -> Option<ColorImage>, called: impl Fn(&str) -> String) -> Option<Press> {
         // One each time, so that the page is there at once.
         if let Some((name, _)) = self.scans.iter().take(LAST).find(|s| !self.pictures.contains_key(&s.0)) {
             let read = picture(name).map(|i| PreviewTextures::load(ui.ctx(), name, PreviewImage { picture: i, shadow: None }));
@@ -70,7 +72,9 @@ impl StartPage {
         let rail = vec![
             entry("fresh", "New scan", "", can("fresh")),
             entry("open", "Open a saved scan…", "Ctrl+O", can("open")),
+            entry("open file", "Open a project file…", "", can("open file")),
             entry("save", "Save", "Ctrl+S", can("save")),
+            entry("save file", facts.save_file, "", can("save file")),
             RailItem::Separator,
             entry("calibrate", "Calibration", "", can("calibrate")),
             entry("preferences", "Preferences", "Ctrl+,", true),
@@ -89,9 +93,9 @@ impl StartPage {
             true => tile("fresh", "scan", "New scan", "An empty space, ready to scan", true),
             false => tile("start", "scan", "Connect the scanner", "Plug it in and wait a few seconds first", true),
         };
-        let tiles = [first, tile("open", "folder", "Open a saved scan", "Look at it, refine it or go on with it", false), tile("from exstar", "open", "EXStar project", "Make a scan of its frames", false), tile("show exstar", "mesh", "EXStar model", "Look at, measure and save it", false)];
+        let tiles = [first, tile("open", "folder", "Open a saved scan", "Look at it, refine it or go on with it", false), tile("open file", "project", "Project file", "A whole project that was saved as one file", false), tile("from exstar", "open", "EXStar project", "Make a scan of its frames", false), tile("show exstar", "mesh", "EXStar model", "Look at, measure and save it", false)];
         let recent = self.scans.iter().take(LAST).map(|(name, bytes)| {
-            let (title, about) = scan_title(name);
+            let (title, about) = (called(name), scan_title(name).1);
             let art = self.pictures.get(name);
             Recent {
                 title: title.into(),
@@ -109,7 +113,7 @@ impl StartPage {
             id: "start",
             name: "Start".into(),
             interactive: true,
-            back: facts.scan.map(|name| Back { template: "Back to {name}".into(), document: scan_title(name).0.into(), shortcut: "Esc".into(), chosen: Press::Leave, escape: !facts.covered }),
+            back: facts.scan.map(|name| Back { template: "Back to {name}".into(), document: called(name).into(), shortcut: "Esc".into(), chosen: Press::Leave, escape: !facts.covered }),
             rail,
             title: "Start".into(),
             hint: if facts.scanner { "The scanner is ready." } else { "No scanner is connected. Saved scans open without it." }.into(),

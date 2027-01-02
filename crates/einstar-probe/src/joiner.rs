@@ -434,7 +434,9 @@ impl Joiner {
     /// either cannot be written, nothing more is.
     fn stop_saving(&mut self, shared: &Shared, why: &str) {
         self.unsaved = true;
-        self.recorder = None;
+        if let Some(recorder) = self.recorder.take() {
+            frames::failed(&recorder.dir, frames::FRAMES, Some(why.into()));
+        }
         shared.update(|s| s.message = Some(format!("The frames of this scan are no longer saved: {why}")));
     }
 
@@ -704,6 +706,8 @@ impl Joiner {
             let recording = Recording::open(dir)?;
             let recorder = Recorder::resume(&recording)?;
             let mut notes = Notes::load(dir)?;
+            // From here on what is shown is what is on the disk.
+            [frames::FRAMES, frames::NOTES].into_iter().for_each(|file| frames::failed(dir, file, None));
             // About frames that are no longer there; new ones will take their numbers.
             notes.poses.truncate(recording.len());
             notes.dropped.retain(|&i| i < recording.len());
@@ -1024,16 +1028,19 @@ impl Joiner {
         let (Some(dir), [Some(one), Some(name)]) = (scan.parent(), [first.as_path(), scan].map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))) else { return Err("This scan is in no project".into()) };
         {
             let _one = project::alone();
+            let mut begun = None;
             let base = match project::places(dir).into_iter().find(|p| p.0 == one) {
                 Some((_, lies)) => lies.pose,
                 // The others go by this one from now on.
                 None => {
                     let stands = Notes::load(first)?.level.map(|l| l.0).unwrap_or_default();
-                    project::lay(dir, &one, Some(&project::Lies { pose: stands, how: "first".into(), to: None, overlap: 1.0, apart: 0.0, say: None }))?;
+                    begun = Some(project::Lies { pose: stands, how: "first".into(), to: None, overlap: 1.0, apart: 0.0, say: None });
                     stands
                 }
             };
-            project::lay(dir, &name, Some(&project::Lies { pose: base.after(&placed.pose), how: placed.how.into(), to: Some(one.clone()), overlap: placed.overlap, apart: placed.apart, say: Some(placed.say.clone()) }))?;
+            let lies = project::Lies { pose: base.after(&placed.pose), how: placed.how.into(), to: Some(one.clone()), overlap: placed.overlap, apart: placed.apart, say: Some(placed.say.clone()) };
+            let all: Vec<_> = begun.iter().map(|l| (one.as_str(), Some(l))).chain([(name.as_str(), Some(&lies))]).collect();
+            project::lay_all(dir, &all, Some("Put in Place"))?;
         }
         let called = |d: &Path, n: &str| project::title(d).unwrap_or_else(|| n.into());
         let said = format!("{}. It lies against \u{201c}{}\u{201d}", placed.say, called(first, &one));
@@ -1070,7 +1077,7 @@ impl Joiner {
             for (i, (_, l)) in all.iter_mut().enumerate().skip(1).filter(|(i, _)| !done.scans[*i].with.is_empty()) {
                 (l.pose, l.apart, l.say) = (done.poses[i], done.scans[i].apart, Some(done.say_of(i, &names)));
             }
-            project::lay_all(dir, &all.iter().skip(1).map(|(folder, l)| (folder.as_str(), Some(l))).collect::<Vec<_>>())?;
+            project::lay_all(dir, &all.iter().skip(1).map(|(folder, l)| (folder.as_str(), Some(l))).collect::<Vec<_>>(), Some("Fit All Together"))?;
         }
         let said = done.say(&names);
         shared.update(|s| (s.listed, s.message) = (s.listed + 1, Some(said)));
@@ -1948,7 +1955,8 @@ mod tests {
             project::lay(&p, folder, Some(&project::Lies { pose: off.after(&space.inverse()), how: how.into(), to: None, overlap: 0.5, apart: 0.5, say: None })).unwrap();
         }
         let poses = || { let all = project::places(&p); folders.iter().map(|f| all.iter().find(|l| l.0 == *f).unwrap().1.clone()).collect::<Vec<_>>() };
-        let first = poses()[0].pose;
+        let before = poses();
+        let first = before[0].pose;
         let said = rig.work(Task::Settle(p.clone())).unwrap();
         let now = poses();
         // Where the far end comes out, against where it is in the first one's space.
@@ -1958,6 +1966,9 @@ mod tests {
         assert!(off < 0.25 && said.starts_with("All 3 scans fit together well"), "{off:.2} mm: {said}");
         assert!(now[0].pose.distance(&first).0 < 1e-9 && now[0].say.is_none() && now[2].say.as_ref().is_some_and(|s| s.starts_with("Fitted together with")));
         assert!(dirs.iter().zip(&was).all(|(d, w)| std::fs::read(d.join(frames::NOTES)).unwrap() == *w), "nothing in the scans changes");
+        // And all of it can be taken back.
+        assert_eq!(project::undo(&p).unwrap().as_deref(), Some("Fit All Together"));
+        assert!(poses().iter().zip(&before).all(|(a, b)| a.pose.distance(&b.pose).0 < 1e-9 && a.apart == b.apart));
         std::fs::remove_dir_all(&scans).unwrap();
     }
 

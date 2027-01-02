@@ -136,6 +136,18 @@ pub fn process(port: u16) -> Option<u32> {
     answer["process"].as_u64()?.try_into().ok()
 }
 
+/// Passes a project file on to the program that runs on a port, whose window opens it.
+pub fn hand(port: u16, file: &std::path::Path) -> Result<(), String> {
+    let remote = Remote { port, stays: false, starting: None, watching: Mutex::default(), key: String::new() };
+    let name: String = file.to_string_lossy().bytes().map(|b| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
+    match remote.send(&format!("/given?{name}"), "", Duration::from_secs(5)) {
+        Ok((200 | 204, _)) => Ok(()),
+        Ok((404, _)) => Err("The program that is running is an older one and cannot open project files. Close it, then open the file again".into()),
+        Ok((_, why)) => Err(String::from_utf8_lossy(&why).into_owned()),
+        Err(e) => Err(e["error"].as_str().unwrap_or("The running program did not answer").into()),
+    }
+}
+
 /// The commands a request would run, and whether they were confirmed.
 fn asked<'a>(path: &str, body: &'a Value) -> Vec<&'a str> {
     match path {

@@ -19,14 +19,16 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::{app, frames, history, inspect, make, project};
 
-/// What the files end in. The only place that says so.
-pub const ENDING: &str = "escan";
+/// What the files end in. Said in one place only, which the window needs, too.
+pub use einstar_app::ENDING;
 /// The first entry is called so and holds `KIND`, not compressed: then the file can be told by
 /// its first bytes, as EPUB and OpenDocument do it.
 const FIRST: &str = "mimetype";
-const KIND: &str = "application/x-einstar-scan-project";
+const KIND: &str = "application/x-escan-project";
 const MANIFEST: &str = "manifest.json";
-const FORMAT: &str = "einstar-scan-project";
+const FORMAT: &str = "escan-project";
+/// As versions 0.6.7 and 0.6.8 wrote it. Read for good.
+const FORMAT_BEFORE: &str = "einstar-scan-project";
 /// Of the layout written here, and the oldest program version of it that can read that.
 const VERSION: u64 = 1;
 const NEEDS: u64 = 1;
@@ -38,6 +40,10 @@ const PARTS: [(&str, Option<i64>); 7] =
 const TEXT: u64 = 4 << 20;
 /// Of the notes of a scan, which are read when it is opened.
 const LONGEST_NOTES: u64 = 32 << 20;
+/// Meshes are read as a whole, too. Up to this size anything goes; above, nothing real gets
+/// smaller than a hundredth, but a small file made to fill the memory does.
+const LARGE: u64 = 64 << 20;
+const DAMAGED: &str = "The project was not saved, as the file could not be opened again. A mesh or another part of a scan is damaged; make its mesh again";
 /// Read and written at once.
 const SOME: usize = 8 << 20;
 
@@ -46,6 +52,15 @@ const CHANGED: &str = "The scan was changed while it was being saved. Save it on
 const STOPPED: &str = "This was stopped, and nothing of it was kept";
 const BROKEN: &str = "This file is damaged or was cut off. Nothing of it was opened";
 const NOT_OURS: &str = "This is not a project saved by Einstar Scan";
+
+/// How large a part of a scan may be.
+fn most(part: &str) -> u64 {
+    match part {
+        frames::NOTES => LONGEST_NOTES,
+        project::TITLE | inspect::FILE => TEXT,
+        _ => u64::MAX,
+    }
+}
 
 /// What is packed: something small as it is now, or a file that is read while packing.
 enum Part {
@@ -56,6 +71,17 @@ enum Part {
 impl Part {
     fn text(v: &Value) -> Self {
         Part::Ready(format!("{v:#}\n").into_bytes())
+    }
+}
+
+/// Knows afterwards whether reading went wrong, and not writing.
+struct Heard<R>(R, bool);
+
+impl<R: Read> Read for Heard<R> {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.0.read(to);
+        self.1 |= read.is_err();
+        read
     }
 }
 
@@ -180,7 +206,31 @@ pub struct Saved {
     pub bytes: u64,
 }
 
-/// Packs the project or the scan in `dir` into `file`. What was there under this name stays whole until
+/// A part of a scan that cannot be read: nothing is saved without it.
+fn unreadable(path: &Path, e: impl std::fmt::Display) -> String {
+    format!("The project was not saved, as a part of it could not be read: {}: {e}", path.display())
+}
+
+/// What lies in the project like a scan but is not listed as one, as when its frames are gone. A scan
+/// that was only begun has no more than `frames.part`.
+fn all_listed(dir: &Path, scans: &[PathBuf]) -> Result<(), String> {
+    for e in std::fs::read_dir(dir).map_err(|e| unreadable(dir, e))? {
+        let scan = e.map_err(|e| unreadable(dir, e))?.path();
+        if last(&scan).starts_with('.') || !scan.is_dir() || scans.contains(&scan) {
+            continue;
+        }
+        for e in std::fs::read_dir(&scan).map_err(|e| unreadable(&scan, e))? {
+            let name = e.map_err(|e| unreadable(&scan, e))?.file_name();
+            // A picture of that name may be anybody's.
+            if PARTS.iter().any(|(part, _)| name == *part && *part != app::PICTURE) {
+                return Err(unreadable(&scan.join(frames::FRAMES), "it is missing, or the folder has a name that cannot be used"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Packs the project or the scan in `dir` into `file`, with all that belongs to it or not at all. What was there under this name stays whole until
 /// the new file is, and is only replaced when `overwrite` says so. Unless all goes well nothing
 /// is left behind. `go` is told the share that is done, and stops it by saying no.
 pub fn save(dir: &Path, file: &Path, overwrite: bool, go: &mut dyn FnMut(f64) -> bool) -> Result<Saved, String> {
@@ -188,6 +238,9 @@ pub fn save(dir: &Path, file: &Path, overwrite: bool, go: &mut dyn FnMut(f64) ->
     frames::settled().map_err(wrong)?;
     let alone = is_scan(dir);
     let scans: Vec<PathBuf> = if alone { vec![dir.into()] } else { project::scans_in(dir).into_iter().map(|e| dir.join(e.folder)).collect() };
+    if !alone {
+        all_listed(dir, &scans)?;
+    }
     if scans.is_empty() {
         return Err("There is no scan in this project yet".into());
     }
@@ -198,34 +251,56 @@ pub fn save(dir: &Path, file: &Path, overwrite: bool, go: &mut dyn FnMut(f64) ->
     let mut about = Vec::new();
     // Cuts and edits can go on meanwhile. What is small is taken as it is now, and meshes must stay.
     let mut stay = Vec::new();
-    let now = |path: &Path| path.metadata().and_then(|m| Ok((m.len(), m.modified()?))).ok();
+    // Only what is not there may be left out. What cannot be read must not be missing unnoticed.
+    let now = |path: &Path| match path.metadata().and_then(|m| Ok((m.len(), m.modified()?))) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    };
     for scan in &scans {
-        let size = |name: &str| scan.join(name).metadata().ok().filter(|m| m.is_file()).map(|m| m.len());
-        about.push(json!({ "folder": last(scan), "title": project::title(scan), "bytes": size(frames::FRAMES), "mesh": size(make::FILE) }));
+        if !good(&last(scan)) {
+            return Err(format!("The folder \u{201c}{}\u{201d} has a name that cannot be in such a file. Give it a shorter or simpler one", last(scan)));
+        }
+        if let Some(why) = frames::lacking(scan) {
+            return Err(format!("The project was not saved: the scan \u{201c}{}\u{201d} is not whole on the disk, as {why}. Open it again to see what was kept of it; then the project can be saved", called(scan)));
+        }
+        let size = |name: &str| now(&scan.join(name)).map(|m| m.map(|m| m.0)).map_err(|e| unreadable(&scan.join(name), e));
+        let first = parts.len();
         for (name, level) in PARTS {
             let path = format!("scans/{}/{name}", last(scan));
             if name == project::TITLE {
                 // Where it was copied from is nobody else's business.
-                let v = without(project::about(scan).unwrap_or_else(|| json!({})), &["from", "from_bytes", "saves"]);
+                let file = scan.join(name);
+                let v = match std::fs::read(&file) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => json!({}),
+                    Err(e) => return Err(unreadable(&file, e)),
+                    Ok(text) => serde_json::from_slice(&text).ok().filter(Value::is_object).ok_or_else(|| unreadable(&file, "it is damaged. Give the scan its name again"))?,
+                };
+                let v = without(v, &["from", "from_bytes", "saves"]);
                 if v.as_object().is_some_and(|v| !v.is_empty()) {
                     parts.push((path, level, Part::text(&v)));
                 }
             } else if [make::FILE, history::FILE].contains(&name) {
                 let file = scan.join(name);
-                let was = now(&file);
+                let was = now(&file).map_err(|e| unreadable(&file, e))?;
                 if let Some((bytes, _)) = was {
                     parts.push((path, level, Part::File(file.clone(), bytes)));
                 }
                 stay.push((file, was));
-            } else if let Some(bytes) = size(name) {
+            } else if let Some(bytes) = size(name)? {
+                if bytes > most(name) {
+                    return Err(format!("{} is too large to be opened again", scan.join(name).display()));
+                }
                 let file = scan.join(name);
                 // Frames are only ever added at the end.
-                parts.push((path, level, if name == frames::FRAMES { Part::File(file, bytes) } else { Part::Ready(std::fs::read(file).map_err(wrong)?) }));
+                parts.push((path, level, if name == frames::FRAMES { Part::File(file, bytes) } else { Part::Ready(std::fs::read(&file).map_err(|e| unreadable(&file, e))?) }));
             }
         }
+        // By these whoever opens it can tell that nothing was lost on the way.
+        let has: Vec<&str> = parts[first..].iter().filter_map(|p| p.0.rsplit('/').next()).collect();
+        about.push(json!({ "folder": last(scan), "title": project::title(scan), "bytes": size(frames::FRAMES)?, "mesh": size(make::FILE)?, "parts": has }));
     }
     if !alone {
-        parts.insert(0, (project::FILE.into(), Some(6), Part::text(&without(project::read(dir).unwrap_or_else(|_| json!({ "title": project::called(dir) })), &["saves"]))));
+        parts.insert(0, (project::FILE.into(), Some(6), Part::text(&without(project::read(dir)?, &["saves"]))));
     }
     if let Ok(picture) = std::fs::read(open.join(app::PICTURE)) {
         parts.insert(0, ("preview.png".into(), None, Part::Ready(picture)));
@@ -250,10 +325,12 @@ pub fn save(dir: &Path, file: &Path, overwrite: bool, go: &mut dyn FnMut(f64) ->
     let mut work = Work { done: 0, all, go };
     let packed = match pack(out, &parts, &mut work) {
         // Also when it ended too soon because of that.
-        done if done.as_ref().err().is_none_or(|e| e != STOPPED) && stay.iter().any(|(file, was)| now(file) != *was) => Err(CHANGED.into()),
+        done if done.as_ref().err().is_none_or(|e| e != STOPPED) && stay.iter().any(|(file, was)| now(file).ok() != Some(*was)) => Err(CHANGED.into()),
         done => done,
     };
-    let done = packed.and_then(|()| {
+    // What could not be opened again is no copy of anything, and that must not be found out later.
+    let opens = || Packed::read(&part).map(drop).map_err(|e| if e == BROKEN { DAMAGED.into() } else { e });
+    let done = packed.and_then(|()| opens()).and_then(|()| {
         let moved = if overwrite { std::fs::rename(&part, file) } else { project::only_move(&part, file) };
         moved.map_err(|e| if e.kind() == ErrorKind::AlreadyExists { TAKEN.into() } else { wrong(e) })
     });
@@ -284,8 +361,9 @@ fn pack(out: File, parts: &[(String, Option<i64>, Part)], work: &mut Work) -> Re
             Part::Ready(data) => zip.write_all(data).map_err(wrong)?,
             Part::File(path, bytes) => {
                 // No more than was there at the start: a scan may go on.
-                let mut from = File::open(path).map_err(wrong)?.take(*bytes);
-                work.pass(&mut from, &mut zip, *bytes).map_err(wrong)?.ok_or(STOPPED)?;
+                let mut from = Heard(File::open(path).map_err(|e| unreadable(path, e))?.take(*bytes), false);
+                let done = work.pass(&mut from, &mut zip, *bytes);
+                done.map_err(|e| if from.1 || e.kind() == ErrorKind::UnexpectedEof { unreadable(path, e) } else { wrong(e) })?.ok_or(STOPPED)?;
             }
         }
     }
@@ -350,7 +428,7 @@ impl Packed {
             return Err("This file is locked with a password".into());
         }
         let v = text(&mut zip, MANIFEST)?;
-        if v["format"] != FORMAT {
+        if v["format"] != FORMAT && v["format"] != FORMAT_BEFORE {
             return Err(NOT_OURS.into());
         }
         let program = tidy(v["program"].as_str().unwrap_or_default());
@@ -391,14 +469,21 @@ impl Packed {
                 scans.push((folder.into(), Inside::new()));
                 scans.len() - 1
             });
-            if part == frames::NOTES && entry.size() > LONGEST_NOTES || scans[at].1.insert(part, (i, entry.size())).is_some() {
+            let filling = [make::FILE, history::FILE].contains(&part) && entry.size() > LARGE && entry.size() / 100 > entry.compressed_size();
+            if filling || entry.size() > most(part) || scans[at].1.insert(part, (i, entry.size())).is_some() {
                 return Err(BROKEN.into());
             }
         }
         // What it says it has must be there.
-        let whole = |folder: &str| scans.iter().any(|s| s.0 == folder && s.1.contains_key(frames::FRAMES));
-        if v["scans"].as_array().is_none_or(|all| !all.iter().all(|s| s["folder"].as_str().is_some_and(whole))) {
-            return Err(BROKEN.into());
+        for s in v["scans"].as_array().ok_or(BROKEN)? {
+            let folder = s["folder"].as_str().ok_or(BROKEN)?;
+            let mut want = vec![frames::FRAMES];
+            want.extend(s["mesh"].is_number().then_some(make::FILE));
+            // Also what only a newer version knows.
+            want.extend(s["parts"].as_array().into_iter().flatten().filter_map(Value::as_str));
+            if let Some(part) = want.into_iter().find(|part| zip.index_for_name(&format!("scans/{folder}/{part}")).is_none()) {
+                return Err(format!("This file is not whole: \u{201c}{}\u{201d} of the scan \u{201c}{}\u{201d} is missing in it. Nothing of it was opened", tidy(part), tidy(folder)));
+            }
         }
         scans.retain(|s| s.1.contains_key(frames::FRAMES));
         if scans.is_empty() {
@@ -588,7 +673,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // More than is read at once.
         let frames = [&frames::MAGIC[..], &noise(SOME + 12_345, seed)].concat();
-        for (file, data) in [(frames::FRAMES, frames), (frames::NOTES, br#"{ "poses": [], "dropped": [], "glue": 1 }"#.to_vec()), (make::FILE, vec![7; 300_000]), (history::FILE, noise(1000, seed + 2)), (app::PICTURE, noise(500, seed + 4)), ("look.bin", vec![1; 10])] {
+        for (file, data) in [(frames::FRAMES, frames), (frames::NOTES, br#"{ "poses": [], "dropped": [], "glue": 1 }"#.to_vec()), (inspect::FILE, br#"{ "format": 1, "next": 3, "shapes": [] }"#.to_vec()), (make::FILE, noise(300_000, seed + 6)), (history::FILE, noise(1000, seed + 2)), (app::PICTURE, noise(500, seed + 4)), ("look.bin", vec![1; 10])] {
             std::fs::write(dir.join(file), data).unwrap();
         }
         dir
@@ -613,7 +698,7 @@ mod tests {
     }
 
     fn same(a: &Path, b: &Path) {
-        for file in [frames::FRAMES, frames::NOTES, make::FILE, history::FILE, app::PICTURE] {
+        for file in [frames::FRAMES, frames::NOTES, inspect::FILE, make::FILE, history::FILE, app::PICTURE] {
             assert!(std::fs::read(a.join(file)).unwrap() == std::fs::read(b.join(file)).unwrap(), "{file}");
         }
         assert!(!b.join("look.bin").exists());
@@ -751,6 +836,83 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn what_cannot_be_read_lets_saving_fail() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = folder("unreadable");
+        let bike = bike(&dir.join("scans"));
+        let (file, new) = (dir.join("bike.escan"), dir.join("new.escan"));
+        save(&bike, &file, false, &mut |_| true).unwrap();
+        let old = std::fs::read(&file).unwrap();
+        // The older file stays, and no new one is left.
+        let fails = |names: &str| {
+            for (file, overwrite) in [(&file, true), (&new, false)] {
+                let e = save(&bike, file, overwrite, &mut |_| true).expect_err(names);
+                assert!(e.contains("not saved") && e.contains(names), "{names}: {e}");
+            }
+            assert!(std::fs::read(&file).unwrap() == old && super::tests::names(&dir) == ["bike.escan", "scans"], "{names}");
+        };
+        for (part, _) in PARTS {
+            // Nobody else may read it meanwhile.
+            let held = OpenOptions::new().read(true).share_mode(0).open(bike.join("b").join(part)).unwrap();
+            fails(part);
+            drop(held);
+        }
+        let (frames, away) = (bike.join("b/frames.bin"), dir.join("scans/away"));
+        std::fs::rename(&frames, &away).unwrap();
+        fails("frames.bin");
+        std::fs::rename(&away, &frames).unwrap();
+        // What never came to the disk is missed, too, until the scan is opened as it is there.
+        frames::failed(&bike.join("b"), frames::FRAMES, Some("full".into()));
+        fails("last frames");
+        frames::failed(&bike.join("b"), frames::FRAMES, None);
+        std::fs::create_dir(bike.join("b/scan.json.new")).unwrap();
+        assert!(frames::Notes::default().save(&bike.join("b")).is_err());
+        fails("last cuts");
+        std::fs::remove_dir(bike.join("b/scan.json.new")).unwrap();
+        frames::Notes::default().save(&bike.join("b")).unwrap();
+        // Somebody's own folder is not a scan.
+        std::fs::create_dir(bike.join("mine")).unwrap();
+        std::fs::write(bike.join("mine/picture.png"), "x").unwrap();
+        save(&bike, &new, false, &mut |_| true).unwrap();
+        std::fs::remove_file(&new).unwrap();
+        std::fs::write(bike.join("b/title.json"), "{").unwrap();
+        fails("title.json");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_with_the_names_before_opens() {
+        let dir = folder("before");
+        let (file, old, other) = (dir.join("new.escan"), dir.join("old.escan"), dir.join("other"));
+        save(&bike(&dir.join("scans")), &file, false, &mut |_| true).unwrap();
+        forged(&file, &old, |name, data| Some((name.to_string(), match name {
+            FIRST => b"application/x-einstar-scan-project".to_vec(),
+            MANIFEST => {
+                assert_eq!(serde_json::from_slice::<Value>(&data).unwrap()["format"], "escan-project");
+                manifest(&data, "format", json!("einstar-scan-project"))
+            }
+            _ => data,
+        })), &[]);
+        let made = Packed::read(&old).and_then(|mut p| p.unpack(&other, &mut |_| true)).unwrap();
+        assert_eq!(project::scans_in(&made).len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Whoever has the program write a new file into the folder of a scan is told here: it goes into
+    /// a project file (`PARTS`, and docs/format.md), or there is a reason why not.
+    #[test]
+    fn no_file_of_a_scan_is_forgotten() {
+        // Made again from the others when it is missing, and frames that are still coming in.
+        const LEFT: [&str; 2] = ["look.bin", "frames.part"];
+        let whole = |name: &&&str| ![".new", ".bad", ".bin.part"].iter().any(|end| name.ends_with(end));
+        for name in project::OURS.iter().filter(whole) {
+            assert!(LEFT.contains(name) || PARTS.iter().any(|p| p.0 == *name), "{name} would be missing in a saved project");
+        }
+        assert!(PARTS.iter().all(|p| project::OURS.contains(&p.0)), "or a scan with it could not be deleted");
+    }
+
     #[test]
     fn what_cannot_be_trusted_is_refused() {
         let dir = folder("trust");
@@ -767,11 +929,20 @@ mod tests {
             std::fs::write(&bad, &whole[..cut]).unwrap();
             assert_eq!(why("cut off"), BROKEN);
         }
-        // One byte in the middle of the frames.
-        let mut data = whole.clone();
-        data[whole.len() / 2] ^= 1;
-        std::fs::write(&bad, &data).unwrap();
-        assert_eq!(why("damaged"), BROKEN);
+        // One byte in the middle of what is in each part. Before that are its name and 30 bytes, which
+        // say at 28 how much is between.
+        let sizes: Vec<_> = {
+            let mut zip = ZipArchive::new(File::open(&file).unwrap()).unwrap();
+            (0..zip.len()).map(|i| zip.by_index_raw(i).map(|e| (e.name().unwrap().into_owned(), e.compressed_size() as usize)).unwrap()).collect()
+        };
+        for (name, size) in sizes.iter().filter(|s| s.0.starts_with("scans/")) {
+            let at = whole.windows(name.len()).position(|w| w == name.as_bytes()).unwrap();
+            let between = u16::from_le_bytes([whole[at - 2], whole[at - 1]]) as usize;
+            let mut data = whole.clone();
+            data[at + name.len() + between + size / 2] ^= 1;
+            std::fs::write(&bad, &data).unwrap();
+            assert_eq!(why(name), BROKEN);
+        }
         for (data, says) in [(&b""[..], BROKEN), (b"PK\x03\x04", BROKEN), (b"solid thing", NOT_OURS)] {
             std::fs::write(&bad, data).unwrap();
             assert_eq!(why("not one"), says);
@@ -783,7 +954,12 @@ mod tests {
         forged(&file, &bad, with("format", json!("other")), &[]);
         assert_eq!(why("another format"), NOT_OURS);
         forged(&file, &bad, |name, data| (name != "scans/a/frames.bin").then(|| (name.into(), data)), &[]);
-        assert_eq!(why("a scan is missing"), BROKEN);
+        assert!(why("a scan is missing").contains("frames.bin"));
+        for (part, _) in PARTS.iter().filter(|p| p.0 != frames::FRAMES && p.0 != project::TITLE) {
+            forged(&file, &bad, |name, data| (name != format!("scans/b/{part}")).then(|| (name.into(), data)), &[]);
+            let e = why(part);
+            assert!(e.contains("not whole") && e.contains(part), "{e}");
+        }
         forged(&file, &bad, |name, data| keep(&name.replace("scans/a/", "scans/../"), data), &[]);
         why("a way out");
         // Called like something of the program's own, it would be taken for that.
@@ -805,6 +981,25 @@ mod tests {
         }
         forged(&file, &bad, |n, data| keep(n, if n == "scans/a/scan.json" { vec![b' '; LONGEST_NOTES as usize + 1] } else { data }), &[]);
         assert_eq!(why("long notes"), BROKEN);
+        // What could not be opened again is not saved, and what cannot be read is not left out.
+        let (notes, was) = (scans.join("Bike/a/scan.json"), std::fs::read(scans.join("Bike/a/scan.json")).unwrap());
+        std::fs::write(&notes, vec![b' '; LONGEST_NOTES as usize + 1]).unwrap();
+        let again = || save(&scans.join("Bike"), &dir.join("no.escan"), false, &mut |_| true).unwrap_err();
+        assert!(again().contains("too large"));
+        std::fs::write(&notes, was).unwrap();
+        // As a power cut can leave it.
+        let (mesh, was) = (scans.join("Bike/a/mesh.bin"), std::fs::read(scans.join("Bike/a/mesh.bin")).ok());
+        File::create(&mesh).unwrap().set_len(LARGE + 1).unwrap();
+        assert_eq!(again(), DAMAGED);
+        assert!(!names(&dir).iter().any(|n| n.starts_with("no.")), "nothing is left");
+        match was {
+            Some(was) => std::fs::write(&mesh, was).unwrap(),
+            None => std::fs::remove_file(&mesh).unwrap(),
+        }
+        let (about, was) = (scans.join("Bike/project.json"), std::fs::read(scans.join("Bike/project.json")).unwrap());
+        std::fs::write(&about, "{").unwrap();
+        assert!(again().contains("damaged"));
+        std::fs::write(&about, was).unwrap();
 
         // What a newer version added is left out; names that lead elsewhere are, too.
         let about = json!({ "title": "New\nname", "scans": [{ "folder": "//server/share/x", "place": {} }, { "folder": "b", "place": { "to": "../x" } }], "hidden": ["../y", "a"] });
@@ -819,7 +1014,7 @@ mod tests {
         let new = packed.unpack(&other, &mut |_| true).unwrap();
         let v = project::read(&new).unwrap();
         assert_eq!((&v["scans"], &v["hidden"]), (&json!([{ "folder": "b", "place": { "to": null } }]), &json!(["a"])));
-        assert_eq!((names(&dir), names(&new.join("a")).len()), (vec!["bad.escan".to_string(), "bike.escan".into(), "other".into(), "scans".into()], 5));
+        assert_eq!((names(&dir), names(&new.join("a")).len()), (vec!["bad.escan".to_string(), "bike.escan".into(), "other".into(), "scans".into()], 6));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

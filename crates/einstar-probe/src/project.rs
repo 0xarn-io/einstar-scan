@@ -23,8 +23,9 @@ use crate::track::Pose;
 pub const FILE: &str = "project.json";
 /// What a person calls a scan. It lies with the scan, so that it goes along when that moves.
 pub const TITLE: &str = "title.json";
-/// All that the program itself writes into the folder of a scan. Nothing else is deleted.
-const OURS: [&str; 16] = ["frames.bin", "frames.part", "frames.bin.part", "scan.json", "scan.json.new", "mesh.bin", "mesh.bin.new", history::FILE, "picture.png", TITLE, "title.json.new", "look.bin", "look.bin.new", inspect::FILES[0], inspect::FILES[1], inspect::FILES[2]];
+/// All that the program itself writes into the folder of a scan. Nothing else is deleted, and what
+/// is not in `packed::PARTS` as well is not in a saved project.
+pub const OURS: [&str; 16] = ["frames.bin", "frames.part", "frames.bin.part", "scan.json", "scan.json.new", "mesh.bin", "mesh.bin.new", history::FILE, "picture.png", TITLE, "title.json.new", "look.bin", "look.bin.new", inspect::FILES[0], inspect::FILES[1], inspect::FILES[2]];
 const PROJECTS_OWN: [&str; 3] = [FILE, "project.json.new", "project.json.bad"];
 /// Whether the program itself may call a file so, in the folder of a project or of a scan.
 pub fn own(name: &str) -> bool {
@@ -180,11 +181,12 @@ fn moved(scan: &Path, seen: &[(usize, Pose)]) -> Pose {
 
 /// Writes down where a scan lies, or that it is not put in place any more.
 pub fn lay(dir: &Path, folder: &str, lies: Option<&Lies>) -> Result<(), String> {
-    lay_all(dir, &[(folder, lies)])
+    lay_all(dir, &[(folder, lies)], None)
 }
 
-/// The same for several scans: all of it is written down, or nothing.
-pub fn lay_all(dir: &Path, scans: &[(&str, Option<&Lies>)]) -> Result<(), String> {
+/// The same for several scans: all of it is written down, or nothing. With the name of a `step`
+/// it can be taken back as one.
+pub fn lay_all(dir: &Path, scans: &[(&str, Option<&Lies>)], step: Option<&str>) -> Result<(), String> {
     let place = |(folder, lies): &(&str, Option<&Lies>)| -> Result<Value, String> {
         let Some(l) = lies else { return Ok(Value::Null) };
         let scan = dir.join(folder);
@@ -201,14 +203,46 @@ pub fn lay_all(dir: &Path, scans: &[(&str, Option<&Lies>)]) -> Result<(), String
             v["scans"] = json!([]);
         }
         let list = v["scans"].as_array_mut().expect("just made");
+        let mut steps = Vec::new();
         for ((folder, _), place) in scans.iter().zip(places) {
             let at = list.iter().position(|s| s["folder"] == **folder).unwrap_or_else(|| {
                 list.push(json!({ "folder": folder }));
                 list.len() - 1
             });
+            steps.push(json!([folder, list[at]["place"], place]));
             list[at]["place"] = place;
         }
+        v["undo"] = step.map_or(Value::Null, |step| json!({ "step": step, "places": steps }));
     })
+}
+
+/// The last step and the places from before it, as long as what it placed still lies there.
+fn before(about: &Value) -> Option<(String, Vec<(String, Value)>)> {
+    let step = about["undo"]["step"].as_str()?;
+    let places = about["undo"]["places"].as_array()?.iter().map(|c| {
+        let scan = about["scans"].as_array()?.iter().find(|s| s["folder"] == c[0])?;
+        (scan["place"] == c[2]).then(|| Some((c[0].as_str()?.to_string(), c[1].clone())))?
+    });
+    Some((step.into(), places.collect::<Option<_>>()?))
+}
+
+/// What `undo` would take back, by its name.
+pub fn undoes(dir: &Path) -> Option<String> {
+    before(&read(dir).ok()?).map(|b| b.0)
+}
+
+/// Lays the scans where they were before the last step, and returns its name.
+pub fn undo(dir: &Path) -> Result<Option<String>, String> {
+    let Some((step, places)) = before(&read(dir)?) else { return Ok(None) };
+    change(dir, |v| {
+        for s in v["scans"].as_array_mut().into_iter().flatten() {
+            if let Some((_, place)) = places.iter().find(|p| s["folder"] == *p.0) {
+                s["place"] = place.clone();
+            }
+        }
+        v["undo"] = Value::Null;
+    })?;
+    Ok(Some(step))
 }
 
 /// The scan of a project that was open last.
@@ -745,6 +779,36 @@ mod tests {
         // Its entry goes along with everything else that is known of it.
         lay(&p, "first", None).unwrap();
         assert!(places(&p).is_empty() && names(&p).contains(&"first".to_string()));
+        std::fs::remove_dir_all(&scans).unwrap();
+    }
+
+    #[test]
+    fn the_last_step_is_taken_back_as_long_as_its_scans_lie_there() {
+        let scans = folder("undo");
+        let p = create(&scans, "P").unwrap();
+        crate::both::tests::two(&p, "thing");
+        let at = |x: f64| Lies { pose: Pose { r: Pose::default().r, t: [x, 0.1, -0.3] }, how: "shape".into(), to: None, overlap: 0.4, apart: 0.1, say: None };
+        let lie = || places(&p).into_iter().map(|(folder, l)| (folder, l.pose.t[0].round())).collect::<Vec<_>>();
+        let both = |a: &Lies, b: &Lies, step| lay_all(&p, &[("first", Some(a)), ("second", Some(b))], step).unwrap();
+        // The first time there was no place at all.
+        both(&at(0.0), &at(7.0), Some("Put in Place"));
+        assert_eq!((undo(&p).unwrap().as_deref(), lie(), undo(&p).unwrap()), (Some("Put in Place"), vec![], None));
+        both(&at(0.0), &at(7.0), Some("Put in Place"));
+        let was = places(&p).into_iter().map(|l| l.1.pose).collect::<Vec<_>>();
+        both(&at(1.0), &at(9.0), Some("Fit All Together"));
+        // Names and what is shown have nothing to do with it.
+        call(&p, "Other").unwrap();
+        hide(&p, "first", true).unwrap();
+        assert_eq!(undoes(&p).as_deref(), Some("Fit All Together"));
+        undo(&p).unwrap();
+        assert!(places(&p).iter().zip(&was).all(|(l, w)| l.1.pose.distance(w).0 == 0.0) && called(&p) == "Other" && hidden(&p) == ["first"]);
+        // One of them was laid elsewhere since, or is gone.
+        both(&at(1.0), &at(9.0), Some("Fit All Together"));
+        lay(&p, "second", Some(&at(3.0))).unwrap();
+        assert_eq!((undoes(&p), undo(&p).unwrap(), lie()[1].1), (None, None, 3.0));
+        both(&at(1.0), &at(9.0), Some("Fit All Together"));
+        change(&p, |v| strike(v, "second")).unwrap();
+        assert_eq!((undoes(&p), undo(&p).unwrap()), (None, None));
         std::fs::remove_dir_all(&scans).unwrap();
     }
 

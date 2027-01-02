@@ -57,6 +57,7 @@ const MASTERS: &[(&str, &str)] = &[
     ("redo", "<path d='M52 24L26 24C4 24 4 52 26 52L42 52' %/><path d='M40 8L58 24L40 40Z' fill='L'/>"),
     ("measure", "<path d='M6 24L58 24L58 46L6 46Z' fill='A'/><path d='M14 24L14 34M23 24L23 31M32 24L32 34M41 24L41 31M50 24L50 34' stroke='I' stroke-width='4'/><path d='M10 12L54 12' stroke='Y' stroke-width='4'/><path d='M14 5L4 12L14 19ZM50 5L60 12L50 19Z' fill='Y'/>"),
     ("folder", "<path d='M6 14L26 14L32 21L58 21L58 52L6 52Z' fill='B'/><path d='M6 28L58 28L58 54L6 54Z' fill='A'/>"),
+    ("project", "<path d='M14 6L38 6L52 20L52 58L14 58Z' fill='A'/><path d='M38 6L38 20L52 20Z' fill='B'/><path d='M33 26L44 32L44 45L33 51L22 45L22 32Z' fill='C'/>"),
     ("open", "<path d='M6 12L26 12L32 19L52 19L52 30L6 30Z' fill='C'/><path d='M14 28L62 28L52 54L4 54Z' fill='X'/>"),
     ("save", "<path d='M8 8L48 8L56 16L56 56L8 56Z' fill='B'/><path d='M18 8L44 8L44 24L18 24Z' fill='A'/><path d='M16 34L48 34L48 56L16 56Z' fill='A'/><path d='M22 42L42 42M22 49L42 49' stroke='Y' stroke-width='4'/>"),
     ("export", "<path d='M8 30L8 56L56 56L56 30' %/><path d='M32 44L32 16' stroke='Y' stroke-width='7'/><path d='M18 22L32 4L46 22Z' fill='Y'/>"),
@@ -106,6 +107,8 @@ const MASTERS: &[(&str, &str)] = &[
     ("sphere", "<circle cx='32' cy='32' r='25' fill='A'/><path d='M7 32C7 44 57 44 57 32' stroke='Y' stroke-width='5'/>"),
     ("cone", "<path d='M32 4L54 46C54 60 10 60 10 46Z' fill='A'/><path d='M10 46C10 36 54 36 54 46C54 58 10 58 10 46Z' fill='Y'/>"),
     // The other shapes one cuts with, as light as the lasso.
+    // A box without perspective.
+    ("parallel", "<path d='M8 24L40 24L40 56L8 56Z' fill='A'/><path d='M8 24L24 8L56 8L40 24Z' fill='B'/><path d='M40 24L56 8L56 40L40 56Z' fill='Y'/>"),
     ("rectangle", "<path d='M8 14L56 14L56 50L8 50Z' $/><path d='M2 8L14 8L14 20L2 20ZM50 44L62 44L62 56L50 56Z' fill='Y'/>"),
     ("circle", "<circle cx='32' cy='32' r='24' $/><circle cx='32' cy='32' r='6' fill='Y'/>"),
     ("polygon", "<path d='M12 48L18 14L52 22L46 52Z' $/><path d='M6 42L18 42L18 54L6 54ZM12 8L24 8L24 20L12 20ZM46 16L58 16L58 28L46 28ZM40 46L52 46L52 58L40 58Z' fill='Y'/>"),

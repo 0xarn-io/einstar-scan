@@ -188,9 +188,10 @@ impl Report {
             limit -= 0.5;
         }
         wide.iter_mut().for_each(|w| *w = w.min(limit));
-        // Numbers stand below each other by their ends.
-        let number = |words: &str| words.is_empty() || words.trim_start_matches(['+', '-', '\u{2212}', '\u{b1}', '\u{d8}', '\u{2300}', ' ']).starts_with(|c: char| c.is_ascii_digit());
-        let numbers: Vec<bool> = (0..columns).map(|k| t.rows.iter().any(|r| !cell(&r.0, k).is_empty()) && t.rows.iter().all(|r| number(&cell(&r.0, k)))).collect();
+        // Numbers stand below each other by their ends, and so does the line where there is none.
+        let none = |words: &str| matches!(words, "" | "-");
+        let number = |words: &str| none(words) || words.trim_start_matches(['+', '-', '\u{2212}', '\u{b1}', '\u{d8}', '\u{2300}', ' ']).starts_with(|c: char| c.is_ascii_digit());
+        let numbers: Vec<bool> = (0..columns).map(|k| t.rows.iter().any(|r| !none(&cell(&r.0, k))) && t.rows.iter().all(|r| number(&cell(&r.0, k)))).collect();
         let row = |r: &mut Self, cells: &[String], bold: bool| {
             let mut x = LEFT;
             for k in 0..columns {

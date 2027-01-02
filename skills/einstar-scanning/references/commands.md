@@ -34,6 +34,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `project.new` | files | Makes an empty project and opens it |
 | `project.open` | changes | Opens a project with the scan that was open in it last; then wait for ready |
 | `project.close` | changes | Leaves the open project; new scans are on their own then |
+| `project.undo` | changes | Lays the scans where they were before the last `scan.place`, `scan.settle` or `scan.unplace`; `undo` in `project.list` names that step |
 | `project.rename` | changes | Gives a project another title |
 | `project.delete` | overwrites | Puts a project with all its scans into the Recycle Bin; `scans` and `bytes` as `project.list` gives them |
 | `project.save_file` | files | Saves a project, or a scan in none, as one file (`.escan`); without `project` or `scan` the open one. `overwrite` needs `confirm: true` |
@@ -55,7 +56,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.mesh` *b* | changes | Makes the finished mesh, of the `type` open, clean or watertight, with its own detail, smoothing and number of triangles; then wait for ready |
 | `model.table` *b* | changes | Hides the table, or shows it again |
 | `model.holes` *b* | changes | The same for the quick surface: fills no holes, small ones or all |
-| `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth; or with `strokes` only what is within `radius_mm` of a line, as a brush does |
+| `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth or with `only_seen` only what is in front; or with `strokes` only what is within `radius_mm` of a line, as a brush does |
 | `model.uncut` *b* | changes | Takes back the last cut; `all` needs `confirm: true`, and there is no redo |
 | `model.stray` | changes | Finds and marks the pieces of the points under `mm` (5) across that lie apart, lone points too, to look at before `model.delete_stray`; `hide` takes the marks off |
 | `model.delete_stray` *b* | changes | Deletes those. It counts as a cut: `model.uncut` takes it back |
@@ -94,7 +95,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `dimension.list` | reads | All of them with value, give or take, and right, wrong or too close to tell |
 | `dimension.change` | changes | Another name or tolerance |
 | `dimension.delete` | changes | Forgets the dimensions `ids` |
-| `dimension.export` | files | Saves dimensions and shapes as a table (CSV). Needs a confirmation only to replace a file |
+| `dimension.export` | files | Saves dimensions and shapes as a table, as CSV or with `format` pdf as pages to print. Needs a confirmation only to replace a file |
 | `model.stickers` | reads | Stickers and tags the scan knows, and where |
 | `model.picture` | reads | The model from any side (tool `screenshot`) |
 | `model.export` | files | Saves PLY, STL, OBJ, ASC, GLB or 3MF; the mesh if there is a current one. STL and 3MF need one, or the model shown as a surface. `photos` puts the colour photos on GLB and OBJ. Needs a confirmation only to replace a file |
@@ -103,7 +104,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `compare.place` *b* | changes | Says how it lies when that is not sure: a `way`, or three `points` or more that are on both; then wait for ready |
 | `compare.look` *b* | changes | What the window shows of it: distances, a way, the scan or the reference alone, or nothing |
 | `compare.result` | reads | The numbers, once it is sure; `within_mm` is the tolerance |
-| `compare.report` | files | Saves them as a PDF: a page with the numbers and two views, and one with the places that are too far off. Needs a confirmation only to replace a file |
+| `compare.report` | files | Saves them as a PDF: a page with the numbers and two views, the places that are too far off, and the dimensions and shapes measured on the scan. Needs a confirmation only to replace a file |
 | `compare.close` *b* | changes | Forgets the reference |
 | `calibration.sheet` | files | Saves the printed calibration board as a PDF. Needs a confirmation only to replace a file |
 | `tags.sheet` | files | Saves an A4 sheet of numbered tags to print. Needs a confirmation only to replace a file |

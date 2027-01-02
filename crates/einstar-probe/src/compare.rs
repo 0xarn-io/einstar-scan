@@ -549,7 +549,7 @@ impl Comparing {
         self.pages(scan, &[])
     }
 
-    /// The same, with what else was found out about the scan in tables after it.
+    /// The same, with what else was measured on the scan in tables after it.
     pub fn pages(&self, scan: &str, tables: &[Table]) -> Option<Result<Vec<u8>, String>> {
         let (title, mut told) = headline(&self.file, scan, self.within, self.how);
         told.extend(self.note.map(String::from));
@@ -957,7 +957,6 @@ fn listed(n: &Value, within: f64) -> Option<Table> {
 }
 
 /// The same pages without a comparison: only the lines and the tables.
-#[allow(dead_code)]
 pub fn tables(title: &str, told: &[String], tables: &[Table]) -> Vec<u8> {
     let mut page = Report::new(title);
     page.lines(told, 3.4);

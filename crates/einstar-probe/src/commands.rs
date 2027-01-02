@@ -534,7 +534,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.settle",
         label: "Fit all scans of the project together",
-        doc: "Lays all scans of the open project that are in place on each other at once, so that small errors do not add up from one scan to the next round something big. Needs at least two in place, and helps from three on. The first one stays where it is, and nothing in the scans changes. Then state.wait for ready: message in state.read says how well they fit and which one fits worst, and place.say in project.list the same of each.",
+        doc: "Lays all scans of the open project that are in place on each other at once, so that small errors do not add up from one scan to the next round something big. Needs at least two in place, and helps from three on. The first one stays where it is, and nothing in the scans changes. Then state.wait for ready: message in state.read says how well they fit and which one fits worst, and place.say in project.list the same of each. project.undo takes it back.",
         mark: Mark::Changes,
         takes: nothing,
         gives: queued,
@@ -567,7 +567,7 @@ pub const COMMANDS: &[Command] = &[
         gives: || {
             at_least(json!({
                 "folder": { "type": "string" }, "open": { "type": ["string", "null"], "description": "Name of the project that is open" },
-                "projects": { "type": "array", "items": at_least(json!({ "name": { "type": "string" }, "title": { "type": "string" }, "scans": listed() })) },
+                "projects": { "type": "array", "items": at_least(json!({ "name": { "type": "string" }, "title": { "type": "string" }, "scans": listed(), "undo": { "type": ["string", "null"], "description": "The step project.undo takes back" } })) },
                 "scans": listed(), "free": { "type": ["integer", "null"], "description": "Bytes free on the disk" },
             }))
         },
@@ -601,6 +601,15 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(projects::close),
     },
     Command {
+        id: "project.undo",
+        label: "Undo the last step with places",
+        doc: "Lays the scans of the open project where they were before the last scan.place, scan.settle or scan.unplace. One step only, and only as long as the scans it placed still lie there; undo in project.list names it, or is null. Nothing in the scans changes.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: || at_least(json!({ "undone": typed("string", "The step that was taken back") })),
+        run: Run::Slow(projects::undo),
+    },
+    Command {
         id: "project.rename",
         label: "Rename a project",
         doc: "Gives a project another title for people. Its name for these commands, which is its folder, stays.",
@@ -624,7 +633,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "project.save_file",
         label: "Save project as a file",
-        doc: "Saves a whole project, or a scan that is in none, as one file, to keep it, pass it on or open it on another computer: all frames, cuts, meshes and edits, and where each scan lies. It holds the photos taken while scanning, with whatever stood around the object. The project stays as it is, and later work is not in the file. As large as the scans, and takes some seconds for each GB; scan.cancel stops it.",
+        doc: "Saves a whole project, or a scan that is in none, as one file, to keep it, pass it on or open it on another computer: all frames, cuts, meshes and edits, and where each scan lies. It holds the photos taken while scanning, with whatever stood around the object. The project stays as it is, and later work is not in the file. If any part of it cannot be read or was never saved on the disk, no file is made and the answer names the part. As large as the scans, and takes some seconds for each GB; scan.cancel stops it.",
         mark: Mark::Files,
         takes: files::save_takes,
         gives: files::save_gives,
@@ -633,7 +642,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "project.open_file",
         label: "Open a project file",
-        doc: "Opens a project that was saved as a file: unpacks it beside the other scans and opens the scan that was open in it last. The file stays as it is, and work goes on in what was unpacked. One that was saved or opened here before is not unpacked again: what is here opens, with the work done since. Switches the lights off. Takes some seconds for each GB; scan.cancel stops that. Then state.wait for ready.",
+        doc: "Opens a project that was saved as a file: unpacks it beside the other scans and opens the scan that was open in it last. The file stays as it is, and work goes on in what was unpacked. One that was saved or opened here before is not unpacked again: what is here opens, with the work done since. Switches the lights off. Takes some seconds for each GB; scan.cancel stops that. Then state.wait for ready, also before the next file: one is refused while the program still works on the scan.",
         mark: Mark::Files,
         takes: files::open_takes,
         gives: files::open_gives,
@@ -1176,13 +1185,15 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "model.cut",
         label: "Cut",
-        doc: "Cuts away everything inside an outline, through the whole depth of the model. Give the outline in pixels of a picture from model.picture, or from -1 to 1 with a view matrix. Or give strokes, to cut away only what is near a line, as a brush does. model.uncut takes it back.",
+        doc: "Cuts away everything inside an outline, through the whole depth of the model or, with only_seen, only what is in front. Give the outline in pixels of a picture from model.picture, or from -1 to 1 with a view matrix. Or give strokes, to cut away only what is near a line, as a brush does. model.uncut takes it back.",
         mark: Mark::Changes,
         takes: || {
             object(
                 json!({
                     "outline": list(numbers(2, "x, y"), 3, Cut::MOST_POINTS, "Corners of the outline in turn"),
                     "keep": typed("boolean", "Cuts away everything outside of the outline instead, to keep one thing"),
+                    "only_seen": typed("boolean", "Cuts away only what can be seen in that view, and leaves what lies behind it. Not with keep"),
+                    "open": numbers(4, "With only_seen: what lies farther along the first three, a direction of length 1, than the last in mm is not looked at and stays"),
                     "picture": whole(1, i64::MAX, "Number of the picture the outline is drawn in"),
                     "view": numbers(16, "Instead of a picture: 4x4 matrix from the levelled model space in mm to the view, column by column"),
                     "strokes": list(json!({
@@ -1393,9 +1404,9 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "dimension.export",
         label: "Table of dimensions",
-        doc: "Writes all dimensions and shapes of this scan into a table (CSV) that spreadsheets open. Without a path it goes into the folder exports beside the scans, under a new name.",
+        doc: "Writes all dimensions and shapes of this scan into a table: CSV, which spreadsheets open, or pages to print (PDF). Without a path it goes into the folder exports beside the scans, under a new name.",
         mark: Mark::Files,
-        takes: || object(json!({ "path": typed("string", "Full path on a drive of this computer, ending in csv; the folder must exist"), "overwrite": typed("boolean", "Replace the file if there is one") }), &[]),
+        takes: || object(json!({ "format": choice(&["csv", "pdf"], "csv unless given"), "path": typed("string", "Full path on a drive of this computer, ending in the format; the folder must exist"), "overwrite": typed("boolean", "Replace the file if there is one") }), &[]),
         gives: || at_least(json!({ "file": { "type": "string" }, "dimensions": typed("integer", "How many are in it") })),
         run: Run::Slow(inspecting::save_table),
     },
@@ -1619,7 +1630,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "compare.report",
         label: "Save a report",
-        doc: "Saves a page as PDF: the numbers of compare.result, how many points are how far off, and the distances as colours from two sides. Without a path it goes into the folder exports beside the scans, under a new name.",
+        doc: "Saves pages as PDF: the numbers of compare.result, how many points are how far off, the distances as colours from two sides, the places that are too far off, and the dimensions and shapes measured on the scan, if there are any. Without a path it goes into the folder exports beside the scans, under a new name.",
         mark: Mark::Files,
         takes: || {
             object(
@@ -1971,8 +1982,8 @@ fn cut(s: &mut State, _: &Path, p: &Value) -> Answer {
     settled(s)?;
     alone(s)?;
     if let Some(strokes) = p["strokes"].as_array() {
-        if ["outline", "keep", "picture", "view"].iter().any(|k| !p[*k].is_null()) {
-            return no(Kind::Bad, "This cut is an outline and strokes at once", "Give either outline or strokes; keep, picture and view go with outline");
+        if ["outline", "keep", "only_seen", "open", "picture", "view"].iter().any(|k| !p[*k].is_null()) {
+            return no(Kind::Bad, "This cut is an outline and strokes at once", "Give either outline or strokes; keep, only_seen, picture and view go with outline");
         }
         if p["version"].as_u64().is_some_and(|v| !s.joining.stands(v)) {
             return no(Kind::Conflict, STALE, "It was put upright or is of another scan now; paint it again");
@@ -2000,6 +2011,17 @@ fn cut(s: &mut State, _: &Path, p: &Value) -> Answer {
     }
     changeable(s)?;
     let Some(cut) = Cut::new(&view, &outline.concat()) else { return no(Kind::Bad, "This is not an outline. Draw around what is to go", "") };
+    if p["only_seen"] == true {
+        if p["keep"] == true {
+            return no(Kind::Bad, "What is to stay cannot be only what is seen", "Give either keep or only_seen");
+        }
+        let Some(model) = s.joining.model.clone() else { return no(Kind::Conflict, "There is no model to look at yet", "") };
+        let model = &*model;
+        let all = || model.parts.par_iter().flat_map_iter(move |part| part.corners.iter().map(move |c| model.level.apply(position(c, model.spacing))));
+        let Some(cut) = cut.seen(all, model.spacing, point::<4>(&p["open"])) else { return no(Kind::Bad, "There is nothing of the model in this outline", "") };
+        s.joining.finish.cuts.push(cut);
+        return Ok(json!({ "cuts": s.joining.finish.cuts.len() }));
+    }
     let cut = if p["keep"] == true { cut.around() } else { Some(cut) };
     let Some(cut) = cut else { return no(Kind::Bad, "This outline has too many corners. Draw it with fewer", "") };
     s.joining.finish.cuts.push(cut);
@@ -2141,7 +2163,7 @@ fn report(env: &Env, p: &Value) -> Answer {
     let given = asked_file(p, "pdf")?;
     let (c, name) = settled_comparison(env, p)?;
     let name = name.unwrap_or_else(|| "scan".into());
-    let page = c.page(&name).unwrap_or_else(|| Err(NOT_COMPARED.into())).or_else(|e| no(Kind::Conflict, e, ""))?;
+    let page = c.pages(&name, &inspecting::tables(env)?).unwrap_or_else(|| Err(NOT_COMPARED.into())).or_else(|e| no(Kind::Conflict, e, ""))?;
     let (bytes, files) = (page.len(), [("pdf", page)]);
     Ok(json!({ "file": store(env, given, &format!("{name} compared"), &files, p["overwrite"] == true)?[0], "bytes": bytes }))
 }
@@ -3033,7 +3055,7 @@ mod tests {
             ("dimension.add", json!({ "what": "flatness", "of": [1], "plus": 0.1 }), vec![json!({ "what": "flatness" }), json!({ "what": "weight", "of": [1] }), json!({ "what": "flatness", "of": [] }), json!({ "what": "flatness", "of": [1], "plus": -1 })]),
             ("dimension.list", json!({}), vec![json!({ "x": 1 })]),
             ("dimension.change", json!({ "id": 2, "name": "Top" }), vec![json!({}), json!({ "id": 2, "name": " " })]),
-            ("dimension.export", json!({}), vec![json!({ "path": "a.csv" }), json!({ "path": folder.join("a.txt") })]),
+            ("dimension.export", json!({}), vec![json!({ "path": "a.csv" }), json!({ "path": folder.join("a.txt") }), json!({ "format": "xls" })]),
             ("dimension.delete", json!({ "ids": [2] }), vec![json!({}), json!({ "ids": [] })]),
             ("shape.delete", json!({ "ids": [1] }), vec![json!({}), json!({ "ids": [] })]),
             ("model.picture", json!({ "from": "top", "show": "seen", "size": [200, 200] }), vec![json!({ "from": "inside" }), json!({ "size": [1, 1] }), json!({ "width_mm": 0 })]),
@@ -3058,7 +3080,7 @@ mod tests {
             ("model.result", json!({ "as": "points" }), vec![json!({}), json!({ "as": "solid" })]),
             ("model.table", json!({ "hide": true }), vec![json!({}), json!({ "hide": 1 })]),
             ("model.holes", json!({ "fill": "small" }), vec![json!({}), json!({ "fill": "some" })]),
-            ("model.cut", json!({ "outline": square, "view": vec![1.0; 16] }), vec![json!({}), json!({ "strokes": [] }), json!({ "strokes": [{ "radius_mm": 0, "line": [[0, 0, 0]] }] }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0, 0]] }], "outline": square }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0]] }] }), json!({ "outline": square }), json!({ "outline": [[0, 0], [1, 1]], "view": vec![1.0; 16] }), json!({ "outline": square, "view": [1] })]),
+            ("model.cut", json!({ "outline": square, "view": vec![1.0; 16] }), vec![json!({}), json!({ "strokes": [] }), json!({ "outline": square, "view": vec![1.0; 16], "keep": true, "only_seen": true }), json!({ "strokes": [{ "radius_mm": 0, "line": [[0, 0, 0]] }] }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0, 0]] }], "outline": square }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0]] }] }), json!({ "outline": square }), json!({ "outline": [[0, 0], [1, 1]], "view": vec![1.0; 16] }), json!({ "outline": square, "view": [1] })]),
             ("model.stray", json!({ "mm": 5 }), vec![json!({ "mm": 0 }), json!({ "hide": 1 })]),
             ("model.delete_stray", json!({}), vec![json!({ "x": 1 })]),
             ("model.uncut", json!({ "all": true }), vec![json!({ "all": "x" })]),
@@ -3116,6 +3138,7 @@ mod tests {
             ("scan.unplace", json!({ "name": "Bike/two" }), vec![json!({}), json!({ "name": 1 })]),
             ("scan.place", json!({ "name": "Bike/two" }), vec![json!({}), json!({ "name": 1 }), json!({ "name": "Bike/two", "place": [1] }), json!({ "name": "Bike/two", "way": "shape" })]),
             ("scan.settle", json!({}), vec![json!({ "x": 1 })]),
+            ("project.undo", json!({}), vec![json!({ "x": 1 })]),
             ("project.list", json!({}), vec![json!({ "x": 1 })]),
             ("scan.delete", json!({ "name": "Bike/two", "bytes": 8 }), vec![json!({}), json!({ "name": "two" }), json!({ "name": "two", "bytes": 8, "x": 1 })]),
             ("project.open", json!({ "project": "Bike" }), vec![json!({}), json!({ "project": 1 })]),
@@ -3340,6 +3363,9 @@ mod tests {
                 std::fs::write(&file, about.to_string()).unwrap();
                 rig.shared.lock().joining.tasks.clear();
             }
+            if id == "project.undo" {
+                project::lay_all(&rig.folder.join("scans/Bike"), &[("two", None)], Some("Fit All Together")).unwrap();
+            }
             if id == "calibration.finish" {
                 calibrate::tests::enough(&mut rig.shared.lock());
             }
@@ -3480,7 +3506,10 @@ mod tests {
         let picture = run("model.picture", json!({ "show": "distance", "from": "right" })).unwrap();
         assert!(picture["scale_mm"] == 2.0 && picture["look"] == "distance");
         assert_eq!(run("compare.place", json!({ "way": 0 })).unwrap_err().kind, Kind::Bad);
+        // What was measured on the scan comes with it.
+        run("shape.fit", json!({ "kind": "plane", "points": [[120, 121, 12]] })).unwrap();
         let saved = run("compare.report", json!({})).unwrap();
+        assert!(String::from_utf8_lossy(&std::fs::read(saved["file"].as_str().unwrap()).unwrap()).contains("(Shapes)"));
         assert!(saved["file"].as_str().unwrap().ends_with("one compared.pdf") && std::fs::read(saved["file"].as_str().unwrap()).unwrap().starts_with(b"%PDF"));
         assert_eq!(run("compare.report", json!({ "path": saved["file"] })).unwrap_err().kind, Kind::Conflict);
         run("compare.report", json!({ "path": saved["file"], "overwrite": true })).unwrap();

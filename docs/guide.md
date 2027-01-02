@@ -26,6 +26,8 @@ should go, or say where with `--scans`:
 | Command | Does |
 |---|---|
 | `einstar-probe --app` | Opens the program in its own window |
+| `einstar-probe FILE.escan` | Opens a project that was saved as one file, in the window that is open already if there is one |
+| `einstar-probe --file-type off` | Windows no longer opens such files with this program; `on` brings it back |
 | `einstar-probe --live` | The same as a page in the browser, at http://127.0.0.1:8317 |
 | `einstar-probe --call state.read` | Runs one command in the program that is already running, and prints the answer |
 | `einstar-probe --mcp` | Lets an AI agent use the program that is already running |
@@ -49,6 +51,21 @@ Calibrations made here are files in the same folder (`calibration-....json`), an
 (`sounds.json`). Models saved without a file name
 go into `exports` beside it. `assistant.json` holds what you chose for the assistant; conversations are not
 kept by this program, and an API key is not in it but in the Windows Credential Manager. `program.log` says when the program started and ended. Only Delete, which asks first, deletes a scan, and puts it into the Recycle Bin. Git leaves out `scans`, `captures` and `target`.
+
+## A project as one file
+
+File > Save project as… puts a whole project into one file with the ending `.escan`: all frames, cuts, meshes and edits, and
+where each scan lies. A scan that is in no project is saved the same way. Open the file with File > Open a project file…, drop it on
+the window, or double-click it. It is unpacked into `scans`, and work goes on there; the file stays as it is until you
+save again. If the project is here already, you are asked whether to open that or a second one.
+
+- Such a file is about as large as the scans in it.
+- With colour on, it holds the photos taken while scanning, with whatever stood around the object. Think of that
+  before you pass one on.
+- It is an ordinary ZIP. [The page on the format](format.md) says what is in it.
+
+When the window starts, it tells Windows to open `.escan` files with this program, for your user account only. To take
+that back, switch it off in Preferences > Files. Do so, or run `einstar-probe --file-type off`, before you delete the program.
 
 ## What it does to the scanner
 

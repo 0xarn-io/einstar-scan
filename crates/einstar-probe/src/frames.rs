@@ -7,12 +7,13 @@
 //! loses that block only. `scan.json` holds what was decided afterwards: better places,
 //! frames taken back, and what to leave out of the model.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -301,7 +302,9 @@ impl Notes {
             drop(out);
             std::fs::rename(&new, &file)
         };
-        write().map_err(|e: std::io::Error| format!("{}: {e}", file.display()))
+        let done = write().map_err(|e: std::io::Error| format!("{}: {e}", file.display()));
+        failed(dir, NOTES, done.as_ref().err().cloned());
+        done
     }
 }
 
@@ -334,12 +337,13 @@ impl Recording {
         }
         let mut entries = Vec::new();
         let mut end = 8;
+        let mut tries = 0;
         loop {
             file.seek(SeekFrom::Start(end)).map_err(err)?;
             let found = match Self::entry(&mut file, end, length).map_err(err)? {
                 Some(found) => found,
                 // Damaged here, or the last block was cut short.
-                None => match Self::after_damage(&mut file, end + 1, length).map_err(err)? {
+                None => match Self::after_damage(&mut file, end + 1, length, &mut tries).map_err(err)? {
                     Some(found) => {
                         // Keeps the count, so that the notes still belong to the right frames.
                         entries.push(Entry { at: end, head: Value::Null, parts: [0; 2] });
@@ -354,8 +358,9 @@ impl Recording {
         Ok(Recording { dir: dir.into(), entries, end })
     }
 
-    /// The next whole block from `at` on.
-    fn after_damage(file: &mut BufReader<File>, mut at: u64, length: u64) -> std::io::Result<Option<(Entry, u64)>> {
+    /// The next whole block from `at` on. `tries` counts the marks that stood before none: by
+    /// chance there is hardly ever one, but a file can be made of them and would take for ever.
+    fn after_damage(file: &mut BufReader<File>, mut at: u64, length: u64, tries: &mut usize) -> std::io::Result<Option<(Entry, u64)>> {
         let mut part = Vec::new();
         while at < length {
             file.seek(SeekFrom::Start(at))?;
@@ -365,6 +370,10 @@ impl Recording {
                 file.seek(SeekFrom::Start(at + k as u64))?;
                 if let Some(found) = Self::entry(file, at + k as u64, length)? {
                     return Ok(Some(found));
+                }
+                *tries += 1;
+                if *tries > 10_000 {
+                    return Err(std::io::Error::new(ErrorKind::InvalidData, "too much of it is damaged"));
                 }
             }
             // The mark can lie across two parts.
@@ -464,6 +473,29 @@ impl Recording {
     }
 }
 
+/// Which scans are not on the disk as they were here, by folder, and why. Apart for the frames and
+/// for the notes, which are written anew with each change, so that the next one can make it good.
+static FAILED: Mutex<BTreeMap<(PathBuf, &str), String>> = Mutex::new(BTreeMap::new());
+
+/// Remembers that `file` of this scan could not be written, or that it is right again.
+pub fn failed(dir: &Path, file: &'static str, why: Option<String>) {
+    let key = (std::path::absolute(dir).unwrap_or_else(|_| dir.into()), file);
+    let mut all = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+    match why {
+        // The first reason is the cause of those after it.
+        Some(why) => _ = all.entry(key).or_insert(why),
+        None => _ = all.remove(&key),
+    }
+}
+
+/// Why what is in the folder of this scan is not all of it.
+pub fn lacking(dir: &Path) -> Option<String> {
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.into());
+    let all = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+    let why = |file| all.get(&(dir.clone(), file));
+    why(FRAMES).map(|e| format!("its last frames could not be written to the disk ({e})")).or_else(|| why(NOTES).map(|e| format!("its last cuts or changes could not be written to the disk ({e})")))
+}
+
 /// Frames that still wait for the disk, of all scans.
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
 
@@ -521,28 +553,34 @@ impl Recorder {
         let (orders, inbox) = sync_channel(WAITING);
         let problem = Arc::new(Mutex::new(None));
         let written = Arc::new(AtomicU64::new(size));
-        let (trouble, count) = (problem.clone(), written.clone());
+        let (trouble, count, of) = (problem.clone(), written.clone(), dir.clone());
+        // Also for those who ask after the last frame, when no other one comes that would be refused.
+        let fails = move |e: std::io::Error| {
+            failed(&of, FRAMES, Some(e.to_string()));
+            *trouble.lock().unwrap() = Some(e.to_string());
+            true
+        };
         let writer = std::thread::spawn(move || {
             // Only when there is something new, a block that was cut short makes way for it.
-            let mut ready = false;
+            let (mut ready, mut over) = (false, false);
             for order in inbox {
                 match order {
                     Order::Keep(frame, _waited) => {
                         // After a failed write the file ends with half a block; stop there.
-                        if trouble.lock().unwrap().is_some() {
+                        if over {
                             continue;
                         }
                         let block = block(&frame);
                         if !ready {
                             if let Err(e) = file.set_len(size).and_then(|()| file.seek(SeekFrom::End(0))) {
-                                *trouble.lock().unwrap() = Some(e.to_string());
+                                over = fails(e);
                                 continue;
                             }
                             ready = true;
                         }
                         match file.write_all(&block) {
                             Ok(()) => _ = count.fetch_add(block.len() as u64, Ordering::Relaxed),
-                            Err(e) => *trouble.lock().unwrap() = Some(e.to_string()),
+                            Err(e) => over = fails(e),
                         }
                     }
                     Order::Settle(done) => _ = done.send(()),
@@ -853,6 +891,16 @@ mod tests {
         drop(Recorder::resume(&r).unwrap());
         assert!(std::fs::read(&path).unwrap() == data);
 
+        // A writer that cannot write is not only noticed with the next frame.
+        assert!(lacking(&dir).is_none());
+        let cannot = Recorder::on(dir.clone(), File::open(&path).unwrap(), 8);
+        cannot.keep(frame(0, 0, None)).unwrap();
+        cannot.settle();
+        drop(cannot);
+        assert!(lacking(&dir).is_some_and(|why| why.contains("last frames")) && std::fs::read(&path).unwrap() == data);
+        // Made of marks alone, each of which has to be looked at.
+        std::fs::write(&path, [&MAGIC[..], &b"FRAM\0\0\0\0".repeat(20_000)].concat()).unwrap();
+        assert!(Recording::open(&dir).is_err_and(|e| e.contains("too much")));
         std::fs::write(dir.join(NOTES), "").unwrap();
         assert!(Notes::load(&dir).is_err());
         std::fs::remove_dir_all(&scans).unwrap();

@@ -15,7 +15,7 @@ const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
 /// Numbers in the shader's `All`.
-const NUMBERS: usize = 4 * 16 + 12 * 4;
+const NUMBERS: usize = 4 * 16 + 13 * 4;
 /// How far around the pointer a point is looked for, in pixels.
 const AROUND: u32 = 4;
 /// So many bytes are copied to the card at once, so that drawing gets its turn.
@@ -248,6 +248,9 @@ pub struct Look<'a> {
     pub enough: f64,
 }
 
+/// Nothing is left out.
+pub const WHOLE: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
+
 pub struct Scene {
     /// The colours behind everything, of the fine and the coarse lines of the grid, and of the
     /// scanner, also while it is lost.
@@ -281,6 +284,9 @@ pub struct Scene {
     layout: wgpu::BindGroupLayout,
     /// Leaves those out.
     pub alone: bool,
+    /// The half of the models that is left out, to look inside: what lies farther along the first
+    /// three than the last.
+    pub cut: [f64; 4],
     /// How it was last seen.
     camera: Option<Camera>,
     pub hidden: Hidden,
@@ -403,6 +409,7 @@ impl Scene {
             others: Vec::new(),
             layout: all_layout,
             alone: false,
+            cut: WHOLE,
             live_layout,
             shade_layout,
             finish_layout,
@@ -622,8 +629,9 @@ impl Scene {
         let shown = (self.targets.take(), self.camera.take());
         // This scan only, not those beside it.
         let alone = std::mem::replace(&mut self.alone, true);
+        let cut = std::mem::replace(&mut self.cut, WHOLE);
         self.draw(look);
-        self.alone = alone;
+        (self.alone, self.cut) = (alone, cut);
         let (aside, _) = (self.targets.take(), self.camera.take());
         (self.targets, self.camera) = shown;
         let [wide, high] = look.size;
@@ -672,7 +680,7 @@ impl Scene {
         let line = self.paper[if lost { 4 } else { 3 }].map(f64::from);
         let reach = if c.held.is_some() { c.distance } else { 60.0 };
         let [fine, coarse] = [1, 2].map(|k| self.paper[k].map(f64::from));
-        let vectors: [[f64; 4]; 12] = [
+        let vectors: [[f64; 4]; 13] = [
             [back[0], back[1], back[2], f64::from(mode as i32)],
             [c.target[0], c.target[1], c.target[2], c.distance * 2.5],
             [g.f, g.cx, g.cy, grid_step(c.distance)],
@@ -685,6 +693,7 @@ impl Scene {
             [line[0], line[1], line[2], 0.0],
             [fine[0], fine[1], fine[2], look.floor],
             [coarse[0], coarse[1], coarse[2], 1.0],
+            self.cut,
         ];
         [c.view(aspect), level, *place, to_color].iter().flatten().chain(vectors.iter().flatten()).map(|&v| v as f32).collect()
     }
@@ -931,6 +940,16 @@ mod tests {
             assert!((found[2] - height).abs() < 0.5, "{what:?} {found:?}");
             assert!(scene.pick([1.0, 1.0], &camera).is_none());
         }
+        // The same without perspective, and with the half left out that the middle is in.
+        let flat = Camera { flat: true, ..camera };
+        for (cut, there) in [(WHOLE, true), ([1.0, 0.0, 0.0, 90.0], false), ([-1.0, 0.0, 0.0, -90.0], true)] {
+            scene.cut = cut;
+            scene.draw(&Look { camera: &flat, colours: Colours::Plain, size, live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
+            let found = scene.pick([320.0, 200.0], &flat);
+            assert_eq!(found.is_some(), there, "{cut:?}");
+            assert!(found.is_none_or(|p| length(crate::camera::add(p, middle, -1.0)) < 2.0), "{found:?}");
+        }
+        scene.cut = WHOLE;
         // A small picture aside leaves the shown one as it is.
         let aside = scene.snap(&Look { camera: &camera, colours: Colours::Plain, size: [150, 100], live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 }).unwrap();
         assert_eq!((aside.size, scene.picture().unwrap().1), ([150, 100], size));

@@ -8,7 +8,7 @@ use egui::{Key, PointerButton, Pos2, Rect, Response};
 
 use crate::camera::{add, along_axis, length, place, turn, Camera, Move, Sight, HOME, HOME_LIVE, M4, UPRIGHT, V3, TOP};
 use crate::pictures::Depth;
-use crate::scene::{both, Colours, Look, Model, Scene};
+use crate::scene::{both, Colours, Look, Model, Scene, WHOLE};
 use crate::status::Ask;
 use crate::sketch::{Drawn, Shape, Sketch, Stage, Strokes};
 use crate::spacemouse::Push;
@@ -50,6 +50,15 @@ struct Grip {
     far: bool,
 }
 
+/// Where the model is divided to look inside: across an axis, at so many mm, and which side of that
+/// is left out, 1 or −1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slice {
+    pub axis: usize,
+    pub at: f64,
+    pub side: f64,
+}
+
 pub struct View {
     pub camera: Camera,
     pub colours: Colours,
@@ -64,6 +73,8 @@ pub struct View {
     pub radius: f64,
     /// The cut leaves what is inside of the outline, rather than what is outside.
     pub inside: bool,
+    /// It takes only what is seen, not what lies behind.
+    pub front: bool,
     /// The points measured between.
     pub ends: Vec<V3>,
     /// A place of the model that was pressed with `Match` in hand, until it is taken.
@@ -120,6 +131,10 @@ pub struct View {
     pub table: bool,
     /// How long it takes to go to a view that was chosen, in seconds.
     pub glide: f64,
+    /// Without perspective.
+    pub flat: bool,
+    /// Half of the model is left out, to look inside.
+    pub slice: Option<Slice>,
     /// Which way the wheel zooms, 1 or −1.
     pub wheel: f64,
     rect: Rect,
@@ -139,6 +154,7 @@ impl View {
             strokes: Strokes::default(),
             radius: 5.0,
             inside: false,
+            front: false,
             ends: Vec::new(),
             pressed: None,
             painted: Vec::new(),
@@ -170,6 +186,8 @@ impl View {
             grid: true,
             table: false,
             glide: 0.35,
+            flat: false,
+            slice: None,
             wheel: 1.0,
             rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
             free: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
@@ -190,9 +208,76 @@ impl View {
         if self.table { 0.0 } else { low.min(0.0) }
     }
 
-    fn extent(&self) -> Option<(V3, f64)> {
+    /// The box round all models that are shown.
+    fn bounds(&self) -> Option<[V3; 2]> {
         let all = [self.model.as_ref().and_then(|m| m.bounds), self.beside.filter(|_| !self.tinted)];
-        if let (true, Some([a, b])) = (self.joining, all.into_iter().flatten().reduce(both)) {
+        all.into_iter().flatten().reduce(both).filter(|_| self.joining)
+    }
+
+    /// A view of a box without a picture, for trying what lies over it.
+    #[cfg(test)]
+    pub fn of_a_box() -> Self {
+        let mut v = View::new();
+        v.rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        (v.free, v.joining, v.beside) = (v.rect, true, Some([[0.0; 3], [100.0, 80.0, 60.0]]));
+        v.glide = 0.0;
+        v.fit(0.0);
+        v
+    }
+
+    /// Leaves out the half in front, across an axis; the same axis again shows all of it.
+    pub fn look_inside(&mut self, axis: usize) {
+        let was = self.slice.take().is_some_and(|s| s.axis == axis);
+        if let (false, Some([a, b])) = (was, self.bounds()) {
+            let front = self.camera.axes().back[axis] >= 0.0;
+            self.slice = Some(Slice { axis, at: (a[axis] + b[axis]) / 2.0, side: if front { 1.0 } else { -1.0 } });
+        }
+        self.dirty = true;
+    }
+
+    /// Leaves out the other half instead.
+    pub fn other_side(&mut self) {
+        if let Some(s) = &mut self.slice {
+            s.side = -s.side;
+        }
+        self.dirty = true;
+    }
+
+    /// Moves the place where it is divided, but not out of the model.
+    pub fn slide(&mut self, mm: f64) {
+        if let (Some([a, b]), Some(s)) = (self.bounds(), &mut self.slice) {
+            s.at = (s.at + mm).clamp(a[s.axis], b[s.axis]);
+            self.dirty = true;
+        }
+    }
+
+    /// The corners of the model's box where it is divided.
+    pub fn divided(&self) -> Option<[V3; 4]> {
+        let ([a, b], s) = (self.bounds()?, self.slice?);
+        let (u, v) = ((s.axis + 1) % 3, (s.axis + 2) % 3);
+        Some([(0, 0), (1, 0), (1, 1), (0, 1)].map(|(i, j)| {
+            let mut p = [s.at; 3];
+            (p[u], p[v]) = ([a, b][i][u], [a, b][j][v]);
+            p
+        }))
+    }
+
+    /// The half left out now: what lies farther along the first three than the last.
+    pub fn open(&self) -> Option<[f64; 4]> {
+        self.slice.filter(|_| self.joining).map(|s| {
+            let mut open = [0.0, 0.0, 0.0, s.at * s.side];
+            open[s.axis] = s.side;
+            open
+        })
+    }
+
+    /// It is left out now, to look inside.
+    pub fn left_out(&self, p: V3) -> bool {
+        self.joining && self.slice.is_some_and(|s| (p[s.axis] - s.at) * s.side > 0.0)
+    }
+
+    fn extent(&self) -> Option<(V3, f64)> {
+        if let Some([a, b]) = self.bounds() {
             return Some(([0, 1, 2].map(|k| (a[k] + b[k]) / 2.0), (length(add(b, a, -1.0)) / 2.0).max(20.0)));
         }
         let middle = self.middle?;
@@ -200,16 +285,37 @@ impl View {
         Some((place(&at, middle), middle[2] * 0.42))
     }
 
+    /// There is nothing to see but the table's grid: no model, and no picture of the scanner yet.
+    pub fn empty(&self) -> bool {
+        self.model.is_none() && self.beside.is_none() && self.middle.is_none()
+    }
+
     fn framed(&self, angles: (f64, f64)) -> Camera {
-        match self.extent() {
+        // About as much of the empty table as an object takes.
+        let empty = self.empty().then_some(([0.0; 3], 150.0));
+        match self.extent().or(empty) {
             Some((middle, radius)) => {
                 // Between the cards there is less room than in the whole picture.
                 let size = self.free.size().max(egui::vec2(50.0, 50.0));
                 let larger = f64::from((self.rect.height() / size.y).max(1.0));
-                Camera::framed(angles, middle, radius * larger, f64::from(size.x / size.y))
+                let mut camera = Camera { flat: self.flat, ..Camera::framed(angles, middle, radius * larger, f64::from(size.x / size.y)) };
+                // In the middle of that room, which is mostly not the middle of the picture.
+                let [right, down] = self.aside();
+                camera.pan(right, down, middle);
+                camera
             }
             None => Camera { yaw: angles.0, pitch: angles.1, ..self.camera },
         }
+    }
+
+    /// How far the middle of the room between the cards is from the middle of the picture, to the
+    /// right and down, in parts of the picture's height.
+    fn aside(&self) -> [f64; 2] {
+        if self.free.width() < 50.0 || self.free.height() < 50.0 {
+            return [0.0; 2];
+        }
+        let d = (self.free.center() - self.rect.center()) / self.rect.height().max(1.0);
+        [f64::from(d.x), f64::from(d.y)]
     }
 
     /// A small picture of the model as it is first shown; None if it is not all there yet.
@@ -238,7 +344,7 @@ impl View {
     }
 
     fn start(&self) -> Camera {
-        self.framed(if self.joining { HOME } else { HOME_LIVE })
+        self.framed(if self.joining || self.empty() { HOME } else { HOME_LIVE })
     }
 
     fn go(&mut self, to: Camera, now: f64, time: f64) {
@@ -306,7 +412,7 @@ impl View {
     pub fn snap(&mut self, direction: V3, fit: bool, now: f64) {
         self.hold(false);
         let (yaw, pitch) = along_axis(direction);
-        let to = if fit { self.framed((yaw, pitch)) } else { Camera { yaw, pitch, roll: 0.0, ..self.camera } };
+        let to = if fit { self.framed((yaw, pitch)) } else { self.camera.turned_to(&Camera { yaw, pitch, roll: 0.0, ..self.camera }, self.camera.amid(self.aside())) };
         self.go(to, now, self.glide);
     }
 
@@ -318,12 +424,13 @@ impl View {
     /// Turns the view as a whole about the picture's right, its up and towards the viewer. Presses
     /// that come quickly add up.
     pub fn turn_by(&mut self, turn: V3, fit: bool, now: f64) {
+        let aside = self.aside();
         self.leave(now, fit, |from| {
             let mut to = *from;
             match turn {
                 // A small step to the side keeps a level view level.
                 [0.0, side, 0.0] if from.roll == 0.0 && side.abs() < 1.0 => to.yaw -= side,
-                _ => to.turn_in_view(turn, from.target),
+                _ => to.turn_in_view(turn, from.amid(aside)),
             }
             to
         });
@@ -368,7 +475,7 @@ impl View {
                 return Some(self.pick(self.free.center(), scene).unwrap_or(middle));
             }
             // The middle of the view, unless that was moved away from all there is.
-            (length(add(self.camera.target, middle, -1.0)) > size).then_some(middle)
+            (length(add(self.camera.amid(self.aside()), middle, -1.0)) > size).then_some(middle)
         });
         self.capped = Some(about);
         self.push(push, about);
@@ -460,11 +567,12 @@ impl View {
     }
 
     fn push(&mut self, push: Push, about: Option<V3>) {
+        let aside = self.aside();
         let c = &mut self.camera;
         let [right, near, down] = push.shift.map(|v| v * push.seconds);
         c.pan(right * 0.6, down * 0.6, about.unwrap_or(c.target));
-        c.zoom((-near * 1.5).exp(), c.target);
-        let about = about.unwrap_or(c.target);
+        c.zoom((-near * 1.5).exp(), c.amid(aside));
+        let about = about.unwrap_or(c.amid(aside));
         let [tilt, turn, lean] = push.turn.map(|v| v * 2.0 * push.seconds);
         if push.level {
             c.orbit(turn + lean, tilt, about);
@@ -533,6 +641,7 @@ impl View {
     pub fn forget(&mut self) {
         self.ends.clear();
         self.pick_up(None);
+        self.slice = None;
         self.place = None;
         self.dirty = true;
     }
@@ -758,7 +867,7 @@ impl View {
             });
             if lines != 0.0 && self.grip.is_none() {
                 self.taken(now);
-                let anchor = self.anchor.or_else(|| pick(self, at)).unwrap_or_else(|| self.camera.along(self.relative(at), self.camera.distance, self.aspect()));
+                let anchor = self.anchor.or_else(|| pick(self, at)).unwrap_or_else(|| self.camera.along(self.relative(at), self.camera.away(), self.aspect()));
                 self.anchor = Some(anchor);
                 self.camera.zoom(1.12f64.powf(-self.wheel * f64::from(lines).clamp(-5.0, 5.0)), anchor);
                 self.dirty = true;
@@ -802,7 +911,7 @@ impl View {
         for (key, yaw, pitch) in [(Key::ArrowLeft, -0.1, 0.0), (Key::ArrowRight, 0.1, 0.0), (Key::ArrowUp, 0.0, 0.1), (Key::ArrowDown, 0.0, -0.1)] {
             if pressed(key) {
                 self.taken(now);
-                self.camera.orbit(yaw, pitch, self.camera.target);
+                self.camera.orbit(yaw, pitch, self.camera.amid(self.aside()));
                 self.dirty = true;
             }
         }
@@ -824,6 +933,11 @@ impl View {
                 self.moving = None;
             }
         }
+        if self.empty() && self.auto && self.moving.is_none() && !self.held {
+            let home = self.start();
+            self.dirty |= home != self.camera;
+            self.camera = home;
+        }
         if self.held && self.dirty
             && let Some(d) = &self.depth
             && let Some(at) = if self.joining { self.place } else { Some(UPRIGHT) }
@@ -832,6 +946,8 @@ impl View {
             let sight = Sight { at: &at, joining: self.joining, f: g.f, cx: g.cx, cy: g.cy, size: d.size.map(|v| v as f64), distance: self.middle.map_or(300.0, |m| m[2]) };
             more |= self.camera.follow(&sight);
         }
+        // However it was made.
+        self.camera.flat = self.flat;
         // Drawn finer once nothing has moved for a moment. While scanning it stays coarser, as
         // the scanning needs the graphics card too.
         if self.drawn.is_some_and(|d| d != self.camera) {
@@ -846,6 +962,7 @@ impl View {
         if self.dirty || resized {
             let marking = self.joining && self.model.is_some();
             scene.alone = self.tinted || !self.joining;
+            scene.cut = self.open().unwrap_or(WHOLE);
             let live = if self.joining { self.place.filter(|_| self.following) } else { Some(UPRIGHT) };
             scene.draw(&Look {
                 camera: &self.camera,
@@ -853,7 +970,8 @@ impl View {
                 size,
                 live: live.as_ref().filter(|_| !marking || lights),
                 marking,
-                grid: self.joining && self.grid,
+                // In the scanner's own space it is not known where the table is.
+                grid: self.grid && (self.joining || self.empty()),
                 floor: self.floor(),
                 used: scan.1,
                 scanner: self.place.as_ref().filter(|_| self.joining && scan.0).map(|p| (p, !self.following)),
@@ -887,6 +1005,64 @@ mod tests {
     use egui::pos2;
 
     use super::*;
+
+    #[test]
+    fn half_of_the_model_is_left_out() {
+        let mut v = View::new();
+        v.look_inside(0);
+        assert!(v.slice.is_none(), "there is nothing yet");
+        (v.joining, v.beside) = (true, Some([[0.0; 3], [100.0, 50.0, 20.0]]));
+        v.look_inside(2);
+        // Seen from above, the upper half goes.
+        assert_eq!(v.slice, Some(Slice { axis: 2, at: 10.0, side: 1.0 }));
+        assert!(v.left_out([0.0, 0.0, 11.0]) && !v.left_out([0.0, 0.0, 9.0]));
+        v.slide(500.0);
+        assert!(v.slice.unwrap().at == 20.0 && v.divided().unwrap()[2] == [100.0, 50.0, 20.0]);
+        v.other_side();
+        assert!(v.left_out([0.0, 0.0, 9.0]) && !v.left_out([0.0, 0.0, 21.0]));
+        v.look_inside(1);
+        assert_eq!(v.slice.map(|s| (s.axis, s.at)), Some((1, 25.0)));
+        v.look_inside(1);
+        assert!(v.slice.is_none());
+    }
+
+    #[test]
+    fn an_empty_space_is_seen_from_home_until_there_is_something() {
+        let mut v = View::new();
+        let home = v.start();
+        assert!(v.empty() && home.target == [0.0; 3] && (home.yaw, home.pitch) == HOME);
+        v.middle = Some([0.0, 0.0, 400.0]);
+        assert!(!v.empty() && v.start().yaw == HOME_LIVE.0 && v.start().target[1] == 400.0);
+        v.restart();
+        assert!(v.empty() && v.start() == home);
+    }
+
+    #[test]
+    fn a_model_is_shown_in_the_middle_of_the_free_room() {
+        let mut v = View::new();
+        // The ribbon and a card at the left take more than the bar below.
+        v.rect = Rect::from_min_size(pos2(0.0, 30.0), egui::vec2(1280.0, 690.0));
+        v.free = Rect::from_min_max(pos2(330.0, 160.0), pos2(1268.0, 660.0));
+        v.glide = 0.0;
+        for (flat, tall) in [(false, 300.0), (true, 300.0), (false, 20.0)] {
+            v.flat = flat;
+            (v.joining, v.beside) = (true, Some([[-40.0, -40.0, 0.0], [40.0, 40.0, tall]]));
+            v.fit(0.0);
+            let spot = v.camera.amid(v.aside());
+            let (middle, _) = v.extent().unwrap();
+            for k in 0..8 {
+                let corner = [if k & 1 == 0 { -40.0 } else { 40.0 }, if k & 2 == 0 { -40.0 } else { 40.0 }, if k & 4 == 0 { 0.0 } else { tall }];
+                // The ball round it may go over the edge by a little.
+                assert!(v.free.expand(16.0).contains(v.on_screen(corner).unwrap()), "{corner:?} of {tall}");
+            }
+            assert!(length(add(spot, middle, -1.0)) < 1e-6, "{spot:?}");
+            assert!((v.on_screen(middle).unwrap() - v.free.center()).length() < 0.1);
+            // Turned on, it stays there.
+            v.turn_by([0.4, 0.0, 0.0], false, 0.0);
+            v.snap([1.0, 0.0, 0.0], false, 0.0);
+            assert!((v.on_screen(middle).unwrap() - v.free.center()).length() < 0.1);
+        }
+    }
 
     #[test]
     fn the_view_turns_with_an_outline_in_hand() {

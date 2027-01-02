@@ -81,6 +81,11 @@ impl Editing {
         Editing { busy: self.busy.clone(), ..Editing::default() }
     }
 
+    /// Whether the mesh is here only, as it could not be saved with the scan.
+    pub fn unsaved(&self) -> bool {
+        self.unsaved
+    }
+
     /// Whether an edit waits or is being done.
     pub fn busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst) > 0

@@ -1,6 +1,7 @@
 //! The program's own window: `--app`. It shows and does the same as the web page, which stays
 //! there too. The window needs the program's first thread, so the rest runs on another one.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -15,7 +16,7 @@ use crate::gpu::Card;
 use crate::live::{self, Shared};
 use crate::others::Lay;
 use crate::parts::Model;
-use crate::{chat, frames, front, log, server, sheet};
+use crate::{chat, client, filetype, frames, front, log, server, sheet};
 
 /// Where the live view goes when a window is waiting for it.
 static WAITING: Mutex<Option<Sender<Program>>> = Mutex::new(None);
@@ -28,6 +29,11 @@ static LOST: AtomicBool = AtomicBool::new(false);
 const KEPT: &str = "settings.json";
 /// What a saved scan looks like, for the list of them.
 pub const PICTURE: &str = "picture.png";
+/// A project file that was given to the program and that the window has not taken yet.
+static GIVEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Whether Windows is to be told that such files belong to this program. Not for one that runs
+/// on another port or plays a capture, as in tests.
+static KINDS: AtomicBool = AtomicBool::new(false);
 /// The program is to start again once it has ended.
 static AGAIN: AtomicBool = AtomicBool::new(false);
 
@@ -98,6 +104,15 @@ impl einstar_app::Chosen for crate::edit::Chosen {
 }
 
 impl Program {
+    /// Has Windows open project files with this program, unless the settings say otherwise.
+    fn follow_kind(&self, settings: &Value) {
+        if KINDS.load(Ordering::SeqCst)
+            && let Err(why) = filetype::set(settings["open_files"] != false, &self.scans)
+        {
+            log::note(&format!("project files will not open with a double click: {why}"));
+        }
+    }
+
     fn run(&self, id: &str, params: &Value) -> Result<Value, String> {
         commands::run(&Env { shared: &self.shared, scans: &self.scans, off: &commands::never }, id, params, true).map_err(|e| e.why)
     }
@@ -226,6 +241,9 @@ impl Host for Program {
         // Beside its place first: what was there stays until all of the new is written.
         let (file, part) = (self.scans.join(KEPT), self.scans.join(format!("{KEPT}.part")));
         let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        if self.kept()["open_files"] != settings["open_files"] {
+            self.follow_kind(settings);
+        }
         std::fs::create_dir_all(&self.scans).and_then(|()| std::fs::write(&part, text)).and_then(|()| std::fs::rename(&part, &file)).map_err(|e| format!("The settings could not be kept: {e}"))
     }
 
@@ -282,6 +300,10 @@ impl Host for Program {
         self.chat.press(what, with)
     }
 
+    fn given(&self) -> Option<PathBuf> {
+        GIVEN.lock().unwrap().take()
+    }
+
     fn again(&self) {
         AGAIN.store(true, Ordering::SeqCst);
         live::quit();
@@ -291,8 +313,21 @@ impl Host for Program {
 /// Hands the live view to the window, if there is to be one.
 pub fn show(shared: &Arc<Shared>, card: Option<&Card>, scans: &Path) {
     if let Some(window) = WAITING.lock().unwrap().take() {
-        let _unused = window.send(Program { shared: shared.clone(), card: card.cloned(), scans: scans.to_path_buf(), away: AtomicBool::new(false), chat: chat::Chat::new(shared.clone(), scans.to_path_buf()) });
+        let program = Program { shared: shared.clone(), card: card.cloned(), scans: scans.to_path_buf(), away: AtomicBool::new(false), chat: chat::Chat::new(shared.clone(), scans.to_path_buf()) };
+        program.follow_kind(&program.kept());
+        let _unused = window.send(program);
     }
+}
+
+/// Gives the window a project file to open.
+pub fn give(shared: &Shared, file: PathBuf) -> Result<(), &'static str> {
+    if !einstar_app::is_one(&file) || !file.is_absolute() {
+        return Err("this is no project file");
+    }
+    *GIVEN.lock().unwrap() = Some(file);
+    // Which wakes the window.
+    shared.update(|_| {});
+    Ok(())
 }
 
 /// Whether a window still waits for the live view.
@@ -340,12 +375,32 @@ pub fn error(report: &Value) -> Option<&str> {
     }
 }
 
+/// What the program is started again with: the same, but a project that was given is here by now.
+fn anew(mut args: Vec<OsString>, exe: &Path) -> Vec<OsString> {
+    let all = args.len();
+    args.retain(|a| !einstar_app::is_one(Path::new(a)));
+    if args.len() < all {
+        // What the file alone stood for.
+        if !args.iter().any(|a| a == "--scans") {
+            args.extend(["--scans".into(), exe.with_file_name("scans").into()]);
+        }
+        if !args.iter().any(|a| a == "--app") {
+            args.push("--app".into());
+        }
+    }
+    args
+}
+
 /// Runs the program with a window. Closing the window ends the program, once the lights are off.
-pub fn run(port: u16, work: impl FnOnce() + Send + 'static) {
+/// `file` is a project to open there; `usual` tells that Windows may open such files with it.
+pub fn run(port: u16, file: Option<PathBuf>, usual: bool, work: impl FnOnce() + Send + 'static) {
     let Some(only) = front::only(port) else {
         log::note("it runs already; its window comes to the front");
-        return front::show(port).unwrap_or_else(|e| complain(&e));
+        let shown = front::show(port).and_then(|()| file.map_or(Ok(()), |file| client::hand(port, &file)));
+        return shown.unwrap_or_else(|e| complain(&e));
     };
+    *GIVEN.lock().unwrap() = file;
+    KINDS.store(usual, Ordering::SeqCst);
     let (window, program) = channel();
     *WAITING.lock().unwrap() = Some(window);
     let working = std::thread::spawn(move || {
@@ -361,7 +416,7 @@ pub fn run(port: u16, work: impl FnOnce() + Send + 'static) {
         let _whole = einstar_app::settle();
         if AGAIN.load(Ordering::SeqCst) {
             drop(only);
-            let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn());
+            let started = std::env::current_exe().and_then(|exe| std::process::Command::new(&exe).args(anew(std::env::args_os().skip(1).collect(), &exe)).spawn());
             if let Err(e) = started {
                 complain(&format!("The program could not start again: {e}"));
             }
@@ -422,6 +477,23 @@ pub mod tests {
         assert!(p.send("/reboot", "", &[]).is_err());
         assert_eq!(p.file("ply"), Err("no model yet".into()));
         assert!(p.model().is_none() && p.scans().1.is_empty());
+    }
+
+    #[test]
+    fn a_given_project_reaches_the_window_once() {
+        let shared = Arc::new(Shared::new());
+        let p = Program { chat: chat::Chat::new(shared.clone(), "no such folder".into()), shared, card: None, scans: "no such folder".into(), away: AtomicBool::new(false) };
+        let seq = p.shared.lock().seq;
+        assert!(p.given().is_none() && p.send("/given", "C:/a/letter.txt", &[]).is_err() && p.send("/given", "a.escan", &[]).is_err());
+        assert_eq!(p.send("/given", "C%3A%5Cmy%20files%5CT%C3%BCr.escan", &[]), Ok(()));
+        assert!(p.shared.lock().seq > seq, "which wakes the window");
+        assert_eq!((p.given(), p.given()), (Some("C:\\my files\\Tür.escan".into()), None));
+        let args = |all: &[&str]| all.iter().map(OsString::from).collect::<Vec<_>>();
+        let exe = Path::new("C:/p/einstar.exe");
+        assert_eq!(anew(args(&["--app", "--port", "9000"]), exe), args(&["--app", "--port", "9000"]));
+        assert_eq!(anew(args(&["--app", "--scans", "D:/s", "D:/a b.escan"]), exe), args(&["--app", "--scans", "D:/s"]));
+        let alone = anew(args(&["D:/a.escan"]), exe);
+        assert!(alone.len() == 3 && alone[0] == "--scans" && Path::new(&alone[1]) == Path::new("C:/p/scans") && alone[2] == "--app", "{alone:?}");
     }
 
     #[test]

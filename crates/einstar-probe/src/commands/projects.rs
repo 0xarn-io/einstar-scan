@@ -119,7 +119,7 @@ pub fn list(env: &Env, _: &Value) -> Answer {
             let (hidden, places) = (project::hidden(&dir), project::places(&dir));
             let place = |folder: &str| places.iter().find(|p| p.0 == folder).map(|p| p.1.json());
             let scans: Vec<_> = project::scans_in(&dir).into_iter().map(|e| json!({ "name": format!("{name}/{}", e.folder), "title": e.title, "bytes": e.bytes, "hidden": hidden.contains(&e.folder), "place": place(&e.folder), "mesh": mesh(&dir.join(&e.folder)), "copy_of": project::original(env.scans, &dir.join(&e.folder)) })).collect();
-            json!({ "name": name, "title": project::called(&dir), "scans": scans })
+            json!({ "name": name, "title": project::called(&dir), "scans": scans, "undo": project::undoes(&dir) })
         })
         .collect();
     let alone: Vec<_> = frames::list(env.scans).into_iter().map(|(name, bytes)| json!({ "title": project::title(&env.scans.join(&name)), "mesh": mesh(&env.scans.join(&name)), "name": name, "bytes": bytes })).collect();
@@ -270,10 +270,24 @@ pub fn unplace(env: &Env, p: &Value) -> Answer {
     let (project, dir) = inside(env, p)?;
     {
         let _one = project::alone();
-        project::lay(&project, &last(&dir), None).or_else(|e| no(Kind::Conflict, format!("This could not be saved: {e}"), ""))?;
+        project::lay_all(&project, &[(&last(&dir), None)], Some("Take out of its place")).or_else(|e| no(Kind::Conflict, format!("This could not be saved: {e}"), ""))?;
     }
     changed(env);
     Ok(json!({ "name": project::name_of(env.scans, &dir) }))
+}
+
+/// Lays the scans of the open project where they were before the last step.
+pub fn undo(env: &Env, _: &Value) -> Answer {
+    let Some(name) = env.shared.lock().joining.project.clone() else {
+        return no(Kind::Conflict, "No project is open", "project.open opens one");
+    };
+    let undone = {
+        let _one = project::alone();
+        project::undo(&env.scans.join(name)).or_else(|e| no(Kind::Conflict, format!("This could not be saved: {e}"), ""))?
+    };
+    let Some(step) = undone else { return no(Kind::Conflict, "There is no step to take back", "") };
+    changed(env);
+    Ok(json!({ "undone": step }))
 }
 
 /// Copies another scan into a project. That one stays as it is.

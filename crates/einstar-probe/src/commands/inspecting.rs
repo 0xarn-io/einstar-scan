@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::*;
 use crate::dims::{Wanted, What};
-use crate::inspect::{Kept, MOST};
+use crate::inspect::{Kept, Table, MOST};
 use crate::parts::aside;
 use crate::shapes::{self, Ask, Dot};
 
@@ -250,19 +250,36 @@ pub fn delete_dimensions(env: &Env, p: &Value) -> Answer {
     })
 }
 
+/// What is measured on the scan as it is now, as tables for a page. None if there is nothing.
+pub fn tables(env: &Env) -> Result<Vec<Table>, Refusal> {
+    let mut made = Vec::new();
+    if !env.shared.lock().joining.inspect.shapes.is_empty() {
+        work(env, |kept, model, _| {
+            made = kept.tables(&model.level);
+            Ok(Value::Null)
+        })?;
+    }
+    Ok(made)
+}
+
 pub fn save_table(env: &Env, p: &Value) -> Answer {
-    let given = asked_file(p, "csv")?;
+    let format = if p["format"] == "pdf" { "pdf" } else { "csv" };
+    let given = asked_file(p, format)?;
     let name = name_of(&env.shared.lock().joining).cloned().unwrap_or_else(|| "scan".into());
     let mut made = None;
     work(env, |kept, model, _| {
         if kept.shapes.is_empty() {
             return no(Kind::Conflict, "Nothing is measured on this scan yet", "shape.fit, then dimension.add");
         }
-        made = Some((kept.csv(&name, &model.level), kept.dimensions.len()));
+        let table = match format {
+            "pdf" => crate::compare::tables(&format!("Measured: {name}"), &[], &kept.tables(&model.level)),
+            _ => kept.csv(&name, &model.level),
+        };
+        made = Some((table, kept.dimensions.len()));
         Ok(Value::Null)
     })?;
     let Some((table, rows)) = made else { return no(Kind::Conflict, "Nothing is measured on this scan yet", "") };
-    Ok(json!({ "file": store(env, given, &format!("{name} measured"), &[("csv", table)], p["overwrite"] == true)?[0], "dimensions": rows }))
+    Ok(json!({ "file": store(env, given, &format!("{name} measured"), &[(format, table)], p["overwrite"] == true)?[0], "dimensions": rows }))
 }
 
 #[cfg(test)]
@@ -380,6 +397,16 @@ mod tests {
         let saved = run("dimension.export", json!({})).unwrap();
         let text = String::from_utf8(std::fs::read(saved["file"].as_str().unwrap()).unwrap()).unwrap();
         assert!(text.contains("\"Gap\",\"distance\",\"Plane 1 / Plane 2\",mm,0,-0.3,0.3,0,") && text.contains("\"'=Top, \"\"flat\"\"\"") && text.contains("Not a certified"), "{text}");
+
+        // As pages to print, without a comparison.
+        let saved = run("dimension.export", json!({ "format": "pdf" })).unwrap();
+        let page = std::fs::read(saved["file"].as_str().unwrap()).unwrap();
+        if let Ok(out) = std::env::var("MEASURED") {
+            std::fs::write(out, &page).unwrap();
+        }
+        let text = String::from_utf8_lossy(&page);
+        assert!(saved["file"].as_str().unwrap().ends_with("one measured.pdf") && text.starts_with("%PDF") && ["(Dimensions)", "(Shapes)", "(Gap)", "(OK)"].iter().all(|w| text.contains(w)));
+        assert!(run("dimension.export", json!({ "format": "pdf", "path": rig.folder.join("a.csv") })).is_err());
 
         // The same on a page: every row as wide as its head, and only signs a PDF can show.
         let level = rig.shared.lock().joining.model.as_ref().unwrap().level;

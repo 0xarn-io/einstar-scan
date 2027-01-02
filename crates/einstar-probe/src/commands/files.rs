@@ -27,6 +27,19 @@ pub fn save_gives() -> Value {
     at_least(json!({ "file": { "type": "string" }, "bytes": { "type": "integer" }, "title": { "type": "string" }, "scans": typed("integer", "How many are in it") }))
 }
 
+/// What is on the screen but not on the disk, and so cannot be in the file with what is in `dir`.
+fn misses(env: &Env, dir: &Path) -> Option<&'static str> {
+    let s = env.shared.lock();
+    let j = &s.joining;
+    let open = j.project.as_ref().and_then(|n| project::find(env.scans, n));
+    if j.frames > 0 && j.saved.is_none() && open.as_deref() == Some(dir) {
+        return Some("The project was not saved: the frames of the open scan are not on the disk, as they could not be saved there");
+    }
+    let scan = name_of(j).and_then(|n| frames::find(env.scans, n));
+    let within = |scan: PathBuf| scan == dir || open.as_deref() == Some(dir);
+    (j.made.is_some() && j.editing.unsaved() && scan.is_some_and(within)).then_some("The project was not saved: the mesh of the open scan is not on the disk, as it could not be saved there. Make it again first")
+}
+
 /// The folder of what is to be saved.
 fn wanted(env: &Env, p: &Value) -> Result<PathBuf, Refusal> {
     match (p["project"].as_str(), p["scan"].as_str()) {
@@ -47,6 +60,9 @@ pub fn save(env: &Env, p: &Value) -> Answer {
     resting(env)?;
     // What was cut last is to be in it.
     kept(env)?;
+    if let Some(why) = misses(env, &dir) {
+        return no(Kind::Conflict, why, "model.export saves the model alone; scan saves another scan of the project");
+    }
     let title = packed::called(&dir);
     let file = match given {
         Some(file) => file,
@@ -72,6 +88,7 @@ pub fn open_gives() -> Value {
         "name": typed("string", "What it is called for these commands now"), "kind": typed("string", "project, or scan for one in none"), "title": { "type": "string" },
         "new": typed("boolean", "False when it was here already; that is opened as it is now, with what was done since"),
         "scan": { "type": ["string", "null"], "description": "The scan that is being opened" },
+        "message": { "type": ["string", "null"], "description": "Said when it was here already and the file was not read" },
         "waits": { "type": ["string", "null"], "description": "Why it is here now but was not opened; open it with project.open or scan.open" },
     }))
 }
@@ -89,6 +106,16 @@ fn look(p: &Value) -> Result<Packed, Refusal> {
 /// What this file was saved from or unpacked to here.
 fn here(env: &Env, packed: &Packed) -> Option<PathBuf> {
     packed::known(env.scans, &packed.id)
+}
+
+/// Opens a scan, unless somebody has begun to scan meanwhile.
+fn go(env: &Env, scan: PathBuf) -> Result<(), Refusal> {
+    let on = std::cell::Cell::new(false);
+    open(env, scan, |j| {
+        on.set(j.on);
+        !j.on
+    })?;
+    if on.get() { no(Kind::Conflict, "Scanning is on. Pause first", "scan.pause") } else { Ok(()) }
 }
 
 pub fn open_file(env: &Env, p: &Value) -> Answer {
@@ -115,7 +142,7 @@ pub fn open_file(env: &Env, p: &Value) -> Answer {
     let alone = dir.join(frames::FRAMES).is_file();
     let scan = if alone { Some(dir.clone()) } else { project::latest(&dir) };
     let opened = match &scan {
-        Some(scan) => open(env, scan.clone(), |_| true),
+        Some(scan) => go(env, scan.clone()),
         None => clear(env, Some(last(&dir))).map(|_| ()),
     };
     // Something else may have begun meanwhile. It is here all the same, and once is enough.
@@ -124,7 +151,7 @@ pub fn open_file(env: &Env, p: &Value) -> Answer {
         opened => opened.err().map(|e| e.why),
     };
     let name = |d: &Path| project::name_of(env.scans, d);
-    Ok(json!({ "name": name(&dir), "kind": if alone { "scan" } else { "project" }, "title": packed::called(&dir), "new": new, "scan": scan.as_deref().map(name), "waits": waits }))
+    Ok(json!({ "name": name(&dir), "kind": if alone { "scan" } else { "project" }, "title": packed::called(&dir), "new": new, "scan": scan.as_deref().map(name), "waits": waits, "message": (!new).then_some("It was here already, so the file was not unpacked: what is open has the work done here since. again: true opens what is in the file, as a second one") }))
 }
 
 pub fn info_takes() -> Value {
@@ -136,7 +163,7 @@ pub fn info_gives() -> Value {
         "title": { "type": "string" }, "kind": typed("string", "project, or scan for one in none"),
         "scans": { "type": "array", "items": at_least(json!({ "name": { "type": "string" }, "title": { "type": ["string", "null"] }, "bytes": typed("integer", "Of its frames"), "mesh": { "type": ["integer", "null"], "description": "Bytes of its mesh" } })) },
         "bytes": typed("integer", "The room it takes when it is opened"), "program": typed("string", "What it was saved with"), "made": typed("string", "When, in UTC"), "version": typed("integer", "Of the format"),
-        "here": { "type": ["string", "null"], "description": "The project or scan here that it was saved from or opened as before" },
+        "here": { "type": ["string", "null"], "description": "The project or scan here that it was saved from or opened as before. project.open_file opens that one, not the file, unless again is true" },
         "unknown": typed("integer", "How many things in it only a newer version knows; they are left out when it is opened"),
     }))
 }
@@ -171,9 +198,9 @@ mod tests {
         assert_eq!((&about["kind"], &about["here"], &about["scans"][0]["title"], &about["scans"][0]["bytes"]), (&json!("scan"), &json!("one"), &json!("Cup: left"), &json!(8)));
         // What is here is opened, not a second one; that only when it is asked for.
         let v = run("project.open_file", json!({ "path": file })).unwrap();
-        assert!(v["new"] == false && v["name"] == "one" && open("one"), "{v}");
+        assert!(v["new"] == false && v["message"].is_string() && v["name"] == "one" && open("one"), "{v}");
         let v = run("project.open_file", json!({ "path": file, "again": true })).unwrap();
-        assert!(v["new"] == true && v["name"] == "one (2)" && v["title"] == "Cup: left" && open("one (2)"), "{v}");
+        assert!(v["new"] == true && v["message"].is_null() && v["name"] == "one (2)" && v["title"] == "Cup: left" && open("one (2)"), "{v}");
 
         run("project.new", json!({ "title": "Bike" })).unwrap();
         let path = rig.folder.join(format!("bike.{ENDING}"));
@@ -185,6 +212,14 @@ mod tests {
         assert_eq!(run("project.save_file", json!({ "path": path })).unwrap_err().kind, Kind::Conflict);
         assert_eq!(run("project.save_file", json!({ "path": path, "overwrite": true })).unwrap_err().kind, Kind::Unsure);
         rig.run("project.save_file", json!({ "path": path, "overwrite": true }), true).unwrap();
+        // What is on the screen only cannot be in it, so there is no file.
+        let files = || std::fs::read_dir(rig.folder.join("exports")).unwrap().count();
+        let before = files();
+        let was = { let j = &mut rig.shared.lock().joining; (std::mem::replace(&mut j.frames, 5), j.saved.take()) };
+        let e = run("project.save_file", json!({ "project": "Bike" })).unwrap_err();
+        assert!(e.why.contains("frames of the open scan") && files() == before, "{}", e.why);
+        { let j = &mut rig.shared.lock().joining; (j.frames, j.saved) = was; }
+        run("project.save_file", json!({ "project": "Bike" })).unwrap();
         let all = json!({ "project": "Bike", "scans": 1, "bytes": 8 });
         rig.run("project.delete", all, true).unwrap();
         let v = run("project.open_file", json!({ "path": path })).unwrap();

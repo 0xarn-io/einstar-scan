@@ -29,7 +29,8 @@ use crate::scene::{grid_step, Colours, Model, Scene};
 use crate::add::{self, Places, Press as Add};
 use crate::compare::{Compare, Press as Against};
 use crate::status::{scan_title, size, Adding, Comparing, Do, Look, Status, Workspace, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
-use crate::opened::Opened;
+use crate::opened::{Opened, Tab};
+use crate::packs::{self, Packs};
 use crate::tree::{Show, Tree};
 use crate::view::{Tool, View};
 use crate::panels::{Panels, Which};
@@ -54,6 +55,8 @@ const RIBBON: f32 = ribbon::TAB_ROW_HEIGHT + ribbon::GROUP_HEIGHT + 2.0 * ribbon
 /// How wide the button for the workspaces is, left of the toolbar.
 const SWITCHER: f32 = 88.0;
 const STRIP: f32 = 34.0;
+/// How far the handle reaches that moves where one looks inside.
+const HANDLE: f32 = 15.0;
 const PICTURES: [(usize, &str); 4] = [(DEPTH, "Depth"), (COLOR, "Colour"), (LEFT, "Left infrared"), (RIGHT, "Right infrared")];
 /// What surfaces can be coloured by.
 const COLOURS: [(Colours, &str, &str); 4] =
@@ -147,6 +150,8 @@ struct Window {
     /// Counts new scans; None until the program first said something.
     start: Option<u64>,
     view: View,
+    /// Where that handle was last.
+    handle: Option<Pos2>,
     images: [Option<TextureHandle>; 4],
     /// A picture shown big in place of the 3D view.
     big: Option<usize>,
@@ -227,6 +232,7 @@ struct Window {
     chat: Chat,
     /// Something lay over its card.
     covered: bool,
+    packs: Packs,
     /// None only while they are drawn.
     panels: Option<Panels>,
     /// The panel of a calibration that runs was closed: whether to stop it is being asked.
@@ -247,6 +253,11 @@ impl Window {
         prefs.facts.folder = host.scans().0.display().to_string();
         prefs.wear(&ctx);
         let mut first = StartPage::default();
+        let packs = Packs::new(host.clone());
+        if packs.given.is_some() {
+            // That one is wanted now, not the last scan.
+            prefs.again = None;
+        }
         if prefs.again.is_none() {
             first.show(host.scans().1);
         }
@@ -288,6 +299,7 @@ impl Window {
             markers: host.markers(),
             tree: Tree::new(host.clone()),
             opened,
+            packs,
             host,
             ask_model,
             ask_others,
@@ -301,6 +313,7 @@ impl Window {
             status: Status::default(),
             start: None,
             view: View::new(),
+            handle: None,
             images: [const { None }; 4],
             big: None,
             found: None,
@@ -749,6 +762,61 @@ impl Window {
         });
     }
 
+    /// What "Save project as" saves, as the command takes it, and how people call it.
+    fn whole_thing(&self) -> Option<(Value, String)> {
+        let s = &self.status.scan;
+        if let Some(name) = &s.project {
+            let there = self.tree.projects().iter().any(|p| p.name == *name && !p.scans.is_empty());
+            return there.then(|| (json!({ "project": name }), self.tree.called(&Tab::Project(name.clone()))));
+        }
+        s.saved.as_ref().map(|(name, _)| (json!({ "scan": name }), self.tree.title(name)))
+    }
+
+    /// How that is called.
+    fn save_file_label(&self) -> &'static str {
+        if self.status.scan.project.is_some() || self.status.scan.saved.is_none() { "Save project as…" } else { "Save scan as a file…" }
+    }
+
+    fn save_file(&mut self, ctx: &egui::Context, what: Value, title: &str) {
+        self.saving = true;
+        self.packs.save(ctx, &self.files.0, what, title);
+    }
+
+    fn open_file(&mut self, ctx: &egui::Context, file: Option<PathBuf>, again: Option<bool>) {
+        self.saving = true;
+        self.packs.open(ctx, &self.files.0, file, again);
+    }
+
+    /// Project files that were dropped on the window, given to the program or asked about.
+    fn take_files(&mut self, ctx: &egui::Context, now: f64) {
+        if let Some((file, again)) = self.packs.question(ctx) {
+            self.open_file(ctx, Some(file), Some(again));
+        }
+        if let Some(file) = Packs::dropped(ctx) {
+            match self.command("open file") {
+                (true, _) => self.open_file(ctx, Some(file), None),
+                (false, why) => self.notice = Some((why.into(), now + 6.0, true)),
+            }
+        }
+        // One given while there is work waits for its end.
+        if let Some(file) = self.host.given() {
+            if !self.command("open file").0 {
+                self.notice = Some(("The project opens as soon as the work here is done".into(), now + 6.0, false));
+            }
+            self.packs.given = Some(file);
+        }
+        if self.packs.given.is_some() && self.prefs.started() && !self.packs.asks() {
+            if let Some(why) = &self.status.scan.unavailable {
+                // It would wait for ever.
+                self.notice = Some((format!("The project was not opened, which needs a graphics card: {why}"), now + 12.0, true));
+                self.packs.given = None;
+            } else if self.command("open file").0 {
+                let file = self.packs.given.take();
+                self.open_file(ctx, file, None);
+            }
+        }
+    }
+
     /// Leaves the page one begins with for something that was pressed. True if that is there
     /// already, and a press would close or stop it.
     fn leave_first(&mut self, what: &str) -> bool {
@@ -767,10 +835,14 @@ impl Window {
     fn act(&mut self, ctx: &egui::Context, what: &str) {
         let now = ctx.input(|i| i.time);
         // These show something where the page one begins with is.
-        if self.first.open && ["open", "new", "fresh", "start", "scan", "from exstar", "show exstar", "processing", "inspection", "show compare", "add", "place", "settle", "cut", "measure", "calibrate", "refine", "back", "uncut"].contains(&what) && self.leave_first(what) {
+        if self.first.open && ["open", "new", "fresh", "start", "scan", "from exstar", "show exstar", "processing", "inspection", "show compare", "add", "place", "settle", "undo places", "cut", "measure", "calibrate", "refine", "back", "uncut"].contains(&what) && self.leave_first(what) {
             return;
         }
         // Another card takes its place.
+        if matches!(what, "open file") {
+            self.open_file(ctx, None, None);
+            return;
+        }
         if matches!(what, "scan" | "open" | "add" | "calibrate" | "show points") {
             self.leave_editing();
         }
@@ -834,10 +906,11 @@ impl Window {
                     panels.unfold(Which::Measure);
                 }
             }
-            "save table" => {
+            "save table" | "save table pdf" => {
                 let host = self.host.clone();
+                let format = if what == "save table" { "csv" } else { "pdf" };
                 // The file dialog has asked already whether a file may be replaced.
-                self.store(ctx, format!("{} dimensions", self.scan_name()), "csv", "", move |path| host.ask("dimension.export", &json!({ "path": path, "overwrite": true })).map(|_| ()));
+                self.store(ctx, format!("{} dimensions", self.scan_name()), format, "", move |path| host.ask("dimension.export", &json!({ "format": format, "path": path, "overwrite": true })).map(|_| ()));
             }
             "navigator" => self.prefs.open_page(&self.status, "prefs:page:Navigation"),
             "reset panels" => {
@@ -869,6 +942,12 @@ impl Window {
                 self.view.snap(from, true, now);
             }
             "grid" => self.prefs.flip_grid(),
+            "parallel" => self.prefs.flip_parallel(),
+            "inside x" | "inside y" | "inside z" => {
+                self.big = None;
+                self.view.look_inside(["inside x", "inside y", "inside z"].iter().position(|id| *id == what).unwrap_or(2));
+            }
+            "inside other" => self.view.other_side(),
             _ if what.starts_with("background ") => {
                 if let Ok(k) = what["background ".len()..].parse::<usize>() {
                     *self.prefs.background() = k.min(2);
@@ -950,6 +1029,7 @@ impl Window {
             }
             "place" => self.tree.put(ctx, &self.status),
             "settle" => self.tree.settle(ctx),
+            "undo places" => self.tree.undo(ctx),
             "calibrate" => {
                 self.stop_looking(now);
                 self.calibrating = !self.calibrating;
@@ -1006,6 +1086,11 @@ impl Window {
                 let host = self.host.clone();
                 self.store(ctx, self.scan_name(), "obj", ". Its three files belong together", move |path| host.save_photos(path));
             }
+            "save file" => {
+                if let Some((what, title)) = self.whole_thing() {
+                    self.save_file(ctx, what, &title);
+                }
+            }
             "from exstar" => self.exstar(ctx, "/exstar/open"),
             "show exstar" => self.exstar(ctx, "/exstar/show"),
             "to exstar" => self.exstar(ctx, "/exstar/save"),
@@ -1033,7 +1118,7 @@ impl Window {
         match id {
             "start" if !self.status.scanner => (can(Do::Connect) && !self.saving, "Looks for the scanner again; the program starts anew for that"),
             "start" if self.desk.step == Step::Work => (false, "The calibration is being worked out"),
-            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" | "processing" | "inspection" | "measure" | "make mesh" | "edit" | "add" | "place" | "settle" | "ticks" if self.desk.busy() => (false, "Finish or stop the calibration first"),
+            "scan" | "new" | "refine" | "open" | "open file" | "from exstar" | "show exstar" | "to exstar" | "processing" | "inspection" | "measure" | "make mesh" | "edit" | "add" | "place" | "settle" | "ticks" if self.desk.busy() => (false, "Finish or stop the calibration first"),
             "calibrate" if self.status.scan.adding.is_some() => (false, "Finish or leave adding the other scan first"),
             "measure" if self.matching() => (false, "Mark the places on both first"),
             "add" if self.status.scan.on => (false, "Pause the scan first"),
@@ -1045,6 +1130,11 @@ impl Window {
             "settle" => match self.tree.settles(&self.status) {
                 Ok(()) => (true, "Lays all scans of the project on each other at once, so that small errors do not add up"),
                 Err(why) => (false, why),
+            },
+            "undo places" => match self.tree.undoes(&self.status) {
+                Some((_, None)) => (true, "Lays the scans of the project where they were before the last step, such as Put in Place or Fit All Together"),
+                Some((_, Some(why))) => (false, why),
+                None => (false, "There is no step to take back"),
             },
             "start" => (can(Do::Start), "Turns the scanner's lights and cameras on or off"),
             "scan" => (can(Do::Scan), "Space, or the middle button on the scanner: once to look, again to scan, again to pause; hold it to turn everything off"),
@@ -1076,14 +1166,15 @@ impl Window {
             "compare model" => when(self.compares(), "Lays a model of how the thing should be on the scan: STL, OBJ, PLY, 3MF, and with SolidCraft also STEP"),
             "compare colours" | "compare report" if !s.comparing.as_ref().is_some_and(|c| c.current && c.found.is_some()) => (false, "Compare the scan with a model first"),
             "compare colours" => (true, "Shows on the scan how far it is from the model. Press again to hide it"),
-            "compare report" => when(!self.saving && s.job.is_none(), "Saves the numbers with two views as a page (PDF)"),
+            "compare report" => when(!self.saving && s.job.is_none(), "Saves the numbers, two views, the places that are off and the dimensions as pages (PDF)"),
             "compare close" => (s.comparing.is_some(), "Forgets the model. The scan stays as it is"),
             "fit plane" => when(can(Do::Measure) && !s.on, "Lays a flat face through the scan where you press it"),
             "fit cylinder" => when(can(Do::Measure) && !s.on, "For a hole or a round post: its diameter and its axis"),
             "fit sphere" => when(can(Do::Measure) && !s.on, "For a ball: its diameter and its middle"),
             "fit cone" => when(can(Do::Measure) && !s.on, "For a cone or a countersink: its angle, its diameter and its axis"),
-            "save table" if !s.inspect.as_ref().is_some_and(features::Inspect::some) => (false, "Lay a shape through the scan first"),
+            "save table" | "save table pdf" if !s.inspect.as_ref().is_some_and(features::Inspect::some) => (false, "Lay a shape through the scan first"),
             "save table" => when(can(Do::Measure) && !s.on && !self.saving, "Saves the shapes and dimensions as a table (CSV) for a spreadsheet"),
+            "save table pdf" => when(can(Do::Measure) && !s.on && !self.saving, "Saves the shapes and dimensions as pages to print (PDF)"),
             "navigator" => (true, "What stands in the corner of the 3D view, and where"),
             "panel own" if self.task().is_some() => (false, "Something else is in its place now"),
             "panel project" | "panel own" | "panel pictures" => (true, "Shows this panel, or closes it"),
@@ -1095,6 +1186,10 @@ impl Window {
             "view front" => (true, "From the front, everything in view"),
             "view side" => (true, "From the right, everything in view"),
             "grid" => (true, "The lines on the table. How far they are apart stands at the bottom right"),
+            "parallel" => (true, "Without perspective, as in a drawing: what is equally long looks equally long, near or far"),
+            "inside x" | "inside y" | "inside z" => when(s.model.is_some(), "Hides the half in front, to look inside. Drag the round handle to move the place. Nothing is cut from the scan"),
+            "inside other" if self.view.slice.is_none() => (false, "Press Across X, Y or Z first"),
+            "inside other" => (true, "Hides the other half instead"),
             "background" => (true, "Dark or light behind the model"),
             "print tags" => when(!self.saving && stickers::tags(&self.markers).next().is_some(), "A sheet of numbered tags to print and lay around the object, as a PDF"),
             "print board" => when(!self.saving, "The sheet with dots to calibrate the scanner with, as a PDF"),
@@ -1123,6 +1218,9 @@ impl Window {
             "uncut" => when(can(Do::Uncut), "Brings back what the last cut took away (Ctrl+Z)"),
             "measure" => when(can(Do::Measure), "Distances, size, surface and volume of the model, and cross-sections"),
             "open" => when(can(Do::Open), "Opens a saved scan (Ctrl+O)"),
+            "open file" => when(can(Do::Open) && !self.saving, "Opens a project, or a scan, that was saved as one file"),
+            "save file" if s.project.is_some() && self.whole_thing().is_none() => (false, "There is no scan in this project yet"),
+            "save file" => when(can(Do::Open) && !self.saving && self.whole_thing().is_some(), "Saves all of it as one file, to keep or to open on another computer: every frame, cut, mesh and photo"),
             "from exstar" => when(can(Do::Open) && !self.saving, "Makes a new scan from the frames of an EXStar project, to refine it or go on with it. The project stays as it is"),
             "show exstar" => when(can(Do::Open) && !self.saving, "Shows the finished model EXStar made, to look at, measure and save"),
             "to exstar" if !self.desk.scanner => (false, "Needs the scanner's calibration: connect the scanner and start the program again"),
@@ -1215,8 +1313,11 @@ impl Window {
                 entry("first", "Start page", "home"),
                 entry("new", "New scan", "fresh"),
                 entry("open", "Open a saved scan…", "folder").key("Ctrl+O"),
+                entry("open file", "Open a project file…", "folder"),
                 entry("from exstar", "Open an EXStar project…", "folder"),
                 entry("show exstar", "Show EXStar's model…", "folder"),
+                Item::sep(),
+                entry("save file", self.save_file_label(), "save").key("Ctrl+Shift+S"),
                 Item::sep(),
             ];
             items.extend(self.save_items("Save as "));
@@ -1369,6 +1470,7 @@ impl Window {
         let open_panel = |which| self.panels.as_ref().is_some_and(|p| p.is_open(which));
         let (own, [title, icon]) = (self.own(), self.own_face());
         let across = |k: usize, label| button(["across x", "across y", "across z"][k], label, "section", self.measure.axis() == Some(k));
+        let inside = |k: usize, label| button(["inside x", "inside y", "inside z"][k], label, "section", self.view.slice.is_some_and(|s| s.axis == k));
         let shape = |k: usize, id| button(id, features::KINDS[k].1, features::KINDS[k].0, self.view.tool == Some(Tool::Fit) && self.features.kind == k);
         let mut groups = match tab {
             "scan" => vec![
@@ -1397,6 +1499,7 @@ impl Window {
                         .into_iter()
                         .chain(s.scan.adds.then(|| button("add", "Add Scan", "add", self.adding.is_some() || s.scan.adding.is_some())))
                         .chain([button("place", "Put in Place", "target", false), button("settle", "Fit All Together", "settle", false)])
+                        .chain(self.tree.undoes(&self.status).map(|_| button("undo places", "Undo Places", "undo", false)))
                         .collect(),
                 ),
                 group("Clean Up", "cut", vec![button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)), button("stray", "Small Pieces", "piece", s.scan.stray.is_some()), button("uncut", &uncut, "undo", false), button("table", "Hide Table", "table", s.scan.no_table)]),
@@ -1426,7 +1529,7 @@ impl Window {
             ],
             "features" => vec![
                 group("Lay a Shape", "plane", vec![shape(0, "fit plane"), shape(1, "fit cylinder"), shape(2, "fit sphere"), shape(3, "fit cone")]),
-                group("Table", "export", vec![button("save table", "Save CSV", "export", false)]),
+                group("Table", "export", vec![button("save table", "Save CSV", "export", false), button("save table pdf", "Save PDF", "export", false)]),
                 group("File", "export", vec![open, save()]),
             ],
             _ => vec![
@@ -1439,6 +1542,7 @@ impl Window {
                         .chain((s.scanning() || self.view.held).then(|| button("view held", "From Scanner", "handheld", self.view.held)))
                         .collect(),
                 ),
+                group("Look Inside", "section", vec![inside(0, "Across X"), inside(1, "Across Y"), inside(2, "Across Z"), button("inside other", "Other Side", "back", false)]),
                 group(
                     "Colours",
                     "colours",
@@ -1447,7 +1551,7 @@ impl Window {
                         .chain((s.scanning() || self.view.colours == Colours::Distance).then(|| colour(3, "Distance", "reach")))
                         .collect(),
                 ),
-                group("Show", "grid", vec![button("grid", "Grid", "grid", self.prefs.grid()), button("background", "Background", "backdrop", false), button("navigator", "Navigator", "axes", false)]),
+                group("Show", "grid", vec![button("grid", "Grid", "grid", self.prefs.grid()), button("parallel", "Parallel", "parallel", self.prefs.parallel()), button("background", "Background", "backdrop", false), button("navigator", "Navigator", "axes", false)]),
                 group(
                     "Panels",
                     "sliders",
@@ -2423,7 +2527,7 @@ impl Window {
                 None => "Drag to turn, wheel to zoom, middle-drag to move",
             };
             let mut right = hint.to_string();
-            if self.view.joining {
+            if self.view.joining || self.view.empty() {
                 right = format!("{right}   ·   {} mm grid", grid_step(self.view.camera.distance));
             }
             if let Some(times) = &self.times {
@@ -2489,6 +2593,26 @@ impl Window {
         }
     }
 
+    /// Over the empty table, what comes next, until the scanner sees something.
+    fn next_step(&self, ui: &Ui, free: Rect) {
+        let s = &self.status;
+        if s.some() || !self.view.empty() || self.calibrating || self.desk.busy() {
+            return;
+        }
+        let says = match &*s.phase {
+            "on" if s.scan.on => "Nothing seen yet. Hold the scanner 30 to 50 cm from the object",
+            "on" => "Hold the scanner 30 to 50 cm from the object, then press Scan",
+            "starting" => "The scanner is starting",
+            _ => return,
+        };
+        let t = Tokens::get();
+        let laid = ui.painter().layout(says.into(), FontId::proportional(t.font_body), t.text, (free.width() - 40.0).max(80.0));
+        // Above the middle, where the axes cross.
+        let place = Rect::from_center_size(free.center() - vec2(0.0, 60.0), laid.size() + vec2(28.0, 14.0));
+        ui.painter().rect(place, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
+        ui.painter().galley(place.center() - laid.size() / 2.0, laid, t.text);
+    }
+
     /// The Preferences window, and all that what is set there does.
     fn preferences(&mut self, ctx: &egui::Context, now: f64) {
         let was = self.prefs.open();
@@ -2543,6 +2667,8 @@ impl Window {
             d.scene.paper = paper;
             (self.view.grid, self.view.dirty) = (self.prefs.grid(), true);
         }
+        self.view.dirty |= self.view.flat != self.prefs.parallel();
+        self.view.flat = self.prefs.parallel();
         self.view.wheel = self.prefs.wheel();
         self.view.glide = self.prefs.navigator().time();
         // The last scan, as soon as nothing else is open.
@@ -2630,7 +2756,7 @@ impl Window {
     /// Something is being typed or asked, or a window of its own is open.
     fn busy(&self, ctx: &egui::Context) -> bool {
         // Also while the project's card asks something: a button of the SpaceMouse must not act behind the question.
-        self.asking.is_some() || self.tree.asks() || self.desk.busy() || self.prefs.open() || self.about || ui_kit::Menu::any_open(ctx) || ctx.memory(|m| m.focused().is_some())
+        self.asking.is_some() || self.tree.asks() || self.packs.asks() || self.desk.busy() || self.prefs.open() || self.about || ui_kit::Menu::any_open(ctx) || ctx.memory(|m| m.focused().is_some())
     }
 
     /// Does what a key or a button stands for, or says why not.
@@ -2647,7 +2773,7 @@ impl Window {
     fn keys(&mut self, ctx: &egui::Context) {
         use egui::{Event, Key, Modifiers};
         let shift = Modifiers { shift: true, ..Modifiers::COMMAND };
-        let asked = self.asking.is_some() || self.tree.asks();
+        let asked = self.asking.is_some() || self.tree.asks() || self.packs.asks();
         if self.chat.there && !asked && ctx.input_mut(|i| i.consume_key(shift, Key::A)) {
             self.act(ctx, "assistant");
         }
@@ -2669,6 +2795,7 @@ impl Window {
             (Modifiers::COMMAND, Key::O, "open"),
             (Modifiers::COMMAND, Key::Comma, "preferences"),
             (Modifiers::COMMAND, Key::S, "save"),
+            (shift, Key::S, "save file"),
             (Modifiers::COMMAND, Key::Z, if self.edited() { "mesh undo" } else { "uncut" }),
             (Modifiers::COMMAND, Key::Y, "mesh redo"),
             (Modifiers::COMMAND | Modifiers::SHIFT, Key::Z, "mesh redo"),
@@ -2744,14 +2871,16 @@ impl Window {
             scanner: self.status.scanner,
             problem: notice.as_deref().or(message),
             can: &can,
-            covered: self.about || self.asking.is_some(),
+            save_file: self.save_file_label(),
+            covered: self.about || self.asking.is_some() || self.packs.asks(),
         };
         let host = self.host.clone();
-        let pressed = ui.scope_builder(egui::UiBuilder::new().max_rect(space), |ui| page.draw(ui, &facts, |name| host.picture(name))).inner;
+        let pressed = ui.scope_builder(egui::UiBuilder::new().max_rect(space), |ui| page.draw(ui, &facts, |name| host.picture(name), |name| self.tree.title(name))).inner;
         self.first = page;
         let Some(pressed) = pressed else { return };
         // What only shows something over the page leaves it there.
-        self.first.open = matches!(pressed, start::Press::Folder(_) | start::Press::Act("preferences" | "keys" | "about"));
+        // For a file it stays until that is being opened.
+        self.first.open = matches!(pressed, start::Press::Folder(_) | start::Press::Act("preferences" | "keys" | "about" | "open file" | "save file"));
         match pressed {
             start::Press::Act(id) if !self.first.open && self.leave_first(id) => {}
             start::Press::Act(id) => self.act(&ui.ctx().clone(), id),
@@ -2888,6 +3017,9 @@ impl Window {
     /// The open project.
     fn project(&mut self, ui: &mut Ui) {
         let out = self.tree.show(ui, &self.status);
+        if let Some((what, title)) = out.save.filter(|_| !self.saving) {
+            self.save_file(&ui.ctx().clone(), what, &title);
+        }
         self.show_part(&ui.ctx().clone(), out.show);
     }
 
@@ -2909,6 +3041,14 @@ impl Window {
             let kept = if scans.is_empty() { "No scans yet. Every scan will be kept in" } else { "Every scan is kept in" };
             ui_kit::status_line(ui, &format!("{kept} {}", folder.display()), StatusTone::Dim);
             // Above the scans, which can be many.
+            section(ui, "From a file");
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let (can, tip) = self.command("open file");
+                if ui.add_enabled_ui(can, |ui| list_row(ui, "Open a project file…", "", &format!(".{}", packs::ENDING))).inner.on_hover_text(tip).clicked() {
+                    exstar = Some("open file");
+                }
+            });
             section(ui, "Project of EXStar");
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -2967,7 +3107,7 @@ impl Window {
         let plain = self.status.scan.adding.is_some() || self.view.even;
         for (k, spot) in scene.model.iter().filter(|_| !plain).flat_map(|m| &m.spots).enumerate() {
             // Only those that face the eye, with nothing in front.
-            if dot(spot.facing, axes.back) <= 0.0 || scene.hidden.is(k) {
+            if dot(spot.facing, axes.back) <= 0.0 || scene.hidden.is(k) || self.view.left_out(spot.at[0]) {
                 continue;
             }
             self.spot(p, spot);
@@ -2976,7 +3116,7 @@ impl Window {
             self.spot(p, spot);
         }
         for (spot, edge) in self.status.thin().iter().flat_map(|t| &t.spots) {
-            if dot(spot.facing, axes.back) > 0.0 && !scene.hidden_now.near(spot) && let Some(middle) = self.view.on_screen(spot.at[0]) {
+            if dot(spot.facing, axes.back) > 0.0 && !scene.hidden_now.near(spot) && !self.view.left_out(spot.at[0]) && let Some(middle) = self.view.on_screen(spot.at[0]) {
                 gap(p, middle, edge.iter().filter_map(|a| self.view.on_screen(*a)).collect());
             }
         }
@@ -3066,6 +3206,44 @@ impl Window {
         }
     }
 
+    /// Where the model is divided to look inside, and the handle that moves that.
+    fn slice_handle(&mut self, ui: &mut Ui) {
+        self.handle = None;
+        let Some((corners, s)) = self.view.divided().zip(self.view.slice) else { return };
+        let (t, blue, camera) = (Tokens::get(), in_view(Color32::from_rgb(110, 172, 235)), &self.view.camera);
+        let edge: Vec<_> = corners.iter().filter_map(|c| self.view.on_screen(*c)).collect();
+        if edge.len() == 4 {
+            ui.painter().add(Shape::closed_line(edge, Stroke::new(1.0, blue.gamma_multiply(0.7))));
+        }
+        let middle: V3 = std::array::from_fn(|k| (corners[0][k] + corners[2][k]) / 2.0);
+        let Some(there) = self.view.on_screen(middle) else { return };
+        // Which way it goes in the picture, in pixels for each mm.
+        let (mut on, step) = (middle, camera.distance * 0.01);
+        on[s.axis] += step;
+        let way = self.view.on_screen(on).map_or(egui::Vec2::ZERO, |p| (p - there) / step as f32);
+        let full = self.view.on_screen(std::array::from_fn(|k| middle[k] + camera.axes().right[k] * step)).map_or(1.0, |p| p.distance(there) / step as f32).max(1e-6);
+        // Looking along the axis, up in the picture is towards the eye.
+        let way = if way.length() > full * 0.15 { way } else { vec2(0.0, -full * camera.axes().back[s.axis].signum() as f32) };
+        let at = self.view.free.shrink(HANDLE).clamp(there);
+        self.handle = Some(at);
+        let grip = ui.interact(Rect::from_center_size(at, vec2(2.0, 2.0) * HANDLE), Id::unique("slice"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+        if grip.dragged() {
+            self.view.slide(f64::from(grip.drag_delta().dot(way) / way.length_sq()));
+        }
+        let (lit, along) = (grip.hovered() || grip.dragged(), way.normalized());
+        ui.painter().circle(at, HANDLE - 3.0, if lit { blue } else { t.overlay }, Stroke::new(1.5, blue));
+        for end in [along, -along] {
+            let (tip, side) = (at + end * 9.0, end.rot90() * 4.0);
+            ui.painter().add(Shape::convex_polygon(vec![tip, tip - end * 5.0 + side, tip - end * 5.0 - side], if lit { Color32::WHITE } else { blue }, Stroke::NONE));
+        }
+        if lit {
+            let laid = ui.painter().layout_no_wrap(format!("{} {:.1} mm", ["X", "Y", "Z"][s.axis], s.at), FontId::proportional(t.font_label), t.text);
+            let place = Rect::from_min_size(at + vec2(HANDLE + 4.0, -laid.size().y / 2.0 - 4.0), laid.size() + vec2(16.0, 8.0));
+            ui.painter().rect(place, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
+            ui.painter().galley(place.min + vec2(8.0, 4.0), laid, t.text);
+        }
+    }
+
     /// Rings what is wrong with the mesh; a press on one repairs it.
     fn mark_flaws(&mut self, ui: &mut Ui) {
         let Some(scene) = self.drawing.as_ref().map(|d| &d.scene) else { return };
@@ -3131,8 +3309,9 @@ impl Window {
         };
         let on_panel = self.panels.as_ref().is_some_and(|p| p.under_pointer(ui.ctx()));
         let on_compass = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| self.prefs.navigator().covers(compass, p));
+        let on_handle = self.handle.zip(ui.input(|i| i.pointer.latest_pos())).is_some_and(|(at, p)| at.distance(p) < HANDLE);
         self.view.radius = self.tools.radius;
-        let drawn = self.view.handle(&response, rect, &d.scene, on_compass || on_panel || Menu::any_open(ui.ctx()));
+        let drawn = self.view.handle(&response, rect, &d.scene, on_compass || on_panel || on_handle || Menu::any_open(ui.ctx()));
         if self.view.tool.is_some() {
             response.on_hover_cursor(egui::CursorIcon::Crosshair);
         }
@@ -3163,6 +3342,7 @@ impl Window {
             ui.painter().image(id, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
         }
         self.marks(ui);
+        self.slice_handle(ui);
         self.mark_flaws(ui);
         if self.view.tool.is_some_and(Tool::chooses) {
             self.choose();
@@ -3179,7 +3359,7 @@ impl Window {
         let version = self.shown_version();
         let what = match drawn {
             Drawn::Outline(outline) if self.view.tool == Some(Tool::Lasso) => return self.tools.round(outline, version, self.view.away),
-            Drawn::Outline(outline) => json!({ "view": outline.view, "outline": outline.points, "version": version, "keep": self.view.inside }),
+            Drawn::Outline(outline) => json!({ "view": outline.view, "outline": outline.points, "version": version, "keep": self.view.inside, "only_seen": self.view.front && !self.view.inside, "open": self.view.open() }),
             Drawn::Strokes(strokes) => {
                 let line = |line: &[V3]| line.iter().map(|p| p.map(|v| (v * 100.0).round() / 100.0)).collect::<Vec<_>>();
                 let all: Vec<_> = strokes.lines.iter().map(|l| json!({ "radius_mm": l.0, "line": line(&l.1) })).collect();
@@ -3199,13 +3379,17 @@ impl Window {
         let (t, metrics) = (Tokens::get(), ui_kit::NavigationMetrics::for_size(ui_kit::NavigationSize::Regular));
         let (shape, stage, inside) = (self.view.shape(), self.view.stage(), self.view.inside);
         // Name, icon, what it says, its tip and whether it is chosen; an empty name leaves a gap.
-        let mut buttons: Vec<_> = sketch::SHAPES.iter().filter(|s| cuts || s.0 != sketch::Shape::Brush).map(|s| (s.1, s.1, s.2, s.3, Some(s.0 == shape))).collect();
+        type Entry = (&'static str, &'static str, &'static str, &'static str, Option<bool>);
+        let mut buttons: Vec<Entry> = sketch::SHAPES.iter().filter(|s| cuts || s.0 != sketch::Shape::Brush).map(|s| (s.1, s.1, s.2, s.3, Some(s.0 == shape))).collect();
         if cuts {
             // What is painted over goes; there is no inside to keep.
             if !self.view.cuts_by_brush() {
                 buttons.push(("", "", "", "", None));
-                buttons.push(("away", "cut", "Cut Inside Away", "What is inside of the outline goes, all the way through", Some(!inside)));
+                buttons.push(("away", "cut", "Cut Inside Away", "What is inside of the outline goes", Some(!inside)));
                 buttons.push(("keep", "inside", "Keep Inside", "All that is outside of the outline goes", Some(inside)));
+                if !inside {
+                    buttons.push(("front", "eye", "Only What Is Seen", "Only the surface one sees from here goes. What lies behind it stays", Some(self.view.front)));
+                }
             }
             if stage == Some(Stage::Closed) {
                 buttons.push(("", "", "", "", None));
@@ -3220,9 +3404,22 @@ impl Window {
             _ => metrics.button,
         };
         let inset = ui_kit::NAV_BORDER + ui_kit::NAV_PADDING;
-        let total = |labels: bool| (buttons.iter().map(|b| wide(b.2, labels) + ui_kit::NAV_GAP).sum::<f32>() - ui_kit::NAV_GAP + 2.0 * inset).ceil();
+        let width = |some: &[Entry], labels: bool| (some.iter().map(|b| wide(b.2, labels) + ui_kit::NAV_GAP).sum::<f32>() - ui_kit::NAV_GAP + 2.0 * inset).ceil();
         // With less room only the marks are left, and what they mean is in the tips.
-        let labels = total(true) <= room;
+        let labels = width(&buttons, true) <= room;
+        // Where even they are too many for one row, what belongs together goes on in the next.
+        let mut rows: Vec<Vec<Entry>> = Vec::new();
+        for group in buttons.split(|b| b.0.is_empty()) {
+            match rows.last_mut() {
+                Some(row) if width(&row[..], labels) + width(group, labels) + ui_kit::NAV_SEPARATOR <= room => {
+                    row.push(("", "", "", "", None));
+                    row.extend_from_slice(group);
+                }
+                _ => rows.push(group.to_vec()),
+            }
+        }
+        let across = rows.iter().map(|row| width(row, labels)).fold(0.0, f32::max);
+        let high = metrics.height() + (rows.len() - 1) as f32 * (metrics.button + ui_kit::NAV_GAP);
         let reach = format!("{:.1} mm", 2.0 * self.tools.radius);
         let says = match (stage, shape) {
             _ if self.view.strokes.full() => "That is as much as goes at once. Enter cuts it, Esc drops it".into(),
@@ -3232,33 +3429,38 @@ impl Window {
             (_, sketch::Shape::Polygon) => "Press the corners. Enter or a double-click closes it. Dragging turns the view".into(),
             _ => "Drag to draw. Drag with the right button to turn the view".into(),
         };
-        let rect = Rect::from_min_size(pos2((top.x - total(labels) / 2.0).round(), top.y), vec2(total(labels), metrics.height()));
+        let rect = Rect::from_min_size(pos2((top.x - across / 2.0).round(), top.y), vec2(across, high));
         let mut pressed = None;
         egui::Area::new(Id::unique("shapes")).order(egui::Order::Middle).movable(false).fixed_pos(rect.min).show(ui.ctx(), |ui| {
             ui.allocate_rect(rect, Sense::click());
             ui_kit::navigation_surface(ui, rect, ui_kit::NavigationSize::Regular, false);
-            let mut x = rect.left() + inset;
-            for (id, icon, label, tip, chosen) in &buttons {
-                let place = Rect::from_min_size(pos2(x, rect.top() + inset), vec2(wide(label, labels), metrics.button));
-                x = place.right() + ui_kit::NAV_GAP;
-                if id.is_empty() {
-                    ui_kit::navigation_separator(ui, place);
-                    continue;
+            let mut y = rect.top() + inset;
+            for row in &rows {
+                let mut x = rect.left() + inset;
+                for (id, icon, label, tip, chosen) in row {
+                    let place = Rect::from_min_size(pos2(x, y), vec2(wide(label, labels), metrics.button));
+                    x = place.right() + ui_kit::NAV_GAP;
+                    if id.is_empty() {
+                        ui_kit::navigation_separator(ui, place);
+                        continue;
+                    }
+                    let kind = if chosen.is_some() { ui_kit::NavigationKind::Toggle } else { ui_kit::NavigationKind::Action };
+                    let button = ui_kit::NavigationButton { id, label, icon, selected: *chosen == Some(true), kind, labels, menu: false };
+                    let tip = if labels { tip.to_string() } else { format!("{label}: {tip}") };
+                    if ui_kit::navigation_button(ui, place, button).backing_on_hover_text(tip).clicked() {
+                        pressed = Some(*id);
+                    }
                 }
-                let kind = if chosen.is_some() { ui_kit::NavigationKind::Toggle } else { ui_kit::NavigationKind::Action };
-                let button = ui_kit::NavigationButton { id, label, icon, selected: *chosen == Some(true), kind, labels, menu: false };
-                let tip = if labels { tip.to_string() } else { format!("{label}: {tip}") };
-                if ui_kit::navigation_button(ui, place, button).backing_on_hover_text(tip).clicked() {
-                    pressed = Some(*id);
-                }
+                y += metrics.button + ui_kit::NAV_GAP;
             }
-            let laid = ui.painter().layout_no_wrap(says, FontId::proportional(t.font_label), t.text);
-            let under = Rect::from_center_size(rect.center_bottom() + vec2(0.0, 18.0), laid.size() + vec2(24.0, 8.0));
+            let laid = ui.painter().layout(says, FontId::proportional(t.font_label), t.text, (room - 24.0).max(120.0));
+            let under = Rect::from_center_size(rect.center_bottom() + vec2(0.0, 10.0 + laid.size().y / 2.0), laid.size() + vec2(24.0, 8.0));
             ui.painter().rect(under, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
             ui.painter().galley(under.center() - laid.size() / 2.0, laid, t.text);
         });
         match pressed {
             Some("away" | "keep") => self.view.inside = pressed == Some("keep"),
+            Some("front") => self.view.front = !self.view.front,
             Some("apply") => {
                 if let Some(drawn) = self.view.take_drawn() {
                     self.use_drawn(&drawn, now);
@@ -3602,6 +3804,7 @@ impl Window {
         if let Some(panels) = &mut self.panels {
             panels.begin(&ctx);
         }
+        self.take_files(&ctx, now);
         self.preferences(&ctx, now);
         self.portrait();
         // The scanner's own button, a page or an agent may have begun something.
@@ -3611,7 +3814,7 @@ impl Window {
         }
         self.chat.model = self.status.scan.model.is_some();
         // A question counts as read only while nothing lies over it.
-        let over = self.prefs.open() || self.asking.is_some() || self.tree.asks() || Menu::any_open(&ctx) || egui::Popup::is_any_open(&ctx);
+        let over = self.prefs.open() || self.asking.is_some() || self.tree.asks() || self.packs.asks() || Menu::any_open(&ctx) || egui::Popup::is_any_open(&ctx);
         let covered = !self.chat.open || over || ctx.input(|i| i.viewport().focused == Some(false));
         // Also in the first frame after it: there may have been none for a while.
         if std::mem::replace(&mut self.covered, covered) || covered {
@@ -3629,6 +3832,7 @@ impl Window {
         }
         self.cap(&ctx, now);
         let whole = ctx.content_rect();
+        Packs::hint(&ctx, whole);
         // On whole pixels, so that the picture is not smeared.
         let ppp = ctx.pixels_per_point();
         let top = ((whole.top() + BAR) * ppp).round() / ppp;
@@ -3710,6 +3914,7 @@ impl Window {
         self.strip(ui, space);
         if self.big.is_none() {
             self.welcome(ui, free);
+            self.next_step(ui, free);
         }
         self.messages(ui, free.shrink2(vec2(0.0, 44.0)), now);
         self.keys(&ctx);
@@ -3774,6 +3979,16 @@ mod tests {
             now.0 += 1;
             Ok(())
         }
+        fn command(&self, id: &str, with: &Value) -> Result<Value, String> {
+            match id {
+                "project.file_info" => Ok(json!({ "title": "Bike", "kind": "project", "here": "Bike" })),
+                "project.open_file" => {
+                    self.0.lock().unwrap().1 = with.to_string();
+                    Ok(json!({ "title": "Bike" }))
+                }
+                _ => Err("not here".into()),
+            }
+        }
         fn model(&self) -> Option<Arc<dyn crate::Mesh>> { None }
         fn chosen(&self) -> Option<Arc<dyn crate::Chosen>> { None }
         fn problems(&self) -> Value { Value::Null }
@@ -3804,6 +4019,37 @@ mod tests {
             Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
             Shape::Vec(all) => all.iter().for_each(|s| words(s, out)),
             _ => {}
+        }
+    }
+
+    #[test]
+    fn the_handle_moves_where_one_looks_inside() {
+        look::install();
+        let ctx = egui::Context::default();
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)))), ctx.clone(), None);
+        window.view = View::of_a_box();
+        let mut time = 0.0;
+        let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
+            time += 0.1;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), events, ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| window.slice_handle(ui));
+        };
+        for axis in 0..3 {
+            window.view.look_inside(axis);
+            frame(&mut window, Vec::new());
+            let (from, before) = (window.handle.unwrap(), window.view.slice.unwrap().at);
+            // Dragged to where a point 10 mm on is seen.
+            let [a, .., c] = window.view.divided().unwrap();
+            let middle: V3 = std::array::from_fn(|k| (a[k] + c[k]) / 2.0);
+            let mut on = middle;
+            on[axis] += 10.0;
+            let to = from + (window.view.on_screen(on).unwrap() - window.view.on_screen(middle).unwrap());
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![egui::Event::PointerMoved(from)], vec![button(from, true)], vec![egui::Event::PointerMoved(from + (to - from) / 2.0)], vec![egui::Event::PointerMoved(to)], vec![button(to, false)]] {
+                frame(&mut window, events);
+            }
+            let moved = window.view.slice.unwrap().at - before;
+            assert!((moved - 10.0).abs() < 1.5, "{axis}: {moved}");
         }
     }
 
@@ -3865,6 +4111,48 @@ mod tests {
         assert!(window.calibrating && !window.ticking);
         press(&mut window, "Scan");
         assert!(!window.calibrating && !window.ticking);
+    }
+
+    #[test]
+    fn a_dropped_project_is_opened_after_a_question() {
+        #[derive(Debug)]
+        struct Dropped(PathBuf);
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &Path { &self.0 }
+            fn bytes(&self) -> Result<Vec<u8>, String> { Err(String::new()) }
+        }
+        look::install();
+        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false))));
+        let ctx = egui::Context::default();
+        let mut window = Window::new(host.clone(), ctx.clone(), None);
+        let mut time = 0.0;
+        let mut frame = |window: &mut Window, events: Vec<egui::Event>, dropped: Option<&str>| {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            time += 0.1;
+            let dropped_files = dropped.map(|f| Arc::new(Dropped(f.into())) as egui::DroppedFileHandle).into_iter().collect();
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(time), events, dropped_files, ..Default::default() };
+            let mut seen = Vec::new();
+            ctx.run_ui(raw, |ui| window.whole(ui)).shapes.iter().for_each(|s| words(&s.shape, &mut seen));
+            seen
+        };
+        (0..6).for_each(|_| drop(frame(&mut window, Vec::new(), None)));
+        // Something else is none of this.
+        frame(&mut window, Vec::new(), Some("C:/a/letter.txt"));
+        assert!(!window.saving && !window.packs.asks());
+        let file = format!("C:/a/Bike.{}", packs::ENDING);
+        frame(&mut window, Vec::new(), Some(&file));
+        let seen = (0..8).map(|_| frame(&mut window, Vec::new(), None)).last().unwrap();
+        assert!(window.packs.asks() && !window.saving, "{seen:?}");
+        assert!(seen.iter().any(|w| w.0.contains("is here already")), "{seen:?}");
+        let at = seen.iter().find(|w| w.0 == "Open as a Second One").unwrap_or_else(|| panic!("{seen:?}")).1;
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            frame(&mut window, events, None);
+        }
+        (0..4).for_each(|_| drop(frame(&mut window, Vec::new(), None)));
+        assert!(!window.packs.asks());
+        assert_eq!(serde_json::from_str::<Value>(&host.0.lock().unwrap().1).unwrap(), json!({ "path": file, "again": true }));
+        assert!(window.notice.as_ref().is_some_and(|n| n.0.starts_with("Opened") && !n.2), "{:?}", window.notice);
     }
 
     #[test]

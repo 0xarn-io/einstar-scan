@@ -73,6 +73,14 @@
 //!                            --replay plays a capture instead of using the scanner, and
 //!                            needs --calibration
 //!   einstar-probe --app      the same in a window of its own, with the same options
+//!   einstar-probe [--app] FILE.escan
+//!                            opens a project that was saved as one file, in the window that
+//!                            is open already if there is one. Without --scans the scans are
+//!                            kept beside the program then
+//!   einstar-probe --file-type on|off [--scans DIR]
+//!                            has Windows open such files with this program, for the current
+//!                            user, or takes that back. The window does it by itself when it
+//!                            starts, unless it is switched off in Preferences, Files
 //!   einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png]
 //!                            run one command in the live view that is running, and print
 //!                            the answer as JSON. --with also takes JSON, or - to read it.
@@ -134,6 +142,7 @@ mod even;
 mod export;
 mod exstar;
 mod fewer;
+mod filetype;
 mod fill;
 mod finish;
 mod flat;
@@ -613,6 +622,9 @@ struct Options {
     raw_calibration: bool,
     live: bool,
     app: bool,
+    /// A project saved as one file, for the window.
+    file: Option<PathBuf>,
+    file_type: Option<bool>,
     replay: Option<PathBuf>,
     scans: PathBuf,
     port: u16,
@@ -623,6 +635,8 @@ struct Options {
     commands: bool,
     version: bool,
 }
+
+const USUAL_PORT: u16 = 8317;
 
 fn parse_args() -> Result<Options, String> {
     let mut o = Options {
@@ -659,15 +673,17 @@ fn parse_args() -> Result<Options, String> {
         raw_calibration: false,
         live: false,
         app: false,
+        file: None,
+        file_type: None,
         replay: None,
         scans: "scans".into(),
-        port: 8317,
+        port: USUAL_PORT,
         job: None,
         headless: false,
         commands: false,
         version: false,
     };
-    let (mut with, mut confirm, mut out, mut port_given) = (Vec::new(), false, None, false);
+    let (mut with, mut confirm, mut out, mut port_given, mut scans_given) = (Vec::new(), false, None, false, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -706,7 +722,14 @@ fn parse_args() -> Result<Options, String> {
             "--first-tag" => o.first_tag = Some(args.next().and_then(|n| n.parse().ok()).ok_or("--first-tag needs a number from 0")?),
             "--check-calibration" => o.check_calibration = Some(args.next().ok_or("--check-calibration needs a directory")?.into()),
             "--replay" => o.replay = Some(args.next().ok_or("--replay needs a directory")?.into()),
-            "--scans" => o.scans = args.next().ok_or("--scans needs a directory")?.into(),
+            "--file-type" => {
+                let on = args.next().and_then(|v| ["off", "on"].iter().position(|k| *k == v));
+                o.file_type = Some(on.ok_or("--file-type needs on or off")? == 1);
+            }
+            "--scans" => {
+                o.scans = args.next().ok_or("--scans needs a directory")?.into();
+                scans_given = true;
+            }
             "--port" => {
                 let n = args.next().and_then(|n| n.parse().ok()).filter(|&n| n >= 1024);
                 o.port = n.ok_or("--port needs a number from 1024 to 65535")?;
@@ -739,8 +762,18 @@ fn parse_args() -> Result<Options, String> {
             "--headless" => o.headless = true,
             "--commands" => o.commands = true,
             "--version" => o.version = true,
+            other if !other.starts_with('-') && einstar_app::is_one(std::path::Path::new(other)) && o.file.is_none() => {
+                // Windows gives only the file when it is dropped on the program.
+                (o.live, o.app) = (true, true);
+                o.file = Some(std::path::absolute(other).map_err(|e| format!("{other}: {e}"))?);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    if (o.file.is_some() || o.file_type.is_some()) && !scans_given {
+        // Whoever opens a file is in its folder, which is no place for scans. What Windows is told holds from everywhere.
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        o.scans = exe.with_file_name("scans");
     }
     let extra = !with.is_empty() || confirm || out.is_some() && o.to_exstar.is_none() && o.export.is_none() && o.compare.is_none();
     match &mut o.job {
@@ -797,12 +830,18 @@ fn parse_args() -> Result<Options, String> {
 
 fn main() {
     let mut opts = parse_args().unwrap_or_else(|e| {
-        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --compare SCAN REFERENCE [--unit mm|cm|m|inch] [--within MM] [--out FILE.pdf]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --both SCAN OTHER [--scans DIR]\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
+        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --compare SCAN REFERENCE [--unit mm|cm|m|inch] [--within MM] [--out FILE.pdf]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --both SCAN OTHER [--scans DIR]\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe [--app] FILE.escan [--scans DIR]\n       einstar-probe --file-type on|off [--scans DIR]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
         std::process::exit(2);
     });
     if opts.version {
         println!("einstar-probe {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if let Some(on) = opts.file_type {
+        return filetype::set(on, &opts.scans).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
     }
     if opts.commands {
         println!("{:#}", commands::COMMANDS.iter().map(commands::Command::describe).collect::<Value>());
@@ -823,7 +862,8 @@ fn main() {
         log::begin(&opts.scans);
     }
     if opts.app {
-        app::run(opts.port, move || work(&opts));
+        let usual = opts.port == USUAL_PORT && opts.replay.is_none();
+        app::run(opts.port, opts.file.take(), usual, move || work(&opts));
     } else {
         work(&opts);
         log::note("it has ended");

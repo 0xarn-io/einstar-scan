@@ -112,7 +112,7 @@ impl Sketch {
             stage: if shape == Shape::Polygon { Stage::Open } else { Stage::Held },
             camera,
             aspect,
-            depth: if depth > 0.0 { depth } else { camera.distance },
+            depth: if depth > 0.0 { depth } else { camera.away() },
             points: vec![at],
         }
     }

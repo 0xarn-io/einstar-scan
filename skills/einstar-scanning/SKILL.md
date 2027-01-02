@@ -109,6 +109,11 @@ while it is open, and scans imported into it, go into it. `project.list` shows a
 take the names from `project.list` or `scan.list` and do not put them together yourself. `scan.rename` changes only the
 title people see.
 
+To keep a whole project in one file or hand it on: `project.save_file {}`. It is refused, and
+no file made, if a part of a scan cannot be read: the answer names it. The file holds the photos taken while scanning, which can show the room: say so before the person passes it on.
+`project.file_info {"path": ...}` tells what is in such a file, `project.open_file {"path": ...}` opens it; then
+`wait {"for": "ready"}`. If its `message` says that it was here already, what is open is not read from the file.
+
 To see several scans of a project as one thing, put them in place:
 1. `scan.place {"name": ...}`, then `wait {"for": "ready"}`. It looks for where the scan lies on those in place already and
    changes nothing in the scans. They need something in common: a part of the object, or stickers or tags that stay on it.
@@ -125,7 +130,7 @@ at once, so that small errors do not add up round something big. It works on the
 changes. Pass on the `message`: how far apart they are where they meet, which one fits worst, and which ones have nothing in
 common with the others and stayed where they were. "Nothing was moved" is not a fault: they already lay as well as they can.
 It does not find a scan that lies in the wrong place; put that right with `scan.place` first. Run it again after placing
-another scan. There is no single step back to the places before it.
+another scan. `project.undo` takes the last `scan.settle`, `scan.place` or `scan.unplace` back.
 
 `scan.unplace` takes a scan out of its place. Pictures, measures, meshes and files are still of the open scan alone: for one
 model of two scans use `scan.join`, which takes the place they already have.
@@ -141,7 +146,8 @@ model of two scans use `scan.join`, which takes the place they already have.
    `model.cut {"picture": 3, "outline": [[x, y], ...]}` in pixels of that picture. A cut goes through the
    **whole depth**, so choose a side where nothing you want to keep lies in front or behind. Look from two
    sides afterwards. To keep one thing and nothing else, draw around it and add `"keep": true`: one cut instead
-   of four. `model.uncut` takes the last one back.
+   of four. Where something to keep lies behind, add `"only_seen": true`: only the front goes. `model.uncut` takes the
+   last one back.
    For crumbs and lone points `model.stray {"mm": 5}` lists and marks all pieces under 5 mm that lie apart. See that
    nothing of the object is among them, then `model.delete_stray {}`; it counts as a cut. Do this after refining, which can
    leave new ones.
@@ -212,7 +218,8 @@ hundreds of points or more, where `model.measure` rests on two.
 For what a drawing asks: `dimension.add {"what": "distance", "of": [1, 2], "nominal": 40, "plus": 0.2}` between shapes 1
 and 2. `verdict` is right, wrong, or too close to tell: then the value is nearer to a limit than the scanner can
 tell, so say that it needs a better measuring tool, never that it is right. Flatness, roundness and cylindricity come
-out a little too large, as some of the scanner's own scatter counts as form. `dimension.export {}` writes the table.
+out a little too large, as some of the scanner's own scatter counts as form. `dimension.export {}` writes the
+table, with `"format": "pdf"` as pages to print. `compare.report` has it in it, too.
 
 The shapes stay with the scan. `shape.list` gives them and measures them again when the scan has changed.
 

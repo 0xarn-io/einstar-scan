@@ -1,5 +1,38 @@
 # Changes
 
+## 0.6.9 (2 January 2027)
+
+- Project files (`.escan`) are in the window now: File > Save project as… and Open a project file…, the tile Project file
+  on the start page, or drop one on the window. If the project is here already, the window asks whether to open it as it
+  is here or as a second one.
+- A double click on a project file opens it in this program, in the window that is open already if there is one. The program
+  tells Windows so when its window starts, for your user account only; Preferences > Files switches it off.
+- Saving a project as a file failed without saying so in 0.6.7 and 0.6.8 when a part of a scan could not be read, or had never been
+  saved on the disk: that part was left out. Now there is no file then, the answer names the part, and an older file of that
+  name stays. Opening a file that lacks a part of a scan is refused, and the message names the part.
+- Still open, and to be mended next: when the computer could not write the last frame or the last cut of a scan to the disk
+  (a full disk, above all), the window does not say so yet, and a project file, a copy or a save for EXStar made afterwards
+  can lack it. Keep room on the disk, and until this is mended do not treat a `.escan` file as the only copy of a scan.
+- Damaged or made-up project files can no longer fill the memory or keep the program busy for hours.
+- Project files no longer carry the name of this program as the name of their format. Those saved with 0.6.7 and 0.6.8 open as before.
+- [docs/format.md](docs/format.md) says what is in a project file, for programs that want to read or write one.
+- The dimensions and shapes measured on a scan are in the PDF report of its comparison, each dimension with OK or Not OK.
+- Features has Save PDF beside Save CSV: the dimensions and shapes as pages to print, without a comparison.
+- Undo Places takes back the last Put in Place, Fit All Together or Take out of its place.
+- Put in Place waits until the question how two scans fit together is answered.
+- The start page and the tabs show the names you gave to scans and projects.
+- Cut can take Only What Is Seen: the surface in front goes, and what lies behind it stays. Agents give `only_seen` to
+  `model.cut`. A scan cut that way shows more cut away in older versions, which do not know it and cut all the way through.
+- In a narrow window the shapes of the Cut tool go on in a second row.
+- The tab View has Parallel: the model without perspective, as in a drawing, so that equal lengths look equally long
+  wherever they are. It is also in the Preferences, under Appearance, and stays as it was set.
+- Look Inside in the same tab hides half of the model, across X, Y or Z, to see what is in it. A round handle on the model
+  moves the place; surfaces seen from behind are orange. Nothing is cut from the scan.
+- A model shown whole stands in the middle of the room between the ribbon and the panels; its top was under the ribbon
+  in small windows.
+- An empty scan shows the table's grid with its axes from the start, no blank view, and a line in the middle says what
+  comes next. Both make room as soon as the scanner sees something.
+
 ## 0.6.8 (2 January 2027)
 
 - The tab Edit keeps its tools when it is opened while the points are shown. Until now the toolbar went back to Mesh.

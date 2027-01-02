@@ -13,11 +13,11 @@ use solidcraft_ui_kit::prefs_appearance::{self, AppearanceSettings};
 use solidcraft_ui_kit::prefs_appearance_page::{self, AppearanceHost};
 use solidcraft_ui_kit::prefs_appearance_themes::{self, ThemeAction};
 use solidcraft_ui_kit::prefs_window::{self, HostPage, Labels, Options, Page};
-use solidcraft_ui_kit::{self as ui_kit, theme_files, Button, Icon, Slider};
+use solidcraft_ui_kit::{self as ui_kit, theme_files, BackingTooltipExt as _, Button, Icon, Slider};
 
 use crate::chat::{Chat, Wishes};
 use crate::status::Status;
-use crate::{make, navigator, pages, spacemouse, stickers, themes, Marker};
+use crate::{make, navigator, pages, spacemouse, stickers, themes, Marker, ENDING};
 
 /// Where the labels of a page begin their fields.
 const LABELS: f32 = 150.0;
@@ -37,8 +37,11 @@ pub struct Values {
     view: usize,
     behind: [u8; 3],
     grid: bool,
+    parallel: bool,
     wheel_back: bool,
     reopen: bool,
+    /// Windows opens project files with this program.
+    open_files: bool,
     save_as: String,
     /// These four are of new scans; an open one has its own.
     detail: f64,
@@ -65,8 +68,10 @@ impl Default for Values {
             view: 0,
             behind: [96, 108, 124],
             grid: true,
+            parallel: false,
             wheel_back: false,
             reopen: false,
+            open_files: true,
             save_as: "ply".into(),
             detail: 0.5,
             range: [0.0, 1000.0],
@@ -106,7 +111,7 @@ impl Values {
     fn write(&self, born: &Values) -> Map<String, Value> {
         let look = serde_json::to_value(&self.look).unwrap_or_default();
         let all = |v: &Values, look: Value| {
-            json!({ "look": look, "theme_options": v.options, "themes": v.imported, "view": v.view, "behind": v.behind, "grid": v.grid, "wheel_back": v.wheel_back, "reopen": v.reopen, "save_as": v.save_as, "detail_mm": v.detail, "range_mm": v.range,
+            json!({ "look": look, "theme_options": v.options, "themes": v.imported, "view": v.view, "behind": v.behind, "grid": v.grid, "parallel": v.parallel, "wheel_back": v.wheel_back, "reopen": v.reopen, "open_files": v.open_files, "save_as": v.save_as, "detail_mm": v.detail, "range_mm": v.range,
                 "points": v.points, "sounds": v.sounds, "color": v.color, "brightness": v.brightness, "mesh": v.mesh, "navigator": v.navigator.write(), "assistant": v.chat.write(), "mouse3d": v.mouse3d.write() })
         };
         let usual = all(born, serde_json::to_value(&born.look).unwrap_or_default());
@@ -131,8 +136,10 @@ impl Values {
         }
         let flag = |key: &str, now: &mut bool| *now = v[key].as_bool().unwrap_or(*now);
         flag("grid", &mut self.grid);
+        flag("parallel", &mut self.parallel);
         flag("wheel_back", &mut self.wheel_back);
         flag("reopen", &mut self.reopen);
+        flag("open_files", &mut self.open_files);
         flag("points", &mut self.points);
         flag("color", &mut self.color);
         if let Some(sounds) = &mut self.sounds {
@@ -391,6 +398,7 @@ impl AppearanceHost for Prefs {
             }
         });
         ui_kit::checkbox(ui, "Show the table's grid", &mut self.now.grid);
+        ui_kit::checkbox(ui, "Without perspective, as in a drawing", &mut self.now.parallel);
     }
 }
 
@@ -404,7 +412,7 @@ const PAGES: &[Page<Prefs>] = &[
     page("home", "einstar.general", None, "prefs:page:General", general, |p| p.now.reopen = p.born.reopen),
     page("eye", "prefs.structure.appearance", Some("einstar.look"), APPEARANCE, prefs_appearance_page::appearance_page::<Prefs>, |p| {
         prefs_appearance_page::appearance_defaults(p);
-        (p.now.view, p.now.behind, p.now.grid) = (p.born.view, p.born.behind, p.born.grid);
+        (p.now.view, p.now.behind, p.now.grid, p.now.parallel) = (p.born.view, p.born.behind, p.born.grid, p.born.parallel);
         p.now.options.clear();
     }),
     page("scan", "einstar.scanning", Some("einstar.scan"), "prefs:page:Scanning", scanning, |p| {
@@ -421,7 +429,7 @@ const PAGES: &[Page<Prefs>] = &[
     }),
     // What was set for a device stays.
     page("puck", "einstar.mouse3d", None, "prefs:page:SpaceMouse", mouse3d, |p| p.now.mouse3d = p.now.mouse3d.restored()),
-    page("folder", "einstar.files", Some("einstar.keep"), "prefs:page:Files", files, |p| p.now.save_as = p.born.save_as.clone()),
+    page("folder", "einstar.files", Some("einstar.keep"), "prefs:page:Files", files, |p| (p.now.save_as, p.now.open_files) = (p.born.save_as.clone(), p.born.open_files)),
     // Last, as it is left out while the program has no assistant.
     page("assistant", "einstar.assistant", Some("einstar.extend"), ASSISTANT, assistant, |p| {
         p.now.chat = p.born.chat;
@@ -573,6 +581,9 @@ fn files(ui: &mut Ui, p: &mut Prefs) {
             if ui_kit::button(ui, "Show the folder", Button::Normal).clicked() {
                 p.ask = Some(Ask::Folder);
             }
+        });
+        ui_kit::settings_section(ui, "files", "Project files", |ui| {
+            ui_kit::checkbox(ui, &format!("Open .{ENDING} files with this program"), &mut p.now.open_files).backing_on_hover_text("A double click on such a file in Windows opens it here. For your user account only");
         });
         ui_kit::settings_section(ui, "save", "Saving the model", |ui| {
             ui_kit::settings_form(ui, LABELS, |ui| {
@@ -857,6 +868,14 @@ impl Prefs {
     /// 1, or −1 when the wheel is to zoom the other way.
     pub fn wheel(&self) -> f64 {
         if self.now.wheel_back { -1.0 } else { 1.0 }
+    }
+
+    pub fn parallel(&self) -> bool {
+        self.now.parallel
+    }
+
+    pub fn flip_parallel(&mut self) {
+        self.now.parallel = !self.now.parallel;
     }
 
     pub fn flip_grid(&mut self) {
