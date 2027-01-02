@@ -116,9 +116,9 @@ pub fn list(env: &Env, _: &Value) -> Answer {
         .into_iter()
         .map(|name| {
             let dir = env.scans.join(&name);
-            let (hidden, places) = (project::hidden(&dir), project::places(&dir));
+            let (hidden, places, joined) = (project::hidden(&dir), project::places(&dir), project::joined(&dir));
             let place = |folder: &str| places.iter().find(|p| p.0 == folder).map(|p| p.1.json());
-            let scans: Vec<_> = project::scans_in(&dir).into_iter().map(|e| json!({ "name": format!("{name}/{}", e.folder), "title": e.title, "bytes": e.bytes, "hidden": hidden.contains(&e.folder), "place": place(&e.folder), "mesh": mesh(&dir.join(&e.folder)), "copy_of": project::original(env.scans, &dir.join(&e.folder)) })).collect();
+            let scans: Vec<_> = project::scans_in(&dir).into_iter().map(|e| json!({ "name": format!("{name}/{}", e.folder), "title": e.title, "bytes": e.bytes, "hidden": hidden.contains(&e.folder), "place": place(&e.folder), "joined": joined.contains(&e.folder), "mesh": mesh(&dir.join(&e.folder)), "copy_of": project::original(env.scans, &dir.join(&e.folder)) })).collect();
             json!({ "name": name, "title": project::called(&dir), "scans": scans, "undo": project::undoes(&dir) })
         })
         .collect();
@@ -201,7 +201,11 @@ fn inside(env: &Env, p: &Value) -> Result<(PathBuf, PathBuf), Refusal> {
 /// Has it looked for where a scan lies in its project.
 pub fn place(env: &Env, p: &Value) -> Answer {
     let (project, dir) = inside(env, p)?;
-    let others: Vec<PathBuf> = project::scans_in(&project).into_iter().map(|e| project.join(e.folder)).filter(|d| *d != dir).collect();
+    let joined = project::joined(&project);
+    if joined.contains(&last(&dir)) {
+        return no(Kind::Conflict, "This scan was made of the others and lies where they do", "");
+    }
+    let others: Vec<PathBuf> = project::scans_in(&project).into_iter().filter(|e| !joined.contains(&e.folder)).map(|e| project.join(e.folder)).filter(|d| *d != dir).collect();
     let told = match (p["way"].as_str(), super::told(p)?) {
         (None, told) => told,
         (Some("tags"), Place::Found) => Place::Tags,
@@ -274,6 +278,37 @@ pub fn unplace(env: &Env, p: &Value) -> Answer {
     }
     changed(env);
     Ok(json!({ "name": project::name_of(env.scans, &dir) }))
+}
+
+/// Has it make one scan of all in the open project that are in place.
+pub fn join_all(env: &Env, p: &Value) -> Answer {
+    /// Has to stay free, so that scanning can go on.
+    const SPARE: u64 = 1 << 30;
+    let Some(name) = env.shared.lock().joining.project.clone() else {
+        return no(Kind::Conflict, "No project is open", "project.open opens one");
+    };
+    let project = env.scans.join(&name);
+    let places = project::places(&project);
+    if places.len() < 2 {
+        return no(Kind::Conflict, "Put at least two scans of this project in place first", "scan.place does that");
+    }
+    resting(env)?;
+    // What was cut last is to stay away.
+    kept(env)?;
+    let need = places.iter().map(|(folder, _)| project::weight(&project.join(folder))).sum::<u64>();
+    if let Some(free) = project::room(&project).filter(|free| *free < need + SPARE) {
+        return no(Kind::Conflict, format!("There is not enough room on the disk. The new scan takes {}, and {} are free", size(need), size(free)), "");
+    }
+    let mut done = no(Kind::Conflict, BUSY, super::WAIT);
+    env.shared.update(|s| {
+        if !s.joining.on && s.joining.baking.is_none() && s.joining.project.as_ref() == Some(&name) {
+            done = leave(s, p).and_then(|_| queue(s, Task::Whole(project), "making one scan of all", false));
+            if done.is_ok() {
+                s.joining.project = Some(name);
+            }
+        }
+    });
+    done
 }
 
 /// Lays the scans of the open project where they were before the last step.

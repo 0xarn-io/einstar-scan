@@ -28,7 +28,7 @@ const LIVE_MAX_DEPTH: f64 = 1000.0;
 /// Frames used to estimate the camera shift at the start of a live session.
 const LIVE_TILT_FRAMES: usize = 5;
 /// How far the cameras usually turn towards each other at most, in radians.
-const USUAL_TILT: f64 = 1.5e-4;
+pub const USUAL_TILT: f64 = 1.5e-4;
 const P1: u8 = 5;
 const P2: u8 = 80;
 const CENSUS_BITS: u8 = 62;
@@ -221,7 +221,9 @@ impl Matcher {
     fn run_on(&self, gpu: &Gpu, left: &[f32], right: &[f32]) -> Result<Vec<f32>, String> {
         let mut disparity = gpu.matched(left, right, self.d_min, self.d_count)?;
         remove_small_regions(&mut disparity);
-        gpu.refined(&disparity)
+        let mut disparity = gpu.refined(&disparity, looks() > 1, sure())?;
+        keep_creases(&mut disparity);
+        Ok(disparity)
     }
 
     fn run(&self, left: Vec<f32>, right: Vec<f32>, work: &mut [Workspace]) -> Matched {
@@ -235,7 +237,7 @@ impl Matcher {
         });
         let mut disparity = match_strips(&cl, cr.each_ref().map(|c| &c[..]), self.d_min, self.d_count, work);
         remove_small_regions(&mut disparity);
-        refine(&left, &right, &mut disparity);
+        refine(&left, &right, &mut disparity, looks(), sure());
         Matched { left, right, cl, cr, disparity }
     }
 }
@@ -536,39 +538,107 @@ fn remove_small_regions(d: &mut [f32]) {
     }
 }
 
-/// Sharpens every disparity by comparing image brightness around it, which the census
-/// transform ignores. Pixels where that is not conclusive keep their value.
-fn refine(left: &[f32], right: &[f32], disparity: &mut [f32]) {
-    let coarse = disparity.to_vec();
-    in_rows(disparity, cores(), |first, rows| {
-        for (k, d) in rows.iter_mut().enumerate().filter(|(_, d)| !d.is_nan()) {
-            if let Some(better) = refine_at(left, right, &coarse, first * W + k) {
-                *d = better;
-            }
-        }
-    });
+/// How the brightness around a pixel is compared. One look leaves about 0.08 pixels of error on a
+/// sheet of paper that the scanner looks at, and a tenth of the pixels as rough as before. A second look starts
+/// from what the first one found all around, so it knows better how the surface leans: 0.06.
+struct Look {
+    /// How far the square around the pixel reaches.
+    reach: usize,
+    /// Pixels count less the further out they are, by this spread: a square with a hard border jumps
+    /// when a bright dot enters it.
+    spread: Option<f32>,
 }
 
-fn refine_at(left: &[f32], right: &[f32], coarse: &[f32], at: usize) -> Option<f32> {
-    const R: usize = 5;
-    const SIDE: usize = 2 * R + 1;
+const LOOKS: [Look; 2] = [Look { reach: 5, spread: None }, Look { reach: 7, spread: Some(3.2) }];
+/// Names how many of the looks are taken, 1 or 2, to compare them.
+pub const LOOKS_TAKEN: &str = "EINSTAR_DEPTH_LOOKS";
+
+fn looks() -> usize {
+    std::env::var(LOOKS_TAKEN).ok().and_then(|n| n.parse().ok()).unwrap_or(LOOKS.len()).clamp(1, LOOKS.len())
+}
+
+/// Names how far off a pixel may be, in pixels of disparity, as the second look has it; 0 keeps all.
+pub const SURE: &str = "EINSTAR_DEPTH_SURE";
+
+/// Past the edge of a thing that lies before something blurred, depth runs on for some pixels. The
+/// brightness there does not fit, and 0.15 leaves half of it out. Off by itself: it also takes
+/// rough but true depth on dark things.
+fn sure() -> f32 {
+    std::env::var(SURE).ok().and_then(|n| n.parse().ok()).filter(|n| *n >= 0.0).map_or(0.0, |n: f32| n.min(10.0))
+}
+
+/// Sharpens every disparity by comparing image brightness around it, which the census
+/// transform ignores. Pixels where that is not conclusive keep their value.
+fn refine(left: &[f32], right: &[f32], disparity: &mut [f32], looks: usize, sure: f32) {
+    for (i, look) in LOOKS[..looks].iter().enumerate() {
+        let strict = i == 1 && sure > 0.0;
+        let coarse = disparity.to_vec();
+        in_rows(disparity, cores(), |first, rows| {
+            for (k, d) in rows.iter_mut().enumerate().filter(|(_, d)| !d.is_nan()) {
+                match refine_at(left, right, &coarse, first * W + k, look) {
+                    Some((better, off)) if strict && off > sure => *d = better + UNSURE,
+                    Some((better, _)) => *d = better,
+                    None if strict => *d += UNSURE,
+                    None => {}
+                }
+            }
+        });
+    }
+    keep_creases(disparity);
+}
+
+/// Added to a disparity that is not sure, as its mark.
+const UNSURE: f32 = 1e4;
+
+/// Takes the marks off again. Across a sharp crease the brightness does not fit either, but there
+/// sure depth lies on both sides and this lies between: that stays. The rest goes.
+fn keep_creases(disparity: &mut [f32]) {
+    const REACH: i32 = 8;
+    const MARKED: f32 = UNSURE / 2.0;
+    let kept: Vec<(usize, f32)> = (0..W * H)
+        .into_par_iter()
+        .filter(|&i| disparity[i] > MARKED)
+        .map(|i| {
+            let (x, y, d) = ((i % W) as i32, (i / W) as i32, disparity[i] - UNSURE);
+            // The nearest sure depth that way, and how far it is.
+            let next = |dx: i32, dy: i32| (1..=REACH).find_map(|n| {
+                let (x, y) = (x + n * dx, y + n * dy);
+                let inside = (0..W as i32).contains(&x) && (0..H as i32).contains(&y);
+                inside.then(|| disparity[y as usize * W + x as usize]).filter(|d| *d < MARKED).map(|d| (d, n as f32))
+            });
+            let between = [(1, 0), (0, 1), (1, 1), (1, -1)].into_iter().any(|(dx, dy)| match (next(dx, dy), next(-dx, -dy)) {
+                (Some((a, to_a)), Some((b, to_b))) => (d - (a * to_b + b * to_a) / (to_a + to_b)).abs() < 1.0,
+                _ => false,
+            });
+            (i, if between { d } else { f32::NAN })
+        })
+        .collect();
+    for (i, d) in kept {
+        disparity[i] = d;
+    }
+}
+
+/// The disparity, and how far off it may be as the pixels around it have it.
+fn refine_at(left: &[f32], right: &[f32], coarse: &[f32], at: usize, look: &Look) -> Option<(f32, f32)> {
+    const MOST: usize = 15 * 15;
+    let r = look.reach;
     let (x, y) = (at % W, at / W);
-    if x < R || y < R || x + R >= W || y + R >= H {
+    if x < r || y < r || x + r >= W || y + r >= H {
         return None;
     }
     // Neighbours on the same surface, and the plane through their disparities: a tilted
     // surface is stretched differently in the two views.
-    let mut near = [(0.0f32, 0.0f32, 0.0f32); SIDE * SIDE];
+    let mut near = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); MOST];
     let mut n = 0;
     let (mut si, mut sj, mut sd, mut sii, mut sij, mut sjj, mut sid, mut sjd) = (0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for j in 0..SIDE {
-        for i in 0..SIDE {
-            let k = (y + j - R) * W + x + i - R;
+    for j in 0..=2 * r {
+        for i in 0..=2 * r {
+            let k = (y + j - r) * W + x + i - r;
             let d = coarse[k] - coarse[at];
-            let (i, j) = (i as f32 - R as f32, j as f32 - R as f32);
+            let (i, j) = (i as f32 - r as f32, j as f32 - r as f32);
             // Steep surfaces change by up to one per pixel. Also false for NaN.
             if d.abs() < 1.0 + 0.8 * i.abs().max(j.abs()) && left[k] >= 0.0 {
-                near[n] = (i, j, left[k]);
+                near[n] = (i, j, left[k], look.spread.map_or(1.0, |s| (-(i * i + j * j) / (2.0 * s * s)).exp()));
                 n += 1;
                 (si, sj, sd) = (si + i, sj + j, sd + d);
                 (sii, sij, sjj) = (sii + i * i, sij + i * j, sjj + j * j);
@@ -576,7 +646,7 @@ fn refine_at(left: &[f32], right: &[f32], coarse: &[f32], at: usize) -> Option<f
             }
         }
     }
-    if n < SIDE * SIDE / 3 {
+    if n < (2 * r + 1).pow(2) / 3 {
         return None;
     }
     let c = n as f32;
@@ -591,9 +661,9 @@ fn refine_at(left: &[f32], right: &[f32], coarse: &[f32], at: usize) -> Option<f
     let mut d = start;
     for _ in 0..4 {
         // Least squares: left = gain * right + offset - gain * shift * slope of right.
-        let (mut sl, mut sr, mut sg, mut srr, mut srg, mut sgg, mut slr, mut slg) = (0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        let mut m = 0.0f32;
-        for &(i, j, l) in &near[..n] {
+        let (mut sl, mut sr, mut sg, mut srr, mut srg, mut sgg, mut slr, mut slg, mut sll) = (0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut used, mut m) = (0, 0.0f32);
+        for &(i, j, l, w) in &near[..n] {
             let xr = x as f32 + i - (d + gi * i + gj * j);
             if !(xr >= 1.0 && xr < (W - 2) as f32) {
                 continue;
@@ -604,18 +674,24 @@ fn refine_at(left: &[f32], right: &[f32], coarse: &[f32], at: usize) -> Option<f
             if row.iter().any(|&v| v < 0.0) {
                 continue;
             }
-            let v = row[1] * (1.0 - f) + row[2] * f;
-            let g = ((row[2] - row[0]) * (1.0 - f) + (row[3] - row[1]) * f) / 2.0;
-            m += 1.0;
-            (sl, sr, sg) = (sl + l, sr + v, sg + g);
-            (srr, srg, sgg) = (srr + v * v, srg + v * g, sgg + g * g);
-            (slr, slg) = (slr + l * v, slg + l * g);
+            // A curve through the four pixels: a straight line between two of them blurs, more so
+            // halfway, and pulls the result towards whole pixels.
+            let c1 = (row[2] - row[0]) / 2.0;
+            let c2 = row[0] - 2.5 * row[1] + 2.0 * row[2] - row[3] / 2.0;
+            let c3 = 1.5 * (row[1] - row[2]) + (row[3] - row[0]) / 2.0;
+            let v = ((c3 * f + c2) * f + c1) * f + row[1];
+            let g = (3.0 * c3 * f + 2.0 * c2) * f + c1;
+            used += 1;
+            m += w;
+            (sl, sr, sg) = (sl + w * l, sr + w * v, sg + w * g);
+            (srr, srg, sgg) = (srr + w * v * v, srg + w * v * g, sgg + w * g * g);
+            (slr, slg, sll) = (slr + w * l * v, slg + w * l * g, sll + w * l * l);
         }
-        if m < c * 0.8 {
+        if (used as f32) < c * 0.8 {
             return None;
         }
         let (rr, rg, gg) = (srr - sr * sr / m, srg - sr * sg / m, sgg - sg * sg / m);
-        let (lr, lg) = (slr - sl * sr / m, slg - sl * sg / m);
+        let (lr, lg, ll) = (slr - sl * sr / m, slg - sl * sg / m, sll - sl * sl / m);
         let det = rr * gg - rg * rg;
         // Too little contrast to say anything.
         if det <= 0.0 || gg < m {
@@ -625,13 +701,15 @@ fn refine_at(left: &[f32], right: &[f32], coarse: &[f32], at: usize) -> Option<f
         if gain < 0.2 {
             return None;
         }
-        let shift = (-(lg * rr - lr * rg) / det / gain).clamp(-0.5, 0.5);
+        let moved = -(lg * rr - lr * rg) / det / gain;
+        let shift = moved.clamp(-0.5, 0.5);
         d += shift;
         if (d - start).abs() > 1.0 {
             return None;
         }
-        if shift.abs() < 0.01 {
-            return Some(d);
+        if shift.abs() < 0.02 {
+            let rest = (ll - gain * lr + gain * moved * lg).max(0.0) / (m - 3.0).max(1.0);
+            return Some((d, (rest * rr / det).sqrt() / gain));
         }
     }
     None
@@ -846,6 +924,18 @@ fn compute(calib: &Calibration, ir0: &[u8], ir1: &[u8], tilt: Vec3) -> Result<De
     })
 }
 
+/// What a page needs to place a depth image in space (in the view it was taken from, in mm) and to
+/// look up its colour in the colour camera.
+pub fn geometry([f, cx, cy]: [f64; 3], c: &Camera) -> Value {
+    json!({
+        "f": f, "cx": cx, "cy": cy,
+        "color": {
+            "rotation": c.r, "translation": c.t,
+            "f": [c.fx, c.fy], "center": [c.cx, c.cy], "distortion": c.dist, "size": [WIDTH, HEIGHT],
+        },
+    })
+}
+
 /// Depth frame by frame. The camera shift is estimated from the first frames after
 /// `restart` and corrected from then on.
 pub struct Live {
@@ -913,20 +1003,6 @@ impl Live {
         Camera { r: matmul(&r, &transpose(&self.matcher.rect.left)), t, ..self.calib.color.clone() }
     }
 
-    /// What a page needs to place the depth image in space (left infrared view, in mm)
-    /// and to look up its colour in the colour camera.
-    pub fn geometry(&self) -> Value {
-        let rect = &self.matcher.rect;
-        let c = self.color_camera();
-        json!({
-            "f": rect.f, "cx": rect.cx_left, "cy": rect.cy,
-            "color": {
-                "rotation": c.r, "translation": c.t,
-                "f": [c.fx, c.fy], "center": [c.cx, c.cy], "distortion": c.dist, "size": [WIDTH, HEIGHT],
-            },
-        })
-    }
-
     /// Uses another calibration from now on.
     pub fn change(&mut self, calib: Calibration) -> Result<(), String> {
         self.matcher = Matcher::new(&calib, [0.0; 3], LIVE_MIN_DEPTH, LIVE_MAX_DEPTH)?;
@@ -963,7 +1039,7 @@ impl Live {
         };
         self.frames += 1;
         let rect = &self.matcher.rect;
-        let depth = disparity.iter().map(|&d| if d.is_nan() { 0 } else { (rect.depth(f64::from(d)) * 10.0) as u16 }).collect();
+        let depth = disparity.iter().map(|&d| if d.is_nan() { 0 } else { (rect.depth(f64::from(d)) * 10.0).round() as u16 }).collect();
         if let (None, Some([cl, cr])) = (self.tilt, census) {
             self.rows.extend(row_samples(rect, &cl, &cr, &disparity));
             if self.frames >= LIVE_TILT_FRAMES {
@@ -1264,6 +1340,49 @@ mod tests {
         let median = percentile(&mut errors, 0.5).unwrap();
         println!("steep plane: {:.0}% matched, median error {median} mm", share * 100.0);
         assert!(share > 0.3 && median < 0.1, "{share} matched, median {median} mm");
+    }
+
+    /// Brightness that does not fit, as of a blurred table past the edge of a thing, is not depth.
+    #[test]
+    fn leaves_out_what_does_not_fit() {
+        const SHIFT: f64 = 40.3;
+        // The same dots, 40.3 pixels further left in the right view; something else from column 400 on.
+        let left: Vec<f32> = (0..W * H).map(|i| {
+            let (x, y) = ((i % W) as f64, (i / W) as f64);
+            texture(0.5 * if x < 400.0 { x } else { x + 5000.0 }, 0.5 * y) as f32
+        }).collect();
+        let right: Vec<f32> = (0..W * H).map(|i| texture(0.5 * ((i % W) as f64 + SHIFT), 0.5 * (i / W) as f64) as f32).collect();
+        let around = |d: &[f32], columns: Range<usize>| (100..200).flat_map(|y| columns.clone().map(move |x| y * W + x)).map(|i| d[i]).collect::<Vec<_>>();
+        let mut kept = vec![40.0; W * H];
+        refine(&left, &right, &mut kept, 2, 0.0);
+        let mut strict = vec![40.0; W * H];
+        refine(&left, &right, &mut strict, 2, 0.15);
+        let fits = around(&strict, 200..380);
+        let mut errors: Vec<f64> = fits.iter().map(|d| (f64::from(*d) - SHIFT).abs()).collect();
+        let (usual, off) = (percentile(&mut errors, 0.5).unwrap(), percentile(&mut errors, 1.0).unwrap());
+        let past = around(&strict, 420..600).iter().filter(|d| !d.is_nan()).count();
+        println!("usually {usual} off, at most {off}, {past} of 18000 kept past the edge");
+        // These dots are drawn with straight lines, which a curve between pixels does not follow: it
+        // leans by 0.013 at this shift. In the scanner's pictures the lean is below 0.002.
+        assert!(usual < 0.02 && off < 0.05 && past < 500, "{usual}, at most {off} off, {past} kept");
+        assert!(around(&kept, 420..600).iter().all(|d| !d.is_nan()));
+    }
+
+    #[test]
+    fn keeps_unsure_depth_between_sure_depth_only() {
+        let mut d = vec![f32::NAN; W * H];
+        // A crease: both sides sure, a strip between them not. Beside it a fringe with nothing beyond.
+        for y in 100..140 {
+            for x in 100..160 {
+                let roof = 50.0 - 0.1 * (x as f32 - 130.0).abs();
+                d[y * W + x] = if (127..134).contains(&x) || x >= 150 { roof + UNSURE } else { roof };
+            }
+        }
+        d[120 * W + 128] += 3.0;
+        keep_creases(&mut d);
+        assert!((d[110 * W + 130] - 50.0).abs() < 0.01 && d[120 * W + 128].is_nan(), "{} {}", d[110 * W + 130], d[120 * W + 128]);
+        assert!(d[120 * W + 155].is_nan() && (d[120 * W + 110] - 48.0).abs() < 1e-4);
+        assert!(d.iter().all(|v| v.is_nan() || *v < 100.0));
     }
 
     #[test]

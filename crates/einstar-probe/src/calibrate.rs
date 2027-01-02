@@ -406,7 +406,8 @@ pub fn act(shared: &Shared, what: &str, query: &str) -> Option<Result<(), String
     match what {
         "check" | "board" => shared.update(|s| {
             result = match () {
-                () if s.desk.store.is_none() || !s.scanner => Err("There is no scanner."),
+                () if !s.scanner => Err("There is no scanner."),
+                () if s.desk.store.is_none() => Err("This scanner makes its depth itself, so there is no calibration to check here."),
                 () if s.joining.on => Err("Pause the scan first."),
                 () if s.joining.pairing() => Err("Another scan is being added. Finish or stop that first."),
                 () if !matches!(s.phase, "off" | "on") => Err("The scanner is just starting or stopping. Try again in a moment."),

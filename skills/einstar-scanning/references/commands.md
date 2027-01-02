@@ -28,6 +28,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.place` | changes | Finds where a scan lies in its project; `way` looks only by `tags`, `stickers` or `surfaces`; `to`, and `place` or `points`, when it is not sure; then wait for ready |
 | `scan.unplace` | changes | Forgets that place |
 | `scan.settle` | changes | Lays all scans of the open project that are in place on each other at once; then wait for ready |
+| `scan.join_all` | files | Makes one new scan of all in the open project that are in place, and opens it; then wait for ready |
 | `scan.import` | files | Copies a scan into the open project or another one; the original stays as it is |
 | `scan.delete` | overwrites | Puts a scan into the Recycle Bin; `bytes` as `scan.list` gives them |
 | `project.list` | reads | Projects with their scans, the open one, and scans in none |

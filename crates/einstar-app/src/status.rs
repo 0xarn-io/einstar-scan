@@ -382,9 +382,6 @@ impl Status {
         if let Some((what, _)) = self.job() {
             all.push(format!("\u{201c}{what}\u{201d} is not finished. It will have to start again."));
         }
-        if s.cuts > 0 {
-            all.push("What you cut away comes back when you open the scan again. Save the model as a file to keep the cuts.".into());
-        }
         if shared {
             all.push("The web page or an agent is using the program too. It will stop for them.".into());
         }
@@ -759,7 +756,7 @@ mod tests {
             (json!({}), true, &["The web page"]),
             (json!({ "on": true }), false, &["A scan is about to begin"]),
             (json!({ "frames": 12, "on": true }), false, &["This scan is not saved"]),
-            (json!({ "frames": 12, "saved": saved, "on": true, "cuts": 1 }), true, &["A scan is running. It stops; its 12 frames", "What you cut", "The web page"]),
+            (json!({ "frames": 12, "saved": saved, "on": true, "cuts": 1 }), true, &["A scan is running. It stops; its 12 frames", "The web page"]),
             (json!({ "frames": 12, "saved": saved, "job": { "what": "Refining", "share": 0.5 } }), false, &["\u{201c}Refining\u{201d}"]),
         ] {
             let all = state(scan.clone()).at_stake(shared);

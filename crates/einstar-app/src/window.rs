@@ -18,7 +18,7 @@ use solidcraft_window_gpu::runner::{self, App, Frame, RunOptions};
 
 use crate::calibrate::{self, Desk, Press, Room, Step};
 use crate::camera::{dot, M4, UPRIGHT, V3};
-use crate::chat::Chat;
+use crate::chat::{Chat, Place};
 use crate::edit;
 use crate::features::{self, Features};
 use crate::follow::{follow, loader, others, News};
@@ -28,7 +28,7 @@ use crate::sketch::{self, Drawn, Stage};
 use crate::scene::{grid_step, Colours, Model, Scene};
 use crate::add::{self, Places, Press as Add};
 use crate::compare::{Compare, Press as Against};
-use crate::status::{scan_title, size, Adding, Comparing, Do, Look, Status, Workspace, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
+use crate::status::{scan_title, size, Adding, Ask, Comparing, Do, Look, Status, Workspace, COLOR, DEPTH, LEFT, RIGHT, TAKE_BACK};
 use crate::opened::{Opened, Tab};
 use crate::packs::{self, Packs};
 use crate::tree::{Show, Tree};
@@ -235,6 +235,8 @@ struct Window {
     flaws: (u64, Vec<edit::Flaw>),
     /// The same for small pieces of the points, and how large they are.
     strays: (u64, Vec<([f64; 3], f64)>),
+    /// A place the assistant shows, and until when it has a ring around it.
+    pointed_out: Option<([f64; 3], f64)>,
     choosing: bool,
     /// When to ask for it again after that failed.
     choose_again: f64,
@@ -302,6 +304,7 @@ impl Window {
             editing: false,
             flaws: (0, Vec::new()),
             strays: (0, Vec::new()),
+            pointed_out: None,
             losing: false,
             ask_chosen,
             chosen,
@@ -523,9 +526,13 @@ impl Window {
             }
             self.view.dirty |= status.scan.on != self.status.scan.on || status.phase != self.status.phase || status.scan.range != self.status.scan.range;
             self.view.join(status.some() || status.scan.beside > 0 && !status.running());
+            if status.scan.start != self.status.scan.start {
+                self.pointed_out = None;
+            }
             // What was asked for before this window was there does not count any more.
             if !first && status.ask.count > self.status.ask.count {
                 self.view.look(&status.ask, now);
+                self.pointed_out = status.ask.centre.map(|at| (at, now + POINTED));
             }
             // Once for each: the rows in the tree look as if they were shown.
             if let Some((name, why)) = status.scan.left_out.iter().find(|t| !self.status.scan.left_out.contains(t)) {
@@ -873,7 +880,7 @@ impl Window {
     fn act(&mut self, ctx: &egui::Context, what: &str) {
         let now = ctx.input(|i| i.time);
         // These show something where the page one begins with is.
-        if self.first.open && ["open", "new", "fresh", "start", "scan", "from exstar", "show exstar", "processing", "inspection", "show compare", "add", "place", "settle", "undo places", "cut", "measure", "calibrate", "refine", "back", "uncut"].contains(&what) && self.leave_first(what) {
+        if self.first.open && ["open", "new", "fresh", "start", "scan", "from exstar", "show exstar", "processing", "inspection", "show compare", "add", "place", "settle", "join all", "undo places", "cut", "measure", "calibrate", "refine", "back", "uncut"].contains(&what) && self.leave_first(what) {
             return;
         }
         // Another card takes its place.
@@ -1082,6 +1089,7 @@ impl Window {
             }
             "place" => self.tree.put(ctx, &self.status),
             "settle" => self.tree.settle(ctx),
+            "join all" => self.tree.join_all(ctx),
             "undo places" => self.tree.undo(ctx),
             "calibrate" => {
                 self.stop_looking(now);
@@ -1189,6 +1197,10 @@ impl Window {
             },
             "settle" => match self.tree.settles(&self.status) {
                 Ok(()) => (true, "Lays all scans of the project on each other at once, so that small errors do not add up"),
+                Err(why) => (false, why),
+            },
+            "join all" => match self.tree.joins(&self.status) {
+                Ok(()) => (true, "Makes one new scan of all scans of the project that are in place, so that one mesh can be made of them. They stay as they are"),
                 Err(why) => (false, why),
             },
             "undo places" => match self.tree.undoes(&self.status) {
@@ -1572,7 +1584,7 @@ impl Window {
                     [button("refine", "Refine", "refine", false)]
                         .into_iter()
                         .chain(s.scan.adds.then(|| button("add", "Add Scan", "add", self.adding.is_some() || s.scan.adding.is_some())))
-                        .chain([button("place", "Put in Place", "target", false), button("settle", "Fit All Together", "settle", false)])
+                        .chain([button("place", "Put in Place", "target", false), button("settle", "Fit All Together", "settle", false), button("join all", "Make One Scan", "add", false)])
                         .chain(self.tree.undoes(&self.status).map(|_| button("undo places", "Undo Places", "undo", false)))
                         .collect(),
                 ),
@@ -2419,6 +2431,37 @@ impl Window {
         self.chat.view = self.view.seen();
         let (host, notice) = (self.host.clone(), &mut self.notice);
         self.chat.panel(ui, &mut |what, with| tell(&*host, notice, now, what, with));
+        if let Some(place) = self.chat.go.take() {
+            self.show_place(place, now);
+        }
+        if let Some(path) = self.chat.show.take()
+            && !show_file(&path)
+        {
+            self.notice = Some((format!("{} is not there any more", path.display()), now + 5.0, true));
+        }
+    }
+
+    /// Turns the view to a place that an answer names, and puts a ring around it.
+    fn show_place(&mut self, place: Place, now: f64) {
+        let scan = &self.status.scan;
+        let why = if scan.model.is_none() {
+            "There is no scan to show this on"
+        } else if place.scan != scan.start {
+            "This was said about another scan than the one that is open"
+        } else if scan.on {
+            "Pause the scan first: the view goes with the scanner"
+        } else {
+            ""
+        };
+        if !why.is_empty() {
+            self.notice = Some((why.into(), now + 5.0, true));
+            return;
+        }
+        (self.first.open, self.big) = (false, None);
+        let seen = self.view.seen();
+        let [yaw, pitch] = place.from.unwrap_or_else(|| ["yaw", "pitch"].map(|k| seen[k].as_f64().unwrap_or(20.0)));
+        self.view.look(&Ask { count: 0, yaw, pitch, centre: Some(place.at), width: place.width }, now);
+        self.pointed_out = Some((place.at, now + POINTED));
     }
 
     fn picture(&self, ui: &mut Ui, k: usize, label: &str, width: f32) -> egui::Response {
@@ -3093,7 +3136,7 @@ impl Window {
                 (format!("Version {}", self.status.version), t.form_ink),
                 ("Scans with the Einstar handheld scanner. Independent, not made by Shining3D.".into(), t.form_ink),
                 (format!("Scans, settings and the log of what went wrong are in {}", folder.display()), t.text_dim),
-                ("The look of this window and parts of its code are SolidCraft's, used under the MIT and Apache 2.0 licences. All notices are in README.md.".into(), t.text_dim),
+                ("The look of this window and parts of its code are SolidCraft's, used under the MIT and Apache 2.0 licences. All notices are in the file NOTICE.".into(), t.text_dim),
             ] {
                 ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_label).color(color)).wrap());
             }
@@ -3322,6 +3365,17 @@ impl Window {
                 let edge = self.view.on_screen(std::array::from_fn(|k| at[k] + axes.right[k] * mm * 0.5));
                 let radius = edge.map_or(5.0, |e| e.distance(middle) + 2.0).clamp(5.0, 200.0);
                 p.circle_stroke(middle, radius, Stroke::new(1.25, Color32::from_rgb(226, 140, 200)));
+            }
+        }
+        if let Some((at, until)) = self.pointed_out
+            && let Some(middle) = self.view.on_screen(at)
+        {
+            let left = until - p.ctx().input(|i| i.time);
+            if left > 0.0 {
+                for stroke in [beside, Stroke::new(2.0, blue)] {
+                    p.circle_stroke(middle, 16.0, stroke);
+                }
+                p.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
             }
         }
         if self.status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) != "compare" {
@@ -3708,6 +3762,21 @@ fn show_folder(path: &Path) {
     let _unused = std::process::Command::new("explorer").arg(path).spawn();
 }
 
+/// Shows a file in its folder, or opens a folder. False if it is not there.
+fn show_file(path: &Path) -> bool {
+    if path.is_dir() {
+        show_folder(path);
+        return true;
+    }
+    #[cfg(windows)]
+    if path.is_file() {
+        use std::os::windows::process::CommandExt;
+        // Explorer wants the quotes around the path only.
+        let _unused = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    }
+    path.is_file()
+}
+
 /// Esc closes a list.
 fn escaped(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.key_pressed(egui::Key::Escape))
@@ -3925,6 +3994,9 @@ fn card<R>(ui: &Ui, id: &'static str, rect: Rect, surface: Surface, add: impl Fn
     shown.inner
 }
 
+/// How long a place that is shown has a ring around it, in seconds.
+const POINTED: f64 = 10.0;
+
 /// Has the program do what was pressed in the assistant's card, or says why it did not.
 fn tell(host: &dyn Host, notice: &mut Option<(String, f64, bool)>, now: f64, what: &str, with: Value) -> bool {
     let done = host.chat_do(what, with);
@@ -3997,7 +4069,7 @@ impl Window {
             let begun = *self.first.begun.get_or_insert(self.status.scan.start);
             self.first.open = !self.status.running() && self.status.scan.job.is_none() && begun == self.status.scan.start;
         }
-        self.chat.model = self.status.scan.model.is_some();
+        self.chat.follow(&self.status);
         // A question counts as read only while nothing lies over it.
         let over = self.prefs.open() || self.asking.is_some() || self.tree.asks() || self.packs.asks() || Menu::any_open(&ctx) || egui::Popup::is_any_open(&ctx);
         let covered = !self.chat.open || over || ctx.input(|i| i.viewport().focused == Some(false));

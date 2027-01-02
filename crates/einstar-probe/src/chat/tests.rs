@@ -753,3 +753,67 @@ fn a_no_is_no_fault_and_only_the_person_stops() {
         assert_eq!(notes(&r), if lit { vec!["The lights go off; what was scanned is kept."] } else { vec![] });
     }
 }
+
+#[test]
+fn what_it_did_can_be_taken_back() {
+    let mut r = Rig::busy("back");
+    r.press("permission", json!({ "value": "all" }));
+    {
+        let mut s = r.worker.inner.shared.lock();
+        s.joining.model = Some(Arc::new(commands::littered(7)));
+        // The plate is a surface; else the program waits for another model.
+        s.joining.finish.points = false;
+        s.joining.kept = s.joining.finish.clone();
+    }
+    let cuts = |r: &Rig| r.worker.inner.shared.lock().joining.finish.cuts.len();
+    r.door("model.stray", json!({})).unwrap();
+    r.door("model.delete_stray", json!({})).unwrap();
+    assert_eq!(cuts(&r), 1);
+    r.news(json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "mcp__einstar__call_command", "status": "completed", "rawInput": { "id": "model.delete_stray", "params": {} }, "_meta": { "claudeCode": { "toolName": "mcp__einstar__call_command" } } }));
+    r.worker.look_after();
+    let step = |r: &Rig| r.state()["items"].as_array().unwrap().iter().find(|i| i["kind"] == "tool").unwrap().clone();
+    assert_eq!(step(&r)["undo"], 1);
+    let n = step(&r)["n"].clone();
+    r.press("undo", json!({ "n": n }));
+    assert_eq!(cuts(&r), 1, "not while it works");
+    r.answer("session/prompt", json!({ "stopReason": "end_turn" }));
+
+    // A cut of the person comes after it: then theirs is the last one.
+    let own = { let s = r.worker.inner.shared.lock(); s.joining.finish.cuts[0].clone() };
+    r.worker.inner.shared.lock().joining.finish.cuts.push(own);
+    r.worker.look_after();
+    assert_eq!(step(&r)["undo"], 0);
+    r.worker.inner.shared.lock().joining.finish.cuts.pop();
+    r.worker.look_after();
+    assert_eq!(step(&r)["undo"], 1);
+
+    r.press("undo", json!({ "n": n }));
+    let until = Instant::now() + Duration::from_secs(30);
+    while step(&r)["undone"] != true {
+        assert!(Instant::now() < until, "{}", r.state());
+        std::thread::sleep(Duration::from_millis(5));
+        r.worker.look_after();
+    }
+    assert_eq!((cuts(&r), &step(&r)["undo"]), (0, &json!(0)));
+    // The agent hears of it with the next message.
+    r.press("say", json!({ "text": "go on" }));
+    assert!(r.wire.last("session/prompt").to_string().contains("took back what you did"));
+}
+
+#[test]
+fn what_it_wrote_is_known_from_the_program() {
+    let mut r = Rig::busy("wrote");
+    r.press("permission", json!({ "value": "all" }));
+    let asked = json!({ "id": "tags.sheet", "params": {} });
+    let call = |id: &str, given: &Value, said: &str| json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": "mcp__einstar__call_command", "status": "completed", "rawInput": given, "content": [{ "type": "content", "content": { "type": "text", "text": said } }], "_meta": { "claudeCode": { "toolName": "mcp__einstar__call_command" } } });
+    // What the agent says it wrote does not count.
+    r.news(call("a", &json!({ "id": "model.export", "params": {} }), "{\"file\":\"C:/other.exe\"}"));
+    r.worker.look_after();
+    let made = |r: &Rig| r.state()["items"].as_array().unwrap().iter().filter(|i| i["kind"] == "tool").map(|i| i["made"].clone()).collect::<Vec<_>>();
+    assert_eq!(made(&r), [Value::Null]);
+    let file = r.door("tags.sheet", json!({})).unwrap()["file"].clone();
+    r.news(call("b", &asked, ""));
+    r.worker.look_after();
+    assert_eq!(made(&r), [Value::Null, file.clone()]);
+    assert!(Path::new(file.as_str().unwrap()).is_file());
+}

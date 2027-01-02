@@ -128,6 +128,29 @@ impl Editing {
     }
 }
 
+/// The edits of one mesh, to know them again without keeping the mesh.
+#[derive(Clone)]
+pub struct Edits(std::sync::Weak<Mutex<Option<Work>>>);
+
+impl Edits {
+    /// The mesh they belong to is gone.
+    pub fn gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
+
+impl PartialEq for Edits {
+    fn eq(&self, other: &Edits) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Editing {
+    pub fn edits(&self) -> Edits {
+        Edits(Arc::downgrade(&self.work))
+    }
+}
+
 /// Counts as busy for as long as it lives.
 struct Busy<'a> {
     shared: &'a Shared,

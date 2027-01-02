@@ -58,6 +58,8 @@
 //!                            Offline: draws a sheet of numbered tags to print, as .pdf or
 //!                            .svg by the file's name. The black squares are 20 mm wide
 //!                            unless given; numbers count up from 0 or from N
+//!   einstar-probe --check-depth DIR --calibration PATH
+//!                            how good the depth is, from captured pairs of anything flat
 //!   einstar-probe --check-calibration DIR --calibration PATH
 //!                            offline: says from the infrared pairs in DIR how good the
 //!                            calibration is, and gives a better one if it can
@@ -71,7 +73,9 @@
 //!                            Every scan is saved in a folder of its own in DIR, `scans`
 //!                            unless given; without a scanner those can still be opened.
 //!                            --replay plays a capture instead of using the scanner, and
-//!                            needs --calibration
+//!                            needs --calibration. A folder with a stream.json is a
+//!                            recording of another depth camera, and needs none; see
+//!                            src/stream.rs for what is in it
 //!   einstar-probe --app      the same in a window of its own, with the same options
 //!   einstar-probe [--app] FILE.escan
 //!                            opens a project that was saved as one file, in the window that
@@ -135,8 +139,12 @@ mod closed;
 mod commands;
 mod compare;
 mod cover;
+#[cfg(test)]
+mod demo;
 mod depth;
+mod depth_check;
 mod designed;
+mod device;
 mod dims;
 mod edit;
 mod even;
@@ -195,6 +203,7 @@ mod solidcraft;
 mod solve;
 mod stickers;
 mod stray;
+mod stream;
 mod tags;
 mod texture;
 mod thin;
@@ -203,6 +212,7 @@ mod thing;
 mod track;
 mod upright;
 mod volume;
+mod whole;
 
 /// The job of a headless run did not go well.
 static HEADLESS_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -617,6 +627,7 @@ struct Options {
     tag_size: Option<f64>,
     first_tag: Option<usize>,
     check_calibration: Option<PathBuf>,
+    check_depth: Option<PathBuf>,
     spacing: Option<f64>,
     points: bool,
     asc: bool,
@@ -668,6 +679,7 @@ fn parse_args() -> Result<Options, String> {
         tag_size: None,
         first_tag: None,
         check_calibration: None,
+        check_depth: None,
         spacing: None,
         points: false,
         asc: false,
@@ -722,6 +734,7 @@ fn parse_args() -> Result<Options, String> {
             "--tag-sheet" => o.tag_sheet = Some(args.next().ok_or("--tag-sheet needs a file")?.into()),
             "--tag-size" => o.tag_size = Some(args.next().and_then(|n| n.parse().ok()).ok_or("--tag-size needs millimetres, such as 20")?),
             "--first-tag" => o.first_tag = Some(args.next().and_then(|n| n.parse().ok()).ok_or("--first-tag needs a number from 0")?),
+            "--check-depth" => o.check_depth = Some(args.next().ok_or("--check-depth needs a directory")?.into()),
             "--check-calibration" => o.check_calibration = Some(args.next().ok_or("--check-calibration needs a directory")?.into()),
             "--replay" => o.replay = Some(args.next().ok_or("--replay needs a directory")?.into()),
             "--file-type" => {
@@ -805,7 +818,7 @@ fn parse_args() -> Result<Options, String> {
     if (o.tag_size.is_some() || o.first_tag.is_some()) && o.tag_sheet.is_none() {
         return Err("--tag-size and --first-tag go with --tag-sheet".into());
     }
-    if o.replay.is_some() && !((o.live || o.headless) && o.calibration.is_some()) {
+    if o.replay.as_ref().is_some_and(|dir| !((o.live || o.headless) && (o.calibration.is_some() || stream::Stream::is(dir)))) {
         return Err("--replay goes with --live and --calibration".into());
     }
     if o.whole && o.exstar.is_none() {
@@ -820,19 +833,19 @@ fn parse_args() -> Result<Options, String> {
     if o.to_exstar.is_some() && (o.out.is_none() || o.calibration.is_none()) {
         return Err("--to-exstar needs --calibration and --out".into());
     }
-    let offline = o.depth.is_some() || o.join.is_some() || o.check_calibration.is_some();
+    let offline = o.depth.is_some() || o.join.is_some() || o.check_calibration.is_some() || o.check_depth.is_some();
     if offline && o.calibration.is_none() {
-        return Err("--depth, --join and --check-calibration need --calibration".into());
+        return Err("--depth, --join, --check-depth and --check-calibration need --calibration".into());
     }
     if o.calibration.is_some() && !offline && !o.live && !o.headless && o.to_exstar.is_none() {
-        return Err("--calibration goes with --depth, --join, --check-calibration, --to-exstar or --live".into());
+        return Err("--calibration goes with --depth, --join, --check-depth, --check-calibration, --to-exstar or --live".into());
     }
     Ok(o)
 }
 
 fn main() {
     let mut opts = parse_args().unwrap_or_else(|e| {
-        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --compare SCAN REFERENCE [--unit mm|cm|m|inch] [--within MM] [--out FILE.pdf]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --both SCAN OTHER [--scans DIR]\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe [--app] FILE.escan [--scans DIR]\n       einstar-probe --file-type on|off [--scans DIR]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
+        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --compare SCAN REFERENCE [--unit mm|cm|m|inch] [--within MM] [--out FILE.pdf]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --both SCAN OTHER [--scans DIR]\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --check-depth DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe [--app] FILE.escan [--scans DIR]\n       einstar-probe --file-type on|off [--scans DIR]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
         std::process::exit(2);
     });
     if opts.version {
@@ -920,6 +933,9 @@ fn work(opts: &Options) {
             told
         })));
     }
+    if let Some(dir) = &opts.check_depth {
+        return finish(opts.calibration.as_deref().ok_or("--check-depth needs --calibration".to_string()).and_then(calibration::load).and_then(|c| depth_check::run(&c, dir)));
+    }
     if let Some(dir) = &opts.check_calibration {
         return finish(opts.calibration.as_deref().ok_or("--check-calibration needs --calibration".to_string()).and_then(calibration::load).and_then(|c| calibrate::run(&c, dir)));
     }
@@ -940,6 +956,10 @@ fn work(opts: &Options) {
     }
     if let Some(dir) = &opts.refine {
         return finish(refine::run(dir, opts.spacing, opts.points, opts.asc));
+    }
+    if let Some(dir) = opts.replay.as_ref().filter(|dir| stream::Stream::is(dir)) {
+        let done = stream::Stream::open(dir).and_then(|mut stream| live::run(&mut stream, None, opts.port, &opts.scans));
+        return finish(done.or_else(|why| without(&why, opts)));
     }
     if let Some(dir) = &opts.replay {
         let calib = opts.calibration.as_deref().ok_or("no calibration".to_string()).and_then(calibration::load);

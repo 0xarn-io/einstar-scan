@@ -495,3 +495,95 @@ fn wishes_are_kept() {
     w.read(&json!({ "connect": "x" }));
     assert_eq!(w, set);
 }
+
+fn open(scan: Value, workspace: &str) -> Status {
+    Status::read(&json!({ "phase": "off", "workspace": workspace, "scan": scan }))
+}
+
+#[test]
+fn good_first_questions_fit_what_is_open() {
+    let size = json!({ "version": 1, "corners": 9, "triangles": 0 });
+    let points = open(json!({ "start": 1, "frames": 9, "model": size }), "processing");
+    let mesh = json!({ "settings": {}, "detail_mm": 1, "triangles": 9, "current": true, "shown": true });
+    let meshed = open(json!({ "start": 1, "frames": 9, "model": size, "mesh": mesh }), "processing");
+    let mut s = Stage::new(&base());
+    assert!(s.shows("What shall we scan?") && !s.shows("Make it ready for printing"), "{}", s.all());
+    s.chat.follow(&meshed);
+    s.settle();
+    assert!(s.shows("What is wrong with this mesh?") && !s.shows("make a mesh"), "{}", s.all());
+    s.chat.follow(&points);
+    s.settle();
+    s.write("something else");
+    s.press("Clean it up and make a mesh");
+    assert_eq!(s.sent(), one("say", json!({ "text": "Clean it up and make a mesh", "picture": false })));
+    assert_eq!(s.chat.draft, "something else", "what was being written stays");
+    s.press("Measure the hole I am looking at");
+    assert_eq!(s.sent()[0].1["picture"], true);
+}
+
+#[test]
+fn a_place_in_an_answer_can_be_pressed() {
+    let text = "There is a gap at [the left foot](view:1, 2, 3.5, 40, 90, -10), and [no place](view:1,x).";
+    let mut s = Stage::new(&base());
+    s.chat.follow(&open(json!({ "start": 7, "frames": 9 }), "processing"));
+    s.take(&talking("ready", json!([HELLO(), { "n": 1, "kind": "agent", "text": text }])));
+    let (_, whole) = s.texts.iter().find(|t| t.0.contains("the left foot")).unwrap().clone();
+    assert!(!s.shows("view:"), "{}", s.all());
+    s.at(whole.left_top() + vec2(3.0, 6.0));
+    assert_eq!(s.chat.go, None, "the words before it are no link");
+    let mut at = whole.left_top() + vec2(3.0, 6.0);
+    while s.chat.go.is_none() && at.y < whole.bottom() {
+        at.x += 12.0;
+        if at.x > whole.right() {
+            at = pos2(whole.left() + 3.0, at.y + 8.0);
+        }
+        s.at(at);
+    }
+    assert_eq!(s.chat.go, Some(Place { at: [1.0, 2.0, 3.5], width: 40.0, from: Some([90.0, -10.0]), scan: 7 }));
+}
+
+#[test]
+fn a_step_can_be_taken_back() {
+    let step = |undo: u64, undone: bool| json!([HELLO(), { "n": 1, "kind": "tool", "text": "Delete Small Pieces", "status": "done", "input": null, "output": "", "undo": undo, "undone": undone }]);
+    let mut s = Stage::new(&talking("busy", step(1, false)));
+    assert!(!s.shows("Undo"), "not while it works: {}", s.all());
+    s.take(&talking("ready", step(1, false)));
+    s.press("Undo");
+    assert_eq!(s.sent(), one("undo", json!({ "n": 1 })));
+    s.take(&talking("ready", step(0, true)));
+    assert!(!s.shows("Undo") && s.shows("Taken back"), "{}", s.all());
+}
+
+#[test]
+fn the_introduction_begins_at_its_top() {
+    let mut s = Stage::new(&base());
+    s.size.y = 330.0;
+    s.settle();
+    assert!(s.shows("Agent") && !s.shows("What shall we scan?"), "the agents come first: {}", s.all());
+    // What is said after that stands at its end.
+    let long: String = (0..80).map(|n| format!("Line {n}\n\n")).collect();
+    s.take(&talking("busy", json!([HELLO(), { "n": 1, "kind": "agent", "text": long }])));
+    assert!(s.shows("Line 79") && s.shows("Say what comes next"), "{}", s.all());
+}
+
+#[test]
+fn what_a_step_wrote_can_be_shown() {
+    let step = json!({ "n": 1, "kind": "tool", "text": "Save Model", "status": "done", "input": null, "output": "", "made": "C:/scans/cup.stl" });
+    let mut s = Stage::new(&talking("ready", json!([HELLO(), step])));
+    s.press("Show");
+    assert_eq!(s.chat.show, Some("C:/scans/cup.stl".into()));
+}
+
+#[test]
+fn a_table_is_not_cut_in_a_narrow_panel() {
+    let text = "| Hole | Diameter | What to do |\n|---|---|---|\n| left | 8.02 mm | nothing, it is as it should be |\n| right | 7.1 mm | scan it once more from the other side |\n\n- one long point of a list that needs more than a line here\n\n```\na long line of code that is wider than the whole panel is\n```";
+    for width in [240.0, 320.0, 600.0] {
+        let mut s = Stage::new(&base());
+        s.size.x = width;
+        s.take(&talking("ready", json!([HELLO(), { "n": 1, "kind": "agent", "text": text }])));
+        assert!(s.shows("8.02 mm") && s.shows("other side"), "{}", s.all());
+        for (text, place) in &s.texts {
+            assert!(place.right() <= width + 0.5, "{text:?} ends at {} of {width}", place.right());
+        }
+    }
+}

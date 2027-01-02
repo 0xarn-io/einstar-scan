@@ -1,5 +1,31 @@
 # Changes
 
+## 0.6.12 (2 January 2027)
+
+- Scans of a project lie where they belong in the picture also when they were never opened there. Until now such a scan
+  could be drawn far from the others, though its place was right.
+- Fit All Together works for two scans, too. It often brings them closer together than Put in Place alone.
+- Make One Scan makes one new scan of all scans of a project that are in place, and Make Mesh then one mesh of it. What
+  was cut away in them stays away, and the scans themselves stay as they are.
+- The Assistant suggests what to begin with, fitting what is open: what is wrong with this scan, clean it up and make a
+  mesh, make it ready for printing, measure the hole you look at. One press asks it.
+- An answer of the Assistant can name a place on the scan as a link: press it, and the view turns there and puts a ring
+  around it.
+- What the Assistant cut away or changed on the mesh has an Undo beside its step. It is told what you took back.
+- What the Assistant saved has a Show beside its step, which opens the folder it is in.
+- Tables and long lines in an answer fit the panel, however narrow it is.
+- Compare no longer refuses a model that lies well on the scan, such as a mesh made from that very scan. It had found
+  the right place and judged it by another one.
+- Depth is finer: every pixel is compared a second time, starting from what was found around it. On a printed sheet the
+  points scatter by more than a quarter less, on black print by nearly half, and far fewer are badly off.
+- `--check-depth` says in plain words how good the depth is, from captured pictures of anything flat: how far the points
+  scatter, how much is missing, and whether something flat comes out flat.
+- Inside the program, a scanner is now one part that can be exchanged. Besides the Einstar there is a second one: a
+  recording of any camera that makes depth, as a folder of pictures with a list (`stream.json`). `--live --replay FOLDER`
+  scans from it, as if the camera were connected. What belongs into the list stands at the top of `stream.rs`.
+- Closing the program no longer warns that cuts come back: they are kept with the scan. The About page names the file
+  the notices are in.
+
 ## 0.6.11 (2 January 2027)
 
 - The name of each group in the toolbar opens its menu, as its arrow says; until now nothing happened. In a narrow

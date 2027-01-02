@@ -32,9 +32,11 @@ mod projects;
 pub use projects::lost;
 
 mod cleaning;
+#[cfg(test)]
+pub use cleaning::tests::littered;
 mod editing;
 mod files;
-pub use editing::Editing;
+pub use editing::{Editing, Edits};
 
 mod inspecting;
 mod packing;
@@ -536,11 +538,20 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.settle",
         label: "Fit all scans of the project together",
-        doc: "Lays all scans of the open project that are in place on each other at once, so that small errors do not add up from one scan to the next round something big. Needs at least two in place, and helps from three on. The first one stays where it is, and nothing in the scans changes. Then state.wait for ready: message in state.read says how well they fit and which one fits worst, and place.say in project.list the same of each. project.undo takes it back.",
+        doc: "Lays all scans of the open project that are in place on each other at once, so that small errors do not add up from one scan to the next round something big. Needs at least two in place. The first one stays where it is, and nothing in the scans changes. Then state.wait for ready: message in state.read says how well they fit and which one fits worst, and place.say in project.list the same of each. project.undo takes it back.",
         mark: Mark::Changes,
         takes: nothing,
         gives: queued,
         run: Run::Slow(projects::settle),
+    },
+    Command {
+        id: "scan.join_all",
+        label: "Make one scan of the project",
+        doc: "Makes one new scan of all scans of the open project that are in place, with the frames of each where it lies and without what was cut away in it, and opens it. It goes into the project, with joined: true in project.list; the others stay as they are. Needs at least two in place, and about their size again on the disk. scan.settle first lays them on each other as well as it can. Then state.wait for ready; scan.refine brings the parts closer together, and model.mesh makes one mesh of it.",
+        mark: Mark::Files,
+        takes: || object(json!({ "discard_unsaved": discard() }), &[]),
+        gives: queued,
+        run: Run::Slow(projects::join_all),
     },
     Command {
         id: "scan.import",
@@ -2859,7 +2870,7 @@ impl Command {
             (_, "model.uncut") => Some("when all is true"),
             (_, "calibration.use") => Some("unless which is factory"),
             (_, "model.mesh") => Some("when lose_edits is true"),
-            (_, "scan.new" | "scan.open" | "scan.join" | "exstar.open" | "exstar.show") => Some("when discard_unsaved is true"),
+            (_, "scan.new" | "scan.open" | "scan.join" | "scan.join_all" | "exstar.open" | "exstar.show") => Some("when discard_unsaved is true"),
             _ => None,
         }
     }
@@ -3184,6 +3195,7 @@ mod tests {
             ("scan.unplace", json!({ "name": "Bike/two" }), vec![json!({}), json!({ "name": 1 })]),
             ("scan.place", json!({ "name": "Bike/two" }), vec![json!({}), json!({ "name": 1 }), json!({ "name": "Bike/two", "place": [1] }), json!({ "name": "Bike/two", "way": "shape" })]),
             ("scan.settle", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.join_all", json!({}), vec![json!({ "x": 1 })]),
             ("project.undo", json!({}), vec![json!({ "x": 1 })]),
             ("project.list", json!({}), vec![json!({ "x": 1 })]),
             ("scan.delete", json!({ "name": "Bike/two", "bytes": 8 }), vec![json!({}), json!({ "name": "two" }), json!({ "name": "two", "bytes": 8, "x": 1 })]),
@@ -3375,7 +3387,7 @@ mod tests {
                 let basis = compare::Basis::of(&s.joining);
                 s.joining.comparing = Some(compare::tests::compared(32, basis));
             }
-            if matches!(id, "scan.open" | "scan.join" | "scan.place" | "scan.delete" | "exstar.open" | "exstar.show" | "project.save_file" | "project.open_file") {
+            if matches!(id, "scan.open" | "scan.join" | "scan.join_all" | "scan.place" | "scan.delete" | "exstar.open" | "exstar.show" | "project.save_file" | "project.open_file") {
                 rig.shared.lock().joining.tasks.clear();
             }
             if id == "mesh.hollow" {
@@ -3658,7 +3670,7 @@ mod tests {
         let of = |mark: Mark| COMMANDS.iter().filter(|c| c.mark == mark).map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(of(Mark::Lights), ["scanner.start", "scanner.color_light", "scan.start", "calibration.check", "calibration.guide"]);
         assert_eq!(of(Mark::Overwrites), ["scan.delete", "project.delete", "scan.back", "scan.refine"]);
-        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "project.save_file", "project.open_file", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "dimension.export", "model.export", "model.to_solidcraft", "model.pack", "compare.report", "calibration.sheet", "tags.sheet"]);
+        assert_eq!(of(Mark::Files), ["scan.join_all", "scan.import", "project.new", "project.save_file", "project.open_file", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "dimension.export", "model.export", "model.to_solidcraft", "model.pack", "compare.report", "calibration.sheet", "tags.sheet"]);
         let rig = Rig::new("marks");
         rig.shared.lock().joining.frames = 50;
         let file = rig.folder.join("a.ply");

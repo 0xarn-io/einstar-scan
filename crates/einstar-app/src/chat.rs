@@ -4,15 +4,18 @@
 //! like and what was pressed.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use egui::text::{LayoutJob, TextFormat};
-use egui::{pos2, vec2, Align, FontId, Id, Key, Layout, Modifiers, Rect, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder};
+use egui::{pos2, vec2, Align, CornerRadius, FontId, Id, Key, Layout, Modifiers, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder};
 use serde_json::{json, Value};
-use solidcraft_theme::Tokens;
+use solidcraft_theme::{composite, Tokens};
 use solidcraft_ui_kit::type_face::{semibold, RichTextExt as _};
 use solidcraft_ui_kit::{self as ui_kit, AssistantEntryState, AssistantTone, AssistantToolState, BackingTooltipExt as _, Button};
 
 use crate::markdown::{self, Block, Span};
+use crate::status::{Status, Workspace};
+use crate::themes::readable;
 
 /// As long as a message may be, in letters.
 const LONGEST: usize = 20_000;
@@ -121,6 +124,55 @@ enum Kind {
     Note,
 }
 
+/// A place on the scan that an answer names, to look at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub at: [f64; 3],
+    /// How many mm fit across.
+    pub width: f64,
+    /// Degrees to the right of the front, and up; None: from where one looks now.
+    pub from: Option<[f64; 2]>,
+    /// The scan it was said about.
+    pub scan: u64,
+}
+
+impl Place {
+    /// Of a link such as `view:12,-3,40.5,60,90,20`, of which the first three have to be there.
+    fn read(url: &str) -> Option<Place> {
+        let numbers: Vec<f64> = url.strip_prefix("view:")?.split(',').map(|n| n.parse().ok().filter(|n: &f64| n.abs() < 1e6)).collect::<Option<_>>()?;
+        let at = numbers.get(..3)?.try_into().ok()?;
+        let width = numbers.get(3).copied().filter(|w| *w >= 1.0).unwrap_or(60.0);
+        Some(Place { at, width, from: numbers.get(4..6).map(|a| [a[0], a[1]]), scan: 0 })
+    }
+}
+
+/// What one could ask for next, and whether the picture of the view goes along.
+type Start = (&'static str, bool);
+
+const PACK: Start = ("Make a pack for another agent", false);
+
+/// What is sent for it: its photos may show more than the person thinks of.
+const PACK_TEXT: &str = "Make a pack of this scan for another agent. First tell me that it holds photos cropped to the object, in which what stood right behind it can show, and offer to leave them out.";
+
+/// Good first questions about what is open.
+fn starts(s: &Status) -> &'static [Start] {
+    const LOOK: Start = ("Measure the hole I am looking at", true);
+    let scan = &s.scan;
+    if scan.model.is_none() {
+        &[]
+    } else if s.running() {
+        &[("What is still missing?", false), ("Is the distance good?", false), ("Why does it lose its place?", false)]
+    } else if s.workspace == Workspace::Inspection && scan.comparing.as_ref().is_some_and(|c| c.found.is_some()) {
+        &[("Where is it off the most?", false), ("Is the scan good enough to tell?", false), LOOK]
+    } else if s.shown() {
+        &[("What do you see here?", true), ("How large is it?", false), LOOK, PACK]
+    } else if s.finished() {
+        &[("What is wrong with this mesh?", false), ("Make it ready for printing", false), LOOK, PACK]
+    } else {
+        &[("What is wrong with this scan?", false), ("Clean it up and make a mesh", false), ("Make it ready for printing", false), LOOK]
+    }
+}
+
 /// One part of the conversation.
 #[derive(Debug, Default)]
 struct Item {
@@ -145,6 +197,13 @@ struct Item {
     /// It was never sent: everything was stopped before.
     dropped: bool,
     picture: bool,
+    /// Of a step: how many changes go when this one is taken back now; 0 if it cannot be.
+    undo: u64,
+    undone: bool,
+    /// Of a step: the file or folder it wrote.
+    made: Option<PathBuf>,
+    /// The scan that was open when it was said.
+    scan: u64,
 }
 
 impl Item {
@@ -175,6 +234,10 @@ impl Item {
             queued: v["queued"] == true,
             dropped: v["dropped"] == true,
             picture: v["picture"] == true,
+            undo: v["undo"].as_u64().unwrap_or(0),
+            undone: v["undone"] == true,
+            made: v["made"].as_str().map(PathBuf::from),
+            scan: 0,
         }
     }
 
@@ -324,6 +387,15 @@ pub struct Chat {
     pub view: Value,
     /// There is a model to take a picture of.
     pub model: bool,
+    /// What one could begin with, and the scan that is open.
+    starts: &'static [Start],
+    scan: u64,
+    /// The place in an answer that was pressed.
+    pub go: Option<Place>,
+    /// The file or folder that was asked to be shown.
+    pub show: Option<PathBuf>,
+    /// Whether the program can make a pack for an agent.
+    packs: bool,
     choices: Vec<Choice>,
     permission: String,
     privacy: String,
@@ -411,6 +483,7 @@ impl Chat {
         self.looking = v["looking"] == true;
         self.agents = list(&v["agents"]).map(Agent::read).collect();
         self.missing = list(&v["missing"]).map(|a| [words(&a["name"]), words(&a["install"])]).collect();
+        self.packs = v["packs"] == true;
         self.agent = v["agent"].as_str().map(str::to_string);
         self.login = v["login"].as_str().map(str::to_string);
         self.logins = list(&v["logins"]).map(|l| Login { id: words(&l["id"]), name: words(&l["name"]), command: l["command"].as_str().map(str::to_string) }).collect();
@@ -443,7 +516,9 @@ impl Chat {
             if n >= self.items.len() {
                 self.items.resize_with(n + 1, Item::default);
             }
-            let item = Item::read(item);
+            let mut item = Item::read(item);
+            // What is written on belongs to the scan it was begun on.
+            item.scan = if self.items[n].text.is_empty() { self.scan } else { self.items[n].scan };
             self.jump |= item.open_question() && !self.items[n].open_question();
             // Another question in its place has to be read first.
             if self.items[n].text != item.text {
@@ -454,6 +529,11 @@ impl Chat {
         if let Some(count) = v["count"].as_u64() {
             self.items.truncate(count as usize);
         }
+    }
+
+    /// What is open now.
+    pub fn follow(&mut self, s: &Status) {
+        (self.model, self.starts, self.scan) = (s.scan.model.is_some(), starts(s), s.scan.start);
     }
 
     /// The one that is talked to, if it is there.
@@ -641,7 +721,9 @@ impl Chat {
         let above = Rect::from_min_max(pos2(room.left(), room.top() + 1.0), pos2(room.right(), split));
         let mut above = ui.new_child(UiBuilder::new().id_salt("conversation").max_rect(above).layout(Layout::top_down(Align::Min)));
         above.set_clip_rect(ui.clip_rect().intersect(above.max_rect()));
-        ScrollArea::vertical().id_salt("conversation").auto_shrink([false, false]).stick_to_bottom(true).show(&mut above, |ui| {
+        // The introduction begins at its top; what is said stands at its end.
+        let talks = !self.items.is_empty();
+        ScrollArea::vertical().id_salt(("conversation", talks)).auto_shrink([false, false]).stick_to_bottom(talks).show(&mut above, |ui| {
             ui.spacing_mut().item_spacing.y = Tokens::get().space_8;
             // Beside the scroll bar.
             ui.set_width(ui.available_width() - Tokens::get().space_4);
@@ -653,7 +735,12 @@ impl Chat {
     fn agent_row(&mut self, ui: &mut Ui, tell: Tell<'_>) {
         let name = self.chosen().map_or(if self.looking { "Looking for agents…" } else { "No agent" }, |a| &a.name);
         let waiting = self.waiting() > 0;
-        let (label, tone) = if waiting { ("Waiting for you", AssistantTone::Warning) } else { self.state.label() };
+        let (label, mut tone) = if waiting { ("Waiting for you", AssistantTone::Warning) } else { self.state.label() };
+        let t = Tokens::get();
+        // In a theme of two colours this one cannot be read.
+        if matches!(tone, AssistantTone::Working) && readable(t.selected_ink, composite(t.accent_soft, t.panel), 2.5) != t.selected_ink {
+            tone = AssistantTone::Neutral;
+        }
         let (mut picked, mut look, mut settings) = (None, false, false);
         ui.horizontal(|ui| {
             let badge = ui.painter().layout_no_wrap(label.into(), FontId::proportional(Tokens::get().font_caption), egui::Color32::WHITE).size().x + 20.0;
@@ -789,9 +876,19 @@ impl Chat {
             if matches!(self.state, State::Off | State::Failed | State::Ended) {
                 self.agents(ui, tell);
             }
-            self.welcome(ui);
+            if let Some(start) = self.welcome(ui) {
+                let (text, look) = if start == PACK { (PACK_TEXT, false) } else { start };
+                // What was being written stays. What cannot be sent yet stands in the box, if that is free.
+                let (draft, picture) = (std::mem::replace(&mut self.draft, text.into()), self.picture);
+                self.picture |= look;
+                self.say(tell);
+                if self.draft.is_empty() || !draft.trim().is_empty() {
+                    (self.draft, self.picture) = (draft, picture);
+                }
+                ui.memory_mut(|m| m.request_focus(input_id()));
+            }
         }
-        let (mut answer, mut n) = (None, self.from());
+        let (mut answer, mut n, mut go) = (None, self.from(), None);
         if n > 0 && ui_kit::button(ui, "Show earlier", Button::Small).clicked() {
             self.earlier += LATEST;
         }
@@ -810,7 +907,9 @@ impl Chat {
                     });
                 }
                 Kind::Agent => {
-                    ui.push_id(n, |ui| ui_kit::assistant_prose(ui, |ui| said(ui, &item.blocks)));
+                    let mut pressed = None;
+                    ui.push_id(n, |ui| ui_kit::assistant_prose(ui, |ui| said(ui, &item.blocks, &mut pressed)));
+                    go = pressed.map(|p| Place { scan: item.scan, ..p }).or(go);
                 }
                 Kind::Thought => {
                     let t = Tokens::get();
@@ -824,7 +923,7 @@ impl Chat {
                 }
                 Kind::Tool => {
                     let run = self.items[n..].iter().take_while(|i| i.kind == Kind::Tool).count();
-                    self.steps(ui, n, run);
+                    self.steps(ui, n, run, tell);
                     n += run;
                     continue;
                 }
@@ -853,6 +952,7 @@ impl Chat {
             }
             n += 1;
         }
+        self.go = go.or(self.go);
         if let Some((n, id, [yes, always])) = answer {
             if tell("answer", json!({ "id": id, "yes": yes, "always": always })) {
                 // Until the program says so itself: it is answered once.
@@ -865,7 +965,7 @@ impl Chat {
         if self.state == State::Busy && quiet {
             let t = Tokens::get();
             ui.horizontal(|ui| {
-                ui_kit::assistant_tool_status(ui, AssistantToolState::Running);
+                status(ui, AssistantToolState::Running);
                 ui.label(RichText::new("Thinking…").size(t.font_small).color(t.text_dim));
             });
         }
@@ -939,18 +1039,31 @@ impl Chat {
         });
     }
 
-    fn welcome(&self, ui: &mut Ui) {
+    /// Before anything was said. Returns what was chosen to begin with.
+    fn welcome(&self, ui: &mut Ui) -> Option<Start> {
         let t = Tokens::get();
+        let mut chosen = None;
         ui.add_space(t.space_16);
-        ui_kit::assistant_empty(ui, "What shall we scan?", "Ask how to scan something, or have it done: it can start and pause the scan, hide the table, make the mesh and save it. You see everything it does.", |ui| {
+        let (title, about) = match self.starts {
+            [] => ("What shall we scan?", "Ask how to scan something, or have it done: it can start and pause the scan, hide the table, make the mesh and save it. You see everything it does."),
+            _ => ("What shall we do with it?", "Ask about what is open, or have it done. You see everything it does."),
+        };
+        ui_kit::assistant_empty(ui, title, about, |ui| {
+            for start in self.starts.iter().filter(|s| self.packs || **s != PACK) {
+                let row = ui_kit::button(ui, start.0, Button::Normal);
+                if if start.1 { row.backing_on_hover_text("A picture of your view goes along") } else { row }.clicked() {
+                    chosen = Some(*start);
+                }
+            }
             if !self.privacy.is_empty() {
                 ui.add(egui::Label::new(RichText::new(&self.privacy).size(t.font_small).color(t.text_dim)).wrap());
             }
         });
+        chosen
     }
 
     /// What it did in the program, a line for each step.
-    fn steps(&mut self, ui: &mut Ui, first: usize, count: usize) {
+    fn steps(&mut self, ui: &mut Ui, first: usize, count: usize, tell: Tell<'_>) {
         let t = Tokens::get();
         let run = &self.items[first..first + count];
         let busy = self.state == State::Busy && first + count == self.items.len();
@@ -959,7 +1072,9 @@ impl Chat {
         if count > STEPS {
             open = self.folds.get(&(first, true)).copied().unwrap_or(busy);
         }
-        let mut toggled = Vec::new();
+        // Not while it works on what it did.
+        let still = self.state != State::Busy;
+        let (mut toggled, mut back, mut show) = (Vec::new(), None, None);
         ui_kit::assistant_tool_frame(ui, false, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if count > STEPS {
@@ -973,18 +1088,27 @@ impl Chat {
                 }
             }
             for (k, item) in run.iter().enumerate() {
-                // What went wrong, or is still to be done, is not hidden.
-                if !open && matches!(item.status.as_str(), "done" | "running") {
+                // What went wrong, is still to be done, can be taken back or wrote a file is not hidden.
+                if !open && item.undo == 0 && item.made.is_none() && matches!(item.status.as_str(), "done" | "running") {
                     continue;
                 }
                 let n = first + k;
                 let unfolded = self.folds.get(&(n, false)).copied().unwrap_or(false);
-                if ui.push_id(n, |ui| step(ui, item, unfolded, asks)).inner {
-                    toggled.push(((n, false), !unfolded));
+                match ui.push_id(n, |ui| step(ui, item, unfolded, asks, still)).inner {
+                    Some(Press::Fold) => toggled.push(((n, false), !unfolded)),
+                    Some(Press::Undo) => back = Some(n),
+                    Some(Press::Show) => show.clone_from(&item.made),
+                    None => {}
                 }
             }
         });
         self.folds.extend(toggled);
+        if show.is_some() {
+            self.show = show;
+        }
+        if let Some(n) = back {
+            tell("undo", json!({ "n": n }));
+        }
     }
 
     /// The message box, and what belongs to it.
@@ -993,7 +1117,7 @@ impl Chat {
         let busy = self.state == State::Busy;
         let focused = ui.memory(|m| m.has_focus(input_id()));
         let (mut send, mut stop) = (false, false);
-        ui_kit::assistant_composer(ui, focused, |ui| {
+        let field = ui_kit::assistant_composer(ui, focused, |ui| {
             let (button, gap) = (t.control_height + t.space_2, ui.spacing().item_spacing.x);
             // Of two buttons, the one that stops comes last.
             let buttons = if busy && self.queues { 2.0 * button + gap } else { button };
@@ -1001,9 +1125,8 @@ impl Chat {
             let highest = (room * 0.4).clamp(48.0, 160.0);
             let text = Rect::from_min_size(start, vec2((whole - buttons - gap).max(40.0), highest));
             let hint = match self.state {
-                State::Busy if self.queues => "Say something for when it is done",
+                State::Busy | State::Starting if self.queues => "Say what comes next",
                 State::Busy => "It is working…",
-                State::Starting if self.queues => "Say something for when it has started",
                 _ => "Ask or tell it something",
             };
             let typed = ui.scope_builder(UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)), |ui| {
@@ -1032,6 +1155,11 @@ impl Chat {
         }
         if std::mem::take(&mut self.enter) || send {
             self.say(tell);
+        }
+        let edge = readable(t.form_primary, t.panel, 2.5);
+        if focused && edge != t.form_primary {
+            // The kit's own border does not show in this theme.
+            ui.painter().rect_stroke(field.response.rect, CornerRadius::same(t.radius_xl.saturating_sub(1)), Stroke::new(1.0, edge), StrokeKind::Inside);
         }
         if stop {
             tell("stop", json!({}));
@@ -1349,11 +1477,33 @@ fn to_copy(ui: &mut Ui, command: &str) {
     });
 }
 
-/// One step: how it went and what it was. True if its details are to open or close. `asks`: it
-/// stands still until a question is answered.
-fn step(ui: &mut Ui, item: &Item, open: bool, asks: bool) -> bool {
+/// How a step goes. The ring that turns shows in every theme.
+fn status(ui: &mut Ui, state: AssistantToolState) {
+    let (t, turns) = (Tokens::get(), matches!(state, AssistantToolState::Running));
+    let rect = ui_kit::assistant_tool_status(ui, state).rect;
+    let color = readable(t.form_primary, t.panel, 2.5);
+    if turns && color != t.form_primary {
+        // As the kit draws it.
+        let (phase, radius) = (ui.input(|i| i.time) as f32 * t.space_3, (rect.width() - t.space_4) / 2.0);
+        let points = (0..=24).map(|k| rect.center() + egui::Vec2::angled(phase + k as f32 / 24.0 * std::f32::consts::TAU * 0.75) * radius).collect();
+        ui.painter().add(egui::Shape::line(points, Stroke::new(t.space_2, color)));
+    }
+}
+
+/// What was pressed at a step: its details are to open or close, it is to be taken back, or what
+/// it wrote is to be shown.
+enum Press {
+    Fold,
+    Undo,
+    Show,
+}
+
+/// One step: how it went and what it was. `asks`: it stands still until a question is answered;
+/// `still`: it can be taken back now.
+fn step(ui: &mut Ui, item: &Item, open: bool, asks: bool, still: bool) -> Option<Press> {
     let t = Tokens::get();
     let (mark, more) = match item.status.as_str() {
+        "done" if item.undone => (AssistantToolState::Pending, "Taken back"),
         "done" => (AssistantToolState::Done, ""),
         // What the person decided is no failure.
         "refused" => (AssistantToolState::Pending, "Not done"),
@@ -1363,13 +1513,21 @@ fn step(ui: &mut Ui, item: &Item, open: bool, asks: bool) -> bool {
         _ => (AssistantToolState::Pending, "Waiting"),
     };
     let details = item.input.is_some() || item.output.is_some();
-    let mut pressed = false;
+    let (mut pressed, mut undo, mut show) = (None, None, None);
     ui_kit::assistant_tool_row(ui, item.status == "failed", |ui| {
         let row = ui.allocate_ui_with_layout(vec2(ui.available_width(), t.control_height), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = t.space_6;
             ui.add_space(t.space_2);
-            ui_kit::assistant_tool_status(ui, mark);
+            status(ui, mark);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if item.undo > 0 && still {
+                    let more = item.undo - 1;
+                    let tip = if more == 0 { "Takes this change back".into() } else { format!("Takes back this change and the {more} after it") };
+                    undo = Some(ui_kit::button(ui, "Undo", Button::Small).backing_on_hover_text(tip));
+                }
+                if let Some(made) = &item.made {
+                    show = Some(ui_kit::button(ui, "Show", Button::Small).backing_on_hover_text(format!("Shows it in its folder\n{}", made.display())));
+                }
                 if details {
                     let (rect, _) = ui.allocate_exact_size(vec2(t.space_14, t.space_14), Sense::hover());
                     ui_kit::disclosure(ui.painter(), rect.center(), open, t.text_dim);
@@ -1383,9 +1541,19 @@ fn step(ui: &mut Ui, item: &Item, open: bool, asks: bool) -> bool {
             });
         });
         if details {
-            let row = ui.interact(row.response.rect, ui.scope_id().with("step"), Sense::click());
+            let mut place = row.response.rect;
+            for button in [&undo, &show].into_iter().flatten() {
+                place.max.x = place.max.x.min(button.rect.left());
+            }
+            let row = ui.interact(place, ui.scope_id().with("step"), Sense::click());
             row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &item.text));
-            pressed = row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            pressed = row.on_hover_cursor(egui::CursorIcon::PointingHand).clicked().then_some(Press::Fold);
+        }
+        if undo.is_some_and(|u| u.clicked()) {
+            pressed = Some(Press::Undo);
+        }
+        if show.is_some_and(|s| s.clicked()) {
+            pressed = Some(Press::Show);
         }
         if open {
             for (name, text) in [("What it asked for", &item.input), ("What came back", &item.output)] {
@@ -1427,8 +1595,10 @@ fn ask(ui: &mut Ui, item: &Item, read: bool, standing: &mut Standing) -> Option<
         _ => "May it do this?",
     };
     ui_kit::assistant_approval(ui, title, |ui| {
-        // A long one scrolls by itself, so that its beginning is not out of sight.
-        let text = ScrollArea::vertical().id_salt("text").max_height(120.0).show(ui, |ui| {
+        // A long one scrolls by itself, so that its beginning is not out of sight. It takes what
+        // the title and the buttons leave.
+        let most = (seen.height() - 130.0).clamp(64.0, 240.0);
+        let text = ScrollArea::vertical().id_salt("text").max_height(most).min_scrolled_height(most).show(ui, |ui| {
             ui.add(egui::Label::new(RichText::new(&item.text).color(t.text)).selectable(true).wrap());
             if let Some(detail) = &item.detail {
                 ui.add(egui::Label::new(RichText::new(detail).size(t.font_small).color(t.text_dim)).selectable(true).wrap());
@@ -1494,25 +1664,109 @@ fn host(url: &str) -> &str {
     host.rsplit('@').next().unwrap_or(host)
 }
 
-/// A paragraph, and its links under it: a text cannot be pressed in parts, and so one sees where
-/// a link really leads.
-fn paragraph(ui: &mut Ui, spans: &[Span], size: f32, color: egui::Color32) {
-    ui.add(egui::Label::new(job(spans, size, color, ui.available_width())).selectable(true).wrap());
+/// A paragraph, and its links under it, so that one sees where a link really leads.
+fn paragraph(ui: &mut Ui, spans: &[Span], size: f32, color: egui::Color32, go: &mut Option<Place>) {
+    passage(ui, spans, size, color, go);
     for span in spans {
-        if let Span::Link { url, .. } = span {
+        if let Span::Link { url, .. } = span
+            && !url.starts_with("view:")
+        {
             ui.hyperlink_to(RichText::new(format!("↗ {}", host(url))).size(size - 1.0), url).on_hover_text(url);
         }
     }
 }
 
-/// What an agent wrote, laid out. Adapted from SolidCraft's `agent_chat/markdown_view.rs`.
-fn said(ui: &mut Ui, blocks: &[Block]) {
+/// A text as wide as there is room, in which the places on the scan can be pressed.
+fn passage(ui: &mut Ui, spans: &[Span], size: f32, color: egui::Color32, go: &mut Option<Place>) {
+    let whole = job(spans, size, color, ui.available_width());
+    let galley = spans.iter().any(|s| matches!(s, Span::Link { url, .. } if url.starts_with("view:"))).then(|| ui.painter().layout_job(whole.clone()));
+    let corner = ui.add(egui::Label::new(whole).selectable(true).wrap()).rect.min;
+    let (Some(galley), mut from) = (galley, 0) else { return };
+    for (n, span) in spans.iter().enumerate() {
+        let (Span::Text(text) | Span::Bold(text) | Span::Italic(text) | Span::Code(text) | Span::Link { label: text, .. }) = span;
+        let to = from + text.chars().count();
+        if let Span::Link { url, .. } = span
+            && let Some(place) = Place::read(url)
+        {
+            // It may go over several lines.
+            let mut lines: Vec<Rect> = Vec::new();
+            for k in from..to {
+                let [a, b] = [k, k + 1].map(|k| galley.pos_from_cursor(egui::text::CCursor::new(k)));
+                match lines.last_mut() {
+                    Some(line) if (line.top() - a.top()).abs() < 1.0 => line.max.x = line.max.x.max(if b.top() == a.top() { b.left() } else { a.right() }),
+                    _ => lines.push(Rect::from_min_max(a.min, pos2(if b.top() == a.top() { b.left() } else { a.right() }, a.bottom()))),
+                }
+            }
+            for (k, line) in lines.iter().enumerate() {
+                let link = ui.interact(line.translate(corner.to_vec2()), ui.scope_id().with(("place", n, k)), Sense::click());
+                link.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, text));
+                if link.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Turns the view to this place").clicked() {
+                    *go = Some(place);
+                }
+            }
+        }
+        from = to;
+    }
+}
+
+/// A table in the width there is. Its cells wrap; where not even their longest words fit beside
+/// each other, each row is told line by line instead.
+fn table(ui: &mut Ui, n: usize, header: &[Vec<Span>], rows: &[Vec<Vec<Span>>], size: f32, go: &mut Option<Place>) {
+    let t = Tokens::get();
+    let gap = t.space_12;
+    let room = ui.available_width() - gap * header.len().saturating_sub(1) as f32;
+    // As wide as each column would like to be, and as it has to be.
+    let mut wants = vec![[0.0_f32; 2]; header.len()];
+    for row in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)) {
+        for (want, cell) in wants.iter_mut().zip(row) {
+            let wide = |spans: &[Span]| ui.painter().layout_job(job(spans, size, t.text, f32::INFINITY)).size().x.ceil() + 1.0;
+            let text = markdown::plain(cell);
+            let longest = text.split_whitespace().max_by_key(|w| w.chars().count()).unwrap_or_default();
+            // Bold letters are wider.
+            *want = [want[0].max(wide(cell)), want[1].max(wide(&[Span::Bold(longest.into())]))];
+        }
+    }
+    let [all, least] = [0, 1].map(|k| wants.iter().map(|w| w[k].max(w[1])).sum::<f32>());
+    if least > room {
+        for (k, row) in rows.iter().enumerate() {
+            if k > 0 {
+                ui.separator();
+            }
+            for (name, cell) in header.iter().zip(row).filter(|(_, cell)| !cell.is_empty()) {
+                let name = markdown::plain(name);
+                let mut line = if name.is_empty() { Vec::new() } else { vec![Span::Italic(format!("{name}: "))] };
+                line.extend(cell.iter().cloned());
+                passage(ui, &line, size, t.text, go);
+            }
+        }
+        return;
+    }
+    // What is left over goes to those that want more.
+    let share = ((room - least) / (all - least).max(1.0)).min(1.0);
+    egui::Grid::new(("grid", n)).striped(true).spacing(vec2(gap, t.space_4)).min_col_width(0.0).show(ui, |ui| {
+        for (r, row) in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)).enumerate() {
+            for (c, (cell, want)) in row.iter().zip(&wants).enumerate() {
+                ui.push_id((r, c), |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(want[1] + (want[0] - want[1]).max(0.0) * share);
+                        passage(ui, cell, size, t.text, go);
+                    });
+                });
+            }
+            ui.end_row();
+        }
+    });
+}
+
+/// What an agent wrote, laid out. Adapted from SolidCraft's `agent_chat/markdown_view.rs`. `go`: the
+/// place in it that was pressed.
+fn said(ui: &mut Ui, blocks: &[Block], go: &mut Option<Place>) {
     let t = Tokens::get();
     let size = t.font_button;
     ui.spacing_mut().item_spacing.y = t.space_6;
     for (n, block) in blocks.iter().enumerate() {
         match block {
-            Block::Paragraph(spans) => paragraph(ui, spans, size, t.text),
+            Block::Paragraph(spans) => drop(ui.push_id(n, |ui| paragraph(ui, spans, size, t.text, go))),
             Block::Heading { spans, .. } => {
                 ui.add(egui::Label::new(RichText::new(markdown::plain(spans)).size(t.font_heading).semibold().color(t.text)).selectable(true).wrap());
             }
@@ -1522,25 +1776,14 @@ fn said(ui: &mut Ui, blocks: &[Block]) {
                     ui.horizontal_top(|ui| {
                         let mark = if *ordered { format!("{}.", start.saturating_add(i as u64)) } else { "•".into() };
                         ui.label(RichText::new(mark).size(size).color(t.text_dim));
-                        ui.vertical(|ui| paragraph(ui, item, size, t.text));
+                        ui.push_id((n, i), |ui| ui.vertical(|ui| paragraph(ui, item, size, t.text, go)));
                     });
                 }
             }
-            Block::Quote(spans) => paragraph(ui, spans, size, t.text_dim),
-            Block::Table { header, rows, .. } => {
-                ScrollArea::horizontal().id_salt(("table", n)).show(ui, |ui| {
-                    egui::Grid::new(("grid", n)).striped(true).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
-                        for row in std::iter::once(header).chain(rows) {
-                            for cell in row {
-                                ui.add(egui::Label::new(job(cell, size, t.text, f32::INFINITY)).selectable(true).extend());
-                            }
-                            ui.end_row();
-                        }
-                    });
-                });
-            }
+            Block::Quote(spans) => drop(ui.push_id(n, |ui| paragraph(ui, spans, size, t.text_dim, go))),
+            Block::Table { header, rows, .. } => drop(ui.push_id(n, |ui| table(ui, n, header, rows, size, go))),
             Block::Pre(text) => {
-                ScrollArea::horizontal().id_salt(("pre", n)).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).monospace().size(t.font_small)).selectable(true).extend()));
+                ui.add(egui::Label::new(RichText::new(text).monospace().size(t.font_small)).selectable(true).wrap());
             }
             Block::Rule => {
                 ui.separator();

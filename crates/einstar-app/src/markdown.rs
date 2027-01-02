@@ -1,4 +1,5 @@
-//! Taken unchanged from SolidCraft, `crates/ui-egui/src/agent_chat/markdown.rs` (MIT OR Apache-2.0).
+//! Taken from SolidCraft, `crates/ui-egui/src/agent_chat/markdown.rs` (MIT OR Apache-2.0). Only the
+//! links to places (`view:`) are new.
 //!
 //! A small Markdown reader for assistant replies: paragraphs, headings, lists, quotes, fenced
 //! code, rules, and bold, italic, code and link spans. Tables are kept as preformatted text.
@@ -25,7 +26,8 @@ pub enum Span {
     Bold(String),
     Italic(String),
     Code(String),
-    /// A link with an `http` or `https` target; any other target is shown as its label only.
+    /// A link with an `http` or `https` target, or to a place on the scan (`view:`); any other
+    /// target is shown as its label only.
     Link {
         label: String,
         url: String,
@@ -314,10 +316,14 @@ pub fn spans(s: &str) -> Vec<Span> {
             && let Some(end) = c[close + 2..].iter().position(|x| *x == ')').map(|p| p + close + 2)
         {
             let label: String = c[i + 1..close].iter().collect();
-            let url: String = c[close + 2..end].iter().collect::<String>().trim().to_string();
+            let mut url: String = c[close + 2..end].iter().collect::<String>().trim().to_string();
             flush(&mut out, &mut text);
             let lower = url.to_ascii_lowercase();
-            let web = lower.starts_with("https://") || lower.starts_with("http://");
+            let place = lower.starts_with("view:");
+            if place {
+                url.retain(|ch| !ch.is_whitespace());
+            }
+            let web = place || lower.starts_with("https://") || lower.starts_with("http://");
             if web && url.len() <= MAX_URL && !url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
                 out.push(Span::Link { label, url });
             } else {
@@ -366,6 +372,7 @@ pub fn plain(spans: &[Span]) -> String {
         .iter()
         .map(|s| match s {
             Span::Text(t) | Span::Bold(t) | Span::Italic(t) | Span::Code(t) => t.clone(),
+            Span::Link { label, url } if url.starts_with("view:") => label.clone(),
             Span::Link { label, url } => format!("{label} ({url})"),
         })
         .collect()
@@ -461,6 +468,7 @@ mod tests {
     #[test]
     fn only_web_links_are_links() {
         assert_eq!(spans("[docs](https://example.com/a)"), vec![Span::Link { label: "docs".into(), url: "https://example.com/a".into() }]);
+        assert_eq!(spans("[hole](view:1, 2,3)"), vec![Span::Link { label: "hole".into(), url: "view:1,2,3".into() }]);
         for bad in ["[x](javascript:alert(1))", "[x](file:///etc/passwd)", "[x](ftp://a)", "[x](/relative)", "[x](https://a b)"] {
             let s = spans(bad);
             assert_eq!(s[0], t("x"), "{bad}");

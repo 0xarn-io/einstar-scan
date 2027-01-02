@@ -39,7 +39,7 @@ pub struct Plane {
 }
 
 /// Depth noise grows with the square of distance.
-fn tolerance(z: f64) -> f64 {
+pub fn tolerance(z: f64) -> f64 {
     (z / 400.0).powi(2).max(0.4)
 }
 
@@ -115,7 +115,7 @@ fn largest_region(inlier: &[bool], width: usize) -> Vec<usize> {
 }
 
 /// Side lengths of the smallest rectangle around the face, longest first.
-fn rectangle(points: &[Vec3], centre: Vec3, normal: Vec3) -> [f64; 2] {
+pub fn rectangle(points: &[Vec3], centre: Vec3, normal: Vec3) -> [f64; 2] {
     let u = normalize(cross(normal, if normal[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }));
     let v = cross(normal, u);
     let flat: Vec<(f64, f64)> = points.iter().map(|p| sub(*p, centre)).map(|d| (dot(d, u), dot(d, v))).collect();

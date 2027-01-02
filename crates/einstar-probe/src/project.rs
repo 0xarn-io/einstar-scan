@@ -158,6 +158,23 @@ pub fn places(dir: &Path) -> Vec<(String, Lies)> {
     about["scans"].as_array().into_iter().flatten().filter_map(place).filter(|(folder, _)| dir.join(folder).is_dir()).collect()
 }
 
+/// The folders of the scans that were made of others in the project. They are not parts of it
+/// like those, and have no place.
+pub fn joined(dir: &Path) -> Vec<String> {
+    read(dir).unwrap_or_default()["scans"].as_array().into_iter().flatten().filter(|s| s["joined"].is_array()).filter_map(|s| s["folder"].as_str().map(String::from)).collect()
+}
+
+/// Names a new scan that was made of these in the file of its project.
+pub fn enter_joined(dir: &Path, scan: &Path, of: &[String]) -> Result<(), String> {
+    enter(dir, scan);
+    let name = scan.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    change(dir, |v| {
+        if let Some(s) = v["scans"].as_array_mut().into_iter().flatten().find(|s| s["folder"] == *name) {
+            s["joined"] = of.into();
+        }
+    })
+}
+
 /// Takes the second scan's own space to the first one's, if both were put in place in the
 /// same project.
 pub fn between(first: &Path, second: &Path) -> Option<Pose> {

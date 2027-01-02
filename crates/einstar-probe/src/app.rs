@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::commands::{self, Env};
 use crate::gpu::Card;
 use crate::live::{self, Shared};
-use crate::others::Lay;
+use crate::others::{Lay, Other};
 use crate::parts::Model;
 use crate::{chat, client, filetype, frames, front, log, server, sheet};
 
@@ -174,12 +174,12 @@ impl Host for Program {
 
     fn others(&self) -> Vec<(Arc<dyn Mesh>, einstar_app::Lay)> {
         let s = self.shared.lock();
-        let lay = |name: &str| match s.others.lies.iter().find(|l| l.0 == name).map(|l| &l.1) {
+        let lay = |o: &Other| match s.others.lies.iter().find(|l| l.0 == o.name).map(|l| &l.1) {
             None => einstar_app::Lay::Alone,
-            Some(Lay::On(p)) => einstar_app::Lay::On(p.columns().map(f64::from)),
-            Some(Lay::In(p)) => einstar_app::Lay::In(p.columns().map(f64::from)),
+            Some(Lay::On(p)) => einstar_app::Lay::On(p.after(&o.own).columns().map(f64::from)),
+            Some(Lay::In(p)) => einstar_app::Lay::In(p.after(&o.own).columns().map(f64::from)),
         };
-        s.others.shown.iter().map(|o| (o.model.clone() as Arc<dyn Mesh>, lay(&o.name))).collect()
+        s.others.shown.iter().map(|o| (o.model.clone() as Arc<dyn Mesh>, lay(o))).collect()
     }
 
     fn stray(&self) -> Value {

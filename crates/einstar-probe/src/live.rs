@@ -23,6 +23,7 @@ use crate::commands::Editing;
 use crate::capture::{self, AutoExposure, Before, Frame, Signal, HEIGHT, WIDTH};
 use crate::coach::{self, Hint};
 use crate::cover::Cover;
+use crate::device::Ready;
 use crate::finish::Finish;
 use crate::gpu::Card;
 use crate::joiner::{self, Task};
@@ -48,13 +49,13 @@ const BUTTONS_EVERY: Duration = Duration::from_millis(200);
 /// Steps of brightness, darker and brighter.
 pub const BRIGHTNESS: std::ops::RangeInclusive<i32> = -3..=3;
 pub const VIEWS: [&str; 4] = ["right", "left", "color", "depth"];
-const COLOR: usize = 2;
+pub const COLOR: usize = 2;
 pub const DEPTH: usize = 3;
 
 /// A scanner that lies still for this long goes off.
 const LEFT: Duration = Duration::from_secs(300);
 const FORGOTTEN: &str = "The scanner lay still for five minutes, so its lights are off. Press Scan to go on.";
-const UNWATCHED: &str = "Lights turned off because no page was watching.";
+pub const UNWATCHED: &str = "Lights turned off because no page was watching.";
 
 /// Ctrl+C or a closed console was seen.
 static QUIT: AtomicBool = AtomicBool::new(false);
@@ -71,7 +72,7 @@ pub struct View {
     /// How to place it in space; only for depth.
     pub geometry: Value,
     /// Arrival times of the latest images, for the frame rate.
-    times: VecDeque<Instant>,
+    pub times: VecDeque<Instant>,
 }
 
 impl View {
@@ -124,6 +125,8 @@ pub struct Joining {
     pub next_spacing: f64,
     /// Only what lies between these distances from the scanner is used, in mm.
     pub range: [f64; 2],
+    /// Where the farthest `range` ends, which means all: as far as the scanner sees.
+    pub reach: f64,
     /// The kinds of stickers and tags that are looked for.
     pub markers: Ticked,
     /// There is a table, which can be left out.
@@ -180,6 +183,18 @@ pub struct Joining {
 }
 
 impl Joining {
+    /// The distances used, in mm.
+    pub fn used(&self) -> [f64; 2] {
+        let [near, far] = self.range;
+        [near, if far == scan::RANGE[1] { self.reach } else { far }]
+    }
+
+    /// Takes over the distances a saved scan was made with.
+    pub fn uses(&mut self, [near, far]: [f64; 2]) {
+        let all = scan::RANGE[1];
+        (self.range, self.reach) = ([near, far.min(all)], far.max(all));
+    }
+
     /// Scanning waits by itself until someone picks the scanner up.
     pub fn resting(&self) -> bool {
         self.on && self.still
@@ -332,6 +347,8 @@ pub struct State {
     pub views: [View; 4],
     /// The latest infrared pair waiting for the depth thread.
     pub pair: Option<(u64, Frame, Frame)>,
+    /// The same from a scanner that makes its depth itself.
+    pub ready: Option<(u64, Ready)>,
     /// The latest colour pictures by frame, for the model.
     pub pictures: VecDeque<(u32, Arc<Vec<u8>>)>,
     pub joining: Joining,
@@ -430,6 +447,7 @@ impl State {
         let (j, usual) = (&mut self.joining, self.usual);
         j.finish.points = usual.points;
         (j.spacing, j.next_spacing, j.range) = (usual.spacing, usual.spacing, usual.range);
+        j.reach = scan::RANGE[1];
         j.markers = self.markers.clone();
         j.kept = j.finish.clone();
     }
@@ -514,6 +532,7 @@ impl Shared {
             viewer_seen: None,
             views: Default::default(),
             pair: None,
+            ready: None,
             pictures: VecDeque::new(),
             joining: Joining {
                 unavailable: None,
@@ -531,6 +550,7 @@ impl Shared {
                 next_spacing: DETAIL,
                 left: None,
                 range: scan::RANGE,
+                reach: scan::RANGE[1],
                 markers: Ticked::default(),
                 table: false,
                 turned: 0,
@@ -648,7 +668,7 @@ fn publish(shared: &Shared, frame: &Frame) {
         _ => capture::upright_color(&frame.data),
     };
     if frame.camera as usize == COLOR {
-        joiner::keep_picture(shared, frame, &data);
+        joiner::keep_picture(shared, frame.id, &data);
     }
     shared.show(frame.camera as usize, frame.id, half, data, Value::Null);
 }
@@ -865,6 +885,11 @@ pub trait Source {
         true
     }
 
+    /// Whether it hands over finished depth, as `State::ready`, and not infrared pairs.
+    fn makes_depth(&self) -> bool {
+        false
+    }
+
     /// Whether someone holds it in the hand.
     fn held(&self) -> bool {
         false
@@ -1062,7 +1087,7 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
     let card = live.as_ref().map_or_else(Card::open, |l| l.card.clone());
     {
         let mut state = shared.lock();
-        state.scanner = source.ready() && live.is_some();
+        state.scanner = source.ready() && (live.is_some() || source.makes_depth());
         state.engine = live.as_ref().map(|l| l.engine.clone()).unwrap_or_default();
         state.joining.unavailable = card.as_ref().err().cloned();
         (state.desk.store, state.message) = (store, news.flatten().or_else(|| source.trouble()));
@@ -1133,7 +1158,7 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
             // watches any more or something is wrong.
             s.wanted &= s.desk.waiting() && lights_off && errors.is_empty() && reason.is_none() && !s.unwatched();
             s.session += 1;
-            s.pair = None;
+            (s.pair, s.ready) = (None, None);
             s.pictures.clear();
             s.pause();
             s.phase = if lights_off { "off" } else { "unknown" };

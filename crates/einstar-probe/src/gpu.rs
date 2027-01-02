@@ -291,6 +291,7 @@ pub struct Gpu {
     right: wgpu::ComputePipeline,
     pick: wgpu::ComputePipeline,
     refine: wgpu::ComputePipeline,
+    again: wgpu::ComputePipeline,
 }
 
 impl Gpu {
@@ -318,12 +319,12 @@ impl Gpu {
             card.buffer(pixels * words * 8, Use::STORAGE),
             card.buffer(pixels * 4, Use::STORAGE),
         );
-        let (bindings, [census, cost, path, right, pick, refine]) = card.kernels(
+        let (bindings, [census, cost, path, right, pick, refine, again]) = card.kernels(
             source,
             (&params, 32),
             &[&images, &census, &cost, &sums, &right, &disparity, &refined],
             1,
-            ["census_transform", "matching_cost", "follow_path", "match_right", "pick", "refine"],
+            ["census_transform", "matching_cost", "follow_path", "match_right", "pick", "refine", "refine_again"],
         );
         card.check()?;
         Ok(Gpu {
@@ -342,6 +343,7 @@ impl Gpu {
             right,
             pick,
             refine,
+            again,
         })
     }
 
@@ -399,18 +401,25 @@ impl Gpu {
         self.read(commands, &self.disparity)
     }
 
-    /// Sharpens `disparity`, for the images last given to `matched`.
-    pub fn refined(&self, disparity: &[f32]) -> Result<Vec<f32>, String> {
+    /// Sharpens `disparity`, for the images last given to `matched`, in one look or two. The second
+    /// marks what may be further off than `sure` pixels; 0 marks nothing.
+    pub fn refined(&self, disparity: &[f32], twice: bool, sure: f32) -> Result<Vec<f32>, String> {
         let (w, h) = (self.size.0 as u32, self.size.1 as u32);
         let known: Vec<f32> = disparity.iter().map(|d| if d.is_nan() { NONE } else { *d }).collect();
         self.card.queue.write_buffer(&self.disparity, 0, &bytes(&known));
+        // The last of the parameters in the first set.
+        self.card.queue.write_buffer(&self.params, 28, &sure.to_le_bytes());
         let mut commands = self.card.device.create_command_encoder(&Default::default());
         let mut pass = commands.begin_compute_pass(&Default::default());
         pass.set_pipeline(&self.refine);
         pass.set_bind_group(0, &self.bindings, &[0]);
         pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        if twice {
+            pass.set_pipeline(&self.again);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
         drop(pass);
-        self.read(commands, &self.refined)
+        self.read(commands, if twice { &self.disparity } else { &self.refined })
     }
 
     /// Runs the commands and fetches a buffer of one value per pixel.

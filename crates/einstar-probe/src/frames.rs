@@ -679,7 +679,7 @@ pub fn write(
 /// Takes a scan that `write` has just made away again.
 pub fn discard(dir: &Path) {
     // Only what was made here: something else may have been put there meanwhile.
-    for file in [UNFINISHED, FRAMES, NOTES, "scan.json.new", "mesh.bin", "mesh.bin.new", history::FILE].into_iter().chain(inspect::FILES) {
+    for file in [UNFINISHED, FRAMES, NOTES, "scan.json.new", "mesh.bin", "mesh.bin.new", project::TITLE, history::FILE].into_iter().chain(inspect::FILES) {
         _ = std::fs::remove_file(dir.join(file));
     }
     _ = std::fs::remove_dir(dir);

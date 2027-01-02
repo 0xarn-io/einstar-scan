@@ -11,11 +11,11 @@ use serde_json::{json, Value};
 
 use crate::both;
 use crate::calibration::Camera;
-use crate::capture;
 use crate::commands::Editing;
 use crate::coach::{self, Coach};
 use crate::compare::{self, Ask, Basis, Comparing};
 use crate::depth;
+use crate::device::Ready;
 use crate::exstar;
 use crate::finish::Finish;
 use crate::frames::{self, Frame, Notes, Recorder, Recording};
@@ -36,6 +36,7 @@ use crate::stickers::Sticker;
 use crate::thing::Thing;
 use crate::track::{Pose, Surface};
 use crate::volume::{some, Tiles};
+use crate::whole;
 
 /// The model shown is renewed this often while it grows: with every frame as long as it is
 /// small, less often when building it takes longer.
@@ -70,6 +71,8 @@ pub enum Task {
     Put(Vec<PathBuf>, PathBuf, Option<(both::Place, [Pose; 2])>),
     /// Lays all scans of this project that are in place on each other at once.
     Settle(PathBuf),
+    /// Makes one scan of all scans of this project that are in place, and opens it.
+    Whole(PathBuf),
     /// Opens the scan that was just made of two: this one, what to say then, and the one to go
     /// back to if that is stopped.
     Made(PathBuf, String, PathBuf),
@@ -91,7 +94,7 @@ pub enum Task {
 impl Task {
     /// Leaves the scan there was for another one.
     pub fn opens(&self) -> bool {
-        matches!(self, Task::Open(_) | Task::Import(..) | Task::Join(..) | Task::Made(..) | Task::Show(_))
+        matches!(self, Task::Open(_) | Task::Import(..) | Task::Join(..) | Task::Whole(_) | Task::Made(..) | Task::Show(_))
     }
 }
 
@@ -226,6 +229,23 @@ fn joined(told: &Value) -> String {
     format!("Made one scan of both. Where they meet they lie {:.2} mm apart. The two you had are still there", told["apart_after_mm"].as_f64().unwrap_or_default())
 }
 
+/// Makes one scan of all in a project that are in place, and tells what it is.
+fn whole_of(project: &Path, progress: refine::Progress) -> Result<(PathBuf, String), String> {
+    let places = project::places(project);
+    let folders: Vec<String> = places.iter().map(|p| p.0.clone()).collect();
+    let scans: Vec<_> = places.into_iter().map(|(folder, l)| (project.join(folder), l)).collect();
+    let (dir, _) = whole::gather(&scans, project, progress)?;
+    let n = folders.len();
+    let named = { let _one = project::alone(); project::entitle(&dir, &format!("All {n} scans together")).and_then(|()| project::enter_joined(project, &dir, &folders)) };
+    if let Err(e) = named {
+        frames::discard(&dir);
+        return Err(e);
+    }
+    let left = project::scans_in(project).len() - project::joined(project).len() - n;
+    let more = match left { 0 => String::new(), 1 => ". One that is not in place was left out".into(), _ => format!(". {left} that are not in place were left out") };
+    Ok((dir, format!("Made one scan of {n}, which are all still there. Make Mesh makes one mesh of it; Refine first brings its parts closer together{more}")))
+}
+
 impl Joiner {
     fn new(card: Result<Card, String>, scans: PathBuf, build: SyncSender<Work>) -> Self {
         Joiner {
@@ -279,7 +299,7 @@ impl Joiner {
         let (on, start, spacing, range, markers, picture, colors, sounds, project) = {
             let s = shared.lock();
             let picture = s.pictures.iter().find(|p| p.0 == id).map(|p| p.1.clone());
-            (s.joining.on, s.joining.start, s.joining.next_spacing, s.joining.range, s.joining.markers.clone(), picture, s.color, s.sounds, s.joining.project.clone())
+            (s.joining.on, s.joining.start, s.joining.next_spacing, s.joining.used(), s.joining.markers.clone(), picture, s.color, s.sounds, s.joining.project.clone())
         };
         self.seen = None;
         let lies = self.lies(shared, on && ready, start, depth, range);
@@ -396,6 +416,21 @@ impl Joiner {
             }
         });
         Ok(place)
+    }
+
+    /// Adds a frame when joining is on, and shows it with what is known about it.
+    fn take(&mut self, shared: &Shared, shot: Shot) {
+        let (id, depth, camera) = (shot.id, shot.depth, shot.camera.clone());
+        let mut geometry = depth::geometry(shot.lens, &camera);
+        match self.add(shared, shot) {
+            Ok(place) => geometry["place"] = json!(place.map(|p| p.columns())),
+            Err(e) => stop_joining(shared, &e),
+        }
+        geometry["marks"] = self.seen.as_ref().map_or(Value::Null, |seen| marks::in_view(seen, &camera));
+        // Before the image, which tells everyone that there is something new.
+        shared.lock().seen = self.seen.as_ref().map(|seen| marks::count(seen));
+        let bytes = depth.iter().flat_map(|z| z.to_le_bytes()).collect();
+        shared.show(DEPTH, id, depth::Live::SIZE, bytes, geometry);
     }
 
     /// Whether the scanner lies still and the scan waits. Tells everyone when that changes.
@@ -667,17 +702,24 @@ impl Joiner {
                 }
                 Task::Open(dir)
             }
-            Task::Join(first, second, place) => {
+            task @ (Task::Join(..) | Task::Whole(_)) => {
                 let before = self.recorder.as_ref().map(|r| r.dir.clone());
                 self.close();
-                let place = match project::between(&first, &second) {
-                    Some(lies) if matches!(place, both::Place::Found) => both::Place::Own(lies),
-                    _ => place,
+                let done = match task {
+                    Task::Join(first, second, place) => {
+                        let place = match project::between(&first, &second) {
+                            Some(lies) if matches!(place, both::Place::Found) => both::Place::Own(lies),
+                            _ => place,
+                        };
+                        both::join(&first, &second, &place, &self.place(shared), &mut progress).map(|(dir, told)| (dir, joined(&told)))
+                    }
+                    Task::Whole(project) => whole_of(&project, &mut progress),
+                    _ => unreachable!("only these two"),
                 };
-                match both::join(&first, &second, &place, &self.place(shared), &mut progress) {
-                    Ok((dir, told)) => {
+                match done {
+                    Ok((dir, said)) => {
                         (self.made, self.back_to) = (Some(dir.clone()), before);
-                        made = Some(joined(&told));
+                        made = Some(said);
                         Task::Open(dir)
                     }
                     // Back to the scan there was, unless nobody wants it any more.
@@ -738,7 +780,8 @@ impl Joiner {
             let (finish, range, markers) = (self.finish.clone(), scan.range, scan.markers.clone());
             shared.update(|s| {
                 if s.joining.start == start {
-                    (s.joining.kept, s.joining.finish, s.joining.range, s.joining.markers) = (finish.clone(), finish, range, markers);
+                    (s.joining.kept, s.joining.finish, s.joining.markers) = (finish.clone(), finish, markers);
+                    s.joining.uses(range);
                     (s.joining.made, s.joining.fits) = (mesh.map(Arc::new), fits);
                     s.joining.editing = editing.unwrap_or_default();
                     s.joining.inspect = Arc::new(inspect);
@@ -826,7 +869,7 @@ impl Joiner {
         if matches!(task, Task::Back(n) if n >= placed.len()) {
             return Err("that would take back the whole scan; start a new one instead".into());
         }
-        let (range, markers) = { let s = shared.lock(); (s.joining.range, s.joining.markers.clone()) };
+        let (range, markers) = { let s = shared.lock(); (s.joining.used(), s.joining.markers.clone()) };
         let (range, markers) = (std::mem::replace(&mut scan.range, range), std::mem::replace(&mut scan.markers, markers));
         let done = match task {
             Task::Refine(spacing) => refine::refine(scan, &recording, &mut notes, spacing, &mut progress).map(Some),
@@ -835,7 +878,7 @@ impl Joiner {
                 notes.dropped.extend((from..recording.len()).filter(|i| !notes.dropped.contains(i)).collect::<Vec<_>>());
                 refine::rebuild(scan, &recording, &mut notes, spacing, &mut progress).map(|()| None)
             }
-            Task::Open(_) | Task::Import(..) | Task::Join(..) | Task::Add(..) | Task::Put(..) | Task::Settle(_) | Task::Made(..) | Task::Show(_) | Task::Export(..) | Task::Mesh(_) | Task::Compare(_) => unreachable!("handled above"),
+            Task::Open(_) | Task::Import(..) | Task::Join(..) | Task::Whole(_) | Task::Add(..) | Task::Put(..) | Task::Settle(_) | Task::Made(..) | Task::Show(_) | Task::Export(..) | Task::Mesh(_) | Task::Compare(_) => unreachable!("handled above"),
         };
         match done {
             Ok(report) => {
@@ -1091,6 +1134,7 @@ impl Joiner {
         let same = aside || matches!(task, Task::Export(..));
         let failed = match task {
             Task::Join(..) | Task::Add(..) => "Could not make one scan of the two",
+            Task::Whole(_) => "Could not make one scan of the project",
             Task::Put(..) => "Could not put the scan in place",
             Task::Settle(_) => "Could not fit the scans together",
             _ if opening => "Could not open the scan",
@@ -1155,20 +1199,21 @@ impl Joiner {
     }
 }
 
+fn stop_joining(shared: &Shared, why: &str) {
+    shared.update(|s| {
+        s.pause();
+        s.message = Some(format!("Scanning stopped: {why}"));
+    });
+}
+
 /// Turns infrared pairs into depth, always the latest one; pairs that arrive while it
 /// is busy are skipped. Joins the depth into the model when that is on.
 pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<Card, String>, scans: PathBuf, build: SyncSender<Work>) {
     let mut session = 0;
     let (mut kept, mut sounds) = { let s = shared.lock(); (s.markers.clone(), s.sounds) };
     let mut joiner = Joiner::new(card, scans, build);
-    let stop_joining = |e: String| {
-        shared.update(|s| {
-            s.pause();
-            s.message = Some(format!("Scanning stopped: {e}"));
-        });
-    };
     loop {
-        let (task, pair) = {
+        let (task, pair, ready) = {
             let mut state = shared.lock();
             loop {
                 if state.quit {
@@ -1194,7 +1239,7 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                 if let Some(task) = state.joining.tasks.pop_front() {
                     // From here on New scan and Cancel know that there is something to stop.
                     state.joining.job = Some(Job { what: "Reading the scan", share: 0.0 });
-                    break (Some((state.joining.start, task)), None);
+                    break (Some((state.joining.start, task)), None, None);
                 }
                 if state.sounds != sounds {
                     sounds = state.sounds;
@@ -1254,10 +1299,13 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                     }
                 }
                 if let Some(pair) = state.pair.take() {
-                    break (None, Some(pair));
+                    break (None, Some(pair), None);
+                }
+                if let Some(ready) = state.ready.take() {
+                    break (None, None, Some(ready));
                 }
                 if joiner.due() {
-                    break (None, None);
+                    break (None, None, None);
                 }
                 state = shared.wait(state, IDLE);
             }
@@ -1275,7 +1323,8 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                 live.restart();
                 joiner.joined_last = false;
             }
-            let mut geometry = live.geometry();
+            // Of this image; the next one may be corrected further.
+            let (lens, camera) = (live.lens(), live.color_camera());
             match live.depth(&right.data, &left.data) {
                 Ok(depth) => {
                     // A pair can still be in work when its session has ended.
@@ -1283,29 +1332,27 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                         continue;
                     }
                     await_picture(shared, id, left.id, PICTURE_LATEST);
-                    let shot = Shot { id: left.id, ready: live.corrected, lens: live.lens(), camera: live.color_camera(), depth: &depth };
-                    match joiner.add(shared, shot) {
-                        Ok(place) => geometry["place"] = json!(place.map(|p| p.columns())),
-                        Err(e) => stop_joining(e),
-                    }
-                    geometry["marks"] = joiner.seen.as_ref().map_or(Value::Null, |seen| marks::in_view(seen, &live.color_camera()));
-                    let tilt = live.tilt.map(|t| t.map(f64::to_degrees));
+                    let shot = Shot { id: left.id, ready: live.corrected, lens, camera, depth: &depth };
                     {
-                        // Before the image, which tells everyone that there is something new.
                         let mut state = shared.lock();
-                        state.tilt_deg = tilt;
-                        state.seen = joiner.seen.as_ref().map(|seen| marks::count(seen));
+                        state.tilt_deg = live.tilt.map(|t| t.map(f64::to_degrees));
                         state.engine.clone_from(&live.engine);
                     }
-                    let bytes = depth.iter().flat_map(|z| z.to_le_bytes()).collect();
-                    shared.show(DEPTH, left.id, depth::Live::SIZE, bytes, geometry);
+                    joiner.take(shared, shot);
                 }
                 Err(e) => shared.update(|s| s.message = Some(format!("depth: {e}"))),
             }
         }
+        if let Some((id, Ready { id: number, lens, camera, depth })) = ready.filter(|r| shared.lock().session == r.0) {
+            if id != session {
+                session = id;
+                joiner.joined_last = false;
+            }
+            joiner.take(shared, Shot { id: number, ready: true, lens, camera, depth: &depth });
+        }
         if let Err(e) = joiner.send(shared) {
             (joiner.grown, joiner.unchecked) = (false, false);
-            stop_joining(e);
+            stop_joining(shared, &e);
         }
     }
 }
@@ -1326,9 +1373,9 @@ fn await_picture(shared: &Shared, session: u64, id: u32, longest: Duration) {
 }
 
 /// Keeps a colour picture until the depth of the same moment is there.
-pub fn keep_picture(shared: &Shared, frame: &capture::Frame, data: &[u8]) {
+pub fn keep_picture(shared: &Shared, id: u32, data: &[u8]) {
     let mut state = shared.lock();
-    state.pictures.push_back((frame.id, Arc::new(data.to_vec())));
+    state.pictures.push_back((id, Arc::new(data.to_vec())));
     if state.pictures.len() > 6 {
         state.pictures.pop_front();
     }
@@ -1337,7 +1384,7 @@ pub fn keep_picture(shared: &Shared, frame: &capture::Frame, data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calibrate;
+    use crate::{calibrate, capture};
     use crate::coach::Hint;
     use crate::same;
     use crate::scan::tests::{photograph, place, scene, LENS};
@@ -1966,9 +2013,23 @@ mod tests {
         assert!(off < 0.25 && said.starts_with("All 3 scans fit together well"), "{off:.2} mm: {said}");
         assert!(now[0].pose.distance(&first).0 < 1e-9 && now[0].say.is_none() && now[2].say.as_ref().is_some_and(|s| s.starts_with("Fitted together with")));
         assert!(dirs.iter().zip(&was).all(|(d, w)| std::fs::read(d.join(frames::NOTES)).unwrap() == *w), "nothing in the scans changes");
+        // All of them become one scan, which is none of the parts.
+        rig.shared.lock().joining.project = Some("P".into());
+        let said = rig.work(Task::Whole(p.clone())).unwrap();
+        let whole = project::scans_in(&p).into_iter().map(|e| e.folder).find(|f| !folders.contains(f)).unwrap();
+        assert!(said.starts_with("Made one scan of 3") && !said.contains("left out") && rig.folder() == p.join(&whole), "{said}");
+        assert!(rig.shared.lock().joining.frames == 36 && project::joined(&p) == [whole.clone()] && project::places(&p).len() == 3);
+        assert_eq!(project::title(&p.join(&whole)).as_deref(), Some("All 3 scans together"));
+        // Each of its frames is where the part lies, and as far from the next as in the project.
+        let all = frames::Recording::open(&p.join(&whole)).unwrap().poses(&Notes::load(&p.join(&whole)).unwrap());
+        let own = |k: usize, i: usize| now[k].pose.after(&frames::Recording::open(&dirs[k]).unwrap().poses(&Notes::load(&dirs[k]).unwrap())[i].unwrap());
+        let (a, b) = (all[3].unwrap().inverse().after(&all[2 * 12 + 5].unwrap()), own(0, 3).inverse().after(&own(2, 5)));
+        assert!({ let (mm, degrees) = a.distance(&b); mm < 1e-3 && degrees < 1e-3 }, "{:?}", a.distance(&b));
+        assert!(dirs.iter().zip(&was).all(|(d, w)| std::fs::read(d.join(frames::NOTES)).unwrap() == *w), "nothing in the scans changes");
         // And all of it can be taken back.
         assert_eq!(project::undo(&p).unwrap().as_deref(), Some("Fit All Together"));
         assert!(poses().iter().zip(&before).all(|(a, b)| a.pose.distance(&b.pose).0 < 1e-9 && a.apart == b.apart));
+        rig.joiner.close();
         std::fs::remove_dir_all(&scans).unwrap();
     }
 

@@ -35,6 +35,8 @@ pub struct Scan {
     copy_of: Option<String>,
     /// How it was put in place, if it was.
     place: Option<String>,
+    /// It was made of the other ones in its project.
+    joined: bool,
     /// How many bytes its mesh has, if one was made.
     mesh: Option<f64>,
 }
@@ -57,9 +59,9 @@ pub struct Project {
 impl Project {
     /// The scan to put in place next. The open one is what the others go by, or the first.
     fn next(&self, open: Option<&str>) -> Option<&Scan> {
-        let first = self.scans.iter().find(|s| Some(s.name.as_str()) == open).or(self.scans.first()).map(|s| &s.name);
+        let first = self.scans.iter().find(|s| Some(s.name.as_str()) == open && !s.joined).or(self.scans.iter().find(|s| !s.joined)).map(|s| &s.name);
         let begun = self.scans.iter().any(|s| s.place.is_some());
-        self.scans.iter().find(|s| s.place.is_none() && (begun || Some(&s.name) != first))
+        self.scans.iter().find(|s| s.place.is_none() && !s.joined && (begun || Some(&s.name) != first))
     }
 
     fn placed(&self) -> usize {
@@ -116,7 +118,7 @@ fn place(v: &Value) -> Option<String> {
 impl List {
     fn read(v: &Value) -> Self {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        let scans = |v: &Value| v.as_array().into_iter().flatten().map(|s| Scan { name: text(&s["name"]), title: s["title"].as_str().map(String::from), bytes: s["bytes"].as_f64().unwrap_or(0.0), hidden: s["hidden"] == true, copy_of: s["copy_of"].as_str().map(String::from), place: place(&s["place"]), mesh: s["mesh"].as_f64() }).collect();
+        let scans = |v: &Value| v.as_array().into_iter().flatten().map(|s| Scan { name: text(&s["name"]), title: s["title"].as_str().map(String::from), bytes: s["bytes"].as_f64().unwrap_or(0.0), hidden: s["hidden"] == true, copy_of: s["copy_of"].as_str().map(String::from), place: place(&s["place"]), joined: s["joined"] == true, mesh: s["mesh"].as_f64() }).collect();
         List {
             projects: v["projects"].as_array().into_iter().flatten().map(|p| Project { name: text(&p["name"]), title: text(&p["title"]), scans: scans(&p["scans"]), undo: p["undo"].as_str().map(String::from) }).collect(),
             alone: scans(&v["scans"]),
@@ -340,10 +342,23 @@ impl Tree {
     /// Whether all scans of the open project can be laid on each other at once, or why not.
     pub fn settles(&self, status: &Status) -> Result<(), &'static str> {
         let placed = self.list.projects.iter().find(|p| Some(&p.name) == status.scan.project.as_ref()).map_or(0, Project::placed);
-        if placed < 3 {
-            return Err("Put at least three scans of the project in place first");
+        if placed < 2 {
+            return Err("Put at least two scans of the project in place first");
         }
         asks(status).or(waits(status, self.working)).map_or(Ok(()), Err)
+    }
+
+    /// Whether one scan can be made of the open project, or why not.
+    pub fn joins(&self, status: &Status) -> Result<(), &'static str> {
+        let placed = self.list.projects.iter().find(|p| Some(&p.name) == status.scan.project.as_ref()).map_or(0, Project::placed);
+        if placed < 2 {
+            return Err("Put at least two scans of the project in place first");
+        }
+        asks(status).or(waits(status, self.working)).map_or(Ok(()), Err)
+    }
+
+    pub fn join_all(&mut self, ctx: &Context) {
+        self.run(ctx, vec![("scan.join_all", json!({}))]);
     }
 
     /// The last step with the places in the open project, and why it cannot be taken back now.
@@ -443,7 +458,7 @@ impl Tree {
         let alone = self.list.alone.iter().find(|s| Some(s.name.as_str()) == open).cloned().or_else(|| {
             // One that is not saved yet, or not in the list so far, or EXStar's model.
             let title = open.is_none().then(|| if status.shown() { "EXStar's model" } else { "New scan" }.to_string());
-            status.some().then(|| Scan { name: open.unwrap_or_default().into(), title, bytes: 0.0, hidden: false, copy_of: None, place: None, mesh: None })
+            status.some().then(|| Scan { name: open.unwrap_or_default().into(), title, bytes: 0.0, hidden: false, copy_of: None, place: None, joined: false, mesh: None })
         });
         // Scans only come and go while nothing works on them.
         let waits = asks(status).or(waits(status, self.working));
@@ -538,10 +553,12 @@ impl Tree {
             let to_exstar = Item::action("project to exstar", "Save for EXStar\u{2026}", "save").off_because(why_not.map(String::from));
             let empty = project.scans.is_empty().then_some("There is no scan in it yet");
             let save = Item::action("save file", "Save project as\u{2026}", "save").off_because((!rests).then_some(why).or(empty).map(String::from));
-            let few = (project.placed() < 3).then(|| "Put at least three of its scans in place first".to_string());
+            let few = (project.placed() < 2).then(|| "Put at least two of its scans in place first".to_string());
             let settle = entry("settle", "Fit all together", "").off_because(few);
+            let few = (project.placed() < 2).then(|| "Put at least two of its scans in place first".to_string());
+            let join = entry("join all", "Make one scan of all", "").off_because(few);
             let undo = project.undo.as_ref().map(|step| entry("undo", &format!("Undo: {step}"), "undo"));
-            let first = [Item::action("rename", "Rename", ""), entry("close project", "Close project", ""), settle];
+            let first = [Item::action("rename", "Rename", ""), entry("close project", "Close project", ""), settle, join];
             first.into_iter().chain(undo).chain([save, to_exstar, Item::sep(), danger]).collect()
         };
         let (folded, selected, folds) = (self.folded, self.selected, &self.folds);
@@ -560,18 +577,19 @@ impl Tree {
                         entry("unplace", "Take out of its place", "")
                     } else {
                         let ways = vec![entry("place", "The surest way", ""), entry("place tags", "By numbered tags", ""), entry("place stickers", "By plain stickers", ""), entry("place surfaces", "By the surfaces", "")];
-                        Item::submenu("ways", "Put in place", "", ways).on_if(rests && project.scans.len() > 1)
+                        Item::submenu("ways", "Put in place", "", ways).on_if(rests && !scan.joined && project.scans.len() > 1)
                     };
                     vec![entry("open", "Open", "").on_if(rests && !here), lies, Item::action("rename", "Rename", ""), entry("save file", "Save as a file\u{2026}", "save"), Item::sep(), Item { danger: true, ..entry("delete", label, "delete") }]
                 };
                 let lies = match &scan.place {
                     Some(how) => format!(". {how}"),
+                    None if scan.joined => ". Made of the others, which are all still there".into(),
                     None if project.scans.len() > 1 => ". Not put in place yet".into(),
                     None => String::new(),
                 };
                 let tip = format!("{}{lies}. {}", size(scan.bytes), if here { "It is open" } else { "Double-click to open it" });
                 let unfolded = folds.get(&id(&scan.name)).copied().unwrap_or(here);
-                let row = Row { depth: 1, fold: Some(unfolded), icon: "scan", label: &title, name: true, radio: Some(here), eye: (!here).then_some(!scan.hidden), selected: selected == Some(id(&scan.name)), tip: Some(&tip), ..Row::default() };
+                let row = Row { depth: 1, fold: Some(unfolded), icon: "scan", label: &title, name: true, radio: Some(here), eye: (!here && !scan.joined).then_some(!scan.hidden), selected: selected == Some(id(&scan.name)), tip: Some(&tip), ..Row::default() };
                 rows.row(Node { id: id(&scan.name), key: &scan.name, row, rename: Rename::Inline, menu: NodeMenu::Items(&menu), select: Selectable::Yes(1), ..Node::default() });
                 if unfolded {
                     parts(rows, scan, 2, here, status);
@@ -629,6 +647,7 @@ impl Tree {
             Event::Action { id: which, action, .. } => match (action.as_str(), scan(which)) {
                 ("rename", _) => self.rows.request_rename(which),
                 ("settle", _) => self.settle(ctx),
+                ("join all", _) => self.join_all(ctx),
                 ("undo", _) => self.undo(ctx),
                 ("close project", _) => self.run(ctx, vec![("project.close", json!({}))]),
                 ("project to exstar", _) => self.to_exstar(ctx, project),

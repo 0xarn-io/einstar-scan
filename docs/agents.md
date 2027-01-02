@@ -31,8 +31,8 @@ How much it may do without asking is your choice:
 
 | | Runs at once | Asks you first |
 |---|---|---|
-| Ask first | Looking, measuring, stopping | Every change, every file, lights, replacing |
-| Make edits | Also settings, cuts and meshes | Files (can be allowed for good), lights, replacing |
+| Ask first | Looking, measuring, stopping | Changes and files (each kind can be allowed for good), lights, replacing |
+| Make edits (to begin with) | Also settings, cuts and meshes | Files (can be allowed for good), lights, replacing |
 | Do everything | Everything else, also lights, files and replacing | Only deleting scans and projects |
 
 **Do everything** lets the agent switch the scanner's bright and infrared lights on, and overwrite, export and replace,
@@ -112,7 +112,7 @@ For saved scans only, the program need not be open. Add these words after `--mcp
   has to confirm. They go to the Recycle Bin, and you can bring them back from there. Refining and taking back frames change a saved scan; an
   agent has to confirm that too, as well as undoing all cuts at once, and is told to work on a copy.
 - **Files.** An agent can save files anywhere on this computer's drives, but only models (PLY, STL, OBJ, ASC, GLB, 3MF, and the material and picture of an OBJ with photos),
-  sheets of tags (PDF, SVG), the calibration sheet and comparisons with a reference (PDF), outlines (DXF), project files, new EXStar projects and packs for other agents (a folder and a ZIP in `exports`, with photos cropped to the object unless you choose none). It has to confirm before it replaces a file; an EXStar
+  sheets of tags (PDF, SVG), the calibration sheet and comparisons with a reference (PDF), outlines (DXF), tables of dimensions (CSV), project files, new EXStar projects and packs for other agents (a folder and a ZIP in `exports`, with photos cropped to the object unless you choose none). It has to confirm before it replaces a file; an EXStar
   project never replaces anything. Pictures it takes from the shell never replace one.
 - **The scanner itself.** Nothing an agent can call changes the scanner's calibration, firmware or memory.
   An agent can check the calibration and make a better one, which is kept on this computer; it has to confirm

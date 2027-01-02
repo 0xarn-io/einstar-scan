@@ -36,6 +36,8 @@ const NO_ROOM: &str = "There is too little free memory on the graphics card. Clo
 pub struct Other {
     pub name: String,
     pub model: Arc<Model>,
+    /// From the space the model is in to the scan's own, in which its place counts.
+    pub own: Pose,
     /// Only every so many-th point of it is shown, as there is no room for more.
     pub every: usize,
     /// What it was read from, to see when that changes.
@@ -199,7 +201,7 @@ fn keep(shared: &Shared, scans: &Path, name: &str, model: &Arc<Model>) {
     if !model.behind && let Err(e) = save(&dir, model) {
         eprintln!("{e}");
     }
-    let other = Arc::new(Other { name: name.into(), model: model.clone(), every: 1, made_of });
+    let other = Arc::new(Other { name: name.into(), model: model.clone(), own: Pose::default(), every: 1, made_of });
     shared.update(|s| {
         // It may have been opened again.
         if s.joining.project == project::of(name) && s.joining.saved.as_ref().is_none_or(|x| x.0 != name) {
@@ -224,8 +226,10 @@ fn follow(shared: &Shared, card: Option<&Card>, scans: &Path, wanted: &Wanted, h
         return set(shared, Vec::new(), Vec::new());
     };
     let dir = scans.join(project);
-    let hidden = project::hidden(&dir);
-    let names: Vec<String> = project::scans_in(&dir).into_iter().filter(|e| !hidden.contains(&e.folder)).map(|e| format!("{project}/{}", e.folder)).filter(|n| Some(n) != active.as_ref()).collect();
+    // What was made of the others lies where they do: only one of both is shown.
+    let (hidden, joined) = (project::hidden(&dir), project::joined(&dir));
+    let whole = active.as_ref().is_some_and(|a| joined.iter().any(|f| *a == format!("{project}/{f}")));
+    let names: Vec<String> = project::scans_in(&dir).into_iter().filter(|e| !whole && !hidden.contains(&e.folder) && !joined.contains(&e.folder)).map(|e| format!("{project}/{}", e.folder)).filter(|n| Some(n) != active.as_ref()).collect();
     let places = project::places(&dir);
     let base = active.as_ref().and_then(|a| places.iter().find(|(f, _)| *a == format!("{project}/{f}"))).map(|p| p.1.pose.inverse());
     let lies: Vec<(String, Lay)> = places.iter().map(|(f, l)| (format!("{project}/{f}"), base.map_or(Lay::In(l.pose), |b| Lay::On(b.after(&l.pose))))).collect();
@@ -264,7 +268,7 @@ fn follow(shared: &Shared, card: Option<&Card>, scans: &Path, wanted: &Wanted, h
             return false;
         }
         match found {
-            Ok(model) => shown.push(Arc::new(Other { name, model, every: 1, made_of })),
+            Ok((model, own)) => shown.push(Arc::new(Other { name, model, own, every: 1, made_of })),
             Err(why) => trouble.push((name, why)),
         }
         thin(&mut shown, most);
@@ -312,19 +316,24 @@ fn share(loaded: u64, free: Option<u64>) -> (u64, bool) {
 fn thin(all: &mut [Arc<Other>], most: u64) {
     while all.iter().map(|o| room(&o.model)).sum::<u64>() > most {
         let Some(big) = all.iter_mut().max_by_key(|o| room(&o.model)).filter(|o| o.model.corners > 1000) else { return };
-        *big = Arc::new(Other { name: big.name.clone(), model: thinned(&big.model), every: big.every * 2, made_of: big.made_of });
+        *big = Arc::new(Other { name: big.name.clone(), model: thinned(&big.model), own: big.own, every: big.every * 2, made_of: big.made_of });
     }
 }
 
 /// How a saved scan looks: as it was left, else its mesh with the edits, else the points its frames give.
-pub fn look(dir: &Path, progress: crate::refine::Progress) -> Result<Arc<Model>, String> {
+/// With it the way from the model's space to the scan's own.
+pub fn look(dir: &Path, progress: crate::refine::Progress) -> Result<(Arc<Model>, Pose), String> {
     if let Some(model) = load(dir) {
-        return Ok(model);
+        return Ok((model, Pose::default()));
     }
     if let Ok(Some(made)) = Made::load(dir, Vec::new()) {
-        return Ok(Editing::load(made, dir).0.model);
+        return Ok((Editing::load(made, dir).0.model, Pose::default()));
     }
-    both::look(dir, progress)
+    // Those points were put upright already.
+    let model = both::look(dir, progress)?;
+    let level = frames::Notes::load(dir)?.level.map(|l| l.0).unwrap_or_default();
+    let own = level.inverse().after(&model.level);
+    Ok((model, own))
 }
 
 fn save(dir: &Path, m: &Model) -> Result<(), String> {
@@ -391,10 +400,27 @@ mod tests {
     }
 
     #[test]
+    fn points_of_a_scan_never_opened_lie_in_its_own_space() {
+        let p = std::env::temp_dir().join(format!("einstar-own-{}", std::process::id()));
+        let (dirs, _) = both::tests::parts(&p, |p| p.iter().map(|v| v * v).sum::<f64>().sqrt() - 30.0, true);
+        for dir in dirs {
+            let (model, own) = look(&dir, &mut |_, _| true).unwrap();
+            let spots = crate::thing::Thing::of(&frames::Recording::open(&dir).unwrap(), &frames::Notes::load(&dir).unwrap(), &mut |_, _| true).unwrap().spots;
+            for c in model.mesh().corners.iter().step_by(97) {
+                let at = own.apply(crate::mesh::position(c, model.spacing));
+                let near = spots.iter().map(|s| (0..3).map(|k| (s.at[k] - at[k]).powi(2)).sum::<f64>().sqrt()).fold(f64::INFINITY, f64::min);
+                // Off by metres when the scan's own upright place is forgotten.
+                assert!(near < 15.0, "{near:.1} mm from the scan");
+            }
+        }
+        std::fs::remove_dir_all(&p).unwrap();
+    }
+
+    #[test]
     fn the_largest_are_thinned_out_when_there_is_no_room() {
         let corner = |i: u32| [i % 4000 | 50 << 16, 50, 0, 0];
         let big = |n: u32| Arc::new(Model::finished(Mesh { corners: (0..n).map(corner).collect(), triangles: Vec::new() }, 1.0, Default::default(), next_version()));
-        let other = |name: &str, n| Arc::new(Other { name: name.into(), model: big(n), every: 1, made_of: (0, None) });
+        let other = |name: &str, n| Arc::new(Other { name: name.into(), model: big(n), own: Pose::default(), every: 1, made_of: (0, None) });
         let mut all = [other("a", 40_000), other("b", 6_000)];
         thin(&mut all, 400_000);
         assert_eq!(all.iter().map(|o| (o.every, o.model.corners)).collect::<Vec<_>>(), [(4, 10_000), (1, 6_000)]);

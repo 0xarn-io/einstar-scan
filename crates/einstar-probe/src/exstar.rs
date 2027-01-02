@@ -78,7 +78,7 @@ fn curves() -> [[u8; 256]; 3] {
 }
 
 /// The other way round: what the camera would have reported. Our scans keep that.
-fn camera_levels() -> [[u8; 256]; 3] {
+pub fn camera_levels() -> [[u8; 256]; 3] {
     curves().map(|curve| std::array::from_fn(|want| (0..=255u8).min_by_key(|&v| curve[usize::from(v)].abs_diff(want as u8)).unwrap()))
 }
 

@@ -1,6 +1,20 @@
 # Guide
 
-What the [first page](../README.md) leaves out. Agents have [a page of their own](agents.md).
+From plugging in the scanner to a file for a 3D printer or for CAD. Words in **bold** are the names that you see in the
+window. Agents have [a page of their own](agents.md).
+
+- [The driver, once](#the-driver-once)
+- [The window](#the-window)
+- [Scan](#scan): prepare, start, scan, close the gaps
+- [From the points to a mesh](#from-the-points-to-a-mesh)
+- [Save for a printer or for CAD](#save-for-a-printer-or-for-cad)
+- [Check and measure](#check-and-measure)
+- [Several scans together](#several-scans-together)
+- [The assistant](#the-assistant)
+- [Mouse and keys](#mouse-and-keys)
+- [When something does not work](#when-something-does-not-work)
+- [Your files](#your-files), [what it does to the scanner](#what-it-does-to-the-scanner), [command line](#command-line),
+  [tests](#tests)
 
 ## The driver, once
 
@@ -12,60 +26,248 @@ that up:
    another device would stop working.
 3. Choose `WinUSB` on the right and press Replace Driver.
 
-`einstar-probe` without any options lists the scanner and the driver it uses.
-
 EXStar brings a driver of its own, so expect it not to find the scanner while WinUSB is chosen. To go back:
 Device Manager, the scanner, Update driver, Browse my computer, Let me pick from a list, and choose
 Shining3D's driver.
 
-## Start and command line
+## The window
 
-Start `einstar-probe.exe` in the folder where your scans
-should go, or say where with `--scans`:
+Plug the scanner in and open `Start Einstar Scan.cmd`. The start page offers **New scan**, **Open a saved scan**, and your
+last scans with a picture of each. If it says **Connect the scanner** instead of New scan, wait a few seconds and press
+that: the program starts once more and looks for it.
 
-| Command | Does |
+The large button at the left of the toolbar, **Workspace**, switches between the three parts of the work, each with tabs
+of its own:
+
+| Workspace | For | Tabs |
+|---|---|---|
+| **Scanning** | the scanner, and the points as they come in | Scan, Setup, View |
+| **Processing** | from the points to a finished mesh | Points, Mesh, Edit, View |
+| **Inspection** | measuring and comparing, which changes nothing in the scan | Measure, Features, Compare, View |
+
+Processing and Inspection switch the scanner's lights off.
+
+The cards at the sides are panels. Drag one by its header to dock it left or right, let it float, or drop it on
+another to have both as tabs. **View** > **Panels** brings back one that you closed, and **Reset Layout** puts all where
+they were.
+
+A button that is grey says why when you point at it.
+
+## Scan
+
+### Prepare
+
+Press **New scan** on the start page. Nothing lights up yet.
+
+- Put the object on a table with some pattern, or with a few things around it. The program finds its place by shape, so a
+  bare table with one round thing on it gives it nothing to hold on to.
+- Round, flat or very even objects need markers: round stickers, or numbered tags. **Setup** > **Tag Sheet** makes a sheet
+  of tags to print at 100 %; [here is one ready](tags-20mm.pdf). Tick the kinds that you use under **Setup** >
+  **Stickers and Tags**: only those are looked for. Two or more should always be in view, each number may be there only
+  once, and nobody may move them during the scan. They are seen only while **Colour light** is on.
+- Shiny, clear and black surfaces scan badly. Make them dull where you can.
+- In the panel **Scan settings** choose the detail before you begin: 0.5 mm for things up to the size of a shoe box, 1 mm
+  for a chair, 2 mm for larger ones. Fine detail on a large object fills the memory of the graphics card.
+
+### Scan
+
+1. Press **Start**. The lights go on: do not look into the scanner.
+2. Hold it 30 to 50 cm from the object and press **Scan**. The Space key and the middle button of the scanner do the same.
+3. Move slowly, about a hand's width a second, and keep some of what is already scanned in view.
+4. Press **Pause**. You can go on with **Continue** whenever you like, also on another day.
+
+You do not have to look at the screen. The program tells you how it goes:
+
+| What happens | Sound | Light on the scanner | Do this |
+|---|---|---|---|
+| All is well | | green | go on |
+| It is lost | two falling tones | red | go back to a part you already scanned and hold still |
+| Found again | two rising tones | green | go on |
+| Too near | three high tones | red and green in turn | move back a little |
+| Too far | two low tones | red and green in turn | move closer |
+| The lights are on, but it does not scan | | blue | press Scan |
+
+Put the scanner down and the scan waits until you pick it up. After five minutes of lying still the lights go off.
+
+The middle button of the scanner scans and pauses; held, it switches everything off. The two others make the pictures
+darker or brighter.
+
+If the last moments went wrong, pause and press **Take Back**: it forgets about three seconds each time. It needs a scan
+that is a little longer than that.
+
+### Close the gaps
+
+Pause and press **Find Gaps**. The program marks what it has not seen well and says where it is, the largest first. Press
+Continue, point the scanner straight into each gap, and look again. Then press **Stop**, which switches the lights off.
+
+### The other side
+
+To get the underside as well, turn the object over and make a second scan. Then open the first one, choose
+**Processing** > **Points** > **Add Scan**, and pick the second. The program finds how they fit by their shape and by tags,
+and asks when it is not sure: say that it is right, or press the same places on both. The result is a new scan; the two
+stay as they are.
+
+## From the points to a mesh
+
+Choose **Processing**. Under **Points**:
+
+1. **Refine** finds better places for all frames together and builds the model again. Do this first.
+2. **Hide Table** leaves out the table and all below it.
+3. **Cut** takes away what you do not want: draw a lasso, rectangle, circle or polygon around it. These cut through the whole
+   depth, so turn the view before you press **Cut** or Enter, by dragging with the right button. Esc drops the outline,
+   and **Keep Inside** cuts away all around it instead. For scraps
+   close to the object take the **Brush**: paint over them and press Enter. It takes only what is near the surface you paint
+   on, nothing behind it; `[` and `]` change its width. **Only What Is
+   Seen** does the same for an outline: the surface in front goes, and what lies behind it stays. **Undo Cut** takes the last cut back.
+4. **Small Pieces** marks loose bits, and **Delete** in its panel removes them.
+
+Under **Mesh**, choose the type of mesh and press **Make Mesh**:
+
+| Type | Holes | Good for |
+|---|---|---|
+| **Open** | stay as they were scanned | seeing exactly what was scanned |
+| **Open, cleaned** | small ones are filled, loose bits are gone, ragged edges are tidied | going on in CAD, parts that are open by nature |
+| **Watertight** | every one is filled; one closed surface | 3D printing |
+
+What is filled is a guess, not a scan. Where it matters, scan that place again.
+
+Under **Edit** you can work on the mesh. **Find Problems** marks holes, bad spots and loose bits, and a press on a mark
+repairs it. Or choose a part yourself with **Paint**, **Draw Around**, **Area** or **Loose Piece** and delete it, erase and
+fill it, smooth, flatten or sharpen it. With nothing chosen, most tools under **Surface** work on the whole mesh; Flatten and
+Sharpen Edge need a choice. **Undo** and **Redo** go through all steps.
+
+## Save for a printer or for CAD
+
+Press **Save** and choose the kind of file:
+
+| For | Choose |
 |---|---|
-| `einstar-probe --app` | Opens the program in its own window |
-| `einstar-probe FILE.escan` | Opens a project that was saved as one file, in the window that is open already if there is one |
-| `einstar-probe --file-type off` | Windows no longer opens such files with this program; `on` brings it back |
-| `einstar-probe --live` | The same as a page in the browser, at http://127.0.0.1:8317 |
-| `einstar-probe --call state.read` | Runs one command in the program that is already running, and prints the answer |
-| `einstar-probe --mcp` | Lets an AI agent use the program that is already running |
-| `einstar-probe --commands` | Lists all commands with their parameters |
+| 3D printing | **3MF** or **STL**, of a Watertight mesh |
+| CAD | **STL** or **OBJ**. Or **Open in SolidCraft**, if you have it, which saves the mesh (the points, if there is no mesh) and opens it there |
+| Pictures and the web | **GLB with photos** |
+| Blender and the like | **GLB** or **OBJ with photos** |
+| Other programs for scans | **PLY**, or the points alone as PLY or ASC |
+| EXStar | **A project for EXStar**. The scanner must have been connected when the program started, and cuts are not taken along |
 
-The page is also there while the window is open. It can be reached from this computer only. A wrong
-option prints all there are; they are explained at the top of
-[main.rs](../crates/einstar-probe/src/main.rs).
+Files are in millimetres, except GLB, which is always in metres. In CAD the scan is a mesh, not a solid with faces: use it
+to draw over and to measure from.
 
-## Your scans
+## Check and measure
 
-Every scan is saved while you make it, in a folder of its own in `scans`, named by date and time:
+**Inspection** has three tools. None of them changes the scan.
+
+- **Measure**: the distance between two points, or a cut across the model at the height you choose, which **Save DXF**
+  saves as a drawing for CAD.
+- **Features**: **Find All** looks for the flat faces, holes and round posts by itself, and leaves out what it is not sure of.
+  Or choose **Plane**, **Cylinder**, **Sphere** or **Cone**, then press that place on the model, such as a
+  cylinder for a hole or a shaft. The shape is fitted to all of that surface and comes into the list. Choose one or two in
+  the list to add a dimension, with the size it should have and a tolerance. It says whether it is within the tolerance,
+  out of it, or too close to the limit for this scanner to tell. **Save CSV** makes a table of them, and **Save PDF** pages
+  to print.
+- **Compare**: choose a file of how the thing should be. STL, OBJ, PLY and 3MF always work; STEP files and SolidCraft's designs
+  need SolidCraft on this computer. Cut away what does not belong to the object first. The colours show how far
+  off each place is, the worst places are listed, and **Save Report** makes a PDF with the same list, and
+  with the features and dimensions measured on the scan.
+
+A handheld scanner like this is good to about 0.1 mm at best, so this is no certified measurement.
+
+## Several scans together
+
+A project holds several scans, like the parts of an assembly. Make one in the panel **Project**: **New Project**, or, while
+a scan is open, **New Project with a Copy of It**. **New Scan** there makes a
+scan that lies in the project, and **Bring In…** copies one of your others into it. Deleting a project puts the scans that are in
+it into the Recycle Bin.
+
+**Put in Place** lays a scan where it belongs beside those that are in place already, by numbered tags, by plain
+stickers or by surfaces that both show. The menu of a scan (right click) lets you choose one of these ways. So each scan has to show
+a bit of its neighbour, or the same markers. Nothing in the scans changes: they are only shown together, and the eye in the list
+hides one.
+
+When three or more are in place, **Fit All Together** lays all of them on each other at once. So small errors do not add up from
+one scan to the next, such as on the way round something big. It says how well they fit and which one fits worst.
+**Undo Places** takes the last of these steps back.
+
+Meshes, measures and files are still of the one scan that is open. To make one model of two, use Add Scan.
+
+**File** > **Save project as…** puts a whole project into one file (`.escan`): all frames, cuts, meshes and edits, and where
+each scan lies. A scan that is in no project is saved the same way. Open the file with **File** > **Open a project file…**, drop
+it on the window, or double-click it. It is unpacked into `scans`, and work goes on there; the file stays as it is until you
+save again.
+
+- Such a file is about as large as the scans in it. It is an ordinary ZIP, and [the page on the format](format.md) says
+  what is in it.
+- With colour on, it holds the photos taken while scanning, with whatever stood around the object. Think of that before you
+  pass one on.
+- Do not keep it as the only copy of a scan yet. When the disk was full and the last frame or cut could not be written, the
+  file can lack it, and the window does not say so.
+- The window tells Windows to open such files with this program, for your user account only. **Preferences** > **Files**
+  switches that off. Do so before you delete the program.
+
+What is open has a tab at the top of the window. Closing a tab deletes nothing.
+
+## The assistant
+
+The assistant is an AI agent that works the program for you while you hold the scanner. Ctrl+Shift+A opens its
+column at the edge of the window. Choose which one: an agent on this computer, such as Claude Code, under your own sign-in, or Claude with an
+API key of your own. An agent needs a small program installed first; [the page about agents](agents.md) has the one line for
+it. Then write what you want, such as "make a closed mesh and save it for printing".
+
+How much it may do alone in this program is up to you. It begins with **Make edits**: you are asked before the lights go on,
+before a file is written and before anything is replaced. With **Ask first** you are asked before every change, and with
+**Do everything** only before scans or projects are deleted. Some agents also have tools of their own, which this does not
+hold back; the panel says so. What you write goes to the maker of that agent,
+together with what the agent reads here, such as numbers and pictures of the scan. [More about agents](agents.md).
+
+## Mouse and keys
+
+| Do this | For |
+|---|---|
+| Drag with the left or right button | Turn the view |
+| Drag with the middle button, or with Shift | Move it |
+| Wheel | Zoom to where the pointer is |
+| Double click, or Home | Show everything |
+| Space | Scan or pause |
+| Ctrl+Z, Ctrl+Y | Undo, redo. A cut cannot be redone |
+| Ctrl+O, Ctrl+S | Open a scan, save the model |
+| Ctrl+Shift+A | The assistant |
+| Esc | Put the tool away |
+
+A SpaceMouse works, too. **Preferences** has pages for it, for the themes, for what new scans begin with and for more.
+
+## When something does not work
+
+- **The scanner is not found.** Is the driver WinUSB ([above](#the-driver-once))? Is EXStar closed? Plug the scanner in, wait
+  a few seconds and press **Connect**. If it was unplugged meanwhile, close the program and open it again.
+- **"Scanning is not possible on this computer"**, or no 3D view: the program needs a separate graphics card with Vulkan.
+  Graphics built into the processor are not enough.
+- **It gets lost again and again.** Move slower and keep more of the scanned part in view. Put things or tags
+  around the object.
+- **The model became coarser.** The graphics card ran out of memory. Close other programs that use it, or choose a
+  coarser detail from the start.
+- **It is something else.** [Tell us](../../../issues) which version you have and what you did. `program.log` in the folder
+  of your scans says when the program started and ended; look through a file before you post it.
+
+## Your files
+
+Every scan is saved while you make it, in a folder of its own in `scans`, named by date and time. Scans of a project lie in
+the folder of that project. In the folder of a scan:
 
 - `frames.bin` holds all depth pictures. Scanning only adds to it. Taking frames back leaves them out of the
   model from then on.
 - `scan.json` holds what was decided afterwards: better places, cuts, holes, frames taken back.
-- `mesh.bin` is the mesh last made of it. It can be made again at any time, and a copy of a scan starts without.
-- `picture.png` is the small picture on the start page. It comes back by itself when it is gone.
+- `mesh.bin` is the mesh last made of it, and `edits.bin` what you did to it. A mesh can be made again at any time; a copy of a
+  scan starts without.
+- `inspection.json` holds the features and dimensions, and `title.json` the name you gave the scan.
+- `picture.png` is the small picture on the start page, and `look.bin` what is shown of the scan beside others in a project.
+  Both come back by themselves when they are gone.
 
-Calibrations made here are files in the same folder (`calibration-....json`), and so is the choice of sounds
-(`sounds.json`). Models saved without a file name
-go into `exports` beside it. `assistant.json` holds what you chose for the assistant; conversations are not
-kept by this program, and an API key is not in it but in the Windows Credential Manager. `program.log` says when the program started and ended. Only Delete, which asks first, deletes a scan, and puts it into the Recycle Bin. Git leaves out `scans`, `captures` and `target`.
+Beside the scans are the calibrations made here (`calibration-....json`), and what you chose: `settings.json` for the
+window, `markers.json` for the stickers and tags, `sounds.json`, and `assistant.json` for the assistant. Conversations are not
+kept by this program, and an API key is not in a file but in the Windows Credential Manager. `program.log` says when the
+program started and ended. Models saved without a file name, and those opened in SolidCraft, go into `exports` beside `scans`.
 
-## A project as one file
-
-File > Save project as… puts a whole project into one file with the ending `.escan`: all frames, cuts, meshes and edits, and
-where each scan lies. A scan that is in no project is saved the same way. Open the file with File > Open a project file…, drop it on
-the window, or double-click it. It is unpacked into `scans`, and work goes on there; the file stays as it is until you
-save again. If the project is here already, you are asked whether to open that or a second one.
-
-- Such a file is about as large as the scans in it.
-- With colour on, it holds the photos taken while scanning, with whatever stood around the object. Think of that
-  before you pass one on.
-- It is an ordinary ZIP. [The page on the format](format.md) says what is in it.
-
-When the window starts, it tells Windows to open `.escan` files with this program, for your user account only. To take
-that back, switch it off in Preferences > Files. Do so, or run `einstar-probe --file-type off`, before you delete the program.
+Scans are deleted only when you remove one from a project or delete the project (or let an agent do it). The program asks
+first and puts them into the Recycle Bin. A scan that is in no project is deleted in Windows, with its folder.
 
 ## What it does to the scanner
 
@@ -74,11 +276,30 @@ that back, switch it off in Preferences > Files. Do so, or run `einstar-probe --
 - It reads the scanner's calibration and never writes to it. Nor does it write the scanner's memory or
   firmware, or restart it. A calibration made here stays on the computer, and you can always go back to the
   scanner's own.
-- The lights go on only when you start, scan or calibrate, or an agent does it for you, and stay on only while the window or page is open
-  or an agent is at work. They go off on Stop, when the program ends, and when pictures stop coming. If the
-  program cannot confirm that they are off, it says so and keeps trying while it runs. Unplugging the
-  scanner always turns them off.
+- The lights go on only when you start, scan or calibrate, or an agent does it for you, and stay on only while the
+  window or page can be seen (not minimised) or an agent is at work. They go off on Stop, in Processing and Inspection, when the scanner has
+  lain still for five minutes, when the program ends, and when pictures stop coming. If the program cannot confirm
+  that they are off, it says so and keeps trying while it runs. Unplugging the scanner always turns them off.
 - `--capture` takes a few pictures without a window, and turns the lights off again by itself.
+
+## Command line
+
+Start `einstar-probe.exe` in the folder where your scans should go, or say where with `--scans`:
+
+| Command | Does |
+|---|---|
+| `einstar-probe --app` | Opens the window, as `Start Einstar Scan.cmd` does |
+| `einstar-probe FILE.escan` | Opens a project that was saved as one file, in the window that is open already if there is one |
+| `einstar-probe --file-type off` | Windows no longer opens such files with this program; `on` brings it back |
+| `einstar-probe --live` | Opens a page in the browser instead, at http://127.0.0.1:8317. It scans, makes and repairs meshes, compares and saves, but has no projects and no features |
+| `einstar-probe --call state.read` | Runs one command in the program that is already running, and prints the answer |
+| `einstar-probe --mcp` | Lets an AI agent use the program that is already running |
+| `einstar-probe --commands` | Lists all commands with their parameters |
+| `einstar-probe` | Lists the scanner and the driver it uses |
+
+The page is also there while the window is open. It can be reached from this computer only. A wrong
+option prints all there are; they are explained at the top of
+[main.rs](../crates/einstar-probe/src/main.rs).
 
 ## Tests
 

@@ -74,7 +74,7 @@ Scanning. If the person switched, do not switch back without a reason.
    ```
    Detail: 0.5 for a thing that fits in a hand up to a shoe box, 1 for a chair, 2 to 3 for bigger.
    While scanning the model is shown as points; the mesh is made at the end.
-   The whole scan must fit a cube of about 2000 times the detail, so 0.5 gives about 1 m.
+   The whole scan must fit a cube of about 8000 times the detail, so 0.5 gives about 4 m, as far as the memory of the graphics card allows.
 4. **Look through the cameras.** Tell the person about the lights, then `scanner.start` with
    confirm, `wait {"for": "lights_on"}`, and `screenshot {"of": "depth"}`. `middle_mm` should be 280 to
    550. In `screenshot {"of": "left"}` much red means overexposed: `scanner.brightness` down; very dark: up.
@@ -125,7 +125,7 @@ To see several scans of a project as one thing, put them in place:
 4. Any other `message` says why it did not work. After "no common tags" and the like, try without `way`. Give `way` only when
    the person knows better, for example `"tags"` on an object that looks the same all round.
 
-With three scans or more in place, finish with `scan.settle {}` and `wait {"for": "ready"}`. It fits all of them to each other
+With two scans or more in place, finish with `scan.settle {}` and `wait {"for": "ready"}`. It fits all of them to each other
 at once, so that small errors do not add up round something big. It works on the open project, and nothing in the scans
 changes. Pass on the `message`: how far apart they are where they meet, which one fits worst, and which ones have nothing in
 common with the others and stayed where they were. "Nothing was moved" is not a fault: they already lay as well as they can.

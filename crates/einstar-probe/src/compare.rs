@@ -203,12 +203,19 @@ pub fn ways(thing: &Thing, level: &Pose, points: &[Spot], reference: &Reference,
         let f = &fits[*k];
         ways.push(Way { against: f.against, hold: f.hold, part, ..settle(&surface, &few, level.after(&f.pose), 2.0) });
     }
-    ways.sort_by(|a, b| a.off.total_cmp(&b.off));
+    let mut ways = judged(&pair, level, &few, ways);
     if let Some(doubt) = ways[0].doubt() {
         return Ok(Err(format!("{doubt}. {size}")));
     }
     ways.retain(|w| w.doubt().is_none());
-    // Those that came to the same place are one.
+    Ok(Ok(ways))
+}
+
+/// Those that came to the same place are one, and each is judged by where it lies now, the best
+/// first. Until then it has what spoke against the place it started from, which may have been
+/// elsewhere: a mesh made from the scan itself was refused for that.
+fn judged(pair: &Pair, level: &Pose, few: &[Spot], mut ways: Vec<Way>) -> Vec<Way> {
+    ways.sort_by(|a, b| a.off.total_cmp(&b.off));
     let apart = |a: &Way, b: &Way| few.iter().step_by(50).map(|s| minus(a.place.inverse().apply(s.at), b.place.inverse().apply(s.at))).map(|d| dot(d, d).sqrt()).fold(0.0, f64::max);
     let mut kept: Vec<Way> = Vec::new();
     for w in ways {
@@ -216,8 +223,12 @@ pub fn ways(thing: &Thing, level: &Pose, points: &[Spot], reference: &Reference,
             kept.push(w);
         }
     }
-    let ways = kept;
-    Ok(Ok(ways))
+    for w in &mut kept {
+        if let Some(f) = pair.at(level.inverse().after(&w.place), FINE) {
+            (w.against, w.hold) = (f.against, f.hold);
+        }
+    }
+    kept
 }
 
 const TOO_MANY: &str = "The reference fits in more ways than can be told apart";
@@ -1313,6 +1324,21 @@ pub mod tests {
         println!("{n}");
         assert!((0.35..0.7).contains(&n["seen_share"].as_f64().unwrap()) && n["beyond_share"].as_f64().unwrap() > 0.0 && n["worst_mm"].as_f64().unwrap() < 5.0);
         assert!(measure(&m, &thing, &m.level, &r, &Pose { t: [500.0, 0.0, 0.0], ..Pose::default() }).is_err());
+    }
+
+    #[test]
+    fn a_way_is_judged_by_where_it_came_to() {
+        let r = steps();
+        let m = scanned(&r, |_| 0.0);
+        let (thing, model) = (whole(&m), Thing::made(coarse(&r.spots(FINE), FINE), Vec::new(), None, Default::default()));
+        let few = few(&points(&m, &thing, &m.level));
+        let right = settle(&Surface::new(&r), &few, Pose::default(), 2.0);
+        // Both came to the right place, and the first one from a bad one.
+        let started = vec![Way { against: 0.06, hold: 0.0, ..right }, Way { against: 0.0, hold: 0.05, ..right }];
+        assert!(started[0].doubt().is_some());
+        let ways = judged(&Pair::new(&thing, &model), &m.level, &few, started);
+        println!("{ways:?}");
+        assert!(ways.len() == 1 && ways[0].doubt().is_none());
     }
 
     #[test]

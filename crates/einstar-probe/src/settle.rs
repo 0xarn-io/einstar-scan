@@ -130,7 +130,7 @@ impl Settled {
         if met == 0 {
             return "The scans have no surface in common, so all stay where they were".into();
         }
-        let who = if met == names.len() { format!("All {met} scans") } else { format!("{met} of {} scans", names.len()) };
+        let who = if names.len() == 2 { "Both scans".into() } else if met == names.len() { format!("All {met} scans") } else { format!("{met} of {} scans", names.len()) };
         let mut say = match (self.better, self.after < 0.3) {
             (true, true) => format!("{who} fit together well: {:.2} mm apart where they meet, {:.2} before.", self.after, self.before),
             (true, false) => format!("{who} fit together only roughly: {:.2} mm apart where they meet, {:.2} before.", self.after, self.before),

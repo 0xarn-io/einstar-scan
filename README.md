@@ -13,85 +13,127 @@
   <a href="#scan-in-five-steps">Scan in five steps</a> ·
   <a href="docs/guide.md">Guide</a> ·
   <a href="docs/agents.md">Agents</a> ·
+  <a href="docs/roadmap.md">What comes next</a> ·
   <a href="CHANGELOG.md">Changes</a>
 </p>
 
-![The window of Einstar Scan with a scanned object](docs/pictures/window.png)
+![Processing: the mesh of a scanned bracket](docs/pictures/processing.png)
 
-Einstar Scan runs the Shining3D Einstar, builds the model while you scan, and cleans up, measures and saves the
-result. It takes the place of Shining3D's own program, EXStar, and can open and write EXStar's projects.
+Einstar Scan runs the Shining3D Einstar, builds the model while you scan, and takes it from there to a clean mesh, to
+measures, and to a file for a 3D printer or CAD. It does not need Shining3D's own program, EXStar, but opens and writes
+its projects.
 
 > This is an independent project. It is not made, supported or approved by Shining3D, and it is not part of
 > SolidCraft, although its window is built from SolidCraft's open-source parts. "Einstar Scan" is a working title.
+>
+> It is young and changes every day. What is rough or missing is [listed below](#what-is-rough).
 
 ## What it can do
 
-- **Scan.** Live pictures and depth, and a 3D model that grows as you move. The buttons and the light on the scanner
-  work, too. Start, pause and go on, also with a saved scan.
-- **Guide you** without looking at the screen: short sounds and the scanner's light tell when it is lost, too near or
-  too far. Put the scanner down and the scan waits. Find Gaps shows where another pass would help.
-- **Keep its place.** It follows the shape of the object, and round stickers or printed numbered tags where shape is not
-  enough. It can print the tags itself; a ready sheet is [docs/tags-20mm.pdf](docs/tags-20mm.pdf).
-- **Improve.** Refine finds better places for all frames together and builds the model again, with finer or coarser
-  detail if you like. The last frames can be taken back.
-- **Scan both sides.** Scan an object, turn it over, scan it again, and make one scan of the two, without the table. When
-  it is not sure how they fit, it asks.
-- **Projects.** Put several scans together, like the components of an assembly. A project works on copies; your scans stay
-  as they are.
-- **Clean up.** Hide the table, cut parts away, measure.
-- **Make a mesh** with the detail you want, holes closed or not, smoothed or not, with fewer triangles, or closed for 3D
-  printing.
-- **Save** as PLY, STL, OBJ, ASC (plain points), GLB (with the colour photos on the surface) or 3MF (for printing).
-- **EXStar projects.** Open their frames as a scan, show the model EXStar made, or save a scan as a new project.
-- **Calibrate.** Check the scanner with ordinary pictures, or make a new calibration with its board or a printed sheet.
-- **Look the way you like.** 27 themes, dark and light.
+The window has three workspaces, one for each part of the work. What you need in each is in panels that you can dock,
+float, join as tabs or fold.
 
-What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
+### Scanning
+
+![Scanning: live pictures on the right, the model growing in the middle](docs/pictures/scanning.png)
+
+- **Watch it grow.** Live pictures, depth and a 3D model that grows as you move. The scanner's own buttons and light
+  work, too. Pause and go on whenever you like, also with a scan from another day.
+- **A coach.** Short sounds, the scanner's light and a line on the screen say when it is lost, too near or too far. Put
+  the scanner down and the scan waits. Find Gaps marks what was missed and says where to go over it again.
+- **Markers where shape is not enough.** Round stickers, or numbered tags that the program prints itself
+  ([a ready sheet](docs/tags-20mm.pdf)).
+- **Calibration.** Check the scanner with ordinary pictures, or make a new calibration with its board or a printed sheet.
+
+### Processing
+
+- **Points.** Refine finds better places for all frames together. Hide the table, cut with a lasso, rectangle, circle
+  or polygon, paint scraps away with a brush, and delete small loose pieces.
+- **Three types of mesh.** Open, as it was scanned; open and cleaned, with small holes filled and loose bits gone; or watertight, one closed
+  surface for printing.
+- **Mesh tools.** Choose by painting, drawing around or by area. Erase and fill, bridge, find and repair problems,
+  smooth, flatten, sharpen edges, more or fewer triangles, scale, a wall for an open surface, hollow for a closed one.
+- **Save** as STL, 3MF, OBJ, PLY, GLB with the colour photos on the surface, or plain points. Or press Open in
+  SolidCraft to go on in CAD, if you have it.
+
+### Inspection
+
+![Inspection: the scan in colours, by how far it is from the model it was made from](docs/pictures/inspection.png)
+
+- **Compare with a model** of how the thing should be: STL, OBJ, PLY or 3MF, and with SolidCraft installed also STEP and
+  SolidCraft's designs. Colours show how far off each place is, and a PDF report lists the worst places.
+- **Features and dimensions.** Find All looks for flat faces, holes and round posts by itself. Or choose plane, cylinder, sphere
+  or cone and press that place on the model. Dimensions between them have a tolerance and say right, wrong, or too close
+  for this scanner to tell.
+- **Measure** between two points, or cut across the model and save the outline as DXF. Look Inside hides half of the model
+  to show what is in it.
+
+### Projects
+
+Put several scans together in one project, like the parts of an assembly. Put in Place lays each of them where it belongs,
+by numbered tags, by stickers or by its surfaces, and shows them together. From three scans on, Fit All Together lays them
+on each other at once, so that small errors do not add up. Two scans of the same object, such as its two
+sides, can become one. Projects stay open as tabs at the top. EXStar's projects open as scans, and a scan can be saved as a
+new EXStar project. A whole project also fits into one file (`.escan`), to open on another computer, and
+[its format](docs/format.md) is written down for other programs.
+
+### The assistant, and other agents
+
+![The assistant: told to make the scan watertight, an agent does it and says what came out](docs/pictures/assistant.png)
+
+What the buttons do, an AI agent can do too, while you hold the scanner and watch: there are 113 commands for it. Write to
+one in the Assistant panel (Claude Code or another agent, under your own sign-in, or an API key of your own), or connect
+one over MCP or from a script. In the panel, its commands here ask you before the lights go on, before a file is written and
+before anything is replaced, unless you choose otherwise. [docs/agents.md](docs/agents.md) says how to set one up, what it
+has to ask first and what it can never do.
+
+And it can look the way you like: 27 themes, dark and light, or your own.
+
+The scan in these pictures is [made up](docs/pictures/README.md), and a small script stands in for the AI.
 
 ## Get it
 
-You need Windows 11 and a graphics card with Vulkan; only NVIDIA has been tried. Without one, scans cannot be made or
-refined. For scanning you need an Einstar. Saved scans open without it.
+You need Windows 11 and a separate graphics card with Vulkan; graphics built into the processor are not enough, and only
+NVIDIA has been tried. To scan you need an Einstar. Saved scans open without it.
 
 1. Download the zip from the newest of the [releases](../../releases) and unzip it into a folder of its own.
-2. Open `Start Einstar Scan.cmd`, or start `einstar-probe.exe --app`. The program is not signed, so Windows may ask
-   before it runs.
+2. Open `Start Einstar Scan.cmd`. The program is not signed, so Windows may ask before it runs.
 3. Once only: give the scanner Windows' general USB driver, WinUSB. [The guide](docs/guide.md#the-driver-once) says how,
    and how to go back to EXStar.
 
-To build it yourself, install [Rust](https://rustup.rs) 1.98 or newer and run `cargo build --release`. The program is
-then `target/release/einstar-probe.exe`.
+To build it yourself, install [Rust](https://rustup.rs) 1.98 or newer, run `cargo build --release`, and start
+`target/release/einstar-probe.exe --app`.
 
 ## Scan in five steps
 
 1. **Prepare.** Put the object on a table with some pattern, or with a few things around it. Round or flat objects need
    stickers or [printed tags](docs/tags-20mm.pdf), and nobody may move those during the scan.
-2. **Start.** Press Start. The lights go on: do not look into the scanner. Hold it 30 to 50 cm from the object.
+2. **Start.** Press New scan, then Start. The lights go on: do not look into the scanner. Hold it 30 to 50 cm from the
+   object.
 3. **Scan.** Press Scan and move slowly around the object, about a hand's width a second. Keep some of what is already
    scanned in view. If the scanner is lost, go back to a place it has seen and hold still.
 4. **Finish.** Pause. Find Gaps shows where another pass would help. Then press Stop, which switches the lights off.
 5. **Save.** Choose Processing with the large button at the left of the toolbar. Under Points, press Refine,
    hide the table and cut away what you do not want. Under Mesh, press Make Mesh, then Save.
 
-Every scan is saved while you make it. Delete asks first and moves a scan to the Recycle Bin. [The guide](docs/guide.md) has the details: your files,
-what the program does to the scanner, and the command line.
+Every scan is saved while you make it. [The guide](docs/guide.md) takes you through all of this slowly, from plugging in
+the scanner to a file for the printer or for CAD.
 
-## Agents and the assistant
+## What is rough
 
-Everything you can do with the buttons, an AI agent can do too, while you hold the scanner and watch. Connect Claude
-Code, Codex or another agent over MCP, or use the program from a script. How that works, what an agent has to ask first
-and what it can never do is in [docs/agents.md](docs/agents.md).
-
-There is also an assistant inside the window: open its panel, choose the agent (Claude Code or another one on this
-computer, under your own sign-in, or an API key of your own from Anthropic) and write to it. It works the program while
-you hold the scanner, and asks you in its panel before the lights go on and before anything is replaced, unless you
-choose "Do everything". Preferences, Assistant has its settings.
-
-## Not done yet
-
-- Solid models with exact faces (STEP).
-- An installer.
+- **Accuracy.** A handheld scanner like this is good to about 0.1 mm at best. Nothing here is a certified measurement.
+- **Graphics cards** of other makers than NVIDIA are not tried. Where the card has little free memory, the model gets coarser.
+  Large things need a coarser detail from the start.
+- **Cuts** can be undone, but not redone. A scan saved for EXStar does not take its cuts along.
+- **A full disk.** If the last frame or cut cannot be written, the window does not say so yet, and a project file made
+  afterwards can lack it. So do not keep a `.escan` file as the only copy of a scan.
+- **STEP** files can be compared with, but not made: a scan does not become a solid with exact faces here.
+- **Setting up** the driver is done by hand. There is no installer.
+- **Agents.** Of those the panel knows, only Claude Code has been tried.
 - Linux and macOS are not tried.
+
+What is being worked on is in [docs/roadmap.md](docs/roadmap.md), and what changed in each version in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## What is in this repository
 
@@ -101,7 +143,7 @@ choose "Do everything". Preferences, Assistant has its settings.
 | `crates/einstar-app` | The window |
 | `exstar-files` | Reads and writes EXStar projects; also usable alone. It describes the file format |
 | `skills` | What an AI agent reads about scanning; also built into the program |
-| `docs` | The guide, the page about agents, and the sheet of tags |
+| `docs` | The guide, the page about agents, the roadmap, the sheet of tags, and the pictures |
 | `tools` | Makes the releases and runs the checks |
 | `vendor/solidcraft` | Parts of SolidCraft, egui and winit |
 

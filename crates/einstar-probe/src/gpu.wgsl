@@ -10,9 +10,13 @@ struct Params {
     dx: i32,
     dy: i32,
     first: u32,
+    /// Depth that may be further off than this gets a mark; 0 marks none.
+    sure: f32,
 }
 
 const NONE: f32 = -1e6;
+const UNKNOWN: f32 = 1e6;
+const UNSURE: f32 = 1e4; // added to a disparity as its mark, as in depth.rs
 const OUTSIDE: u32 = 255u; // the cost of candidates beyond n: never chosen
 const VALID: u32 = 0x80000000u;
 
@@ -223,8 +227,12 @@ fn pick(@builtin(global_invocation_id) id: vec3<u32>) {
     disparity[pixel] = f32(params.d_min + i) + sub;
 }
 
-const R: i32 = 5;
-const SIDE: i32 = 2 * R + 1;
+/// The first look at a pixel takes a square of 11 x 11 around it, the second one of 15 x 15
+/// whose pixels count less the further out they are (see `Look` in depth.rs).
+const FIRST: i32 = 5;
+const SECOND: i32 = 7;
+const MOST: i32 = (2 * SECOND + 1) * (2 * SECOND + 1);
+const SPREAD: f32 = 3.2;
 
 @compute @workgroup_size(8, 8)
 fn refine(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -232,27 +240,46 @@ fn refine(@builtin(global_invocation_id) id: vec3<u32>) {
     let coarse = disparity[at];
     refined[at] = coarse;
     if coarse != NONE {
-        refined[at] = refine_at(i32(id.x), i32(id.y), coarse);
+        refined[at] = refine_at(i32(id.x), i32(id.y), coarse, false).x;
     }
 }
 
-fn refine_at(x: i32, y: i32, coarse: f32) -> f32 {
-    if x < R || y < R || x + R >= i32(W) || y + R >= i32(H) {
-        return coarse;
+/// The second look, from what the first one found. The result is in `disparity`.
+@compute @workgroup_size(8, 8)
+fn refine_again(@builtin(global_invocation_id) id: vec3<u32>) {
+    let at = id.y * W + id.x;
+    let found = refined[at];
+    disparity[at] = found;
+    if found != NONE {
+        let better = refine_at(i32(id.x), i32(id.y), found, true);
+        disparity[at] = select(better.x + UNSURE, better.x, params.sure == 0.0 || better.y <= params.sure);
     }
-    var near: array<vec3<f32>, SIDE * SIDE>;
+}
+
+/// The disparity, and how far off it may be as the pixels around it have it.
+fn refine_at(x: i32, y: i32, coarse: f32, again: bool) -> vec2<f32> {
+    let reach = select(FIRST, SECOND, again);
+    if x < reach || y < reach || x + reach >= i32(W) || y + reach >= i32(H) {
+        return vec2(coarse, UNKNOWN);
+    }
+    var near: array<vec4<f32>, MOST>; // i, j, left, how much it counts
     var n = 0;
     var s = vec3(0.0); // i, j, d
     var ss = vec3(0.0); // ii, ij, jj
     var sd = vec2(0.0); // id, jd
-    for (var j = -R; j <= R; j++) {
-        for (var i = -R; i <= R; i++) {
+    for (var j = -reach; j <= reach; j++) {
+        for (var i = -reach; i <= reach; i++) {
             let k = (y + j) * i32(W) + x + i;
-            let d = disparity[k] - coarse;
+            var d = 0.0;
+            if again {
+                d = refined[k] - coarse;
+            } else {
+                d = disparity[k] - coarse;
+            }
             let l = images[k];
             let p = vec2(f32(i), f32(j));
             if abs(d) < 1.0 + 0.8 * max(abs(p.x), abs(p.y)) && l >= 0.0 {
-                near[n] = vec3(p, l);
+                near[n] = vec4(p, l, select(1.0, exp(-dot(p, p) / (2.0 * SPREAD * SPREAD)), again));
                 n += 1;
                 s += vec3(p, d);
                 ss += vec3(p.x * p.x, p.x * p.y, p.y * p.y);
@@ -260,24 +287,25 @@ fn refine_at(x: i32, y: i32, coarse: f32) -> f32 {
             }
         }
     }
-    if n < SIDE * SIDE / 3 {
-        return coarse;
+    if n < (2 * reach + 1) * (2 * reach + 1) / 3 {
+        return vec2(coarse, UNKNOWN);
     }
     let c = f32(n);
     let q = ss - vec3(s.x * s.x, s.x * s.y, s.y * s.y) / c;
     let e = sd - s.xy * s.z / c;
     let plane = q.x * q.z - q.y * q.y;
     if plane < 1.0 {
-        return coarse;
+        return vec2(coarse, UNKNOWN);
     }
     let g = vec2(e.x * q.z - e.y * q.y, e.y * q.x - e.x * q.y) / plane;
     let start = coarse + (s.z - g.x * s.x - g.y * s.y) / c;
     var d = start;
     for (var round = 0; round < 4; round++) {
+        var used = 0;
         var m = 0.0;
         var a = vec3(0.0); // l, r, g
         var b = vec3(0.0); // rr, rg, gg
-        var h = vec2(0.0); // lr, lg
+        var h = vec3(0.0); // lr, lg, ll
         for (var t = 0; t < n; t++) {
             let p = near[t];
             let xr = f32(x) + p.x - (d + dot(g, p.xy));
@@ -291,37 +319,45 @@ fn refine_at(x: i32, y: i32, coarse: f32) -> f32 {
             if any(r < vec4(0.0)) {
                 continue;
             }
-            let v = mix(r.y, r.z, f);
-            let slope = mix(r.z - r.x, r.w - r.y, f) / 2.0;
-            m += 1.0;
-            a += vec3(p.z, v, slope);
-            b += vec3(v * v, v * slope, slope * slope);
-            h += p.z * vec2(v, slope);
+            // A curve through the four pixels: a straight line between two of them blurs, more so
+            // halfway, and pulls the result towards whole pixels.
+            let c1 = (r.z - r.x) / 2.0;
+            let c2 = r.x - 2.5 * r.y + 2.0 * r.z - r.w / 2.0;
+            let c3 = 1.5 * (r.y - r.z) + (r.w - r.x) / 2.0;
+            let v = ((c3 * f + c2) * f + c1) * f + r.y;
+            let slope = (3.0 * c3 * f + 2.0 * c2) * f + c1;
+            used += 1;
+            m += p.w;
+            a += p.w * vec3(p.z, v, slope);
+            b += p.w * vec3(v * v, v * slope, slope * slope);
+            h += p.w * p.z * vec3(v, slope, p.z);
         }
-        if m < c * 0.8 {
-            return coarse;
+        if f32(used) < c * 0.8 {
+            return vec2(coarse, UNKNOWN);
         }
         let rr = b.x - a.y * a.y / m;
         let rg = b.y - a.y * a.z / m;
         let gg = b.z - a.z * a.z / m;
         let lr = h.x - a.x * a.y / m;
         let lg = h.y - a.x * a.z / m;
+        let ll = h.z - a.x * a.x / m;
         let det = rr * gg - rg * rg;
         if det <= 0.0 || gg < m {
-            return coarse;
+            return vec2(coarse, UNKNOWN);
         }
         let gain = (lr * gg - lg * rg) / det;
         if gain < 0.2 {
-            return coarse;
+            return vec2(coarse, UNKNOWN);
         }
-        let shift = clamp(-(lg * rr - lr * rg) / det / gain, -0.5, 0.5);
+        let moved = -(lg * rr - lr * rg) / det / gain;
+        let shift = clamp(moved, -0.5, 0.5);
         d += shift;
         if abs(d - start) > 1.0 {
-            return coarse;
+            return vec2(coarse, UNKNOWN);
         }
-        if abs(shift) < 0.01 {
-            return d;
+        if abs(shift) < 0.02 {
+            return vec2(d, sqrt(max(ll - gain * lr + gain * moved * lg, 0.0) / max(m - 3.0, 1.0) * rr / det) / gain);
         }
     }
-    return coarse;
+    return vec2(coarse, UNKNOWN);
 }
