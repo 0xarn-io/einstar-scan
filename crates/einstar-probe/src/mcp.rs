@@ -79,18 +79,21 @@ fn found(all: &[Value], query: &str, limit: usize) -> Value {
         let short: Vec<_> = all.iter().map(|c| json!({ "id": c["id"], "doc": c["doc"], "mark": c["mark"], "confirm": c["confirm"] })).collect();
         return json!({ "commands": short });
     }
-    let words: Vec<String> = query.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1).map(String::from).collect();
+    // "holes" finds hole, and "hole" holes.
+    let words: Vec<String> =
+        query.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1).map(|w| if w.len() > 3 { w.trim_end_matches('s') } else { w }.to_string()).collect();
+    let of = |v: &Value| v.as_str().unwrap_or_default().to_lowercase();
+    let texts: Vec<[String; 4]> = all.iter().map(|c| [of(&c["id"]), of(&c["label"]), of(&c["doc"]), c["params"]["properties"].to_string().to_lowercase()]).collect();
+    // A word few commands have says more than one that many have: "stl" more than "save" or "file".
+    let rare: Vec<usize> = words.iter().map(|w| all.len() / texts.iter().filter(|t| t.iter().any(|s| s.contains(w.as_str()))).count().max(1)).collect();
     let mut ranked: Vec<(usize, &Value)> = all
         .iter()
-        .map(|c| {
-            let of = |v: &Value| v.as_str().unwrap_or_default().to_lowercase();
-            let (id, label, doc, params) = (of(&c["id"]), of(&c["label"]), of(&c["doc"]), c["params"]["properties"].to_string().to_lowercase());
-            // "holes" finds hole, and "hole" holes.
-            let score = words.iter().map(|w| {
-                let w = if w.len() > 3 { w.trim_end_matches('s') } else { w };
-                let said = 6 * usize::from(id.contains(w)) + 4 * usize::from(label.contains(w)) + 2 * usize::from(doc.contains(w));
+        .zip(&texts)
+        .map(|(c, [id, label, doc, params])| {
+            let score = words.iter().zip(&rare).map(|(w, rare)| {
+                let said = 6 * usize::from(id.contains(w.as_str())) + 4 * usize::from(label.contains(w.as_str())) + 2 * usize::from(doc.contains(w.as_str()));
                 // A setting can be named like something else, as "light" smoothing.
-                if said > 0 { said } else { usize::from(params.contains(w)) }
+                rare.max(&1) * if said > 0 { said } else { usize::from(params.contains(w.as_str())) }
             });
             (score.sum(), c)
         })

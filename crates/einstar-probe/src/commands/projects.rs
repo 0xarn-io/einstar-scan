@@ -17,16 +17,16 @@ const NO_PROJECT: &str = "This project is not there";
 const NO_PROJECT_HINT: &str = "project.list gives the names";
 
 /// The folder of the scan asked for.
-fn scan(env: &Env, p: &Value) -> Result<PathBuf, Refusal> {
+pub(super) fn scan(env: &Env, p: &Value) -> Result<PathBuf, Refusal> {
     frames::find(env.scans, p["name"].as_str().unwrap_or_default()).ok_or_else(|| Refusal { kind: Kind::Missing, why: NO_SCAN.into(), hint: NO_SCAN_HINT.into() })
 }
 
 /// The folder of a project.
-fn folder(scans: &Path, name: &str) -> Result<PathBuf, Refusal> {
+pub(super) fn folder(scans: &Path, name: &str) -> Result<PathBuf, Refusal> {
     project::find(scans, name).ok_or_else(|| Refusal { kind: Kind::Missing, why: NO_PROJECT.into(), hint: NO_PROJECT_HINT.into() })
 }
 
-fn last(dir: &Path) -> String {
+pub(super) fn last(dir: &Path) -> String {
     dir.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
@@ -42,7 +42,7 @@ fn title(p: &Value) -> Result<Option<String>, Refusal> {
 
 /// Folders only go while nobody works on any scan: two can be in use at once, and the work
 /// would find nothing where its scan was.
-fn resting(env: &Env) -> Result<(), Refusal> {
+pub(super) fn resting(env: &Env) -> Result<(), Refusal> {
     let j = &env.shared.lock().joining;
     if j.on {
         return no(Kind::Conflict, "Scanning is on. Pause first", "scan.pause");
@@ -53,7 +53,7 @@ fn resting(env: &Env) -> Result<(), Refusal> {
 /// Leaves the scan that is open for an empty one in this project, or in none. The thread that
 /// has its files open lets go of them then. Returns which start that is, to see later whether
 /// something else was begun.
-fn clear(env: &Env, project: Option<String>) -> Result<u64, Refusal> {
+pub(super) fn clear(env: &Env, project: Option<String>) -> Result<u64, Refusal> {
     kept(env)?;
     let mut done = Ok(0);
     env.shared.update(|s| {
@@ -69,7 +69,7 @@ fn clear(env: &Env, project: Option<String>) -> Result<u64, Refusal> {
 }
 
 /// Waits until the thread that owns the scan has written down what was cut last.
-fn kept(env: &Env) -> Result<(), Refusal> {
+pub(super) fn kept(env: &Env) -> Result<(), Refusal> {
     let begun = Instant::now();
     let mut s = env.shared.lock();
     while s.joining.saved.is_some() && s.joining.kept != s.joining.finish {
@@ -90,7 +90,7 @@ fn reopen(env: &Env, dir: PathBuf, start: u64) {
 }
 
 /// Opens a scan, if it is still as it has to be for that.
-fn open(env: &Env, dir: PathBuf, still: impl Fn(&Joining) -> bool) -> Result<(), Refusal> {
+pub(super) fn open(env: &Env, dir: PathBuf, still: impl Fn(&Joining) -> bool) -> Result<(), Refusal> {
     let project = project::of(&project::name_of(env.scans, &dir));
     let mut done = Ok(());
     env.shared.update(|s| {
@@ -105,7 +105,7 @@ fn open(env: &Env, dir: PathBuf, still: impl Fn(&Joining) -> bool) -> Result<(),
     done
 }
 
-fn changed(env: &Env) {
+pub(super) fn changed(env: &Env) {
     env.shared.update(|s| s.listed += 1);
 }
 
@@ -343,7 +343,7 @@ fn only_here(scans: &Path, dir: &Path) -> usize {
     project::scans_in(dir).iter().filter(|e| project::outside(scans, &dir.join(&e.folder)).is_none()).count()
 }
 
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     match bytes.div_ceil(1_000_000) {
         mb if mb < 1000 => format!("{mb} MB"),
         mb => format!("{:.1} GB", mb as f64 / 1000.0),

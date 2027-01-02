@@ -35,6 +35,9 @@ those marked with *b*; when one step is refused, none of it is done.
 | `project.close` | changes | Leaves the open project; new scans are on their own then |
 | `project.rename` | changes | Gives a project another title |
 | `project.delete` | overwrites | Puts a project with all its scans into the Recycle Bin; `scans` and `bytes` as `project.list` gives them |
+| `project.save_file` | files | Saves a project, or a scan in none, as one file (`.escan`); without `project` or `scan` the open one. `overwrite` needs `confirm: true` |
+| `project.open_file` | files | Unpacks such a file beside the other scans and opens it, or opens what is here of it already (`new` is false then; `again` makes a second one); then wait for ready |
+| `project.file_info` | reads | What is in such a file, without opening it |
 | `exstar.open` *b* | files | Makes a new scan from an EXStar project and opens it, or a project of one with several scans; then wait for ready |
 | `exstar.show` *b* | changes | Shows the finished model EXStar made of a project, to look at, measure and export |
 | `exstar.save` *b* | files | Saves the scan, or with `whole_project` all scans in place, as a new EXStar project in a new folder; then wait for ready |
@@ -45,7 +48,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.join` *b* | files | Makes one new scan of two and opens it, without the table; then wait for ready |
 | `scan.back` *b* | overwrites | Takes the last frames out for good |
 | `scan.refine` *b* | overwrites | Better places for all frames, then wait for ready |
-| `scan.cancel` *b* | changes | Stops opening, joining two scans, refining, taking back, making a mesh, repairing, erasing, smoothing or dividing on it, comparing or saving for EXStar |
+| `scan.cancel` *b* | changes | Stops opening, joining two scans, refining, taking back, making a mesh, repairing, erasing, smoothing or dividing on it, comparing, saving or opening a project file, or saving for EXStar |
 | `window.workspace` *b* | changes | Shows Scanning (scanner and points), Processing (from the points to the saved mesh) or Inspection (looking and measuring). Only Scanning while scanning is on |
 | `model.result` *b* | changes | Shows points, a quick surface, or the mesh |
 | `model.mesh` *b* | changes | Makes the finished mesh, with its own detail, holes, smoothing, number of triangles, closed for printing; then wait for ready |
@@ -76,6 +79,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `mesh.thicken` *b* | changes | Makes an open surface a solid wall of `mm`, behind it or `outwards`; whole pieces only. `crossing` above 0: the wall runs through itself in narrow bends |
 | `mesh.hollow` *b* | changes | Leaves a wall of `mm` of a closed mesh. There is no opening in it: a print in resin or powder needs one |
 | `mesh.turn_over` *b* | changes | Lets the surface face the other way |
+| `mesh.scale` *b* | changes | The whole mesh larger or smaller: `percent`, `xyz_percent`, or `to_mm` for its length `along` x, y, z or the longest. The points keep their size |
 | `mesh.undo` *b*, `mesh.redo` *b* | changes | Takes back or does again one edit of the mesh, `steps` of them or `all`; kept with the scan |
 | `model.check` | reads | Size, surface, volume if closed, how well seen, open edges |
 | `model.measure` | reads | Distance between two points |

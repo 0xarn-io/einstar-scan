@@ -381,6 +381,27 @@ mod tests {
         let text = String::from_utf8(std::fs::read(saved["file"].as_str().unwrap()).unwrap()).unwrap();
         assert!(text.contains("\"Gap\",\"distance\",\"Plane 1 / Plane 2\",mm,0,-0.3,0.3,0,") && text.contains("\"'=Top, \"\"flat\"\"\"") && text.contains("Not a certified"), "{text}");
 
+        // The same on a page: every row as wide as its head, and only signs a PDF can show.
+        let level = rig.shared.lock().joining.model.as_ref().unwrap().level;
+        let kept = rig.shared.lock().joining.inspect.clone();
+        let tables = kept.tables(&level);
+        assert_eq!(tables.iter().map(|t| (t.title.as_str(), t.rows.len())).collect::<Vec<_>>(), [("Dimensions", 2), ("Shapes", 2)]);
+        for t in &tables {
+            assert!(t.rows.iter().all(|r| r.0.len() == t.head.len()), "{t:?}");
+            assert!(t.rows.iter().flat_map(|r| &r.0).chain(&t.head).chain([&t.title, &t.note]).all(|c| !c.is_empty() && c.chars().all(|c| (' '..='~').contains(&c) || ('\u{a0}'..='\u{ff}').contains(&c))), "{t:?}");
+        }
+        let (gap, flat) = (&tables[0].rows[0], &tables[0].rows[1]);
+        assert!(gap.0[..4] == ["Gap", "Distance", "Plane 1, Plane 2", "0.00 ±0.30 mm"] && gap.0[5..] == ["+0.00 mm"] && gap.1 == Some(true), "{gap:?}");
+        assert!(flat.0[3] == "at most 0.20 mm" && flat.0[5] == "-" && flat.1 == Some(true) && tables[0].note.contains("too large"), "{flat:?}");
+        run("dimension.change", json!({ "id": 3, "nominal": 0.5, "plus": 0.3, "minus": 0.1, "name": "Gap" })).unwrap();
+        let kept = rig.shared.lock().joining.inspect.clone();
+        let gap = &kept.tables(&level)[0].rows[0];
+        assert!(gap.0[3] == "0.50 +0.30 -0.10 mm" && gap.0[5..] == ["-0.50 mm"] && gap.1 == Some(false), "{gap:?}");
+        run("dimension.change", json!({ "id": 3, "nominal": 0, "plus": 0.05, "minus": 0.05 })).unwrap();
+        let kept = rig.shared.lock().joining.inspect.clone();
+        let table = &kept.tables(&level)[0];
+        assert!(table.rows[0].1.is_none() && table.note.ends_with("Gap: too close to the limit to tell."), "{table:?}");
+
         assert_eq!(run("dimension.delete", json!({ "ids": [3, 4] })).unwrap()["left"], 0);
         run("shape.delete", json!({ "ids": [1, 2] })).unwrap();
         assert!(rig.seen()["scan"]["inspect"].is_null());

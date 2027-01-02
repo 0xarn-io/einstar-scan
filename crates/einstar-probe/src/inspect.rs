@@ -51,6 +51,19 @@ pub struct Dimension {
     pub wanted: Option<Wanted>,
 }
 
+/// A table for a page, each cell as it is to be read, with its unit.
+#[allow(dead_code, reason = "the report does not print them yet")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Table {
+    pub title: String,
+    pub head: Vec<String>,
+    /// With whether it is as it should be, which the page says in a column of its own. None
+    /// where that was not asked, or cannot be told.
+    pub rows: Vec<(Vec<String>, Option<bool>)>,
+    /// To be read with it.
+    pub note: String,
+}
+
 /// All that is measured on a scan.
 #[derive(Clone, Default)]
 pub struct Kept {
@@ -203,6 +216,76 @@ impl Kept {
         }
         out += &format!("\r\n{}\r\n{}\r\n", cell(&format!("Scan: {scan}")), cell("Measured with a handheld scanner, good to about 0.1 mm at best. Not a certified measurement."));
         out.into_bytes()
+    }
+
+    /// The same for a page to print: the dimensions, and the shapes they are of. Without what
+    /// there is none of. Only signs that the fonts of a PDF have.
+    #[allow(dead_code, reason = "the report does not print them yet")]
+    pub fn tables(&self, level: &Pose) -> Vec<Table> {
+        let first = |word: &str| word.chars().take(1).flat_map(char::to_uppercase).chain(word.chars().skip(1)).collect::<String>();
+        let heads = |all: &[&str]| all.iter().map(|h| h.to_string()).collect::<Vec<_>>();
+        let plus = |v: f64| format!("{:+.2}", v + 0.0);
+        let mut out = Vec::new();
+        if !self.dimensions.is_empty() {
+            // What the verdict alone leaves open is told under the table.
+            let (mut form, mut open) = (false, String::new());
+            let rows = self.dimensions.iter().map(|d| {
+                let unit = if d.what == What::Angle { "°" } else { " mm" };
+                let of: Vec<&str> = d.of.iter().filter_map(|id| self.shapes.iter().find(|s| s.id == *id)).map(|s| s.name.as_str()).collect();
+                let one_limit = d.what.form();
+                form |= one_limit;
+                let should = d.wanted.map_or("-".into(), |w| match w.limits {
+                    [_, high] if one_limit => format!("at most {high:.2}{unit}"),
+                    [low, high] if low == -high => format!("{:.2} ±{high:.2}{unit}", w.nominal),
+                    [low, high] => format!("{:.2} {} {}{unit}", w.nominal, plus(high), plus(low)),
+                });
+                let (found, off, right) = match self.measure(d, level) {
+                    Err(why) => {
+                        open += &format!(" {}: {why}.", d.name);
+                        ("-".into(), "-".into(), None)
+                    }
+                    Ok(m) => {
+                        let right = d.wanted.and_then(|w| match m.against(&w) {
+                            dims::Verdict::Right => Some(true),
+                            dims::Verdict::Wrong => Some(false),
+                            _ => {
+                                open += &format!(" {}: too close to the limit to tell.", d.name);
+                                None
+                            }
+                        });
+                        (format!("{:.2} ±{:.2}{unit}", m.value, m.sure), d.wanted.filter(|_| !one_limit).map_or("-".into(), |w| format!("{}{unit}", plus(m.value - w.nominal))), right)
+                    }
+                };
+                (vec![d.name.clone(), first(d.what.name()), of.join(", "), should, found, off], right)
+            }).collect();
+            let more = if form { " Flatness, roundness and cylindricity hold some of the scanner's own scatter, so they come out a little too large." } else { "" };
+            out.push(Table {
+                title: "Dimensions".into(), head: heads(&["Name", "What", "Of", "Should be", "Measured", "Off"]), rows,
+                note: format!("Measured with a handheld scanner, good to about 0.1 mm at best. Not a certified measurement.{more}{open}"),
+            });
+        }
+        if !self.shapes.is_empty() {
+            let rows = self.shapes.iter().map(|s| {
+                let mut row = vec![s.name.clone(), first(s.kind.name())];
+                match s.fitted(level) {
+                    Err(why) => row.extend([why.to_string(), "-".into(), "-".into(), "-".into()]),
+                    Ok(f) => {
+                        let size = if s.kind == Kind::Plane { format!("{:.1} × {:.1} mm", f.size[0], f.size[1]) } else { format!("Ø {:.2} ±{:.2} mm", 2.0 * f.form.radius, f.sure) };
+                        if f.form.hollow {
+                            row[1] += ", hollow";
+                        }
+                        let seen = if s.kind == Kind::Plane { "-".into() } else { format!("{:.0} %", 100.0 * f.seen) };
+                        row.extend([size, f.points.to_string(), format!("{:.2} mm", f.scatter), seen]);
+                    }
+                }
+                (row, None)
+            }).collect();
+            out.push(Table {
+                title: "Shapes".into(), head: heads(&["Name", "Kind", "Size", "Points", "Scatter", "Seen"]), rows,
+                note: "Scatter: how far the points lie from the shape, as a mean square. Seen: the share of the way round, or of the whole ball, that was scanned.".into(),
+            });
+        }
+        out
     }
 
     /// What was kept with the scan in this folder. Nothing when there is no such file. One that

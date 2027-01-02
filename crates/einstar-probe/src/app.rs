@@ -27,7 +27,7 @@ static LOST: AtomicBool = AtomicBool::new(false);
 /// Where the window's settings are kept, beside the scans.
 const KEPT: &str = "settings.json";
 /// What a saved scan looks like, for the list of them.
-const PICTURE: &str = "picture.png";
+pub const PICTURE: &str = "picture.png";
 /// The program is to start again once it has ended.
 static AGAIN: AtomicBool = AtomicBool::new(false);
 

@@ -133,11 +133,23 @@ impl Shape {
         if let Some(why) = &self.lost {
             return why.clone();
         }
+        // A diameter from a narrow strip of the wall says little, so that comes before the rest.
+        match self.seen.filter(|s| *s < 180.0) {
+            _ if self.kind == 0 => format!("scatter {:.2} mm", self.scatter),
+            Some(s) => format!("±{:.2} mm, {s:.0}° seen", self.sure),
+            None => format!("±{:.2} mm, scatter {:.2}", self.sure, self.scatter),
+        }
+    }
+
+    /// All of it, for who rests on the row.
+    fn full(&self) -> String {
+        if let Some(why) = &self.lost {
+            return why.clone();
+        }
         let hole = if self.hollow { "Hole, " } else { "" };
-        // A diameter from a narrow strip of the wall says little.
         let seen = self.seen.filter(|s| *s < 180.0).map_or(String::new(), |s| format!(", only {s:.0}° of it seen"));
         let sure = if self.kind == 0 { String::new() } else { format!("±{:.2} mm, ", self.sure) };
-        format!("{hole}{sure}points scatter {:.2} mm{seen}", self.scatter)
+        format!("{hole}{sure}points scatter {:.2} mm{seen}. {} points", self.scatter, self.points)
     }
 
     /// What can be measured of it alone: the program's word and ours.
@@ -210,16 +222,27 @@ impl Dimension {
             return why.clone();
         }
         let word = match self.verdict.as_str() {
+            "right" => "Right",
+            "wrong" => "Wrong",
+            "" => return format!("±{:.2}{}", self.sure, self.unit),
+            _ => "Unsure",
+        };
+        self.wanted.map_or(word.into(), |w| format!("{word}: {}", limits(w)))
+    }
+
+    /// All of it, for who rests on the row.
+    fn full(&self) -> String {
+        if let Some(why) = &self.lost {
+            return why.clone();
+        }
+        let word = match self.verdict.as_str() {
             "right" => "Within the tolerance",
             "wrong" => "Out of the tolerance",
-            "" => return format!("±{:.2}{}", self.sure, self.unit),
-            _ => "Too close to the limit to tell",
+            "" => "Without a tolerance",
+            _ => "Too close to the limit for this scanner to tell",
         };
-        match self.wanted {
-            Some((n, [low, high])) if n == 0.0 && low == 0.0 => format!("{word}: up to {high:.2}"),
-            Some((n, [low, high])) => format!("{word}: {n:.2} {high:+.2} {low:+.2}"),
-            None => word.into(),
-        }
+        let asked = self.wanted.map_or(String::new(), |w| format!(", {}", limits(w)));
+        format!("{word}{asked}. Measured {:.2} ±{:.2}{}", self.value, self.sure, self.unit)
     }
 
     fn color(&self, t: &Tokens) -> Option<Color32> {
@@ -230,6 +253,15 @@ impl Dimension {
             "" => None,
             _ => Some(t.warning),
         }
+    }
+}
+
+/// What it should be, with how much more and less it may be.
+fn limits((nominal, [low, high]): (f64, [f64; 2])) -> String {
+    match () {
+        () if nominal == 0.0 && low == 0.0 => format!("up to {high:.2}"),
+        () if low == -high => format!("{nominal:.2} ±{high:.2}"),
+        () => format!("{nominal:.2} {high:+.2} {low:+.2}"),
     }
 }
 
@@ -355,7 +387,7 @@ impl Features {
         ui.add_space(t.space_6);
         ui_kit::section_heading(ui, "Shapes");
         for s in &now.shapes {
-            if row(ui, self.chosen.contains(&s.id), None, &s.name, &s.about(), &s.said()).backing_on_hover_text(format!("{} points. Press one or two to measure them", s.points)).clicked() {
+            if row(ui, self.chosen.contains(&s.id), None, &s.name, &s.about(), &s.said()).backing_on_hover_text(format!("{}. Press one or two to measure them", s.full())).clicked() {
                 self.choose(s.id);
             }
         }
@@ -364,7 +396,7 @@ impl Features {
             ui.add_space(t.space_6);
             ui_kit::section_heading(ui, "Dimensions");
             for d in &now.dimensions {
-                if row(ui, self.dimension == Some(d.id), d.color(&t), &d.name, &d.about(), &d.said()).clicked() {
+                if row(ui, self.dimension == Some(d.id), d.color(&t), &d.name, &d.about(), &d.said()).backing_on_hover_text(d.full()).clicked() {
                     (self.dimension, self.chosen) = (Some(d.id).filter(|_| self.dimension != Some(d.id)), Vec::new());
                 }
             }
@@ -522,8 +554,10 @@ pub mod tests {
         let now = Inspect::read(&told()).unwrap();
         assert_eq!((now.shapes.len(), now.dimensions.len(), now.current), (3, 1, true));
         assert_eq!((now.shapes[0].said(), now.shapes[1].said(), now.shapes[2].said()), ("60 × 40 mm".into(), "Ø 8.02 mm".into(), "not found".into()));
-        assert_eq!(now.shapes[1].about(), "Hole, ±0.10 mm, points scatter 0.05 mm, only 120° of it seen");
-        assert_eq!((now.dimensions[0].said(), now.dimensions[0].about()), ("8.02 mm".into(), "Within the tolerance: 8.00 +0.30 -0.30".into()));
+        assert_eq!((now.shapes[0].about(), now.shapes[1].about()), ("scatter 0.04 mm".into(), "±0.10 mm, 120° seen".into()));
+        assert_eq!(now.shapes[1].full(), "Hole, ±0.10 mm, points scatter 0.05 mm, only 120° of it seen. 300 points");
+        assert_eq!(now.dimensions[0].full(), "Within the tolerance, 8.00 ±0.30. Measured 8.02 ±0.10 mm");
+        assert_eq!((now.dimensions[0].said(), now.dimensions[0].about()), ("8.02 mm".into(), "Right: 8.00 ±0.30".into()));
         assert!(Inspect::read(&Value::Null).is_none());
     }
 

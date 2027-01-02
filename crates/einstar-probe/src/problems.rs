@@ -632,8 +632,10 @@ pub mod tests {
         }
         let small = mesh.triangles.len() as u32 - 300;
         let w = work(mesh, None);
+        // With threads of its own: those of all would wait here for the other tests.
+        let own = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let begun = std::time::Instant::now();
-        let pairs = w.crossed(&w.slots().collect::<Vec<_>>(), |_| true);
+        let pairs = own.install(|| w.crossed(&w.slots().collect::<Vec<_>>(), |_| true));
         let took = begun.elapsed();
         println!("{} pairs in {took:.1?}", pairs.len());
         // The same as each against each.
@@ -642,8 +644,7 @@ pub mod tests {
         let (w, all) = (&w, &all);
         let mut slow: Vec<(u32, u32)> = all[small as usize..].par_iter().flat_map_iter(|&n| all[..n as usize].iter().filter(move |&&m| meets(w.span(n), w.span(m)) && crossing(w, n, m)).map(move |&m| (m, n)).collect::<Vec<_>>()).collect();
         slow.sort_unstable();
-        // Each against each would take minutes. The limit is wide: a machine that builds and tests at once is several times slower.
-        assert!(pairs.len() > 50 && pairs == slow && took.as_secs() < 60);
+        assert!(pairs.len() > 50 && pairs == slow && took.as_secs() < 5);
         assert!(w.crossed(all, |n| n >= small + 2).is_empty());
     }
 

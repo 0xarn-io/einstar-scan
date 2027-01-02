@@ -20,16 +20,21 @@ use crate::frames::{self, Notes, Recording};
 use crate::{history, inspect};
 use crate::track::Pose;
 
-const FILE: &str = "project.json";
+pub const FILE: &str = "project.json";
 /// What a person calls a scan. It lies with the scan, so that it goes along when that moves.
-const TITLE: &str = "title.json";
+pub const TITLE: &str = "title.json";
 /// All that the program itself writes into the folder of a scan. Nothing else is deleted.
 const OURS: [&str; 16] = ["frames.bin", "frames.part", "frames.bin.part", "scan.json", "scan.json.new", "mesh.bin", "mesh.bin.new", history::FILE, "picture.png", TITLE, "title.json.new", "look.bin", "look.bin.new", inspect::FILES[0], inspect::FILES[1], inspect::FILES[2]];
 const PROJECTS_OWN: [&str; 3] = [FILE, "project.json.new", "project.json.bad"];
+/// Whether the program itself may call a file so, in the folder of a project or of a scan.
+pub fn own(name: &str) -> bool {
+    OURS.iter().chain(&PROJECTS_OWN).any(|own| own.eq_ignore_ascii_case(name))
+}
+
 /// What is being deleted is called so while it is looked at, and is no scan then.
 const GOING: &str = ".deleted ";
-/// One that is being copied.
-const COPYING: &str = ".copying ";
+/// One that is being copied, or a project that is being unpacked.
+pub const COPYING: &str = ".copying ";
 /// The scan that was open is let go of within this time.
 const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 5000 });
 
@@ -208,7 +213,7 @@ pub fn latest(dir: &Path) -> Option<PathBuf> {
 }
 
 /// What the file says. Without one there is nothing to say; one that is damaged is an error.
-fn read(dir: &Path) -> Result<Value, String> {
+pub fn read(dir: &Path) -> Result<Value, String> {
     let file = dir.join(FILE);
     match std::fs::read(&file) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(json!({})),
@@ -218,7 +223,7 @@ fn read(dir: &Path) -> Result<Value, String> {
 }
 
 /// Changes what the file says. What is not known here stays in it.
-fn change(dir: &Path, work: impl FnOnce(&mut Value)) -> Result<(), String> {
+pub fn change(dir: &Path, work: impl FnOnce(&mut Value)) -> Result<(), String> {
     let file = dir.join(FILE);
     let mut about = match read(dir) {
         Ok(about) => about,
@@ -262,7 +267,7 @@ pub fn title(dir: &Path) -> Option<String> {
 }
 
 /// What is written beside a scan about it: its title, and what it was copied from.
-fn about(dir: &Path) -> Option<Value> {
+pub fn about(dir: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(dir.join(TITLE)).ok()?).ok().filter(Value::is_object)
 }
 
@@ -274,20 +279,24 @@ pub fn entitle(dir: &Path, title: &str) -> Result<(), String> {
 }
 
 /// A name for a folder that is not taken yet.
-fn free(parent: &Path, name: &str) -> Result<PathBuf, String> {
+pub fn free(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let mut all = (1..1000).map(|n| parent.join(if n == 1 { name.to_string() } else { format!("{name} ({n})") }));
     // Also what leads nowhere takes a name.
     all.find(|d| d.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound)).ok_or_else(|| "There are too many with this name. Choose another".into())
 }
 
-/// A new project with nothing in it. Returns its folder, which is called about as it is.
-pub fn create(scans: &Path, title: &str) -> Result<PathBuf, String> {
+/// What the folder of a project with this title may be called.
+pub fn plain(title: &str) -> String {
     let plain: String = title.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).take(60).collect();
     let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
     let plain = plain.trim_matches(['.', ' ']);
-    let name = if plain.is_empty() || crate::commands::device(plain) { "Project" } else { plain };
+    if plain.is_empty() || crate::commands::device(plain) { "Project".into() } else { plain.into() }
+}
+
+/// A new project with nothing in it. Returns its folder, which is called about as it is.
+pub fn create(scans: &Path, title: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(scans).map_err(|e| format!("{}: {e}", scans.display()))?;
-    let dir = free(scans, name)?;
+    let dir = free(scans, &plain(title))?;
     std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if let Err(e) = put(&dir.join(FILE), &json!({ "title": title, "scans": [] })) {
         abandon(&dir);
@@ -307,7 +316,7 @@ pub fn abandon(dir: &Path) {
 /// Unlike `std::fs::rename` this never takes the place of a folder that is there, be it empty:
 /// somebody may have made it just now for something else.
 #[cfg(windows)]
-fn only_move(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn only_move(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     unsafe extern "system" {
         fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
@@ -321,13 +330,13 @@ fn only_move(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn only_move(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn only_move(from: &Path, to: &Path) -> std::io::Result<()> {
     if to.symlink_metadata().is_ok() { Err(ErrorKind::AlreadyExists.into()) } else { std::fs::rename(from, to) }
 }
 
 /// Gives a folder another name, in one step or not at all. Waits for the program to
 /// let go of it.
-fn rename(from: &Path, to: &Path) -> Result<(), String> {
+pub fn rename(from: &Path, to: &Path) -> Result<(), String> {
     let begun = Instant::now();
     loop {
         match only_move(from, to) {
@@ -469,6 +478,16 @@ fn empty(dir: &Path) -> std::io::Result<()> {
     std::fs::remove_dir(dir)
 }
 
+/// The same with a project that was not unpacked to its end.
+fn empty_project(dir: &Path) {
+    let inside = || std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    let own = |p: &Path| PROJECTS_OWN.iter().any(|own| p.file_name().is_some_and(|n| *n == **own));
+    if real(dir).is_ok() && inside().all(|p| own(&p) || only_ours(&p).is_ok()) {
+        inside().filter(|p| !own(p)).for_each(|p| _ = empty(&p));
+        abandon(dir);
+    }
+}
+
 /// Out of sight in one step, which fails as a whole when any of it is in use.
 fn aside(dir: &Path) -> Result<PathBuf, String> {
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
@@ -575,9 +594,13 @@ pub fn recover(scans: &Path) -> Option<File> {
     for parent in std::iter::once(scans.to_path_buf()).chain(inside) {
         for e in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
             let (name, dir) = (e.file_name().to_string_lossy().into_owned(), e.path());
-            // Never more than a part of a scan that is whole elsewhere.
-            if name.starts_with(COPYING) && only_ours(&dir).is_ok() {
-                _ = empty(&dir);
+            // Never more than a part of what is whole elsewhere.
+            if name.starts_with(COPYING) {
+                if only_ours(&dir).is_ok() {
+                    _ = empty(&dir);
+                } else {
+                    empty_project(&dir);
+                }
             }
             let Some(before) = name.strip_prefix(GOING) else { continue };
             let whole = real(&dir).is_ok() && (dir.join(frames::FRAMES).is_file() || !frames::list(&dir).is_empty());

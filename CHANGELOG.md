@@ -1,5 +1,20 @@
 # Changes
 
+## 0.6.7 (2 January 2027)
+
+- In Features, the small line under a shape or dimension is no longer cut off. Where less than half of the way round
+  was scanned, it says so first; rest the mouse on a row for all of it.
+- For agents: a search such as "save as stl file" finds the command for it again; words that few commands have now count
+  for more than words that many have.
+- A whole project, or a scan that is in none, can be saved as one file (`.escan`) and opened on another computer: all
+  frames, cuts, meshes and edits, and where each scan lies. It is an ordinary ZIP, so anyone can look inside. Opening a
+  file again opens the project that is here, with the work done since, and makes no second copy. So far for agents
+  only: `project.save_file`, `project.open_file` and `project.file_info`. Such a file holds the photos taken while scanning,
+  with whatever stood around the object.
+- Scale in the Edit card makes the whole mesh larger or smaller by a percentage; the middle of its foot stays in place.
+  Agents can also give a percentage for each direction, or the length one side should have.
+- Remove Spikes says so when nothing sticks out.
+
 ## 0.6.6 (2 January 2027)
 
 - Cut has more shapes: lasso, rectangle, circle, and polygon by pressing its corners. They stand over the 3D view while

@@ -92,6 +92,10 @@ fn free(taken: &mut HashSet<[u32; 3]>, at: [u32; 3]) -> Option<[u32; 3]> {
     }).map(|by| [0, 1, 2].map(|k| to(at[k], by[k]))).find(|p| taken.insert(*p))
 }
 
+fn span(points: &[Vec3]) -> [Vec3; 2] {
+    points.iter().fold([[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]], |r, p| [std::array::from_fn(|k| r[0][k].min(p[k])), std::array::from_fn(|k| r[1][k].max(p[k]))])
+}
+
 impl Work {
     /// The size of the steps corners are kept in, in mm.
     fn step(&self) -> f64 {
@@ -313,6 +317,30 @@ impl Work {
     }
 
     /// Leaves a wall `mm` thick of a closed body: everything further in goes.
+    /// Makes the whole mesh larger or smaller, by these factors along the three directions of
+    /// the levelled scan. The middle of its foot stays where it is. Returns how large it is then.
+    pub fn scaled(&mut self, by: [f64; 3], go: Go) -> Result<(Reworked, Vec3), String> {
+        let piece = self.piece_of(true);
+        if !go(0.1) {
+            return Err(STOPPED.into());
+        }
+        let back = self.level.inverse();
+        let places: Vec<Vec3> = piece.shape.points.iter().map(|p| self.level.apply(*p)).collect();
+        let [low, high] = span(&places);
+        let foot = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0, low[2]];
+        let points: Vec<Vec3> = places.iter().map(|p| back.apply(std::array::from_fn(|k| foot[k] + (p[k] - foot[k]) * by[k]))).collect();
+        let chosen = self.all_chosen();
+        let done = self.put_at(&piece, &points, "Scale")?;
+        self.take(&chosen, How::Replace);
+        Ok((done, std::array::from_fn(|k| (high[k] - low[k]) * by[k])))
+    }
+
+    /// How large the whole mesh is along the three directions of the levelled scan.
+    pub fn size(&self) -> Vec3 {
+        let [low, high] = span(&self.piece_of(true).shape.points.iter().map(|p| self.level.apply(*p)).collect::<Vec<_>>());
+        std::array::from_fn(|k| high[k] - low[k])
+    }
+
     pub fn hollowed(&mut self, mm: f64, go: Go) -> Result<Reworked, String> {
         let piece = self.piece_of(true);
         let mut inner = hollow::inside(&piece.shape, mm, self.spacing, go)?;
@@ -898,6 +926,25 @@ mod tests {
             assert!((size(&w) - before - mm).abs() < 0.03, "{} {before}", size(&w));
             sound(&w);
         }
+    }
+
+    #[test]
+    fn a_ball_is_scaled_on_its_foot() {
+        let mut w = work(ball(|_| false), None);
+        let was = w.size();
+        let low = |w: &Work| (0..w.corners.len() as u32).filter(|&c| w.around(c).next().is_some()).map(|c| w.level.apply(w.point(c))[2]).fold(f64::INFINITY, f64::min);
+        let (foot, some) = (low(&w), w.slots().collect::<Vec<_>>()[..50].to_vec());
+        w.take(&some, How::Replace);
+        let (done, size) = w.scaled([1.1, 0.5, 1.0], &mut on).unwrap();
+        assert!(done.before == w.live && w.all_chosen() == some);
+        for k in 0..3 {
+            assert!((size[k] - was[k] * [1.1, 0.5, 1.0][k]).abs() < 1e-9 && (w.size()[k] - size[k]).abs() < 0.05, "{size:?} {:?}", w.size());
+        }
+        assert!((low(&w) - foot).abs() < 0.03);
+        sound(&w);
+        assert!(w.scaled([1e6; 3], &mut on).err().unwrap().contains("room"));
+        w.go_to(0).unwrap();
+        assert!(w.size() == was && w.all_chosen() == some);
     }
 
     #[test]

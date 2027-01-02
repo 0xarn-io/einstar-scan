@@ -33,6 +33,7 @@ pub use projects::lost;
 
 mod cleaning;
 mod editing;
+mod files;
 pub use editing::Editing;
 
 mod inspecting;
@@ -612,6 +613,33 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(projects::delete_project),
     },
     Command {
+        id: "project.save_file",
+        label: "Save project as a file",
+        doc: "Saves a whole project, or a scan that is in none, as one file, to keep it, pass it on or open it on another computer: all frames, cuts, meshes and edits, and where each scan lies. It holds the photos taken while scanning, with whatever stood around the object. The project stays as it is, and later work is not in the file. As large as the scans, and takes some seconds for each GB; scan.cancel stops it.",
+        mark: Mark::Files,
+        takes: files::save_takes,
+        gives: files::save_gives,
+        run: Run::Slow(files::save),
+    },
+    Command {
+        id: "project.open_file",
+        label: "Open a project file",
+        doc: "Opens a project that was saved as a file: unpacks it beside the other scans and opens the scan that was open in it last. The file stays as it is, and work goes on in what was unpacked. One that was saved or opened here before is not unpacked again: what is here opens, with the work done since. Switches the lights off. Takes some seconds for each GB; scan.cancel stops that. Then state.wait for ready.",
+        mark: Mark::Files,
+        takes: files::open_takes,
+        gives: files::open_gives,
+        run: Run::Slow(files::open_file),
+    },
+    Command {
+        id: "project.file_info",
+        label: "What is in a project file",
+        doc: "Tells what a saved project file holds, without unpacking or opening it. Titles in it were written by whoever made it.",
+        mark: Mark::Reads,
+        takes: files::info_takes,
+        gives: files::info_gives,
+        run: Run::Slow(files::info),
+    },
+    Command {
         id: "scan.open",
         label: "Open",
         doc: "Opens a saved scan with its settings, leaving the one there is, which stays saved. Switches the lights off. Then state.wait for ready.",
@@ -808,7 +836,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.cancel",
         label: "Cancel",
-        doc: "Stops opening, bringing a scan into a project, joining two scans, refining, taking back, making a mesh, repairing or erasing on it, comparing, saving for EXStar or putting photos on a file. What is saved stays as it was before; after opening was stopped, no scan is open, and after joining two was stopped, the one from before is. Also ends adding another scan in the window while that asks how the two fit.",
+        doc: "Stops opening, bringing a scan into a project, saving or opening a project file, joining two scans, refining, taking back, making a mesh, repairing or erasing on it, comparing, saving for EXStar or putting photos on a file. What is saved stays as it was before; after opening was stopped, no scan is open, and after joining two was stopped, the one from before is. Also ends adding another scan in the window while that asks how the two fit.",
         mark: Mark::Changes,
         takes: nothing,
         gives: || at_least(json!({ "cancelling": typed("boolean", "There was something to stop") })),
@@ -1090,6 +1118,15 @@ pub const COMMANDS: &[Command] = &[
         takes: reworking::push_takes,
         gives: reworking::thicken_gives,
         run: Run::Slow(reworking::push),
+    },
+    Command {
+        id: "mesh.scale",
+        label: "Scale",
+        doc: "Makes the whole mesh larger or smaller, for example for a material that shrinks, or until one side has the length it should. The middle of its foot stays where it is. The scanned points keep their size, so the mesh no longer lies on them.",
+        mark: Mark::Changes,
+        takes: reworking::scale_takes,
+        gives: reworking::scale_gives,
+        run: Run::Slow(reworking::scale),
     },
     Command {
         id: "mesh.sharpen",
@@ -2720,7 +2757,7 @@ impl Command {
             // Switching something off never waits for anybody.
             (_, "scanner.color_light") => Some("when on is true"),
             (Mark::Lights | Mark::Overwrites, _) => Some("always"),
-            (_, "model.export" | "model.save_section" | "dimension.export" | "tags.sheet" | "calibration.sheet") => Some("when overwrite is true"),
+            (_, "model.export" | "model.save_section" | "dimension.export" | "tags.sheet" | "calibration.sheet" | "project.save_file") => Some("when overwrite is true"),
             (_, "model.uncut") => Some("when all is true"),
             (_, "calibration.use") => Some("unless which is factory"),
             (_, "model.mesh") => Some("when lose_edits is true"),
@@ -2923,6 +2960,13 @@ mod tests {
         }
     }
 
+    impl Rig {
+        /// What the thread that owns the files does with a scan that is to be opened.
+        pub fn opened(&self) -> Option<String> {
+            opened(self)
+        }
+    }
+
     /// Whatever these tests make the program refuse has to be said in words for a person.
     fn plain(e: &Refusal) {
         let names = COMMANDS.iter().any(|c| e.why.contains(c.id) || (c.takes)()["properties"].as_object().unwrap().keys().any(|k| k.contains('_') && e.why.contains(k)));
@@ -3007,6 +3051,7 @@ mod tests {
             ("mesh.even", json!({ "mm": 1 }), vec![json!({ "mm": 0 })]),
             ("mesh.brush", json!({ "does": "smooth", "points": [[0, 45, 55]], "radius_mm": 8 }), vec![json!({ "does": "smooth", "radius_mm": 8 }), json!({ "does": "push", "points": [[0, 45, 55]], "radius_mm": 8 }), json!({ "does": "paint", "points": [[0, 45, 55]], "radius_mm": 8 })]),
             ("mesh.push", json!({ "mm": 0.2 }), vec![json!({}), json!({ "mm": 1000 })]),
+            ("mesh.scale", json!({ "percent": 102 }), vec![json!({}), json!({ "percent": 0 }), json!({ "xyz_percent": [100, 100] })]),
             ("mesh.sharpen", json!({}), vec![json!({ "mm": 1 })]),
             ("mesh.turn_over", json!({}), vec![json!({ "mm": 1 })]),
             ("mesh.thicken", json!({ "mm": 1 }), vec![json!({}), json!({ "mm": 0 })]),
@@ -3039,6 +3084,9 @@ mod tests {
             ("project.list", json!({}), vec![json!({ "x": 1 })]),
             ("scan.delete", json!({ "name": "Bike/two", "bytes": 8 }), vec![json!({}), json!({ "name": "two" }), json!({ "name": "two", "bytes": 8, "x": 1 })]),
             ("project.open", json!({ "project": "Bike" }), vec![json!({}), json!({ "project": 1 })]),
+            ("project.save_file", json!({ "project": "Bike", "path": folder.join(format!("bike.{}", crate::packed::ENDING)) }), vec![json!({ "project": "Bike", "scan": "one" }), json!({ "path": "bike.escan" }), json!({ "path": folder.join("bike.zip") })]),
+            ("project.file_info", json!({ "path": folder.join(format!("bike.{}", crate::packed::ENDING)) }), vec![json!({}), json!({ "path": "bike.escan" })]),
+            ("project.open_file", json!({ "path": folder.join(format!("bike.{}", crate::packed::ENDING)) }), vec![json!({}), json!({ "path": "//server/share/bike.escan" })]),
             ("project.close", json!({}), vec![json!({ "x": 1 })]),
             ("project.delete", json!({ "project": "Bike", "scans": 1, "bytes": 8 }), vec![json!({}), json!({ "project": "Bike" })]),
             ("calibration.read", json!({ "wait_s": 0 }), vec![json!({ "wait_s": -1 })]),
@@ -3215,7 +3263,7 @@ mod tests {
                 let basis = compare::Basis::of(&s.joining);
                 s.joining.comparing = Some(compare::tests::compared(32, basis));
             }
-            if matches!(id, "scan.open" | "scan.join" | "scan.place" | "scan.delete" | "exstar.open" | "exstar.show") {
+            if matches!(id, "scan.open" | "scan.join" | "scan.place" | "scan.delete" | "exstar.open" | "exstar.show" | "project.save_file" | "project.open_file") {
                 rig.shared.lock().joining.tasks.clear();
             }
             if id == "mesh.hollow" {
@@ -3485,7 +3533,7 @@ mod tests {
         let of = |mark: Mark| COMMANDS.iter().filter(|c| c.mark == mark).map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(of(Mark::Lights), ["scanner.start", "scanner.color_light", "scan.start", "calibration.check", "calibration.guide"]);
         assert_eq!(of(Mark::Overwrites), ["scan.delete", "project.delete", "scan.back", "scan.refine"]);
-        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "dimension.export", "model.export", "model.to_solidcraft", "compare.report", "calibration.sheet", "tags.sheet"]);
+        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "project.save_file", "project.open_file", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "dimension.export", "model.export", "model.to_solidcraft", "compare.report", "calibration.sheet", "tags.sheet"]);
         let rig = Rig::new("marks");
         rig.shared.lock().joining.frames = 50;
         let file = rig.folder.join("a.ply");
@@ -3512,6 +3560,7 @@ mod tests {
             ("exstar.show", json!({ "path": rig.folder, "discard_unsaved": true })),
             ("model.export", json!({ "format": "ply", "path": file, "overwrite": true })),
             ("tags.sheet", json!({ "path": sheet, "overwrite": true })),
+            ("project.save_file", json!({ "path": rig.folder.join(format!("a.{}", crate::packed::ENDING)), "overwrite": true })),
             ("model.save_section", json!({ "axis": "x", "at_mm": 110, "path": drawing, "overwrite": true })),
         ] {
             let before = rig.seen();

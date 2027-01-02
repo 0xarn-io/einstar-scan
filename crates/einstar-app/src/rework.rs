@@ -51,11 +51,13 @@ pub struct Rework {
     wall: f64,
     /// How far the surface is pushed.
     push: f64,
+    /// How large it becomes, of a hundred.
+    scale: f64,
 }
 
 impl Default for Rework {
     fn default() -> Self {
-        Rework { ripples: 3.0, edges: true, keep: 50.0, wall: 2.0, push: 0.2 }
+        Rework { ripples: 3.0, edges: true, keep: 50.0, wall: 2.0, push: 0.2, scale: 100.0 }
     }
 }
 
@@ -75,6 +77,7 @@ impl Rework {
             "push_in" => ("/edit/push", json!({ "mm": -self.push })),
             "sharpen" => ("/edit/sharpen", json!({})),
             "turn_over" => ("/edit/turn_over", json!({})),
+            "scale" => ("/edit/scale", json!({ "percent": self.scale })),
             _ => return None,
         })
     }
@@ -114,7 +117,20 @@ impl Rework {
         if let Some(k) = pair(ui, [("sharpen", "Sharpen edge", edit.chosen > 0, Button::Normal, TOOLS[9].tip), ("turn over", "Turn over", true, Button::Normal, TOOLS[8].tip)]) {
             pressed = Some(["sharpen", "turn_over"][k]);
         }
-        pressed.and_then(|id| self.ask(id))
+        let about = "Makes the whole mesh so much larger or smaller, for example for a material that shrinks. The scanned points keep their size";
+        ui_kit::with_row_label_tooltip(ui, about, |ui| ui_kit::row(ui, "Scale to", |ui| {
+            let field = ui_kit::number_field(ui, &mut self.scale, 1.0..=10_000.0, 1.0, " %");
+            if ui.add_enabled_ui(self.scale != 100.0, |ui| ui_kit::button(ui, "Scale", Button::Small).clicked()).inner {
+                pressed = Some("scale");
+            }
+            field
+        }));
+        let ask = pressed.and_then(|id| self.ask(id));
+        if pressed == Some("scale") {
+            // A second press does not do it again by mistake.
+            self.scale = 100.0;
+        }
+        ask
     }
 }
 
@@ -128,6 +144,6 @@ mod tests {
             assert!(Rework::default().ask(t.id).is_some_and(|a| a.0.strip_prefix("/edit/") == Some(t.id)), "{}", t.id);
             assert!(crate::look::has_icon(t.icon), "{}", t.icon);
         }
-        assert!(Rework::default().ask("push_out").is_some() && Rework::default().ask("moon").is_none());
+        assert!(Rework::default().ask("push_out").is_some() && Rework::default().ask("scale").is_some() && Rework::default().ask("moon").is_none());
     }
 }

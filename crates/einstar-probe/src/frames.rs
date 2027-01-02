@@ -28,7 +28,7 @@ use crate::project;
 use crate::refine::{spread, STOPPED};
 use crate::track::Pose;
 
-const MAGIC: &[u8; 8] = b"EINFRM01";
+pub const MAGIC: &[u8; 8] = b"EINFRM01";
 const BLOCK: &[u8; 4] = b"FRAM";
 pub const FRAMES: &str = "frames.bin";
 pub const NOTES: &str = "scan.json";
@@ -438,7 +438,8 @@ impl Recording {
         let bad = || format!("{}: frame {i} is damaged", path.display());
         let h = &e.head;
         let [w, height] = numbers::<2>(&h["size"]).ok_or_else(bad)?.map(|v| v as usize);
-        if w == 0 || height == 0 || w * height > 1 << 24 {
+        // What works on them looks some pixels to each side.
+        if w.min(height) < 16 || w.checked_mul(height).is_none_or(|n| n > 1 << 24) {
             return Err(bad());
         }
         let (depth, color) = data.split_at(e.parts[0] as usize);
@@ -467,7 +468,7 @@ impl Recording {
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
 
 /// Waits until the frames taken so far are on disk, but not forever.
-fn settled() -> std::io::Result<()> {
+pub fn settled() -> std::io::Result<()> {
     let begun = Instant::now();
     while QUEUED.load(Ordering::SeqCst) > 0 {
         if begun.elapsed() > Duration::from_secs(5) {
@@ -647,7 +648,7 @@ pub fn discard(dir: &Path) {
 }
 
 /// No other program may write to the file at the same time, or the two would destroy it.
-fn alone(options: &mut OpenOptions) -> &mut OpenOptions {
+pub fn alone(options: &mut OpenOptions) -> &mut OpenOptions {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;

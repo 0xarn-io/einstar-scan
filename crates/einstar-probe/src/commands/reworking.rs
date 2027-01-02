@@ -9,7 +9,7 @@ use crate::rework::Reworked;
 
 /// The command behind a short way of the page and the window, without its "/edit/".
 pub fn id(short: &str) -> Option<&'static str> {
-    ["mesh.smooth", "mesh.fewer", "mesh.more", "mesh.flatten", "mesh.spikes", "mesh.even", "mesh.thicken", "mesh.hollow", "mesh.turn_over", "mesh.brush", "mesh.push", "mesh.sharpen"].into_iter().find(|id| id.strip_prefix("mesh.") == Some(short))
+    ["mesh.smooth", "mesh.fewer", "mesh.more", "mesh.flatten", "mesh.spikes", "mesh.even", "mesh.thicken", "mesh.hollow", "mesh.turn_over", "mesh.brush", "mesh.push", "mesh.sharpen", "mesh.scale"].into_iter().find(|id| id.strip_prefix("mesh.") == Some(short))
 }
 
 pub fn reworked() -> Value {
@@ -220,11 +220,71 @@ pub fn push(env: &Env, p: &Value) -> Answer {
     })
 }
 
+pub fn scale_takes() -> Value {
+    object(
+        json!({
+            "percent": named("To", number(1.0, 10_000.0, "Of the size it has now. 102 makes it 2 % larger")),
+            "xyz_percent": list(json!({ "type": "number", "minimum": 1, "maximum": 10_000 }), 3, 3, "Instead of percent, one for each of x, y and z"),
+            "to_mm": number(0.1, 10_000.0, "Instead of percent: how long it becomes along `along`, and the rest with it"),
+            "along": choice(&["longest", "x", "y", "z"], "Which length to_mm is; the longest of the three unless given")
+        }),
+        &[],
+    )
+}
+
+pub fn scale_gives() -> Value {
+    let mut all = reworked();
+    all["properties"]["size_mm"] = numbers(3, "How long the mesh is now along x, y and z");
+    all
+}
+
+pub fn scale(env: &Env, p: &Value) -> Answer {
+    let (percent, each, to) = (p["percent"].as_f64(), point::<3>(&p["xyz_percent"]), p["to_mm"].as_f64());
+    if usize::from(percent.is_some()) + usize::from(each.is_some()) + usize::from(to.is_some()) != 1 {
+        return no(Kind::Bad, "It has to be said once how large it should be", "Give percent, xyz_percent or to_mm");
+    }
+    if to.is_none() && !p["along"].is_null() {
+        return no(Kind::Bad, "A direction goes only with a length", "along goes with to_mm");
+    }
+    let along = match p["along"].as_str() { Some("x") => Some(0), Some("y") => Some(1), Some("z") => Some(2), _ => None };
+    long_work(env, "Scaling", move |w, go| {
+        let by = match (percent, each, to) {
+            (Some(all), ..) => [all / 100.0; 3],
+            (_, Some(each), _) => each.map(|v| v / 100.0),
+            (.., to) => {
+                let size = w.size();
+                let long = along.map_or(size.into_iter().fold(0.0, f64::max), |k: usize| size[k]);
+                if long <= 0.0 {
+                    return no(Kind::Conflict, "The mesh has no length in that direction", "Give another one, or percent");
+                }
+                [to.unwrap_or_default() / long; 3]
+            }
+        };
+        let (r, size) = w.scaled(by, go).map_err(said)?;
+        let mut all = told(r);
+        all["size_mm"] = json!(size.map(|v| (v * 100.0).round() / 100.0));
+        Ok(all)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::commands::editing::tests::with_mesh;
     use crate::commands::tests::Rig;
+
+    #[test]
+    fn a_mesh_gets_the_length_it_should_have() {
+        let rig = Rig::new("scaling");
+        crate::commands::editing::tests::with_ball(&rig);
+        let size = |p: Value| point::<3>(&rig.run("mesh.scale", p, false).unwrap()["size_mm"]).unwrap();
+        let first = size(json!({ "percent": 110 }));
+        let now = size(json!({ "to_mm": 20, "along": "y" }));
+        assert!((now[1] - 20.0).abs() < 0.01 && (now[0] / now[1] - first[0] / first[1]).abs() < 0.01, "{first:?} {now:?}");
+        for wrong in [json!({}), json!({ "percent": 90, "to_mm": 9 }), json!({ "percent": 90, "along": "x" })] {
+            assert_eq!(rig.run("mesh.scale", wrong, false).unwrap_err().kind, Kind::Bad);
+        }
+    }
 
     #[test]
     fn a_part_is_reworked_and_taken_back() {

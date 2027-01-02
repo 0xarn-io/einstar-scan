@@ -536,7 +536,10 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
         }
         _ => return None,
     };
-    Some(commands::run(&Env { shared, scans, off: &commands::never }, id, &params, true).map_or_else(|e| refused(&e), |_| Answer::done()))
+    Some(commands::run(&Env { shared, scans, off: &commands::never }, id, &params, true).map_or_else(|e| refused(&e), |v| {
+        // Otherwise a press would seem to do nothing.
+        if v["spikes"] == 0 { Answer::no("409 Conflict", "Nothing there sticks out like a needle") } else { Answer::done() }
+    }))
 }
 
 impl crate::client::Viewer for Env<'_> {
