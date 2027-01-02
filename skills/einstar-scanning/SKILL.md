@@ -252,6 +252,14 @@ then `shape.to_design {}`. `design` of each shape tells `diameter_mm` as designe
 `plus` alone takes the size from there. `without` lists shapes that are on no face of it, and why. `aside_mm` also holds
 how well the scan and the design were laid together, so do not tell it as the error of the part alone.
 
+When a drawing names datums A, B and C, fit those shapes first. `scan.align {"datums": [{"shape": 1, "face": "bottom"},
+{"shape": 2}, {"shape": 3}]}` turns and moves the scan so that they lie on the axes and the zero point where they meet.
+`leaning_degrees` tells how far B and C are from square to the ones before, and `open` what none of them sets.
+They are kept as the datums, and the person sees them in Features. `scan.position_undo` takes the move back.
+`compare.datums {}` then lays the design on them instead of fitting all of it; then everything that is
+off shows where it is off, seen from the datums. Small datums make that worse, not better: an error of 0.1 mm over a
+face of 20 mm is 0.5 mm at 100 mm from it.
+
 The shapes stay with the scan. `shape.list` gives them and measures them again when the scan has changed.
 
 ## Repair and edit the mesh

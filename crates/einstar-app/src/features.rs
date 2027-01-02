@@ -12,6 +12,7 @@ use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::{self as ui_kit, BackingTooltipExt as _, Button, Segments, StatusTone};
 
 use crate::camera::{add, cross, dot, length, V3};
+use crate::edit::pair;
 use crate::view::View;
 use crate::window::list_row;
 use crate::Host;
@@ -23,6 +24,17 @@ pub const KINDS: [(&str, &str, &str); 4] = [
     ("sphere", "Sphere", "Press a ball, or a hollow like one."),
     ("cone", "Cone", "Press a cone, or a hole that narrows."),
 ];
+/// What a flat face becomes when the scan is lined up by it, and along what the others go. The
+/// last takes it away again.
+const FACES: [&str; 8] = ["Nearest side", "Bottom", "Top", "Front", "Back", "Left", "Right", "Not a datum"];
+const AXES: [&str; 5] = ["Nearest axis", "X", "Y", "Z", "Not a datum"];
+const LETTERS: [&str; 3] = ["A", "B", "C"];
+
+/// The program's word for what this becomes, and all that it can be.
+fn becomes(s: &Shape) -> (&'static str, &'static [&'static str]) {
+    if s.kind == 0 { ("face", &FACES) } else { ("along", &AXES) }
+}
+
 /// Once round a ring, in so many steps.
 const ROUND: usize = 48;
 
@@ -87,6 +99,8 @@ pub struct Inspect {
     design: Option<u64>,
     shapes: Vec<Shape>,
     dimensions: Vec<Dimension>,
+    /// A, B and C: the shapes, and what each of them becomes.
+    datums: Vec<(u64, usize)>,
 }
 
 fn place(v: &Value) -> Option<V3> {
@@ -97,7 +111,14 @@ impl Inspect {
     pub fn read(v: &Value) -> Option<Self> {
         v.is_object().then(|| {
             let all = |k: &str| v[k].as_array().into_iter().flatten();
-            Inspect { current: v["current"] == true, design: v["design"].as_u64(), shapes: all("shapes").filter_map(Shape::read).collect(), dimensions: all("dimensions").filter_map(Dimension::read).collect() }
+            let shapes: Vec<Shape> = all("shapes").filter_map(Shape::read).collect();
+            let datum = |d: &Value| {
+                let s = shapes.iter().find(|s| d["shape"] == s.id)?;
+                let (key, words) = becomes(s);
+                Some((s.id, d[key].as_str().and_then(|w| words.iter().position(|b| b.eq_ignore_ascii_case(w))).unwrap_or(0)))
+            };
+            let datums = all("datums").filter_map(datum).collect();
+            Inspect { current: v["current"] == true, design: v["design"].as_u64(), shapes, dimensions: all("dimensions").filter_map(Dimension::read).collect(), datums }
         })
     }
 
@@ -324,6 +345,9 @@ pub struct Features {
     what: usize,
     /// The size it should have, and the tolerance up and down, as typed.
     typed: [String; 3],
+    /// The datums as they were chosen here, and as the program told them last.
+    datums: Vec<(u64, usize)>,
+    told: Vec<(u64, usize)>,
     /// How many things the program still has to do, and the last shape there is.
     waits: usize,
     newest: u64,
@@ -351,12 +375,13 @@ impl Features {
                 ctx.request_repaint();
             }
         });
-        Features { kind: 0, chosen: Vec::new(), dimension: None, what: 0, typed: Default::default(), waits: 0, newest: 0, pick: false, again: None, checked: None, out, back }
+        Features { kind: 0, chosen: Vec::new(), dimension: None, what: 0, typed: Default::default(), datums: Vec::new(), told: Vec::new(), waits: 0, newest: 0, pick: false, again: None, checked: None, out, back }
     }
 
     /// Another scan: what was chosen is not in it.
     pub fn forget(&mut self) {
         (self.chosen, self.dimension, self.pick, self.again, self.checked) = (Vec::new(), None, false, None, None);
+        (self.datums, self.told) = (Vec::new(), Vec::new());
     }
 
     fn ask(&mut self, path: &'static str, body: Value) {
@@ -388,6 +413,10 @@ impl Features {
             why = answer.err().or(why);
         }
         self.chosen.retain(|id| now.shape(*id).is_some());
+        // What was chosen here counts until the program tells something else, or refuses it.
+        if self.told != now.datums || why.is_some() {
+            (self.datums, self.told) = (now.datums.clone(), now.datums.clone());
+        }
         self.dimension = self.dimension.filter(|id| now.dimensions.iter().any(|d| d.id == *id));
         // A new shape is what one goes on with: two in a row are what a distance is between.
         let newest = now.shapes.iter().map(|s| s.id).max().unwrap_or(0);
@@ -414,6 +443,11 @@ impl Features {
         &self.chosen
     }
 
+    #[cfg(test)]
+    pub fn datums(&self) -> Vec<u64> {
+        self.datums.iter().map(|d| d.0).collect()
+    }
+
     fn choose(&mut self, id: u64) {
         self.dimension = None;
         if let Some(at) = self.chosen.iter().position(|c| *c == id) {
@@ -428,7 +462,7 @@ impl Features {
     }
 
     /// Shows the card. `in_hand`: a press on the model lays a shape through it.
-    pub fn panel(&mut self, ui: &mut Ui, now: &Inspect, in_hand: bool) {
+    pub fn panel(&mut self, ui: &mut Ui, now: &Inspect, in_hand: bool, lined_up: bool) {
         let t = Tokens::get();
         let (text, tone) = match () {
             () if self.waits > 0 => ("Measuring…", StatusTone::Dim),
@@ -449,6 +483,7 @@ impl Features {
             }
         }
         self.measures(ui, now);
+        self.datum_card(ui, now, lined_up);
         // What was found by itself may be more than one wants.
         let unused: Vec<u64> = now.shapes.iter().map(|s| s.id).filter(|id| !now.dimensions.iter().any(|d| d.of.contains(id))).collect();
         if self.chosen.is_empty() && unused.len() > 2 && button(ui, "delete unused", "Delete Unmeasured Shapes", self.waits == 0) {
@@ -505,8 +540,55 @@ impl Features {
             self.ask("/dimension/add", body);
             self.typed = Default::default();
         }
+        let new: Vec<u64> = self.chosen.iter().copied().filter(|id| self.datums.iter().all(|d| d.0 != *id)).collect();
+        let first = self.datums.len();
+        if !new.is_empty() && chosen.iter().all(|s| s.lost.is_none()) && let Some(letters) = LETTERS.get(first..first + new.len()) {
+            let label = if let [a, b] = letters { format!("Make Datums {a} and {b}") } else { format!("Make Datum {}", letters[0]) };
+            if button(ui, "make datum", &label, free) {
+                self.datums.extend(new.into_iter().map(|id| (id, 0)));
+                self.chosen.clear();
+                self.ask("/shape/datums", line_up(&self.datums, now));
+                return;
+            }
+        }
         if button(ui, "delete shape", if chosen.len() > 1 { "Delete These Shapes" } else { "Delete Shape" }, free) {
             self.ask("/shape/delete", json!({ "ids": self.chosen }));
+        }
+    }
+
+    /// The datums, and what is laid by them. `lined_up`: that was the last move of the scan.
+    fn datum_card(&mut self, ui: &mut Ui, now: &Inspect, lined_up: bool) {
+        if self.datums.is_empty() {
+            return;
+        }
+        let t = Tokens::get();
+        let before = self.datums.clone();
+        ui.add_space(t.space_6);
+        ui_kit::section_heading(ui, "Datums");
+        for (k, (id, chosen)) in self.datums.iter_mut().enumerate() {
+            let Some(s) = now.shape(*id) else { continue };
+            let all = becomes(s).1;
+            ui_kit::row(ui, &format!("{}: {}", LETTERS[k.min(2)], s.name), |ui| ui_kit::dropdown(ui, &format!("datum {k}"), chosen, all));
+        }
+        self.datums.retain(|(id, chosen)| now.shape(*id).is_some_and(|s| chosen + 1 < becomes(s).1.len()));
+        ui_kit::status_line(ui, "A is met exactly, B and C as far as the ones before leave it open.", StatusTone::Dim);
+        ui.add_space(t.space_6);
+        let free = self.waits == 0;
+        let lay = ("datums line up", "Line Up Scan", free, Button::Primary, "Turns and moves the scan so that these faces and axes lie on X, Y and Z, and the zero point where they meet. A button below takes it back");
+        match pair(ui, [("datums clear", "Clear", true, Button::Normal, "Forgets which shapes are datums. The shapes stay"), lay]) {
+            Some(0) => self.datums.clear(),
+            Some(_) => self.ask("/scan/align", line_up(&self.datums, now)),
+            None => {}
+        }
+        if self.datums != before {
+            self.ask("/shape/datums", line_up(&self.datums, now));
+        }
+        if lined_up && button(ui, "datums undo", "Undo Line Up", free) {
+            self.ask("/scan/position_undo", json!({}));
+        }
+        let on_design = now.design.is_some() && self.datums.iter().all(|(id, _)| now.shape(*id).is_some_and(|s| s.design.is_some()));
+        if on_design && button(ui, "datums design", "Lay Design on Datums", free) {
+            self.ask("/compare/datums", json!({ "shapes": self.datums.iter().map(|d| d.0).collect::<Vec<_>>() }));
         }
     }
 
@@ -546,6 +628,18 @@ impl Features {
         }
         write(p, &labels);
     }
+}
+
+/// What the program is asked to line the scan up by.
+fn line_up(datums: &[(u64, usize)], now: &Inspect) -> Value {
+    json!({ "datums": datums.iter().map(|(id, chosen)| {
+        let mut one = json!({ "shape": id });
+        if *chosen > 0 && let Some(s) = now.shape(*id) {
+            let (key, all) = becomes(s);
+            one[key] = json!(all[*chosen].to_lowercase());
+        }
+        one
+    }).collect::<Vec<_>>() })
 }
 
 /// What was typed, as the program takes it, or what is wrong with it.
@@ -690,6 +784,17 @@ pub mod tests {
         assert_eq!(wanted(false, true, &of(["", "0.2", ""])), Ok(json!({ "plus": 0.2, "minus": 0.2 })));
         assert_eq!(wanted(false, true, &of(["", "", ""])), Ok(json!({})));
         assert!(wanted(false, false, &of(["eight", "", ""])).is_err() && wanted(false, false, &of(["", "0.1", ""])).is_err() && wanted(false, false, &of(["8", "0", ""])).is_err() && wanted(true, false, &of(["", "0", ""])).is_err());
+    }
+
+    #[test]
+    fn datums_say_what_they_become() {
+        let now = Inspect::read(&told()).unwrap();
+        assert_eq!(line_up(&[(1, 0), (2, 3), (4, 0)], &now), json!({ "datums": [{ "shape": 1 }, { "shape": 2, "along": "z" }, { "shape": 4 }] }));
+        assert_eq!(line_up(&[(1, 1)], &now), json!({ "datums": [{ "shape": 1, "face": "bottom" }] }));
+        // And back, without those of shapes that are not there.
+        let mut v = told();
+        v["datums"] = json!([{ "shape": 1, "face": "bottom" }, { "shape": 9 }, { "shape": 2, "along": "z" }, { "shape": 4 }]);
+        assert_eq!(Inspect::read(&v).unwrap().datums, [(1, 1), (2, 3), (4, 0)]);
     }
 
     #[test]

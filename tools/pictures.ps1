@@ -1,6 +1,6 @@
 # Takes the pictures in docs/pictures with a made-up scan: docs/pictures/README.md says how.
 #   tools/pictures.ps1 -Demo C:\some\folder [-Program target\release\einstar-probe.exe] [-Out docs\pictures] [-Port 8350]
-# Opens the program for about two minutes, behind the other windows. It needs a graphics card and Node, no scanner.
+# Opens the program for some minutes, behind the other windows. It needs a graphics card and Node, no scanner.
 param([Parameter(Mandatory)][string]$Demo, [string]$Program, [string]$Out, [int]$Port = 8350, [int]$Wide = 1440, [int]$High = 900)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -101,7 +101,11 @@ function Invoke-Viewer($id, $params = @{}, [switch]$Confirm) {
     Invoke-RestMethod "http://127.0.0.1:$Port/command" -Method Post -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 9) -TimeoutSec 130
 }
 function Wait-Ready { do { $r = Invoke-Viewer 'state.wait' @{ for = 'ready'; timeout_s = 100 } } until ($r.done) }
-function Wait-Frames($many) { $null = Invoke-Viewer 'state.wait' @{ for = 'frames'; frames = $many; timeout_s = 110 } }
+# On a busy computer this takes longer than one question may wait.
+function Wait-Frames($many) {
+    for ($k = 0; $k -lt 5; $k++) { if ((Invoke-Viewer 'state.wait' @{ for = 'frames'; frames = $many; timeout_s = 110 }).done) { return } }
+    throw "There are not $many frames after nine minutes."
+}
 function Save-Picture($name) {
     # Nothing under the pointer, and time for a covered window to draw all of it.
     [Win]::Rest($script:window, 700, -40)
@@ -129,9 +133,9 @@ function Use-Viewer([scriptblock]$work) {
     finally {
         if (-not $running.HasExited) {
             [Win]::Close($window)
-            # It asks first, because this script is using it too. Enter stands for End.
+            # It asks first, because this script is using it too. Enter would stand for Keep Running, so this presses End.
             Start-Sleep 2
-            [Win]::Key($window, 13)
+            [Win]::Press($window, $Wide / 2 + 153, $High / 2 + 64)
             if (-not $running.WaitForExit(20000)) { $running.Kill(); $running.WaitForExit() }
         }
     }
@@ -175,6 +179,19 @@ Use-Viewer {
     $null = Invoke-Viewer 'window.workspace' @{ show = 'processing' }
     $null = Invoke-Viewer 'window.view' $side
     Save-Picture 'processing'
+
+    # Ready to print: the tab DFM, and its first button. Taken back afterwards.
+    [Win]::Press($window, 303, 57)
+    Start-Sleep 2
+    [Win]::Press($window, 148, 105)
+    for ($k = 0; -not (Invoke-RestMethod "http://127.0.0.1:$Port/state" -TimeoutSec 30).scan.edit.print.done; $k++) {
+        if ($k -eq 60) { throw 'Make Printable did nothing.' }
+        Start-Sleep 2
+        Wait-Ready
+    }
+    Save-Picture 'dfm'
+    $null = Invoke-Viewer 'mesh.undo'
+    Wait-Ready
 }
 
 # The assistant. The program connects the agent used last by itself when it starts, and that is the made-up one.

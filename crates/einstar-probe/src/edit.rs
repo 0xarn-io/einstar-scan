@@ -14,7 +14,7 @@ use crate::history::{self, Aside, Change, History};
 use crate::make::Made;
 use crate::mesh::{position, Mesh};
 use crate::parts::{cut_up, next_version, Model, Part};
-use crate::planes::cross;
+use crate::planes::{cross, normalize};
 use crate::problems::Problem;
 use crate::track::{dot, Pose};
 use crate::volume::{cube, tile_of, Corner, PARTS};
@@ -25,7 +25,7 @@ pub const NONE: u32 = u32::MAX;
 /// is put at the end, so that taking back is quick whatever the size of the mesh.
 pub struct Work {
     pub spacing: f64,
-    /// From grid space to the levelled space.
+    /// From grid space to the space the scan is shown in.
     pub level: Pose,
     pub corners: Vec<Corner>,
     pub triangles: Vec<[u32; 3]>,
@@ -165,6 +165,29 @@ impl Scaled {
     fn then(&self, next: &Scaled) -> Scaled {
         let to = mul(&next.by, self.to);
         Scaled { by: matmul(&next.by, &self.by), to: std::array::from_fn(|k| to[k] + next.to[k]) }
+    }
+
+    /// Where a place in grid space is after it.
+    pub fn done(&self, place: Vec3) -> Vec3 {
+        let p = mul(&self.by, place);
+        std::array::from_fn(|k| p[k] + self.to[k])
+    }
+
+    /// How many times as large it was made, if that is the same in every direction.
+    pub fn times(&self) -> Option<f64> {
+        let all = (self.by[0][0] + self.by[1][1] + self.by[2][2]) / 3.0;
+        let same = |i: usize, k: usize| (self.by[i][k] - if i == k { all } else { 0.0 }).abs() < 3e-4 * all;
+        (0..9).all(|n| same(n / 3, n % 3)).then_some(all)
+    }
+
+    /// What tells of a place after it how far that was along `way` before it, times a direction.
+    pub fn along(&self, way: Vec3) -> Vec3 {
+        inverse(&self.by).map_or(way, |b| std::array::from_fn(|k| (0..3).map(|i| b[i][k] * way[i]).sum()))
+    }
+
+    /// Which way a surface faced before it that faces `way` after it.
+    pub fn faced(&self, way: Vec3) -> Vec3 {
+        normalize(std::array::from_fn(|k| (0..3).map(|i| self.by[i][k] * way[i]).sum()))
     }
 
     /// Where places in grid space were before.

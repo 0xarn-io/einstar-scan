@@ -151,8 +151,8 @@ try {
             try { Invoke-Cargo $tree $target "test -- --ignored $making" } finally { $env:EINSTAR_DEMO = $before }
             # cargo is content, too, when it finds no such test.
             if (-not (Test-Path "$pack/example/recording/stream.json")) { throw 'The recording was not made.' }
-            # Scans, settings and port of its own, so that nothing of it gets among real scans.
-            [IO.File]::WriteAllText((Join-Path $pack 'Try Without a Scanner.cmd'), "@cd /d `"%~dp0`"`r`n@start `"`" einstar-probe.exe --app --replay example\recording --scans example\scans --port 8327`r`n")
+            # Scans, settings and port of its own, so that nothing of it gets among real scans. 8327 is the phone's (docs/addon.md).
+            [IO.File]::WriteAllText((Join-Path $pack 'Try Without a Scanner.cmd'), "@cd /d `"%~dp0`"`r`n@start `"`" einstar-probe.exe --app --replay example\recording --scans example\scans --port 8337`r`n")
             Confirm-Nameless $pack
             $zips += Join-Path $Out "$trial.zip"
             [void] (Invoke-Checked 'Packing' { & $tar -a -cf $zips[1] -C $Out $trial })

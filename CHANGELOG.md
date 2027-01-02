@@ -1,5 +1,50 @@
 # Changes
 
+## 0.6.15 (2 January 2027)
+
+- Closing with Enter keeps the program running when the disk has not taken the last part of the scan, so that it is not lost.
+- Finish does not make the mesh anew when its edits could not be read; Make Mesh asks about that.
+- The question about a mesh's edits no longer stays open behind another tab, where it hid the buttons of other tools.
+- Finish and the report card look whether a side of the object was taken for the table also when you have moved the scan.
+  Before, Finish hid all that was under such a side once you had pressed Centre.
+- After a move was undone and the program has then levelled the scan anew, Redo is gone: it put the scan in the wrong place.
+- Search finds the newer buttons by more words: "rotate", "origin", "axis", "floating points". A button whose name you
+  type comes first.
+- What is new has one button, Close.
+- Small Pieces and Noise bring up the panel with Delete, also while Move and Turn or Finish is open. Until now only the
+  marks appeared.
+- No name in the toolbar is cut in a narrow window, such as "Move and T…". What has no room is in the menu of its group.
+- What is new and the search show a scroll bar when there is more to see.
+- Compare takes a scan of one detail of a much larger model. Until now it mostly said that the model would fit just as
+  well a little aside.
+- Datums, in Features: choose up to three measured shapes as A, B and C of a drawing, such as the bottom and two holes.
+  Line Up Scan turns and moves the scan so that they lie on X, Y and Z, with the zero point where they meet. Undo Line
+  Up takes it back. The datums are kept with the scan. For agents: `shape.datums` and `scan.align`.
+- Lay Design on Datums lays a STEP file or a SolidCraft design on those shapes instead of fitting all of it, so that the
+  colours of Compare show what is off as seen from the datums. For agents: `compare.datums`.
+- Show Walls, in the tab DFM, shows how thick the walls are as colours on the mesh, from dark red where they are too thin
+  to pale where they are thick enough. For agents: `mesh.show_walls`.
+- Cut Flat, in the same tab, cuts the mesh along a plane, which is dragged in the 3D view, and closes it there with a flat
+  face. It can be undone.
+- The tab DFM remembers for the next time how you print and which numbers you chose.
+- Make Mesh asks first when the edited mesh of the scan could not be read, and can make it anyway. A second press on the
+  button no longer counts as yes.
+- Closing: Enter in the question before the end now ends the program. Until now it put the window down to the taskbar, and
+  the program went on. Only when a scan is not saved or a calibration runs is Enter still Keep Running.
+- The first card in Scanning says to press Scan, which does all of it, also for a recording. That a recording has ended is
+  no longer shown as an error.
+- Finish tells what holes that are left mean: nothing for looking and measuring, and Make Printable for a print.
+- New, and off unless switched on: a phone or a tracker fixed to the scanner can say roughly where it is, which helps to
+  find the place again after it was lost. What the scanner sees still decides. An agent switches it on; docs/addon.md
+  tells how. It was tried with simulated places only, on recorded scans, not yet with a real phone or tracker.
+- Make Printable no longer puts back what was cut off just above the table, as with Cut Below.
+- A pack for an agent of a mesh that was made larger or smaller has one size throughout: the shapes, distances, dimensions and
+  gaps in it, and the places its photos were taken from, fit the mesh. It says how to get back to the size of the real thing.
+- A pack for an agent is no longer made of two states of a scan when the scan is moved while the pack is being made. It says so,
+  and nothing is saved.
+- Refine no longer puts a lost frame where the shape could slide along, when nothing in its picture confirms the place and
+  it does not agree almost everywhere. Many of those lay more than a centimetre off.
+
 ## 0.6.14 (2 January 2027)
 
 - A lasso drawn as a straight stroke no longer fills the whole view with its colour.

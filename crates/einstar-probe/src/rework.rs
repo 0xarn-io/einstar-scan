@@ -393,7 +393,7 @@ impl Work {
         Ok((done, std::array::from_fn(|k| (high[k] - low[k]) * by[k])))
     }
 
-    /// How large the whole mesh is along the three directions of the levelled scan.
+    /// How large the whole mesh is along the three axes as the scan is shown.
     pub fn size(&self) -> Vec3 {
         let [low, high] = span(&self.piece_of(true).shape.points.iter().map(|p| self.level.apply(*p)).collect::<Vec<_>>());
         std::array::from_fn(|k| high[k] - low[k])
@@ -425,7 +425,7 @@ impl Work {
         self.put_at(&piece, &points, "Smooth")
     }
 
-    /// What a brush does along the lines of one stroke, in the levelled space, with this radius; `strength` is from
+    /// What a brush does along the lines of one stroke, as the scan is shown, with this radius; `strength` is from
     /// 0 to 1. What is chosen has nothing to do with it, and stays chosen.
     pub fn brushed(&mut self, lines: &[Vec<Vec3>], radius: f64, does: Does, strength: f64, go: Go) -> Result<Reworked, String> {
         let mut slots: Vec<u32> = lines.iter().flat_map(|l| self.near(l, radius, false)).collect();

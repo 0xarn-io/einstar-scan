@@ -39,7 +39,7 @@ use crate::refine::Report;
 use crate::stray::Stray;
 use crate::thin::{self, Thin};
 use crate::track::Pose;
-use crate::{depth, scan, server, Link};
+use crate::{depth, outside_device, scan, server, Link};
 
 /// Without a request for images for this long, the lights go off.
 const VIEWER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -228,10 +228,15 @@ impl Joining {
         self.comparing.as_ref().filter(|c| c.shown && c.current(self)).map(|c| c.model())
     }
 
+    /// The mesh with the thickness of its walls as colours, while somebody looks at that.
+    fn thick_mesh(&self) -> Option<&Arc<Model>> {
+        self.the_mesh().and_then(|_| self.editing.walls(self.made.as_ref())).map(|w| w.0)
+    }
+
     /// What is to be drawn: two scans being put together, a comparison if that is wanted, the
     /// mesh, else the points or the live surface.
     pub fn drawn(&self, compared: bool) -> Option<&Arc<Model>> {
-        self.adding.as_ref().map(|a| &a.models[a.look]).or(self.compared().filter(|_| compared)).or(self.the_mesh()).or(self.model.as_ref())
+        self.adding.as_ref().map(|a| &a.models[a.look]).or(self.compared().filter(|_| compared)).or(self.thick_mesh()).or(self.the_mesh()).or(self.model.as_ref())
     }
 
     /// The model is one that EXStar made. There are no frames to it, so it cannot be built
@@ -329,6 +334,7 @@ impl Joining {
     /// number of its own, and fits as long as the frames are where they were.
     pub fn stands(&self, version: u64) -> bool {
         (self.turned.max(self.first)..ASIDE).contains(&version) || self.fits && self.made.as_ref().is_some_and(|m| m.model.version == version)
+            || self.thick_mesh().is_some_and(|m| m.version == version)
             || self.comparing.as_ref().is_some_and(|c| c.current(self) && c.stands(version))
     }
 
@@ -386,6 +392,8 @@ pub struct State {
     /// How many steps brighter than usual the infrared images should be; see `BRIGHTNESS`.
     pub brightness: i32,
     pub tilt_deg: Option<[f64; 3]>,
+    /// Whether something fixed to the scanner says where it is.
+    pub outside: outside_device::Told,
     /// The stickers and tags in the last pictures; none when nothing was looked for.
     pub seen: Option<Count>,
     /// The kinds of stickers and tags new scans look for. The one that is open may have come
@@ -561,6 +569,8 @@ pub fn wish(brightness: i32) -> f64 {
 pub struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    /// The places that something fixed to the scanner sends.
+    pub outside: Arc<outside_device::Desk>,
 }
 
 impl Shared {
@@ -576,6 +586,7 @@ impl Shared {
             exposure: 0,
             brightness: 0,
             tilt_deg: None,
+            outside: Default::default(),
             seen: None,
             markers: Ticked::default(),
             // Points while scanning; a mesh is made of them afterwards.
@@ -642,7 +653,7 @@ impl Shared {
             chat: serde_json::Value::Null,
             view: serde_json::Value::Null,
         };
-        Shared { state: Mutex::new(state), changed: Condvar::new() }
+        Shared { state: Mutex::new(state), changed: Condvar::new(), outside: Arc::default() }
     }
 
     /// A thread that failed while holding the state must not take the others along: they
@@ -1187,6 +1198,8 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
     spawn(&shared, "model", move |shared| joiner::build_loop(shared, &work));
     spawn(&shared, "calibration", calibrate::work_loop);
     spawn(&shared, "advice", thin::work_loop);
+    let folder = scans.clone();
+    spawn(&shared, "outside", move |shared| outside_device::run(shared, &folder));
     let (folder, room) = (scans.clone(), card_for_others);
     spawn(&shared, "others", move |shared| others::run(shared, room, folder));
     let server_shared = shared.clone();
@@ -1259,6 +1272,18 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
     depth_ended.recv_timeout(Duration::from_secs(3)).ok();
     finished();
     Ok(json!({ "sessions": sessions, "stop_errors": errors, "lights_off": lights_off }))
+}
+
+/// Does this when it goes out of scope, also when a test fails there. A scope waits for its
+/// threads, so one that runs until it is told to end would keep a failed test from ending.
+#[cfg(test)]
+pub struct AtEnd<F: Fn()>(pub F);
+
+#[cfg(test)]
+impl<F: Fn()> Drop for AtEnd<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 #[cfg(test)]

@@ -257,6 +257,8 @@ pub struct Prefs {
     pub panels: Option<Value>,
     /// The version whose news were read last.
     pub news: Option<String>,
+    /// How one prints, if it was ever set.
+    pub print: Option<Value>,
     /// What was open beside it.
     pub tabs: Value,
     /// The scan to open again, until that was asked for.
@@ -601,6 +603,7 @@ impl Prefs {
         self.last = kept["last"].as_str().map(str::to_string);
         self.panels = kept.get("panels").cloned();
         self.news = kept["news"].as_str().map(str::to_string);
+        self.print = kept.get("print").cloned();
         self.tabs = if self.now.reopen { kept["tabs"].clone() } else { Value::Null };
         self.again = self.last.clone().filter(|_| self.now.reopen && kept["opening"] != true);
         self.kept = kept;
@@ -817,6 +820,9 @@ impl Prefs {
         }
         if let Some(panels) = &self.panels {
             now.insert("panels".into(), panels.clone());
+        }
+        if let Some(print) = &self.print {
+            now.insert("print".into(), print.clone());
         }
         if let Some(news) = &self.news {
             now.insert("news".into(), json!(news));
@@ -1066,6 +1072,11 @@ mod tests {
         let mut next = Prefs::default();
         next.read(json!({ "panels": { "layout": 1 } }));
         assert_eq!(next.panels, p.panels);
+        next.read(json!({ "print": { "for": "resin" } }));
+        next.follow(&fresh());
+        next.last = None;
+        assert_eq!(next.to_keep(), None);
+        assert_eq!(next.kept["print"]["for"], "resin");
         // A range that is none is not taken.
         p.now.range = [500.0, 100.0];
         assert!(prefs_window::Host::confirm(&mut p).is_err());

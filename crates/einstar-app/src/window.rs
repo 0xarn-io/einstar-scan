@@ -250,6 +250,9 @@ struct Window {
     tools: edit::Tools,
     /// The mesh is to be made again and would lose its edits; the question is open.
     losing: bool,
+    /// A flat cut is being placed, and the card for printing was there in the last picture.
+    flat: bool,
+    printing: bool,
     print: dfm::Settings,
     /// Was to be saved for printing as this kind of file, but may not be fit for it; the question is open.
     unfit: Option<&'static str>,
@@ -290,6 +293,7 @@ impl Window {
         let panels = Panels::new(prefs.panels.as_ref());
         let mut opened = Opened::default();
         opened.read(&prefs.tabs);
+        let print = dfm::Settings::kept(prefs.print.as_ref().unwrap_or(&Value::Null));
         prefs.facts.markers = host.markers();
         prefs.facts.folder = host.scans().0.display().to_string();
         prefs.facts.no_files = host.no_files();
@@ -334,7 +338,9 @@ impl Window {
             strays: (0, Vec::new()),
             pointed_out: None,
             losing: false,
-            print: dfm::Settings::default(),
+            flat: false,
+            printing: false,
+            print,
             unfit: None,
             ask_chosen,
             chosen,
@@ -463,6 +469,7 @@ impl Window {
             // What is drawn while another scan is added has colours of its own, and places to press.
             let asked = status.scan.adding.as_ref();
             self.view.tinted = asked.is_some();
+            self.view.walls = status.scan.edit.as_ref().is_some_and(|e| e.walls.is_some());
             self.view.even = asked.is_none() && status.workspace == Workspace::Inspection && status.scan.comparing.as_ref().is_some_and(|c| c.shown);
             if asked.is_some_and(|a| a.points) && self.view.tool != Some(Tool::Match) {
                 self.view.pick_up(Some(Tool::Match));
@@ -972,6 +979,7 @@ impl Window {
             "position" => {
                 self.stop_looking(now);
                 (self.big, self.chooser, self.ticking, self.calibrating, self.adding) = (None, None, false, false, None);
+                self.losing = false;
                 if self.editing {
                     self.leave_editing();
                 }
@@ -1039,15 +1047,26 @@ impl Window {
                 (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
             }
             "stray" | "noise" if self.status.scan.stray.as_ref().is_some_and(|f| f.noise == (what == "noise")) => self.tools.hide_stray(),
-            "stray" => self.tools.find_stray(),
-            "noise" => self.tools.find_noise(self.status.scan.spacing / 2.0),
+            "stray" | "noise" => {
+                // What was found is told, and deleted, in the panel Points: no other may stand in its place.
+                self.leave_placing();
+                self.view.dirty |= self.view.crop.take().is_some();
+                if self.editing {
+                    self.leave_editing();
+                }
+                (self.chooser, self.ticking, self.finishing, self.reporting) = (None, false, false, false);
+                (self.adding, self.losing) = (None, false);
+                self.calibrating &= self.desk.busy();
+                self.bring_up(Which::Process);
+                if what == "stray" { self.tools.find_stray() } else { self.tools.find_noise(self.status.scan.spacing / 2.0) }
+            }
             "box" | "below" => {
                 let below = what == "below";
                 if self.view.crop.take().is_none_or(|c| c.below != below) {
                     self.view.pick_up(None);
                     // Its card has the button that cuts: nothing may lie over it, and its panel must be there.
                     (self.big, self.chooser, self.ticking, self.calibrating, self.adding) = (None, None, false, false, None);
-                    (self.finishing, self.reporting) = (false, false);
+                    (self.finishing, self.reporting, self.losing) = (false, false, false);
                     self.bring_up(Which::Process);
                     self.tabs.open(Workspace::Processing, "points");
                     match Crop::begin(&*self.host, below) {
@@ -1148,19 +1167,17 @@ impl Window {
             }
             "make mesh" => {
                 let edits = self.status.scan.edit.as_ref().map_or(0, |e| e.done);
-                if edits > 0 && !self.losing {
-                    // The card asks first.
+                if edits > 0 || self.status.scan.unread.is_some() {
+                    // The card asks first, and only its own button says yes: a double press must not.
                     self.leave_editing();
                     (self.chooser, self.ticking, self.calibrating, self.adding, self.losing) = (None, false, false, None, true);
+                    // Nothing may lie over the question.
+                    (self.finishing, self.reporting) = (false, false);
+                    self.bring_up(Which::Process);
                     self.tabs.open(Workspace::Processing, "mesh");
                     return;
                 }
-                let mut settings = self.make.clone();
-                if edits > 0 {
-                    settings.insert("lose_edits".into(), Value::Bool(true));
-                }
-                self.losing = false;
-                self.send_with(now, "/mesh", "", Value::Object(settings).to_string().as_bytes());
+                self.make_mesh(now, false);
             }
             "edit" if self.editing => self.leave_editing(),
             "edit" => {
@@ -1192,8 +1209,25 @@ impl Window {
             "mesh undo" => self.tools.send(edit::Press::Undo),
             "mesh redo" => self.tools.send(edit::Press::Redo),
             "mesh delete" => self.tools.send(edit::Press::Delete),
+            "dfm walls" => {
+                let on = self.status.scan.edit.as_ref().is_some_and(|e| e.walls.is_some());
+                let (path, body) = if on { ("/edit/walls", serde_json::json!({ "on": false })) } else { self.print.ask(dfm::Press::Walls, self.ways()) };
+                self.tools.ask(path, body, 0);
+            }
+            "dfm flat" => {
+                (self.flat, self.unfit) = (!self.flat, None);
+                self.view.slice = None;
+                if self.flat {
+                    // Its card has the button that cuts: nothing may lie over it.
+                    (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
+                    (self.finishing, self.reporting, self.losing) = (false, false, false);
+                    self.bring_up(Which::Process);
+                    self.view.cut_low();
+                }
+                self.view.dirty = true;
+            }
             "dfm make" | "dfm check" => {
-                self.unfit = None;
+                (self.unfit, self.losing) = (None, false);
                 self.print(if what == "dfm make" { dfm::Press::Make } else { dfm::Press::Check });
             }
             "dfm 3mf" | "dfm stl" => {
@@ -1202,7 +1236,7 @@ impl Window {
                     None => self.save(ctx, kind),
                     Some(_) => {
                         (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
-                        (self.finishing, self.reporting) = (false, false);
+                        (self.finishing, self.reporting, self.losing) = (false, false, false);
                         self.unfit = Some(kind);
                     }
                 }
@@ -1417,8 +1451,11 @@ impl Window {
             "colour distance" => (true, "How far the scanner is from what it sees now"),
             "edit" if !self.editing && !can(Do::Edit) => (false, if s.on { "Pause the scan first" } else { "Make the mesh first: this works on the mesh" }),
             "edit" => (true, "Choose parts of the mesh and take them away"),
-            "dfm make" | "dfm check" | "dfm 3mf" | "dfm stl" if !s.on && s.job.is_none() && !s.mesh.as_ref().is_some_and(|m| m.current) => (false, "Make the mesh first: this works on the mesh"),
+            "dfm make" | "dfm check" | "dfm walls" | "dfm flat" | "dfm 3mf" | "dfm stl" if !s.on && s.job.is_none() && !s.mesh.as_ref().is_some_and(|m| m.current) => (false, "Make the mesh first: this works on the mesh"),
             "dfm make" => when(can(Do::Edit), "Makes one closed body of the mesh that can be printed, and checks it. Undo brings the mesh back as it was"),
+            "dfm flat" => when(can(Do::Edit), "Cuts the mesh along a plane and closes it there with a flat face, to stand on when it is printed"),
+            "dfm walls" if !s.edit.as_ref().is_some_and(|e| e.walls.is_some() || e.print.as_ref().is_some_and(dfm::Print::closed)) => (false, "Press Check first. Only a closed mesh has walls: Make Printable closes it"),
+            "dfm walls" => when(can(Do::Edit), "Shows as colours how thick the walls are. Press again for the colours of before"),
             "dfm check" => when(can(Do::Edit), "Looks whether the mesh can be printed as it is, and changes nothing"),
             "dfm 3mf" => when(can(Do::Edit) && can(Do::SaveStl) && !self.saving, "Saves the mesh for the programs of 3D printers, with its size in mm"),
             "dfm stl" => when(can(Do::Edit) && can(Do::SaveStl) && !self.saving, "Saves the mesh for 3D printing. This kind of file does not say that it is in mm"),
@@ -1650,7 +1687,7 @@ impl Window {
     fn open_tab(&mut self, ctx: &egui::Context, id: &str) {
         self.tabs.open(self.status.workspace, id);
         (self.reporting, self.finishing, self.bound) = (false, false, None);
-        self.unfit = None;
+        (self.unfit, self.losing) = (None, false);
         if self.editing && id != "edit" {
             self.leave_editing();
         }
@@ -1682,8 +1719,13 @@ impl Window {
     fn groups<'a>(&'a self, painter: &egui::Painter, tab: &str, uncut: &'a str) -> Vec<ribbon::Group<'a>> {
         let s = &self.status;
         let running = s.running();
-        // No word of a name is cut in a narrow window; two words go on two lines.
-        let least = |label: &str| label.split(' ').map(|word| ribbon::button_width(painter, word)).fold(ribbon::BUTTON_MIN_WIDTH, f32::max);
+        // No name is cut in a narrow window: each is given the width that it needs on two lines.
+        let least = |label: &str| {
+            let wide = |text: &str| ribbon::label_width(painter, text);
+            let narrowest = label.match_indices(' ').map(|(k, _)| wide(&label[..k]).max(wide(&label[k + 1..]))).fold(wide(label), f32::min);
+            // A little more, so that no rounding cuts it after all.
+            (narrowest + ribbon::BUTTON_LABEL_PADDING + 1.0).clamp(ribbon::BUTTON_MIN_WIDTH, ribbon::button_max_width(label))
+        };
         let button = |id, label, icon, pressed| ribbon::Button {
             id,
             run: id,
@@ -1762,8 +1804,8 @@ impl Window {
                 group("File", "export", vec![save(), cad(), pack()]),
             ],
             "dfm" => vec![
-                group("Prepare", "dfm", vec![button("dfm make", "Make Printable", "dfm", false)]),
-                group("Check", "dfm_check", vec![button("dfm check", "Check", "dfm_check", false)]),
+                group("Prepare", "dfm", vec![button("dfm make", "Make Printable", "dfm", false), button("dfm flat", "Cut Flat", "section", self.flat)]),
+                group("Check", "dfm_check", vec![button("dfm check", "Check", "dfm_check", false), button("dfm walls", "Show Walls", "colours", s.scan.edit.as_ref().is_some_and(|e| e.walls.is_some()))]),
                 group("Steps", "undo", vec![button("mesh undo", "Undo", "undo", false), button("mesh redo", "Redo", "redo", false)]),
                 group("Save for Printing", "export", vec![button("dfm 3mf", "Save 3MF", "export", self.unfit == Some("3mf")), button("dfm stl", "Save STL", "export", self.unfit == Some("stl")), cad()]),
             ],
@@ -2320,6 +2362,15 @@ impl Window {
         }
     }
 
+    fn make_mesh(&mut self, now: f64, lose_edits: bool) {
+        let mut settings = self.make.clone();
+        if lose_edits {
+            settings.insert("lose_edits".into(), Value::Bool(true));
+        }
+        self.losing = false;
+        self.send_with(now, "/mesh", "", Value::Object(settings).to_string().as_bytes());
+    }
+
     /// Whether the panel of Processing is about the mesh, and not about the points.
     fn to_mesh(&self) -> bool {
         let tab = self.tabs.now(Workspace::Processing);
@@ -2332,7 +2383,7 @@ impl Window {
         let (mut pressed, mut sent, mut answer) = (false, Vec::new(), None);
         let (shown, mut boxed) = (self.shown_version(), None);
         let edits = self.status.scan.edit.as_ref().map_or(0, |e| e.done);
-        self.losing &= edits > 0 && self.status.can(Do::Mesh);
+        self.losing &= (edits > 0 || self.status.scan.unread.is_some()) && self.status.can(Do::Mesh);
         let status = &self.status;
         let s = &status.scan;
         let (some, theirs) = (status.some(), status.shown());
@@ -2349,7 +2400,7 @@ impl Window {
                 return;
             }
             if self.losing {
-                answer = edit::losing(ui, edits);
+                answer = edit::losing(ui, edits, s.unread.as_deref());
                 return;
             }
             if mesh {
@@ -2394,7 +2445,9 @@ impl Window {
             }
         }
         self.losing &= answer != Some(false);
-        if pressed || answer == Some(true) {
+        if answer == Some(true) {
+            self.make_mesh(now, true);
+        } else if pressed {
             self.act(&ui.ctx().clone(), "make mesh");
         }
     }
@@ -2472,7 +2525,8 @@ impl Window {
                 ui_kit::status_line(ui, "Pause the scan to measure it.", StatusTone::Dim);
             } else {
                 let none = features::Inspect::default();
-                self.features.panel(ui, self.status.scan.inspect.as_ref().unwrap_or(&none), in_hand);
+                let lined_up = self.status.scan.stands.undo.as_ref().is_some_and(|u| u.starts_with("Lined up by"));
+                self.features.panel(ui, self.status.scan.inspect.as_ref().unwrap_or(&none), in_hand, lined_up);
             }
         });
     }
@@ -2615,12 +2669,43 @@ impl Window {
         self.tools.ask(path, body, 0);
     }
 
+    /// What belongs to the card for printing ends when one leaves it.
+    fn attend_print(&mut self, ctx: &egui::Context) {
+        let here = self.to_print() && self.status.workspace == Workspace::Processing;
+        // Not at each step while a number is dragged.
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.prefs.print = self.print.keep();
+        }
+        if self.flat && (!here || self.view.slice.is_none()) {
+            self.flat = false;
+            self.view.slice = None;
+            self.view.dirty = true;
+        }
+        if std::mem::replace(&mut self.printing, here) && !here && self.status.scan.edit.as_ref().is_some_and(|e| e.walls.is_some()) {
+            self.tools.ask("/edit/walls", serde_json::json!({ "on": false }), 0);
+        }
+    }
+
     /// The card for getting the mesh ready to be printed.
     fn printable(&mut self, ui: &mut Ui) {
         let (ready, made) = (self.status.can(Do::Edit), self.status.scan.mesh.as_ref().is_some_and(|m| m.current));
         let question = self.unfit.and_then(|kind| Some((kind, self.before_printing()?)));
         let (print, ways) = (self.status.scan.edit.as_ref().and_then(|e| e.print.clone()), self.ways().to_vec());
         let (mut press, mut save, mut looks) = (None, None, false);
+        if let (true, Some(slice), Some(bounds)) = (self.flat && made, self.view.slice, self.view.bounds()) {
+            let mut now = slice;
+            let mut answer = None;
+            ui.add_enabled_ui(ready, |ui| answer = dfm::flat(ui, &mut now, bounds));
+            (self.view.slice, self.view.dirty) = (Some(now), self.view.dirty || now != slice);
+            if let Some(cut) = answer {
+                if cut {
+                    let (path, body) = dfm::cut(now, bounds);
+                    self.tools.ask(path, body, 0);
+                }
+                (self.view.slice, self.view.dirty, self.flat) = (None, true, false);
+            }
+            return;
+        }
         ui.scope(|ui| {
             if !made {
                 ui_kit::status_line(ui, "Make the mesh first. Then get it ready for the printer here.", StatusTone::Dim);
@@ -2966,20 +3051,12 @@ impl Window {
         if let Some(id) = pressed {
             self.act(&ui.ctx().clone(), &id);
         }
-        if self.big.is_none() && self.view.colours == Colours::Quality && !self.view.tinted && !self.view.even && self.view.joining && self.status.scan.model.is_some() {
-            self.legend(ui, rect.center_top() - vec2(0.0, 22.0));
+        if self.big.is_none() && self.view.colours == Colours::Quality && !self.view.tinted && !self.view.even && !self.view.walls && self.view.joining && self.status.scan.model.is_some() {
+            legend(ui, rect.center_top() - vec2(0.0, 22.0), ["Seen little", "well"], &[Color32::from_rgb(232, 82, 74), Color32::from_rgb(242, 194, 79), Color32::from_rgb(79, 176, 110)]);
         }
-    }
-
-    fn legend(&self, ui: &Ui, at: Pos2) {
-        let t = Tokens::get();
-        let rect = Rect::from_center_size(at, vec2(300.0, 26.0));
-        let (p, font) = (ui.painter(), FontId::proportional(t.font_small));
-        p.rect(rect, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
-        let left = p.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "Seen little", font.clone(), t.text);
-        let right = p.text(rect.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, "well", font, t.text);
-        let track = Rect::from_min_max(pos2(left.right() + 10.0, at.y - 3.5), pos2(right.left() - 10.0, at.y + 3.5));
-        gradient(p, track, &[Color32::from_rgb(232, 82, 74), Color32::from_rgb(242, 194, 79), Color32::from_rgb(79, 176, 110)]);
+        if let Some(walls) = self.status.scan.edit.as_ref().and_then(|e| e.walls).filter(|_| self.big.is_none()) {
+            legend(ui, rect.center_top() - vec2(0.0, 22.0), ["Walls 0 mm", &format!("{:.1} mm or more", walls[1])], &dfm::thickness(walls));
+        }
     }
 
     fn strip(&mut self, ui: &mut Ui, bounds: Rect) {
@@ -3057,7 +3134,7 @@ impl Window {
         }
         let (title, text, first) = match s.scanner {
             _ if !s.scanning() => ("No scan yet", "Open a saved one, or go to Scanning and make one.", "Go to Scanning"),
-            true => ("Ready to scan", "Press Start, hold the scanner 30 to 50 cm from the object, then press Scan and move slowly around it.", "Start"),
+            true => ("Ready to scan", "Press Scan and move slowly around the object, 30 to 50 cm away. A recording is scanned from its beginning. Start only shows the pictures.", "Scan"),
             false => ("No scanner found", "Plug the scanner in, wait a few seconds, then press Connect. Saved scans open without it.", "Connect"),
         };
         let t = Tokens::get();
@@ -3071,7 +3148,7 @@ impl Window {
             let below = at.y + 32.0 + laid.size().y + 16.0;
             ui.painter().galley(at + vec2(0.0, 32.0), laid, t.text_dim);
             let place = |x: f32, width: f32| Rect::from_min_size(pos2(at.x + x, below), vec2(width, 32.0));
-            let what = if s.scanning() { "start" } else { "scanning" };
+            let what = if !s.scanning() { "scanning" } else if s.scanner { "scan" } else { "start" };
             ui.add_enabled_ui(self.command(what).0, |ui| {
                 if ui_kit::button_at(ui, "first", place(0.0, 130.0), first, ui_kit::Button::Primary).clicked() {
                     chosen = Some(what);
@@ -3423,7 +3500,7 @@ impl Window {
     /// What is new in this version and in those before it.
     fn versions(&mut self, ctx: &egui::Context) {
         let Some(news) = &self.versions else { return };
-        let mut ask = ui_kit::Confirm::new(Id::unique("news"), "help", "What is new").actions("OK", "Close", None);
+        let mut ask = ui_kit::Confirm::new(Id::unique("news"), "help", "What is new").actions("Close", "", None);
         ask.window = ask.window.cards(2.0);
         let high = (ctx.content_rect().height() - 220.0).clamp(160.0, 560.0);
         let (closed, action) = ask.show(ctx, true, |ui| news.show(ui, high));
@@ -3485,7 +3562,8 @@ impl Window {
             .tone(ui_kit::Tone::Warning)
             .secondary_left();
         let ask = match leave {
-            Leave::Close => ask.actions("End", "Cancel", Some("Keep Running")).selected(ui_kit::Action::Apply),
+            Leave::Close => ask// Ending is what was asked for. Enter does it, unless something would be lost for good.
+            .actions("End", "Cancel", Some("Keep Running")).selected(if self.desk.busy() || self.status.unsaved() || self.status.scan.unwritten.is_some() { ui_kit::Action::Apply } else { ui_kit::Action::Ok }),
             Leave::Again => ask.actions("Start Again", "Cancel", None).selected(ui_kit::Action::Cancel),
             Leave::Scan => ask.actions("Leave It", "Cancel", None).selected(ui_kit::Action::Cancel),
         };
@@ -4350,6 +4428,17 @@ pub fn back_button(ui: &mut Ui) -> bool {
 }
 
 /// Colours that run into each other from left to right.
+/// What the colours on the model mean.
+fn legend(ui: &Ui, at: Pos2, [least, most]: [&str; 2], colors: &[Color32]) {
+    let t = Tokens::get();
+    let rect = Rect::from_center_size(at, vec2(300.0, 26.0));
+    let (p, font) = (ui.painter(), FontId::proportional(t.font_small));
+    p.rect(rect, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
+    let left = p.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, least, font.clone(), t.text);
+    let right = p.text(rect.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, most, font, t.text);
+    gradient(p, Rect::from_min_max(pos2(left.right() + 10.0, at.y - 3.5), pos2(right.left() - 10.0, at.y + 3.5)), colors);
+}
+
 fn gradient(p: &egui::Painter, track: Rect, colors: &[Color32]) {
     let mut scale = egui::Mesh::default();
     for (k, color) in colors.iter().enumerate() {
@@ -4431,7 +4520,7 @@ fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 /// Whether what the program says is about something that went wrong.
 fn is_bad(message: &str) -> bool {
-    !["Saved for EXStar", "Made one scan of", "Everything is saved"].iter().any(|good| message.starts_with(good))
+    !["Saved for EXStar", "Made one scan of", "Everything is saved", "The recording has ended"].iter().any(|good| message.starts_with(good))
 }
 
 impl App for Window {
@@ -4577,6 +4666,7 @@ impl Window {
         }
         self.attend_features(ui.ctx());
         self.attend_places(ui.ctx());
+        self.attend_print(ui.ctx());
         self.show_panels(ui);
         if !guided {
             self.navigation(ui, free.center_bottom());
@@ -4840,6 +4930,10 @@ mod tests {
                     press(&mut window, "Bore");
                     press(&mut window, "Top");
                     assert_eq!(window.features.chosen(), [2, 1]);
+                    press(&mut window, "Make Datums A and B");
+                    assert!(window.features.chosen().is_empty() && window.features.datums() == [2, 1]);
+                    press(&mut window, "Clear");
+                    assert!(window.features.datums().is_empty());
                 }
             }
         }
@@ -4959,6 +5053,31 @@ mod tests {
         assert!(window.task().is_none());
     }
 
+    #[test]
+    fn good_news_is_not_an_error() {
+        assert!(!is_bad("The recording has ended.") && is_bad("The scanner was unplugged"));
+    }
+
+    /// Without its edits the mesh is only made anew once somebody said so.
+    #[test]
+    fn a_mesh_that_cannot_be_read_is_made_anew_after_a_question() {
+        let ctx = egui::Context::default();
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "processing".into(), true)), Default::default())), ctx.clone(), None);
+        window.first.open = false;
+        window.status.scan.edit = None;
+        window.act(&ctx, "make mesh");
+        assert!(!window.losing);
+        window.status.scan.unread = Some("It could not be read".into());
+        window.finishing = true;
+        window.act(&ctx, "make mesh");
+        assert!(window.losing && window.task().is_none());
+        // Pressed twice it still asks.
+        window.act(&ctx, "make mesh");
+        assert!(window.losing);
+        window.make_mesh(0.0, true);
+        assert!(!window.losing);
+    }
+
     /// The names of these presses once ran into those of the sheets with tags.
     #[test]
     fn saving_for_a_printer_asks_first_when_it_is_not_checked() {
@@ -4968,6 +5087,46 @@ mod tests {
         for (press, kind) in [("dfm 3mf", "3mf"), ("dfm stl", "stl")] {
             window.act(&ctx, press);
             assert!(window.unfit == Some(kind) && !window.saving, "{press}");
+        }
+    }
+
+    /// A new button of the toolbar says what it does, and the search has it.
+    #[test]
+    fn every_button_has_a_hint_and_is_found() {
+        look::install();
+        let ctx = egui::Context::default();
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::default())), ctx.clone(), None);
+        drop(ctx.run_ui(egui::RawInput::default(), |ui| window.whole(ui)));
+        let all = window.entries(&ctx);
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let mut missing = Vec::new();
+        for (tab, _) in PLACES.iter().flat_map(|p| p.tabs) {
+            for b in window.groups(&painter, tab, "Undo Cut").iter().flat_map(|g| &g.buttons) {
+                if window.command(b.id).1.is_empty() {
+                    missing.push(format!("{} has no hint", b.id));
+                }
+                // These open a menu, and what is in it is found.
+                if !["save as", "background", "print tags", "pack"].contains(&b.id) && !all.iter().any(|e| e.id == b.id) {
+                    missing.push(format!("{} is not found", b.id));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn what_marks_points_shows_where_they_are_deleted() {
+        let ctx = egui::Context::default();
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "processing".into(), false)), Mutex::default())), ctx.clone(), None);
+        window.status = Status::read(&json!({ "phase": "off", "workspace": "processing", "scan": { "frames": 9 } }));
+        for what in ["stray", "noise"] {
+            (window.placing, window.finishing) = (true, true);
+            // The card of a box would stand where Delete does.
+            window.view.crop = Crop::begin(&*window.host, false).ok();
+            assert!(window.view.crop.is_some());
+            window.panels.as_mut().unwrap().set_open(Which::Process, false);
+            window.act(&ctx, what);
+            assert!(window.task().is_none() && window.view.crop.is_none() && window.panels.as_ref().unwrap().is_open(Which::Process), "{what}");
         }
     }
 
@@ -5017,6 +5176,9 @@ mod tests {
         // Also what a narrow window has no room for, with what stands under it.
         let all = window.entries(&ctx);
         assert!(all.iter().any(|e| e.id == "inside x" && e.path.ends_with("View, Look Inside")));
+        // One whose name was typed comes before one that only has the words.
+        find(&mut window, "what is new");
+        assert!(window.versions.take().is_some());
         // In a tab of the same one; the mesh that was shown makes way for the points.
         find(&mut window, "cut");
         assert_eq!((window.tabs.now(Workspace::Processing), window.editing, window.view.tool), ("points", false, Some(Tool::Cut)));

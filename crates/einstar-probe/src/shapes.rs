@@ -1,7 +1,7 @@
 //! Simple shapes laid through the scanned points: planes, cylinders, spheres and cones. From a
 //! place somebody pressed the shape grows over the surface as far as that follows it. With
 //! each comes on how many points it rests, how far they scatter, and how much of it was seen.
-//! Everything is in mm in the levelled space.
+//! Everything is in mm in the space the scan is shown in.
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
@@ -49,7 +49,7 @@ impl Dot {
     }
 }
 
-/// The points of a model in the levelled space.
+/// The points of a model in the space the scan is shown in.
 pub fn dots(model: &Model) -> Vec<Dot> {
     let turn = Pose { t: [0.0; 3], ..model.level };
     model.mesh().corners.par_iter().map(|c| Dot {

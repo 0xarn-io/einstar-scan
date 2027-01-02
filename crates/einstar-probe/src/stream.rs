@@ -228,7 +228,7 @@ impl Source for Stream {
                 joiner::keep_picture(shared, id, &rgb);
                 shared.show(COLOR, id, PICTURE, rgb, Value::Null);
             }
-            let ready = Ready { id, lens: self.fit.lens, camera: self.fit.camera.clone(), depth };
+            let ready = Ready { id, at: None, lens: self.fit.lens, camera: self.fit.camera.clone(), depth };
             shared.update(|s| {
                 // A scan that is only open keeps what it was made with.
                 if s.joining.on || s.joining.frames == 0 {

@@ -1,16 +1,14 @@
 # What comes next
 
-What is being worked on or planned, as it stands with version 0.6.13. It is a list, not a promise: things can change, come in
+What is being worked on or planned, as it stands with version 0.6.14. It is a list, not a promise: things can change, come in
 another order or be dropped, and there are no dates. What is done is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Being worked on
 
-- **Nothing lost without a word.** When the computer cannot write the last frame or cut, because the disk is full for example,
-  the window has to say so at once.
-- **Ready to print?** Check a mesh for what goes wrong in a printer, such as walls that are too thin, and a button that
-  makes it printable.
-- **Tags without the colour light.** Numbered tags and stickers are found in the colour pictures, which need the
-  bright white light. The infrared pictures could show them as well.
+- **Better at tags without the colour light.** They are found in the infrared pictures now, but fewer of them and less exactly
+  than with the bright white light.
+- **Cut flat and mirror.** Cutting the mesh along a plane, and putting the mirrored half in place of a bad one. Agents can do
+  both already; the buttons are missing.
 - **Holding on.** Research into why tracking gets lost or slips: fast moves, flat things, and people in the picture.
 
 ## Later

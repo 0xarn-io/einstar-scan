@@ -15,6 +15,9 @@ version is looked after: see whether the problem is still there.
   Programs that run under your Windows account can read it there.
 - **The page and the commands** on port 8317 can be reached from this computer only. Requests that come from other
   websites are refused. Any program on this computer can use them.
+- **A phone or tracker on the scanner** ([docs/addon.md](docs/addon.md)) is heard on port 8327, only while that is switched on
+  and only from this computer. Its `network` setting also lets everybody on the same network send places, without a password.
+  They can lead the scan astray but reach nothing else.
 - **What agents may do.** [docs/agents.md](docs/agents.md) says what an agent has to ask first. These questions guard against
   mistakes. They do not hold back an agent that has a shell or file tools of its own.
 - **Your scans** stay on this computer. Only when you use an agent do pictures, and the names of scans, go to the agent you

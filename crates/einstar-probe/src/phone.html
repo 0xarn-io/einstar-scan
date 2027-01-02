@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Einstar Scan: this phone on the scanner</title>
+<style>
+  body { font: 18px/1.5 system-ui, sans-serif; margin: 0; padding: 24px; background: #16181c; color: #e8eaed; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  button { font: inherit; padding: 14px 22px; border: 0; border-radius: 8px; background: #3b82f6; color: #fff; }
+  button:disabled { background: #444a54; color: #aab0ba; }
+  #say { margin-top: 16px; min-height: 3em; }
+  #over { position: fixed; left: 0; right: 0; bottom: 0; padding: 16px 24px; background: #16181ccc; }
+  #over:empty { display: none; }
+</style>
+<h1>This phone tells the scanner where it is</h1>
+<p>Fix the phone firmly to the scanner, with its camera free and looking into the room, not at what you scan. Then press Start and leave this page open.</p>
+<button id="go">Start</button>
+<p id="say"></p>
+<div id="over"></div>
+<script>
+const go = document.getElementById('go'), say = document.getElementById('say'), over = document.getElementById('over');
+let session = null, space = null, waiting = [], busy = false, part = 0;
+
+async function able() {
+  if (!window.isSecureContext) return 'The browser only allows this for a page on the phone\'s own address. Connect the USB cable, run "adb reverse" as the guide says, and open http://localhost:' + (location.port || 80) + ' here.';
+  if (!navigator.xr) return 'This browser cannot tell where the phone is. On Android use Chrome. Safari on the iPhone cannot do it; the guide says what does.';
+  if (!await navigator.xr.isSessionSupported('immersive-ar').catch(() => false)) return 'This phone cannot do it, or "Google Play Services for AR" is missing. Get that from the Play Store and try again.';
+  return '';
+}
+
+// Sends what has gathered, one message at a time: when the cable is slow, more go together.
+async function send() {
+  if (busy || !waiting.length) return;
+  busy = true;
+  const all = waiting.splice(0, 60);
+  try {
+    const answer = await fetch('/place', { method: 'POST', body: JSON.stringify(all) });
+    const told = await answer.json();
+    over.textContent = told.say || '';
+  } catch {
+    over.textContent = 'Einstar Scan does not answer. Is the cable in, and is it still running?';
+    await new Promise(r => setTimeout(r, 500));
+  }
+  busy = false;
+  if (waiting.length) send();
+}
+
+async function start() {
+  go.disabled = true;
+  const canvas = document.createElement('canvas');
+  const gl = canvas.getContext('webgl', { xrCompatible: true });
+  try {
+    session = await navigator.xr.requestSession('immersive-ar', { optionalFeatures: ['dom-overlay', 'unbounded', 'local'], domOverlay: { root: over } });
+  } catch (e) {
+    say.textContent = 'It did not start: ' + e.message;
+    go.disabled = false;
+    return;
+  }
+  session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+  space = await session.requestReferenceSpace('unbounded').catch(() => session.requestReferenceSpace('local'));
+  // From here on places do not go with those before, also not with those before this page was opened.
+  part = Date.now() % 1e9;
+  space.addEventListener('reset', () => part++);
+  session.addEventListener('end', () => { session = null; go.disabled = false; over.textContent = ''; say.textContent = 'Stopped. Press Start to go on.'; });
+  const each = (time, frame) => {
+    session?.requestAnimationFrame(each);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, session.renderState.baseLayer.framebuffer);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const pose = frame.getViewerPose(space);
+    const at = { t: (performance.timeOrigin + time) / 1000, n: part };
+    if (pose) {
+      const { position: p, orientation: q } = pose.transform;
+      // Without a real position only the turns are known: as good as none.
+      Object.assign(at, { p: [p.x, p.y, p.z], q: [q.x, q.y, q.z, q.w], c: pose.emulatedPosition ? 0 : 1 });
+      waiting.push(at);
+      if (waiting.length > 300) waiting.splice(0, waiting.length - 300);
+      send();
+    } else {
+      over.textContent = 'The phone does not know where it is. Let its camera see more of the room.';
+    }
+  };
+  session.requestAnimationFrame(each);
+}
+
+go.addEventListener('click', start);
+able().then(why => { say.textContent = why; go.disabled = !!why; });
+</script>
+</html>

@@ -586,6 +586,7 @@ pub fn run(calib: &Calibration, dir: &Path) -> Result<Value, String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::live::AtEnd;
 
     /// As if the person had been led round far enough.
     pub fn enough(s: &mut State) {
@@ -671,8 +672,11 @@ pub mod tests {
         let shared = Shared::new();
         shared.lock().desk.store = Some(Store::open(&dir, "7", factory()).0);
         assert!(act(&shared, "finish", "").unwrap().is_err());
+        // Threads of its own to calculate with: those all tests share can be taken for minutes.
+        let threads = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         std::thread::scope(|scope| {
-            scope.spawn(|| work_loop(&shared));
+            let _end = AtEnd(|| shared.update(|s| s.quit = true));
+            scope.spawn(|| threads.install(|| work_loop(&shared)));
             // It is on, with the light for scanning: that goes off first.
             {
                 let mut s = shared.lock();
@@ -682,7 +686,7 @@ pub mod tests {
             let is = |what: &dyn Fn(&State) -> bool| {
                 let begun = Instant::now();
                 while !what(&shared.lock()) {
-                    assert!(begun.elapsed() < Duration::from_secs(60));
+                    assert!(begun.elapsed() < Duration::from_secs(60), "{}", shared.lock().desk.json());
                     std::thread::sleep(Duration::from_millis(10));
                 }
             };
@@ -697,15 +701,16 @@ pub mod tests {
             is(&|s| s.wanted && s.color && s.desk.guiding());
             shared.update(|s| s.phase = "on");
 
-            // Dark pictures show no board, and the light on the scanner says so.
+            // Dark pictures show no board, and the light on the scanner says so once they were looked at.
+            shared.update(|s| s.desk.guide.as_mut().unwrap().hint = Hint::Hold);
             for camera in 0..3 {
                 shared.update(|s| s.desk.offer(&Frame::new(camera, 5, vec![14; capture::WIDTH * capture::HEIGHT])));
             }
-            is(&|s| s.desk.fresh.is_none());
+            is(&|s| s.desk.signal() == Signal::Red);
             {
                 let s = shared.lock();
                 let guide = &s.desk.json()["guide"];
-                assert!(guide["sees"] == false && guide["taken"] == 0 && s.desk.signal() == Signal::Red);
+                assert!(guide["sees"] == false && guide["taken"] == 0);
             }
             // Stopped too early.
             shared.update(|s| (s.phase, s.wanted) = ("off", false));
@@ -721,7 +726,6 @@ pub mod tests {
             act(&shared, "finish", "").unwrap().unwrap();
             assert!(!shared.lock().wanted);
             is(&|s| s.desk.step == Step::Idle && s.desk.problem.is_some());
-            shared.update(|s| s.quit = true);
         });
         assert!(!dir.exists(), "nothing was kept");
     }

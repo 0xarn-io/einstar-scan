@@ -101,10 +101,14 @@ pub fn state_json(s: &State) -> Value {
             "model": s.drawn().map(|m| json!({ "version": m.version, "corners": m.corners, "triangles": m.triangles })),
             "make": j.unavailable.is_none().then(|| j.made.as_ref().map_or_else(Make::default, |m| m.make.clone()).json()),
             "mesh": j.made.as_ref().map(|m| m.json(j.mesh_current(), j.show_mesh && j.mesh_current())),
-            "edit": j.made.as_ref().filter(|_| j.mesh_current()).map(|m| { let mut v = j.editing.json(); v["print"] = j.editing.print(Some(m)); v["processes"] = crate::dfm::processes(); v }),
+            // Why the mesh that was edited, or its edits, could not be read. Making it anew loses them.
+            "unread": j.editing.trouble,
+            "edit": j.made.as_ref().filter(|_| j.mesh_current()).map(|m| { let mut v = j.editing.json(); v["print"] = j.editing.print(Some(m)); v["processes"] = crate::dfm::processes(); v["walls"] = j.editing.walls(Some(m)).map_or(Value::Null, |w| w.1.clone()); v }),
         },
         "chat": s.chat,
         "view": s.view,
+        // Whether something fixed to the scanner says where it is.
+        "outside": s.outside.json(),
         "fps": s.views.each_ref().map(|v| (v.fps() * 10.0).round() / 10.0),
     })
 }
@@ -228,6 +232,17 @@ pub struct Request {
     /// The browser says that another site is behind this.
     foreign: bool,
     pub body: Vec<u8>,
+}
+
+impl Request {
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+
+    /// Asked for by a page served from this port of this computer, or by a program on it.
+    pub fn from_own_page(&self, port: u16) -> bool {
+        allowed(self, port)
+    }
 }
 
 pub fn read_request(input: &mut impl BufRead) -> Option<Request> {
@@ -472,17 +487,18 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
                 "mirror" => "mesh.mirror",
                 "printable" => "mesh.make_printable",
                 "check" => "mesh.check_print",
+                "walls" => "mesh.show_walls",
                 other => commands::reworked(other)?,
             };
             (id, if body.is_empty() { json!({}) } else { serde_json::from_slice(body).unwrap_or_default() })
         }
         // With the same parameters as the commands.
-        "/compare/open" | "/compare/place" | "/compare/look" | "/compare/result" | "/compare/report" | "/compare/close" => {
+        "/compare/open" | "/compare/place" | "/compare/datums" | "/compare/look" | "/compare/result" | "/compare/report" | "/compare/close" => {
             let Ok(sent @ Value::Object(_)) = serde_json::from_slice(if body.is_empty() { b"{}" } else { body }) else { return Some(Answer::no("400 Bad Request", "this takes a JSON object")) };
             let id = commands::COMMANDS.iter().map(|c| c.id).find(|id| id.strip_prefix("compare.") == path.strip_prefix("/compare/"))?;
             (id, sent)
         }
-        "/shape/fit" | "/shape/list" | "/shape/find" | "/shape/to_design" | "/shape/rename" | "/shape/delete" | "/dimension/add" | "/dimension/change" | "/dimension/delete" => {
+        "/shape/fit" | "/shape/list" | "/shape/find" | "/shape/to_design" | "/shape/rename" | "/shape/delete" | "/shape/datums" | "/scan/align" | "/scan/position_undo" | "/dimension/add" | "/dimension/change" | "/dimension/delete" => {
             let Ok(sent @ Value::Object(_)) = serde_json::from_slice(if body.is_empty() { b"{}" } else { body }) else { return Some(Answer::no("400 Bad Request", "this takes a JSON object")) };
             let id = commands::COMMANDS.iter().map(|c| c.id).find(|id| path.strip_prefix('/').is_some_and(|p| p.replace('/', ".") == *id))?;
             (id, sent)

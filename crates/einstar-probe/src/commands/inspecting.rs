@@ -9,14 +9,14 @@ use crate::inspect::{Kept, Table, MOST};
 use crate::parts::aside;
 use crate::shapes::{self, Ask, Dot};
 
-const NO_SHAPE: &str = "There is no such shape";
+pub(super) const NO_SHAPE: &str = "There is no such shape";
 
 /// Everything here reads what there is, changes it and writes it down, so one after another.
 static WORKING: Mutex<()> = Mutex::new(());
 
 /// Does something with what is measured on the scan, after measuring again what was measured
 /// on another state of it. What comes out is kept with the scan and shown.
-fn work(env: &Env, what: impl FnOnce(&mut Kept, &Model, &[Dot]) -> Answer + Send) -> Answer {
+pub(super) fn work(env: &Env, what: impl FnOnce(&mut Kept, &Model, &[Dot]) -> Answer + Send) -> Answer {
     let _one = WORKING.lock().unwrap_or_else(PoisonError::into_inner);
     if env.shared.lock().joining.on {
         return no(Kind::Conflict, "Scanning is on. Pause first", "scan.pause");
@@ -58,13 +58,13 @@ fn work(env: &Env, what: impl FnOnce(&mut Kept, &Model, &[Dot]) -> Answer + Send
 }
 
 /// The comparison with a design whose faces are known, if there is one on the scan now.
-fn design(env: &Env) -> Option<Comparing> {
+pub(super) fn design(env: &Env) -> Option<Comparing> {
     let s = env.shared.lock();
     s.joining.comparing.clone().filter(|c| c.current(&s.joining) && c.laid().is_some_and(|(r, _)| !r.faces.is_empty()))
 }
 
 /// Looks for these shapes on the design, and returns those that are not there with why.
-fn look(kept: &mut Kept, ids: &[u64], c: &Comparing, model: &Model) -> Vec<(u64, String)> {
+pub(super) fn look(kept: &mut Kept, ids: &[u64], c: &Comparing, model: &Model) -> Vec<(u64, String)> {
     let Some((r, place)) = c.laid() else { return Vec::new() };
     let file = c.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // Both as the program levelled it, wherever the scan was moved to since.
@@ -82,7 +82,7 @@ fn title(p: &Value) -> Result<Option<String>, Refusal> {
 fn shape_schema() -> Value {
     at_least(json!({
         "id": typed("integer", "Its number, which stays"), "name": { "type": "string" },
-        "kind": choice(&shapes::Kind::ALL.map(shapes::Kind::name), "at, in mm in the levelled space, is the middle of a plane or a sphere, and the middle of the axis as far as it was seen. lost, instead of numbers: why it is not found any more since the scan has changed. Otherwise points it rests on, scatter_mm (root mean square of their distances from it), most_mm (95 % are closer). plane: facing, along, size_mm. cylinder and cone: axis, diameter_mm (at the middle), length_mm, seen_degrees of 360, hollow for a hole; cone also tip and angle_degrees in all. sphere: diameter_mm, seen_share. give_or_take_mm is an estimate for the diameter, never under 0.1, as the scanner is not better. design, if it was checked with one: file, body and face, the diameter_mm it should have and how far it is off_mm (above 0: larger), for a cone also angle_degrees and angle_off_degrees, and how far it lies aside_mm from that face (of a plane above 0: outside) and is leaning_degrees. Those two also depend on how the scan and the design were laid together, and are missing once the scan has changed"),
+        "kind": choice(&shapes::Kind::ALL.map(shapes::Kind::name), "at, in mm as the scan is shown, is the middle of a plane or a sphere, and the middle of the axis as far as it was seen. lost, instead of numbers: why it is not found any more since the scan has changed. Otherwise points it rests on, scatter_mm (root mean square of their distances from it), most_mm (95 % are closer). plane: facing, along, size_mm. cylinder and cone: axis, diameter_mm (at the middle), length_mm, seen_degrees of 360, hollow for a hole; cone also tip and angle_degrees in all. sphere: diameter_mm, seen_share. give_or_take_mm is an estimate for the diameter, never under 0.1, as the scanner is not better. design, if it was checked with one: file, body and face, the diameter_mm it should have and how far it is off_mm (above 0: larger), for a cone also angle_degrees and angle_off_degrees, and how far it lies aside_mm from that face (of a plane above 0: outside) and is leaning_degrees. Those two also depend on how the scan and the design were laid together, and are missing once the scan has changed"),
     }))
 }
 
@@ -90,11 +90,16 @@ pub fn list_schema() -> Value {
     at_least(json!({ "shapes": { "type": "array", "items": shape_schema() } }))
 }
 
+/// All that is kept of them.
+pub fn kept_schema() -> Value {
+    at_least(json!({ "shapes": { "type": "array", "items": shape_schema() }, "datums": { "type": "array", "description": "Which of them are A, B and C, as shape.datums takes them" } }))
+}
+
 pub fn fit_takes() -> Value {
     object(
         json!({
             "kind": choice(&shapes::Kind::ALL.map(shapes::Kind::name), "What the surface there is a part of"),
-            "points": list(numbers(3, "x, y, z in mm"), 1, 100, "Places on that surface, up to 10 mm away from it, in the levelled space. One is enough unless the surface is interrupted"),
+            "points": list(numbers(3, "x, y, z in mm"), 1, 100, "Places on that surface, up to 10 mm away from it, as the scan is shown. One is enough unless the surface is interrupted"),
             "pixels": list(numbers(2, "x, y"), 1, 100, "Instead of points, with picture"),
             "picture": whole(1, i64::MAX, "Number of the picture the pixels are in"),
             "radius_mm": named("Radius", number(0.5, 500.0, "The surface surely is this shape so far around each place. Found out unless given")),
@@ -159,15 +164,18 @@ pub fn design_gives() -> Value {
     }))
 }
 
+/// Why there is none.
+pub(super) fn no_design(env: &Env) -> Answer {
+    let s = env.shared.lock();
+    match &s.joining.comparing {
+        Some(c) if c.current(&s.joining) && c.laid().is_some() => no(Kind::Conflict, "This file holds only triangles, which do not say what its faces are", "Compare with a STEP file or a SolidCraft design"),
+        Some(c) if c.current(&s.joining) => no(Kind::Conflict, "It is not clear yet how the design lies on the scan", "compare.place"),
+        _ => no(Kind::Conflict, "Compare the scan with its design first: a STEP file or a SolidCraft design", "compare.open"),
+    }
+}
+
 pub fn to_design(env: &Env, _: &Value) -> Answer {
-    let Some(c) = design(env) else {
-        let s = env.shared.lock();
-        return match &s.joining.comparing {
-            Some(c) if c.current(&s.joining) && c.laid().is_some() => no(Kind::Conflict, "This file holds only triangles, which do not say what its faces are", "Compare with a STEP file or a SolidCraft design"),
-            Some(c) if c.current(&s.joining) => no(Kind::Conflict, "It is not clear yet how the design lies on the scan", "compare.place"),
-            _ => no(Kind::Conflict, "Compare the scan with its design first: a STEP file or a SolidCraft design", "compare.open"),
-        };
-    };
+    let Some(c) = design(env) else { return no_design(env) };
     work(env, |kept, model, _| {
         let ids: Vec<u64> = kept.shapes.iter().map(|s| s.id).collect();
         if ids.is_empty() {
@@ -197,8 +205,7 @@ pub fn delete(env: &Env, p: &Value) -> Answer {
         if let Some(d) = kept.dimensions.iter().find(|d| d.of.iter().any(|id| ids.contains(id))) {
             return no(Kind::Conflict, format!("The dimension {} is measured from this shape. Delete that first", d.name), "dimension.delete");
         }
-        kept.shapes.retain(|s| !ids.contains(&s.id));
-        kept.version += 1;
+        kept.forget(&ids);
         Ok(json!({ "left": kept.shapes.len() }))
     })
 }

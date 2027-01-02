@@ -1,7 +1,8 @@
 # Guide
 
 From plugging in the scanner to a file for a 3D printer or for CAD. Words in **bold** are the names that you see in the
-window. Agents have [a page of their own](agents.md).
+window. Agents have [a page of their own](agents.md), and so has
+[a phone or tracker on the scanner](addon.md).
 
 - [The driver, once](#the-driver-once)
 - [The window](#the-window)
@@ -24,8 +25,7 @@ made-up part: a bracket on a table. You need the graphics card, but no scanner a
 1. Unzip it into a folder of its own and open `Try Without a Scanner.cmd`.
 2. Press **New scan**, then **Scan** at the top. The bracket grows for about 25 seconds, until **The recording has ended**
    shows. Start alone only plays the recording; what is in the scan is what comes after you press Scan.
-3. Press **Finish**, then **Do it** in the panel that opens; if you do not see that button, scroll the panel. The table goes,
-   and the mesh is made.
+3. Press **Finish**, then **Do it** in the panel that opens. The table goes, and the mesh is made.
 4. Choose **Inspection** with the large button at the left, then **Compare** > **Choose Model**, and take `bracket.stl` from
    the folder `example`. That is the bracket as it was drawn. The scanned one has three mistakes, on purpose: can you find them?
 
@@ -58,7 +58,7 @@ of its own:
 | Workspace | For | Tabs |
 |---|---|---|
 | **Scanning** | the scanner, and the points as they come in | Scan, Setup, View |
-| **Processing** | from the points to a finished mesh | Points, Mesh, Edit, View |
+| **Processing** | from the points to a finished mesh | Points, Mesh, Edit, DFM, View |
 | **Inspection** | measuring and comparing, which changes nothing in the scan | Measure, Features, Compare, View |
 
 Processing and Inspection switch the scanner's lights off.
@@ -67,7 +67,8 @@ The cards at the sides are panels. Drag one by its header to dock it left or rig
 another to have both as tabs. **View** > **Panels** brings back one that you closed, and **Reset Layout** puts all where
 they were.
 
-A button that is grey says why when you point at it.
+A button that is grey says why when you point at it. Where the window is too narrow for all buttons of a group, press the name
+of the group below them, such as **Clean Up**: the menu there has all of them.
 
 Looking for something? Press Ctrl+K, or the field in the title bar, and type a few words, such as "smooth", "hole" or "stl".
 Each line says where the button is and which key it has. Choose with the arrows and press Enter: the tab opens and the button is
@@ -86,7 +87,8 @@ Press **New scan** on the start page. Nothing lights up yet.
 - Round, flat or very even objects need markers: round stickers, or numbered tags. **Setup** > **Tag Sheet** makes a sheet
   of tags to print at 100 %; [here is one ready](tags-20mm.pdf). Tick the kinds that you use under **Setup** >
   **Stickers and Tags**: only those are looked for. Two or more should always be in view, each number may be there only
-  once, and nobody may move them during the scan. They are seen only while **Colour light** is on.
+  once, and nobody may move them during the scan. Leave **Colour light** on where it has to be exact. They are found without
+  it as well, but fewer of them and less exactly.
 - Shiny, clear and black surfaces scan badly. Make them dull where you can.
 - In the panel **Scan settings** choose the detail before you begin: 0.5 mm for things up to the size of a shoe box, 1 mm
   for a chair, 2 mm for larger ones. Fine detail on a large object fills the memory of the graphics card.
@@ -146,7 +148,11 @@ Or do it step by step. Under **Points**:
    close to the object take the **Brush**: paint over them and press Enter. It takes only what is near the surface you paint
    on, nothing behind it; `[` and `]` change its width. **Only What Is
    Seen** does the same for an outline: the surface in front goes, and what lies behind it stays. **Undo Cut** takes the last cut back.
-4. **Small Pieces** marks loose bits, and **Delete** in its panel removes them. **Noise** does the same for single points that
+4. **Keep Box** is for a scan with much of the room round the object. A box lies round what was seen best, and what is red goes.
+   Look at the object before you press **Cut outside**: the box can begin too small and take a part of it. Drag the round
+   handles on its sides, or turn the box by **Turned**. **Cut Below** does the same with a height alone. **Undo Cut** brings it
+   back.
+5. **Small Pieces** marks loose bits, and **Delete** in its panel removes them. **Noise** does the same for single points that
    stick out of the surface around them and were seen little; edges of the object stay. Press it after Refine, which moves the
    points. **Undo Cut** brings back what either of them deleted.
 
@@ -176,9 +182,33 @@ Under **Mesh**, choose the type of mesh and press **Make Mesh**:
 What is filled is a guess, not a scan. Where it matters, scan that place again.
 
 Under **Edit** you can work on the mesh. **Find Problems** marks holes, bad spots and loose bits, and a press on a mark
-repairs it. Or choose a part yourself with **Paint**, **Draw Around**, **Area** or **Loose Piece** and delete it, erase and
+repairs it. **Repair All** does it in one step for bad spots, tiny holes and small loose bits, and marks what is left. Or choose
+a part yourself with **Paint**, **Draw Around**, **Area** or **Loose Piece** and delete it, erase and
 fill it, smooth, flatten or sharpen it. With nothing chosen, most tools under **Surface** work on the whole mesh; Flatten and
 Sharpen Edge need a choice. **Undo** and **Redo** go through all steps.
+
+Did you scan several things at once? **Split into pieces**, in the card at the side, lists the loose pieces of the mesh with
+their size. Press one to choose it, then **Save chosen…** makes a file of it, and **Keep only this** takes away the rest.
+
+## Ready to print
+
+The tab **DFM** in Processing (design for manufacturing) gets the mesh ready for a 3D printer. It needs a mesh, of any type.
+
+![The tab DFM: the bracket was made printable, and the card says what was found](pictures/dfm.png)
+
+1. Choose under **Printed with** how it will be printed: filament, resin or powder. Each brings its usual numbers for the thinnest
+   wall and the narrowest gap, and for resin and powder how wide an opening a hollow needs. They are guides: look up what your
+   printer and material can do, and change them. Then it says **My own numbers**.
+2. Press **Make Printable**. It makes one closed body of the mesh, in which nothing runs through itself. The new surface lies on
+   the scanned one and goes smoothly across what was not scanned. **Lower side** says what becomes of it below: flat where it stood
+   on the table, always flat, or round.
+3. Read **What a print needs** in the card: closed, one piece, walls thick enough, something flat to stand on. Places that are
+   too thin are marked on the mesh. **What was made** says how much of it is made up.
+4. Press **Save 3MF**, which keeps the colours of the scan, or **Save STL**. When the mesh is not ready, you are asked first.
+
+What was not scanned is a guess, here as well. Look at holes that go through the object, above all from below: where the
+scanner saw too little in them, one can come out closed. **Undo** takes Make Printable back. **Check** alone looks at the mesh as it is
+and changes nothing.
 
 ## Save for a printer or for CAD
 
@@ -186,16 +216,16 @@ Press **Save** and choose the kind of file:
 
 | For | Choose |
 |---|---|
-| 3D printing | **3MF** or **STL**, of a Watertight mesh |
+| 3D printing | **3MF** (with colours) or **STL**, best from the tab [DFM](#ready-to-print) |
 | CAD | **STL** or **OBJ**. Or **Open in SolidCraft**, if you have it, which saves the mesh (the points, if there is no mesh) and opens it there |
 | Pictures and the web | **GLB with photos** |
 | Blender and the like | **GLB** or **OBJ with photos** |
 | Other programs for scans | **PLY**, or the points alone as PLY or ASC |
-| EXStar | **A project for EXStar**. The scanner must have been connected when the program started, and cuts are not taken along |
+| EXStar | **Save a project for EXStar**. The scanner must have been connected when the program started, and cuts are not taken along |
 
 **Pack for an Agent** makes a folder in `exports`, and the same as a ZIP, for an AI agent that does not have this program: the
 mesh with fewer triangles, the shapes and dimensions you measured, cross-sections, views from all sides, up to 16 of the colour
-photos, and a text that explains them. Choose the one for CAD and the text also says how to build the part again as a CAD model.
+photos, and a text that explains them. If you measured no shapes, it finds the flat faces, holes and round posts by itself. Choose the one for CAD and the text also says how to build the part again as a CAD model.
 The photos are cropped to the object, but what stood right behind it can still show: look at them before you pass the folder on,
 or leave them out.
 
@@ -211,6 +241,7 @@ to draw over and to measure from.
 - **Report Card**, beside Measure: what was covered and where gaps are, how fine the scan is, whether all frames found their
   place, whether the mesh is closed, and the size. A press on a line goes to what helps.
 - **Features**: **Find All** looks for the flat faces, holes and round posts by itself, and leaves out what it is not sure of.
+  Large faces that are bent a little count as well, and each says how flat it is, such as "flat to 0.88 mm".
   Or choose **Plane**, **Cylinder**, **Sphere** or **Cone**, then press that place on the model, such as a
   cylinder for a hole or a shaft. The shape is fitted to all of that surface and comes into the list. Choose one or two in
   the list to add a dimension, with the size it should have and a tolerance. It says whether it is within the tolerance,
@@ -236,7 +267,7 @@ a bit of its neighbour, or the same markers. Nothing in the scans changes: they 
 hides one.
 
 When two or more are in place, **Fit All Together** lays all of them on each other at once. So small errors do not add up from
-one scan to the next, such as on the way round something big. It says how well they fit and which one fits worst.
+one scan to the next, and a ring of scans round something big closes. It says how well they fit and which one fits worst.
 **Undo Places** takes the last of these steps back.
 
 **Make One Scan** makes one new scan of all that are in place, and **Make Mesh** then one mesh of it. What was cut away in them
@@ -254,8 +285,6 @@ save again.
   what is in it.
 - With colour on, it holds the photos taken while scanning, with whatever stood around the object. Think of that before you
   pass one on.
-- Do not keep it as the only copy of a scan yet. When the disk was full and the last frame or cut could not be written, the
-  file can lack it, and the window does not say so.
 - The window tells Windows to open such files with this program, for your user account only. **Preferences** > **Files**
   switches that off. Do so before you delete the program.
 
@@ -309,6 +338,9 @@ A SpaceMouse works, too. **Preferences** has pages for it, for the themes, for w
   around the object.
 - **The model became coarser.** The graphics card ran out of memory. Close other programs that use it, or choose a
   coarser detail from the start.
+- **The disk is full.** Scanning pauses and the window says so. Nothing is lost: make space and leave the program open. What was
+  refused is written by itself within seconds, and you go on in the same place. Until then no project file or copy can be made of
+  that scan.
 - **It is something else.** [Tell us](../../../issues) which version you have and what you did. `program.log` in the folder
   of your scans says when the program started and ended; look through a file before you post it.
 
@@ -377,5 +409,8 @@ option prints all there are; they are explained at the top of
 
 `cargo test --release` runs them all. They need a graphics card, but no scanner. They take about 3 GB of its memory at most.
 `EINSTAR_CARD_MB` sets that limit, also for `--track`, `--refine` and the viewer; at it the model gets coarser.
+
+With `EINSTAR_FOLLOW_GAPS=1`, refining also follows lost frames over ground that is not in the model yet. This is being
+tried out and off otherwise.
 
 `tools/checks.ps1` runs those that need no graphics card.

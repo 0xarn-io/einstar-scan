@@ -12,6 +12,10 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scanner.stop` *b* | changes | Lights off. Never needs a confirmation |
 | `scanner.brightness` *b* | changes | -3 to 3 steps, for dark or bright objects |
 | `scanner.color_light` *b* | lights | White light and colours on or off; off needs no confirmation |
+| `outside.read` | reads | Whether a phone or tracker fixed to the scanner says where it is, and how well that goes |
+| `outside.use` *b* | changes | Listens to one, or no longer. `network` also takes places from anybody on the same network, without a password: it needs `confirm`, so ask the person first |
+| `outside.feed` | changes | Gives such places, for programs that do not send them by UDP |
+| `outside.forget` | changes | The device was taken off or sits another way now |
 | `scan.sounds` *b* | changes | Tones while scanning: lost, found again, too near, too far |
 | `scan.start` *b* | lights | Scans, or goes on after a pause; adds to the scan that is open. With `frames` it pauses by itself at that many |
 | `scan.pause` *b* | changes | Pauses; the lights stay on |
@@ -59,6 +63,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.turn` | changes | Turns it `about` x, y or z by `degrees`, around its middle or the zero point |
 | `scan.square` | changes | Turns it about z until its sides lie along x and y, the longer ones along x |
 | `scan.axes` | changes | Lays the axes by something `at` a place: the flat `face` there becomes bottom, top, front, back, left or right; or the cylinder there, or the edge from `at` to `to`, lies `along` x, y or z. Bottom first, then front or an axis |
+| `scan.align` | changes | Lines the scan up by one to three fitted shapes, the `datums` A, B, C: each a `shape` with the `face` it becomes or the axis it goes `along`, or neither for the nearest. Tells what they leave `open` and how far each leans |
 | `scan.zero` *b* | changes | Puts the zero point on a place `at` the scan |
 | `scan.position_undo` *b*, `scan.position_redo` *b* | changes | Takes back or does again one of these steps; kept with the scan |
 | `scan.position_reset` *b* | changes | Back to how the program levelled it |
@@ -84,6 +89,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `mesh.mirror` | changes | Puts the side `keep` points to on the other side of the plane as well, mirrored and joined |
 | `mesh.make_printable` | changes | Makes one closed body of the mesh for 3D printing, on a flat foot when the scan is open below; tells what was made up, moved or lost |
 | `mesh.check_print` | reads | Tells whether the mesh can be printed: closed, one piece, nothing through itself, walls at least `wall_mm` (0.8), a flat foot; `for` filament, resin or powder adds `gap_mm`, overhangs, and `opening_mm` for a hollow; with size, volume and thin places |
+| `mesh.show_walls` | changes | Colours the mesh by how thick its walls are, for a `screenshot`: dark red to orange under `wall_mm`, yellow, then grey; `on: false` ends it. The mesh stays as it is |
 | `mesh.smooth` | changes | Evens out ripples up to `mm` wide (3) on the chosen part, or on all of the mesh when nothing is chosen; `keep_edges: false` rounds sharp edges too |
 | `mesh.fewer` | changes | Fewer triangles there: `keep_percent` (50), `triangles` in that part, or as few as stay `within_mm` of the surface |
 | `mesh.more` | changes | Divides the triangles there until no side is longer than `mm`, or each into about four; the surface stays where it is |
@@ -111,6 +117,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `shape.list` | reads | The fitted shapes, measured again if the scan has changed |
 | `shape.find` | changes | Finds the largest flat faces, holes and round posts by itself, `most` at most; what is not sure is left out |
 | `shape.to_design` | changes | While the scan is compared with a STEP file or a SolidCraft design: which face of it each shape is, the size that should have, and how far it is off |
+| `shape.datums` | changes | Says which fitted shapes are the `datums` A, B, C, and moves nothing. Kept with the scan; `scan.align` and `compare.datums` take them when none are given |
 | `shape.rename` | changes | Another name for the shape `id` |
 | `shape.delete` | changes | Forgets the shapes `ids` |
 | `dimension.add` | changes | A `distance` or `angle` between two shapes, or `diameter`, `flatness`, `roundness`, `cylindricity` of one, with `nominal`, `plus` and `minus` if there are any |
@@ -125,6 +132,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.pack` | files | Makes a folder in `exports` that an agent without these tools understands by itself, `for` any agent or `cad` to rebuild the part: README, mesh, shapes and sections as numbers, DXF, views, `photos` (cropped, whole or none). The scan stays as it is; `scan.cancel` stops it |
 | `compare.open` *b* | changes | Lays a model of how the thing should be (STL, OBJ, PLY, 3MF; STEP and SolidCraft designs if SolidCraft is installed) on the scan and measures how far off the scan is; then wait for ready |
 | `compare.place` *b* | changes | Says how it lies when that is not sure: a `way`, or three `points` or more that are on both; then wait for ready |
+| `compare.datums` | changes | Lays the design on up to three fitted `shapes`, the datums A, B, C of its drawing, instead of fitting all of it; then wait for ready |
 | `compare.look` *b* | changes | What the window shows of it: distances, a way, the scan or the reference alone, or nothing |
 | `compare.result` | reads | The numbers, once it is sure; `within_mm` is the tolerance |
 | `compare.report` | files | Saves them as a PDF: a page with the numbers and two views, the places that are too far off, and the dimensions and shapes measured on the scan. Needs a confirmation only to replace a file |

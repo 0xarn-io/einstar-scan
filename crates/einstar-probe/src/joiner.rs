@@ -28,6 +28,7 @@ use crate::log;
 use crate::make::{self, Made, Make};
 use crate::markers::Ticked;
 use crate::marks;
+use crate::outside_device;
 use crate::parts::{aside, next_version, Parts};
 use crate::placing;
 use crate::project;
@@ -154,6 +155,9 @@ struct Shot<'a> {
     depth: &'a [u16],
     /// The left infrared picture, if the scanner gives one, and what took it.
     left: (&'a [u8], Camera),
+    /// When it was taken, in `outside_device::seconds`. None for a recording: what is fixed to the
+    /// scanner now has nothing to do with it.
+    at: Option<f64>,
 }
 
 /// Joins frames into the model, and keeps them on disk.
@@ -307,7 +311,7 @@ impl Joiner {
     /// Adds a frame when joining is on. Returns where the scanner was in the levelled
     /// space, if that is known.
     fn add(&mut self, shared: &Shared, shot: Shot) -> Result<Option<Pose>, String> {
-        let Shot { id, ready, lens, camera, depth, left } = shot;
+        let Shot { id, ready, lens, camera, depth, left, at } = shot;
         let (on, start, spacing, range, markers, picture, colors, sounds, project) = {
             let s = shared.lock();
             let picture = s.pictures.iter().find(|p| p.0 == id).map(|p| p.1.clone());
@@ -362,6 +366,7 @@ impl Joiner {
             self.unsaved = false;
         }
         self.look_for(&markers);
+        let tasks = self.tasks;
         // The detail chosen last is for the next scan, also when this one starts over by itself.
         let wanted = self.notes.spacing.map_or(spacing, |_| self.notes.detail());
         let put = self.finish.placing.now();
@@ -369,10 +374,18 @@ impl Joiner {
         let moved = std::mem::replace(&mut scan.range, range) != range;
         scan.aim(lens, &camera);
         scan.instead = infrared;
+        let run = scan.run;
+        scan.outside = at.and_then(|at| shared.outside.guess(at, (start, tasks, run)));
         let step = scan.add(id, depth, picture.as_ref().map(|p| p.as_slice()))?;
         // Without room for more it goes on with coarser detail.
         let now = scan.spacing();
         let joined = step.problem.is_none();
+        if let Some(at) = at {
+            if joined {
+                shared.outside.placed(at, (start, tasks, scan.run), &step.pose);
+            }
+            shared.outside.hopes(step.led, scan.follows());
+        }
         let place = joined.then(|| put.after(&scan.level).after(&step.pose));
         let (mut frames, table, run, short) = (scan.frames, scan.table, scan.run, scan.short());
         // An infrared picture is not saved, so what it showed is.
@@ -739,6 +752,8 @@ impl Joiner {
             }
             if turned && !stays {
                 (s.joining.turned, s.joining.fits) = (u64::MAX, false);
+                // Moves that were taken back would lead somewhere else from here.
+                s.joining.finish.placing = Default::default();
                 if let Some(c) = &mut s.joining.comparing {
                     c.turned = true;
                 }
@@ -1461,7 +1476,7 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                         continue;
                     }
                     await_picture(shared, id, left.id, PICTURE_LATEST);
-                    let shot = Shot { id: left.id, ready: live.corrected, lens, camera, depth: &depth, left: (&left.data, eye) };
+                    let shot = Shot { id: left.id, ready: live.corrected, lens, camera, depth: &depth, left: (&left.data, eye), at: left.at.map(outside_device::seconds) };
                     {
                         let mut state = shared.lock();
                         state.tilt_deg = live.tilt.map(|t| t.map(f64::to_degrees));
@@ -1472,12 +1487,12 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                 Err(e) => shared.update(|s| s.message = Some(format!("depth: {e}"))),
             }
         }
-        if let Some((id, Ready { id: number, lens, camera, depth })) = ready.filter(|r| shared.lock().session == r.0) {
+        if let Some((id, Ready { id: number, at, lens, camera, depth })) = ready.filter(|r| shared.lock().session == r.0) {
             if id != session {
                 session = id;
                 joiner.joined_last = false;
             }
-            joiner.take(shared, Shot { id: number, ready: true, lens, camera: camera.clone(), depth: &depth, left: (&[], camera) });
+            joiner.take(shared, Shot { id: number, ready: true, lens, camera: camera.clone(), depth: &depth, left: (&[], camera), at: at.map(outside_device::seconds) });
         }
         if let Err(e) = joiner.send(shared) {
             (joiner.grown, joiner.unchecked) = (false, false);
@@ -1515,6 +1530,7 @@ mod tests {
     use super::*;
     use crate::{calibrate, capture};
     use crate::coach::Hint;
+    use crate::live::AtEnd;
     use crate::same;
     use crate::scan::tests::{photograph, place, scene, LENS};
 
@@ -1543,9 +1559,14 @@ mod tests {
 
         /// Takes one frame from there; whether it was joined.
         fn see(&mut self, id: u32, at: &Pose) -> bool {
+            self.see_taken(id, at, Some(f64::from(id) * 0.09))
+        }
+
+        /// The same for a frame taken then, or for one of a recording.
+        fn see_taken(&mut self, id: u32, at: &Pose, when: Option<f64>) -> bool {
             rest::tests::later(Duration::from_millis(90));
             let camera = Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
-            self.joiner.add(&self.shared, Shot { id, ready: true, lens: LENS, camera: camera.clone(), depth: &photograph(at, true, id), left: (&[], camera) }).unwrap().is_some()
+            self.joiner.add(&self.shared, Shot { id, ready: true, lens: LENS, camera: camera.clone(), depth: &photograph(at, true, id), left: (&[], camera), at: when }).unwrap().is_some()
         }
 
         /// Scans from these angles; how many frames were joined.
@@ -1638,6 +1659,50 @@ mod tests {
             assert_eq!(work.turned, !stays);
             assert_eq!(Finish::from_json(&saved.finish), finish);
         }
+    }
+
+    #[test]
+    fn a_mesh_and_a_comparison_put_a_scan_upright_first() {
+        let Some(mut rig) = Rig::new("levels") else { return };
+        rig.scan(0..20);
+        rig.shared.update(|s| (s.joining.on, s.joining.saved) = (false, rig.joiner.saved()));
+        let dir = rig.folder();
+        rig.reopened(&dir, 0.0);
+        rig.joiner.send(&rig.shared).unwrap();
+        // On a thread of its own, as it once waited for itself for ever here.
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let right = rig.joiner.notes.clone();
+            let (level, _) = right.level.unwrap();
+            let wrong = Pose { t: [level.t[0], level.t[1], level.t[2] - 30.0], ..level };
+            // It was moved, and that was taken back.
+            let mut finish = Finish::default();
+            finish.placing.put("Moved", placing::shift([0.0, 0.0, 9.0]));
+            assert!(finish.placing.undo());
+            for task in [Task::Mesh(Make::default()), Task::Compare(Ask::Open { file: dir.join("none.stl"), unit: None, within: 0.2 })] {
+                let mesh = matches!(task, Task::Mesh(_));
+                rig.joiner.close();
+                Notes { level: Some((wrong, true)), finish: finish.json(), ..right.clone() }.save(&dir).unwrap();
+                rig.reopened(&dir, 0.0);
+                assert!(rig.joiner.scan.as_ref().unwrap().level.distance(&wrong).0 < 1e-6 && rig.shared.lock().joining.finish == finish);
+                let told = rig.work(task);
+                let off = rig.joiner.scan.as_ref().unwrap().level.distance(&level);
+                assert!(off.0 < 1.0 && off.1 < 0.5, "{off:?} {told:?}");
+                let s = rig.shared.lock();
+                assert!(s.joining.finish.placing == Default::default() && (!mesh || s.joining.mesh_current()), "{told:?}");
+            }
+            done.send(()).unwrap();
+        });
+        ended.recv_timeout(Duration::from_secs(300)).expect("it failed, or waits for itself");
+    }
+
+    #[test]
+    fn a_recording_says_nothing_about_what_sits_on_the_scanner() {
+        let Some(mut rig) = Rig::new("recorded") else { return };
+        assert_eq!(rig.scan(0..4), 4);
+        assert_eq!(rig.shared.outside.frames(), 4);
+        assert!((4..8).all(|d| rig.see_taken(d, &place(f64::from(d)), None)));
+        assert_eq!(rig.shared.outside.frames(), 4);
     }
 
     /// How the scanner stands when it is picked up from where it looked from `degrees`.
@@ -1781,7 +1846,7 @@ mod tests {
             for id in from..from + 5 {
                 let (at, picture) = (place(f64::from(id)), same::tests::picture(&place(f64::from(id)), &same::tests::four(), id));
                 rig.shared.lock().pictures.push_back((id, Arc::new(picture)));
-                rig.joiner.add(&rig.shared, Shot { id, ready: true, lens: LENS, camera: camera.clone(), depth: &photograph(&at, false, id), left: (&[], camera.clone()) }).unwrap();
+                rig.joiner.add(&rig.shared, Shot { id, ready: true, lens: LENS, camera: camera.clone(), depth: &photograph(&at, false, id), left: (&[], camera.clone()), at: Some(f64::from(id) * 0.09) }).unwrap();
             }
             let known = rig.joiner.scan.as_ref().map_or(0, |s| s.board.count());
             (rig.joiner.seen.as_ref().map(|seen| marks::count(seen).tags), known)
@@ -2446,13 +2511,12 @@ mod tests {
             model.frames = 1;
             shared.update(|s| (s.joining.model, s.joining.cover, s.joining.thin, s.joining.checking) = (Some(Arc::new(model)), Some(Arc::default()), None, asked));
             std::thread::scope(|t| {
+                let _end = AtEnd(|| shared.update(|s| s.quit = true));
                 t.spawn(|| crate::thin::work_loop(shared));
-                let found = (0..longest_s * 10).any(|_| {
+                (0..longest_s * 10).any(|_| {
                     std::thread::sleep(Duration::from_millis(100));
                     shared.lock().joining.thin.is_some()
-                });
-                shared.update(|s| s.quit = true);
-                found
+                })
             })
         };
         assert!(!advised(true, 3) && !shared.lock().joining.checking);
@@ -2463,7 +2527,8 @@ mod tests {
         // Nor does anyone look before being asked.
         assert!(!advised(false, 3));
         shared.lock().quit = false;
-        assert!(advised(true, 60));
+        // The threads that look are shared with other tests, which can take them for minutes.
+        assert!(advised(true, 600));
         shared.update(|s| (s.quit, s.joining.adding, s.joining.model) = (false, asking, None));
         // The brick is 40 mm high, whichever way both lie together.
         for m in [&first, &second] {
@@ -2659,7 +2724,7 @@ mod tests {
             if let Some(color) = f.color.clone() {
                 rig.shared.lock().pictures.push_back((1000 + i as u32, Arc::new(color)));
             }
-            let found = rig.joiner.add(&rig.shared, Shot { id: 1000 + i as u32, ready: true, lens: f.lens, camera: f.camera.clone(), depth: &f.depth, left: (&[], f.camera.clone()) }).unwrap();
+            let found = rig.joiner.add(&rig.shared, Shot { id: 1000 + i as u32, ready: true, lens: f.lens, camera: f.camera.clone(), depth: &f.depth, left: (&[], f.camera.clone()), at: None }).unwrap();
             match (found, theirs[i]) {
                 (Some(place), Some(true_place)) => {
                     let (shift, turn) = level(&rig).inverse().after(&place).distance(&true_place);

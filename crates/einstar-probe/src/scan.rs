@@ -16,6 +16,7 @@ use crate::gpu::Card;
 use crate::infrared::chosen;
 use crate::landmarks::Landmarks;
 use crate::mesh::Mesh;
+use crate::outside::{self, Guess, Lead, Mount, Pretend};
 use crate::rays;
 use crate::refine::spread;
 use crate::markers::Ticked;
@@ -33,6 +34,10 @@ pub const RANGE: [f64; 2] = [0.0, 1000.0];
 pub const PICTURE: (usize, usize) = (WIDTH / 2, HEIGHT / 2);
 /// Places looked at closely per frame when the way is lost.
 const TRIES: usize = 3;
+/// The same where something outside says it is, and how far apart two places there are two: ribs
+/// can be as close as that.
+const ENDS: usize = 6;
+const TWIN: (f64, f64) = (4.0, 2.0);
 /// Every how many pixels a place seen along the way is remembered, to find back to.
 const MEMORY: usize = 8;
 /// Frames in a row that may be followed by the movement from one to the next only, without
@@ -78,6 +83,8 @@ pub struct Step {
     /// Why it was not added to the model.
     pub problem: Option<&'static str>,
     pub fit: Option<Fit>,
+    /// Something outside told where to look, and the place was found there.
+    pub led: bool,
 }
 
 /// What was seen at some place along the way.
@@ -153,6 +160,9 @@ pub struct Scan {
     pub range: [f64; 2],
     /// The kinds of stickers and tags that are looked for.
     pub markers: Ticked,
+    /// Where something fixed to the scanner says that the next frame is taken from. Only tells
+    /// where to look.
+    pub outside: Option<Guess>,
     /// The model as it is now, from the places that were asked for, and whether smooth.
     views: Mutex<Vec<(bool, Arc<Sight>)>>,
 }
@@ -186,6 +196,7 @@ impl Scan {
             run: 0,
             range: RANGE,
             markers: Ticked::default(),
+            outside: None,
         })
     }
 
@@ -341,7 +352,8 @@ impl Scan {
             } else {
                 self.look_away();
             }
-            return Ok(Step { pose: self.pose, problem: Some("Nothing in range"), fit: None });
+            self.outside = None;
+            return Ok(Step { pose: self.pose, problem: Some("Nothing in range"), fit: None, led: false });
         };
         let landmarks = texture.as_ref().map(|t| Arc::new(Landmarks::new(t, &surface.points(2))));
         // Lost this early there is nothing worth going back to: the scan was probably started
@@ -353,7 +365,7 @@ impl Scan {
             // The first image puts its middle in the middle of the grid.
             self.pose = self.centred(&Pose::default(), middle);
             self.known = true;
-            Step { pose: self.pose, problem: None, fit: None }
+            Step { pose: self.pose, problem: None, fit: None, led: false }
         } else {
             self.locate(&probe, landmarks.as_deref(), id)?
         };
@@ -376,6 +388,7 @@ impl Scan {
             self.lost += 1;
         }
         self.last = Some(Last { id, sight, stickers: Board::of(&all), texture, landmarks });
+        self.outside = None;
         Ok(step)
     }
 
@@ -389,6 +402,11 @@ impl Scan {
         if !saved.is_empty() {
             self.board.learn(pose, &chosen(saved, &self.markers));
         }
+    }
+
+    /// Whether it is known where the scanner is, or nearly so.
+    pub fn follows(&self) -> bool {
+        self.known
     }
 
     /// What a depth image shows within the range in use.
@@ -428,6 +446,17 @@ impl Scan {
         Ok(())
     }
 
+    /// The next frame is compared with this one, whose place is known, as if it had just been
+    /// added. `motion` is how the scanner moved from one frame to the next.
+    pub fn go_on_from(&mut self, id: u32, surface: &Surface, color: Option<&[u8]>, pose: Pose, motion: Pose) -> Result<(), String> {
+        let texture = color.map(picture).transpose()?.map(|rgb| Arc::new(Texture::new(rgb, PICTURE, &self.camera)));
+        let landmarks = texture.as_ref().map(|t| Arc::new(Landmarks::new(t, &surface.points(2))));
+        let seen = color.map_or(Vec::new(), |rgb| stickers::find(rgb, PICTURE, &self.camera, surface, &self.markers));
+        self.last = Some(Last { id, sight: surface.sight(&Pose::default(), RAY_STEP), stickers: Board::of(&seen), texture, landmarks });
+        (self.pose, self.motion, self.known, self.unsure, self.doubt, self.lost) = (pose, motion, true, 0, false, 0);
+        Ok(())
+    }
+
     /// Finds the place of a depth image taken near one of `near`, or anywhere among known
     /// stickers, if there is no doubt about it. `saved` are the stickers that were saved with it.
     pub fn find(&self, surface: &Surface, color: Option<&[u8]>, saved: &[Sticker], near: &[Pose]) -> Result<Option<Pose>, String> {
@@ -441,8 +470,11 @@ impl Scan {
         }
         let guesses: Vec<_> = near.iter().flat_map(|p| [(*p, CLOSE), (*p, WIDE)]).collect();
         let found = self.best(&probe, &guesses)?;
-        // Close to where the frames next to it are, less will do than anywhere else.
-        let close = |f: &Fit| near.iter().any(|p| self::near(&f.pose, p, 40.0, 12.0)) && f.whole.is_none_or(|a| a > 0.9 || a > self::found(f) && f.hold > 0.012) && f.agree > 0.7 && f.hold > 0.001;
+        // Close to where the frames next to it are, less will do than anywhere else. What could slide
+        // along and shows no pattern has to agree all over. Of 31 frames that did not, 14 were 14 mm off
+        // or more; the nine right ones it costs are the lesser loss.
+        let slides = |f: &Fit| f.whole.is_none() && f.hold < FIRM && f.agree < 0.95;
+        let close = |f: &Fit| !slides(f) && near.iter().any(|p| self::near(&f.pose, p, 40.0, 12.0)) && f.whole.is_none_or(|a| a > 0.9 || a > self::found(f) && f.hold > 0.012) && f.agree > 0.7 && f.hold > 0.001;
         Ok(found.filter(|f| judge(f).is_none_or(|_| close(f) && f.error < 1.0 && f.matched * 6 > f.samples)).map(|f| f.pose))
     }
 
@@ -701,7 +733,7 @@ impl Scan {
                             return Ok(self.arrive(f, gap));
                         }
                         (self.pose, self.motion, self.unsure) = (f.pose, moved.pose.times(1.0 / f64::from(gap)), (unsure - 1).max(LIKELY));
-                        return Ok(Step { pose: f.pose, problem: Some(if still { STILL } else { LOST }), fit: Some(f) });
+                        return Ok(Step { pose: f.pose, problem: Some(if still { STILL } else { LOST }), fit: Some(f), led: false });
                     }
                     let confirmed = same && trusted && holds(&f) && (f.alike.is_none_or(|a| a > 0.4) || moved.whole.is_some_and(|a| a > 0.8)) && f.agree > 0.4 && f.hold > 0.001 && f.error < 1.0 && f.matched * 5 > f.samples;
                     if good(&f) || confirmed && unsure == 0 {
@@ -736,7 +768,7 @@ impl Scan {
                 let clear = moved.agree > 0.75 && moved.hold > if moved.whole.is_some_and(|a| a > 0.75) { 0.004 } else { 0.02 } && moved.matched * 2 > moved.samples && moved.whole.is_none_or(|a| a > 0.6);
                 let refused = chosen.is_some_and(|f| slips(&f)) || self.board.contradicts(&led, &probe.stickers, probe.surface, self.eye(), PICTURE);
                 if beyond && clear && (trusted || moved.whole.is_none()) && self.lost == 0 && unsure == 0 && !refused {
-                    return Ok(Step { pose: led, problem: None, fit: Some(moved) });
+                    return Ok(Step { pose: led, problem: None, fit: Some(moved), led: false });
                 }
                 (self.known, self.unsure) = (self.lost < COAST && unsure == 0, 0);
                 self.doubt |= !trusted && moved.whole.is_some();
@@ -749,24 +781,31 @@ impl Scan {
             return Ok(self.jump(f));
         }
         let problem = best.and_then(|f| judge(&f)).unwrap_or(LOST);
-        let found = self.search(probe, landmarks)?.filter(|f| !self.foreign(probe, f));
+        // While the way is still followed, a place elsewhere has to be beyond doubt.
+        let fits = |f: &Fit| !self.known || f.whole.is_some_and(|a| a > CLEAR) || near(&f.pose, &self.pose, 3.0 + 1.5 * astray, 1.0 + 0.3 * astray);
+        let sure = |f: &Fit| judge(f).is_none() && certain(f) && fits(f);
+        let takes = |f: &Fit| sure(f) || !self.known && likely(f);
+        let mut found = self.search(probe, landmarks)?.filter(|f| !self.foreign(probe, f));
+        // Only when that finds nothing, and the way is lost, is anything outside asked where to look.
+        let mut led = false;
+        if !self.known && !found.is_some_and(|f| takes(&f)) && let Some(guess) = self.outside && let Some(f) = self.led(probe, &guess)? {
+            (found, led) = (Some(f), true);
+        }
         if best.is_none() {
             best = found;
         }
-        // While the way is still followed, a place elsewhere has to be beyond doubt.
-        let fits = |f: &Fit| !self.known || f.whole.is_some_and(|a| a > CLEAR) || near(&f.pose, &self.pose, 3.0 + 1.5 * astray, 1.0 + 0.3 * astray);
-        let sure = found.is_some_and(|f| judge(&f).is_none() && certain(&f) && fits(&f));
-        if let Some(f) = found.filter(|f| sure || !self.known && likely(f)) {
+        let sure = found.is_some_and(|f| sure(&f));
+        if let Some(f) = found.filter(takes) {
             // The next frames have to confirm it before anything is added to the model.
             (self.pose, self.motion, self.found) = (f.pose, Pose::default(), f.pose);
             self.doubt = false;
             // The next frame may refuse a place that agrees less, so more of them have to
             // confirm it.
             let enough = f.pins >= HELD || f.agree > self.steady();
-            (self.known, self.unsure) = (true, if sure && enough { 1 } else if f.agree > 0.97 { LIKELY } else { LIKELY + CONFIRM });
+            (self.known, self.unsure) = (true, if sure && enough && !led { 1 } else if f.agree > 0.97 { LIKELY } else { LIKELY + CONFIRM });
             best = Some(f);
         }
-        Ok(Step { pose: self.pose, problem: Some(problem), fit: best })
+        Ok(Step { pose: self.pose, problem: Some(problem), fit: best, led })
     }
 
     /// `STEADY` for the detail of the model. It was measured at 1 mm. On a finer model the same right
@@ -780,7 +819,7 @@ impl Scan {
         self.motion = if self.unsure > 0 { Pose::default() } else { self.pose.inverse().after(&fit.pose).times(1.0 / f64::from(gap)) };
         self.pose = fit.pose;
         (self.known, self.unsure, self.doubt) = (true, 0, false);
-        Step { pose: fit.pose, problem: None, fit: Some(fit) }
+        Step { pose: fit.pose, problem: None, fit: Some(fit), led: false }
     }
 
     /// The scanner is where the stickers say, wherever it was before. A pattern of enough of
@@ -794,10 +833,38 @@ impl Scan {
                 self.found = fit.pose;
             }
             (self.pose, self.motion, self.known, self.unsure, self.doubt) = (fit.pose, Pose::default(), true, 1, false);
-            return Step { pose: fit.pose, problem: Some(if still { STILL } else { LOST }), fit: Some(fit) };
+            return Step { pose: fit.pose, problem: Some(if still { STILL } else { LOST }), fit: Some(fit), led: false };
         }
         self.unsure = 1;
         self.arrive(fit, 1)
+    }
+
+    /// Looks for the scanner around where something outside says it is, once the way is lost. What is
+    /// found has to be as good as anywhere else, and the only place there.
+    fn led(&self, probe: &Probe, guess: &Guess) -> Result<Option<Fit>, String> {
+        let view = self.view(&guess.pose, true)?;
+        let mut starts = vec![guess.pose];
+        // `rough` finds what is about 3 cm off by itself.
+        for axis in 0..3 {
+            for side in [1.0, -1.0] {
+                let way = |by: f64| -> Vec3 { std::array::from_fn(|k| if k == axis { side * by } else { 0.0 }) };
+                // Turned about what is seen, not about the scanner.
+                let turn = rotation(way(guess.deg.min(8.0).to_radians()));
+                let turned = mul(&turn, probe.middle);
+                starts.push(guess.pose.after(&Pose { r: turn, t: std::array::from_fn(|k| probe.middle[k] - turned[k]) }));
+                starts.push(guess.pose.after(&Pose { t: way(guess.mm), ..Pose::default() }));
+            }
+        }
+        let mut ends: Vec<(Pose, f64)> = spread(starts.len(), |i| rough(probe, &view, starts[i])).into_iter().flatten().collect();
+        ends.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // The last place may itself have been a little off.
+        let within = |f: &Fit| near(&f.pose, &guess.pose, (1.5 * guess.mm).max(10.0), (2.0 * guess.deg).max(3.0));
+        let fits = self.try_at(probe, None, &apart(ends.iter().map(|e| e.0), ENDS, TWIN))?;
+        let level = |f: &Fit| f.whole.unwrap_or(f.agree);
+        let Some(f) = fits.iter().copied().filter(within).max_by(|a, b| level(a).total_cmp(&level(b))) else { return Ok(None) };
+        let twin = fits.iter().any(|o| !near(&o.pose, &f.pose, TWIN.0, TWIN.1) && level(o) > level(&f) - 0.05);
+        let good = judge(&f).is_none() && certain(&f) || likely(&f);
+        Ok((!twin && good && !self.foreign(probe, &f)).then_some(f))
     }
 
     /// Looks for the scanner near all places it has been.
@@ -900,9 +967,14 @@ fn settled(f: &Fit) -> bool {
 
 /// The first few of these places that are not nearly the same, to look at closely.
 fn different(places: impl Iterator<Item = Pose>) -> Vec<(Pose, f64)> {
+    apart(places, TRIES, (10.0, 3.0))
+}
+
+/// The first `most` of these places that are so many millimetres or degrees apart.
+fn apart(places: impl Iterator<Item = Pose>, most: usize, (shift, turn): (f64, f64)) -> Vec<(Pose, f64)> {
     let mut out: Vec<(Pose, f64)> = Vec::new();
     for pose in places {
-        if out.len() < TRIES && out.iter().all(|g| !near(&g.0, &pose, 10.0, 3.0)) {
+        if out.len() < most && out.iter().all(|g| !near(&g.0, &pose, shift, turn)) {
             out.push((pose, CLOSE));
         }
     }
@@ -1019,7 +1091,10 @@ pub fn run(calib: &Calibration, dir: &Path, spacing: f64, points: bool, asc: boo
 
 /// Offline: follows the scanner through a saved scan again, as if it were live, and says
 /// where every frame ended up. Changes nothing on disk. For trying out the tracking.
-pub fn track(dir: &Path, spacing: Option<f64>) -> Result<Value, String> {
+///
+/// With `tried` it also gets the places a device fixed to the scanner might have said, and sees
+/// nothing for a while.
+pub fn track(dir: &Path, spacing: Option<f64>, tried: Option<&Tried>) -> Result<Value, String> {
     let recording = Recording::open(dir)?;
     let notes = Notes::load(dir)?;
     let card = Card::open().map_err(|e| format!("following a scan needs a graphics card: {e}"))?;
@@ -1027,18 +1102,64 @@ pub fn track(dir: &Path, spacing: Option<f64>) -> Result<Value, String> {
     scan.range = notes.range.unwrap_or(RANGE);
     scan.markers = notes.markers.clone().unwrap_or_else(Ticked::all);
     let mut frames = Vec::new();
+    let time = |id: u32| f64::from(id) * FRAME;
+    let mut lead = Lead::default();
+    let (mut said, mut placed) = (Vec::new(), Vec::new());
+    if let Some((known, pretend)) = tried.and_then(|t| t.pretend.as_ref()) {
+        // Any will do; it is the one that `mount` has to find below.
+        let mount = Mount { pose: Pose { r: rotation([0.3, -1.4, 0.5]), t: [40.0, -110.0, 30.0] }, late: 0.08, scale: 1.0 };
+        let mut truth = Vec::new();
+        for i in (0..recording.len().min(known.len())).filter(|&i| recording.usable(i, &notes)) {
+            truth.extend(known[i].map(|p| (i, p)));
+        }
+        let truth = truth.into_iter().map(|(i, p)| Ok((time(recording.id(i)?), p))).collect::<Result<Vec<_>, String>>()?;
+        said = pretend.speaks(&truth, &mount);
+        said.iter().for_each(|f| lead.way.keep(*f));
+        lead.mount = Some(mount);
+    }
     for i in (0..recording.len()).filter(|&i| recording.usable(i, &notes)) {
-        let frame = recording.read(i)?;
+        let mut frame = recording.read(i)?;
+        if tried.is_some_and(|t| t.blind.iter().any(|b| b.contains(&i))) {
+            frame.depth.fill(0);
+        }
         scan.aim(frame.lens, &frame.camera);
         let started = Instant::now();
+        scan.outside = lead.guess(time(frame.id));
         let step = scan.add(frame.id, &frame.depth, frame.color.as_deref())?;
+        if step.problem.is_none() {
+            lead.placed(time(frame.id), &step.pose);
+            placed.push((time(frame.id), step.pose));
+        }
         frames.push(json!({
-            "frame": i, "id": frame.id, "problem": step.problem, "place": step.problem.is_none().then(|| step.pose.columns()),
+            "frame": i, "id": frame.id, "problem": step.problem, "led": step.led, "place": step.problem.is_none().then(|| step.pose.columns()),
             "ms": started.elapsed().as_secs_f64() * 1000.0,
             "fit": step.fit.map(|f| json!([f.samples, f.covered, f.matched, f.error, f.hold, f.agree, f.sure_place, f.alike, f.whole])),
         }));
     }
-    Ok(json!({ "joined": scan.frames, "frames": frames }))
+    let mount = (!said.is_empty()).then(|| {
+        let mut way = outside::Way::default();
+        said.iter().for_each(|f| way.keep(*f));
+        match outside::mount(&placed, &way) {
+            Ok(f) => {
+                let (truth, (mm, deg)) = (lead.mount.expect("set above"), f.mount.pose.distance(&lead.mount.expect("set above").pose));
+                json!({ "off_mm": mm, "off_deg": deg, "off_ms": (f.mount.late - truth.late) * 1000.0, "scale": f.mount.scale, "left_mm": f.mm, "left_deg": f.deg, "pairs": f.pairs })
+            }
+            Err(e) => json!(e),
+        }
+    });
+    Ok(json!({ "joined": scan.frames, "frames": frames, "mount": mount }))
+}
+
+/// Seconds from one frame to the next.
+const FRAME: f64 = 0.09;
+
+/// What `track` tries out on a recording.
+#[derive(Default)]
+pub struct Tried {
+    /// Where the scanner really was, by frame, and what a device makes of it.
+    pub pretend: Option<(Vec<Option<Pose>>, Pretend)>,
+    /// Frames that show nothing, as when the scanner is carried somewhere else.
+    pub blind: Vec<std::ops::Range<usize>>,
 }
 
 #[cfg(test)]
@@ -1216,6 +1337,91 @@ pub mod tests {
         let (shift, turn) = from_table.after(&truth).distance(&scan.pose);
         println!("found back after {found:?} more frames, off by {shift:.2} mm, {turn:.3} deg");
         assert!(found.is_some() && shift < 1.0 && turn < 0.2);
+    }
+
+    #[test]
+    fn a_guess_from_outside_leads_back_but_proves_nothing() {
+        let Some(mut scan) = start() else { return };
+        let mut from_table = Pose::default();
+        for i in 0..=30 {
+            let truth = place(f64::from(i) * 2.0);
+            let step = scan.add(i, &photograph(&truth, true, i), None).unwrap();
+            assert!(step.problem.is_none() && !step.led, "frame {i}");
+            if i == 0 {
+                from_table = step.pose.after(&truth.inverse());
+            }
+        }
+        let blank = vec![0u16; Live::SIZE.0 * Live::SIZE.1];
+        // Off by 2 cm and 3 degrees, then by far more than it says.
+        for (id, off, near) in [(90, [20.0, 0.0, 0.0], true), (130, [0.0, 0.0, 250.0], false)] {
+            scan.add(id, &blank, None).unwrap();
+            // Without a place to go back to, its own search finds nothing and the guess has to do.
+            // Otherwise the search comes first, and the guess is not even asked.
+            if near {
+                scan.places.clear();
+            }
+            let mut placed = None;
+            for i in 1..12 {
+                let truth = place(20.0 + f64::from(i));
+                let there = from_table.after(&truth);
+                scan.outside = Some(Guess { pose: there.after(&Pose { r: rotation([0.0, 0.05, 0.0]), t: off }), mm: 25.0, deg: 4.0 });
+                let step = scan.add(id + 20 + i, &photograph(&truth, true, i), None).unwrap();
+                // Led or not, it takes another frame to confirm the place.
+                assert!(!step.led || step.problem.is_some());
+                assert!(i > 1 || step.led == near, "{:?}", step.fit);
+                if step.problem.is_none() {
+                    let (shift, turn) = there.distance(&step.pose);
+                    assert!(shift < 1.0 && turn < 0.2, "off by {shift:.2} mm, {turn:.3} deg");
+                    placed = placed.or(Some(i));
+                }
+            }
+            println!("placed again with frame {placed:?}");
+            assert!(placed.is_some_and(|i| !near || i <= 4));
+        }
+    }
+
+    #[test]
+    fn equal_ribs_are_not_told_apart_by_a_guess() {
+        let Some(mut scan) = start() else { return };
+        // Seventeen ribs, 8 mm from one to the next, 4 mm wide.
+        let ribs = |p: Vec3| {
+            let x = p[0] - 8.0 * (p[0] / 8.0).round().clamp(-8.0, 8.0);
+            let d = [x.abs() - 2.0, (p[1] + 3.0).abs() - 3.0, p[2].abs() - 30.0];
+            let outside = d.iter().map(|v| v.max(0.0).powi(2)).sum::<f64>().sqrt();
+            (-p[1]).min(outside + d[0].max(d[1]).max(d[2]).min(0.0))
+        };
+        let mut from_table = Pose::default();
+        for i in 0..=30 {
+            let truth = place(f64::from(i));
+            let step = scan.add(i, &look(&truth, 100.0, i, ribs), None).unwrap();
+            if i == 0 {
+                from_table = step.pose.after(&truth.inverse());
+            }
+        }
+        let (mut right, mut none, mut wrong) = (0, 0, 0);
+        for (k, off) in [0.0, 8.0, -8.0, 16.0, 4.0].into_iter().enumerate() {
+            for at in [5.0, 15.0, 25.0] {
+                let truth = place(at);
+                let there = from_table.after(&truth);
+                let surface = scan.surface(&look(&truth, 100.0, 50 + k as u32, ribs), scan.size, scan.volume.lens, depth::cores()).unwrap();
+                let probe = Probe::new(&surface, None, Vec::new()).unwrap();
+                // Off across the ribs.
+                let pose = from_table.after(&Pose { t: [truth.t[0] + off, truth.t[1], truth.t[2]], ..truth });
+                // Looked at by itself, the wrong rib may well pass.
+                let alone = scan.try_at(&probe, None, &[(pose, CLOSE)]).unwrap();
+                wrong += alone.iter().filter(|f| there.distance(&f.pose).0 > 4.0 && (judge(f).is_none() && certain(f) || likely(f))).count();
+                let found = scan.led(&probe, &Guess { pose, mm: 6.0, deg: 1.5 }).unwrap();
+                println!("guess off by {off} at {at}: {:?}", found.map(|f| (there.distance(&f.pose), f.agree, f.hold)));
+                match found {
+                    Some(f) => {
+                        assert!(there.distance(&f.pose).0 < 2.0);
+                        right += 1;
+                    }
+                    None => none += 1,
+                }
+            }
+        }
+        println!("{right} right, {none} refused; {wrong} wrong ribs would have passed by themselves");
     }
 
     /// What the colour camera sees of a bare table that has a print all over.

@@ -34,6 +34,7 @@ mod projects;
 pub use projects::lost;
 
 mod cleaning;
+mod datums;
 #[cfg(test)]
 pub use cleaning::tests::littered;
 mod position;
@@ -44,6 +45,7 @@ pub use editing::{Editing, Edits};
 mod inspecting;
 mod packing;
 mod reporting;
+mod outside;
 mod reworking;
 pub use reworking::id as reworked;
 
@@ -317,6 +319,42 @@ pub const COMMANDS: &[Command] = &[
             s.wanted = false;
             Ok(running(s))
         }),
+    },
+    Command {
+        id: "outside.read",
+        label: "Place from outside",
+        doc: "Whether a phone or a tracker that is fixed to the scanner says where it is, how well that goes with the scan, and how often it helped.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: outside::read_gives,
+        run: Run::Slow(outside::read),
+    },
+    Command {
+        id: "outside.use",
+        label: "Use place from outside",
+        doc: "Listens to a phone or a tracker that is fixed to the scanner and says roughly where it is, which helps to find the place again. How it sits is found out by itself while scanning. What the scanner sees still decides. It opens port 8327 for this computer only, and with network for everybody on the same network.",
+        mark: Mark::Changes,
+        takes: outside::use_takes,
+        gives: outside::told,
+        run: Run::Quick(outside::use_it),
+    },
+    Command {
+        id: "outside.feed",
+        label: "Give places from outside",
+        doc: "Tells where the device on the scanner is, for programs that do not send it by UDP. Many times a second, or the places do not help.",
+        mark: Mark::Changes,
+        takes: outside::feed_takes,
+        gives: outside::feed_gives,
+        run: Run::Slow(outside::feed),
+    },
+    Command {
+        id: "outside.forget",
+        label: "Device sits another way",
+        doc: "Forgets how the device is fixed to the scanner, after it was taken off or moved. It is found out anew with the next frames.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: outside::told,
+        run: Run::Slow(outside::forget),
     },
     Command {
         id: "scanner.brightness",
@@ -1075,6 +1113,15 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(editing::check_print),
     },
     Command {
+        id: "mesh.show_walls",
+        label: "Show wall thickness",
+        doc: "Shows how thick the walls of the mesh are as colours on it: dark red to orange where they are too thin, then yellow, and grey where they are thick enough. It changes nothing of the mesh and goes away when that is edited. What is chosen does not show meanwhile.",
+        mark: Mark::Changes,
+        takes: editing::walls_takes,
+        gives: editing::walls_gives,
+        run: Run::Slow(editing::show_walls),
+    },
+    Command {
         id: "mesh.undo",
         label: "Undo",
         doc: "Takes back the last edits of the mesh, also after the scan was closed and opened again. With all, the mesh is as it was made.",
@@ -1284,10 +1331,10 @@ pub const COMMANDS: &[Command] = &[
                     "only_seen": typed("boolean", "Cuts away only what can be seen in that view, and leaves what lies behind it. Not with keep"),
                     "open": numbers(4, "With only_seen: what lies farther along the first three, a direction of length 1, than the last in mm is not looked at and stays"),
                     "picture": whole(1, i64::MAX, "Number of the picture the outline is drawn in"),
-                    "view": numbers(16, "Instead of a picture: 4x4 matrix from the levelled model space in mm to the view, column by column"),
+                    "view": numbers(16, "Instead of a picture: 4x4 matrix from the scan as it is shown, in mm, to the view, column by column"),
                     "strokes": list(json!({
                         "type": "object",
-                        "properties": { "radius_mm": number(0.05, 500.0, "How far from the line things go"), "line": list(numbers(3, "x, y, z in the levelled model space, mm"), 1, Cut::MOST_STROKED, "Points of the line in turn") },
+                        "properties": { "radius_mm": number(0.05, 500.0, "How far from the line things go"), "line": list(numbers(3, "x, y, z in mm, as the scan is shown"), 1, Cut::MOST_STROKED, "Points of the line in turn") },
                         "required": ["radius_mm", "line"], "additionalProperties": false,
                     }), 1, Cut::MOST_STROKED, "Instead of an outline: all strokes of a brush that make one cut"),
                     "box": block("Instead of an outline: all outside of this box goes. model.box says how much that is, and gives one to begin with"),
@@ -1378,6 +1425,15 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(position::axes),
     },
     Command {
+        id: "scan.align",
+        label: "Line up by shapes",
+        doc: "Lines the scan up by one to three fitted shapes, the datums A, B and C of a drawing. A is met exactly; B turns it about that as far as it can, and C what is still open. Faces come to lie through the zero point, holes, posts and balls on it, or beside it along an axis. What none of them sets stays as it was. Undone with scan.position_undo.",
+        mark: Mark::Changes,
+        takes: datums::align_takes,
+        gives: datums::align_gives,
+        run: Run::Slow(datums::align),
+    },
+    Command {
         id: "scan.zero",
         label: "Zero point",
         doc: "Puts the zero point (origin) on a place of the scan. The axes keep their directions.",
@@ -1442,6 +1498,7 @@ pub const COMMANDS: &[Command] = &[
                 "version": { "type": "integer" }, "ready": typed("boolean", "The model shows all that was scanned and chosen"),
                 "points": { "type": "integer" }, "triangles": { "type": "integer" }, "spacing_mm": { "type": "number" },
                 "low_mm": numbers(3, "Corner of the box around it; unless it was moved, the table is at height 0"), "size_mm": numbers(3, "Along x, y and up"),
+                "over_table_mm": { "type": ["array", "null"], "items": { "type": "number" }, "description": "Heights of its lowest and highest point over the table, which stay the same when the scan is moved. If more lies under it than on it, a side of the object was taken for a table. Null when no table was found" },
                 "seen": {
                     "type": ["object", "null"], "description": "Null for a finished model of EXStar, which does not tell", "required": ["middle", "little_share"],
                     "properties": { "middle": typed("number", "How often half of the points were seen at least, counted as frames taken squarely from 300 mm"), "little_share": typed("number", "Share seen less than 3 times, which is rough") },
@@ -1469,7 +1526,7 @@ pub const COMMANDS: &[Command] = &[
         takes: || {
             object(
                 json!({
-                    "points": list(numbers(3, "x, y, z in mm"), 2, 2, "In the levelled model space"),
+                    "points": list(numbers(3, "x, y, z in mm"), 2, 2, "As the scan is shown"),
                     "pixels": list(numbers(2, "x, y"), 2, 2, "Instead of points, with picture"),
                     "picture": whole(1, i64::MAX, "Number of the picture"),
                 }),
@@ -1542,7 +1599,7 @@ pub const COMMANDS: &[Command] = &[
         doc: "All shapes that were fitted to this scan, measured again if the scan has changed since.",
         mark: Mark::Reads,
         takes: nothing,
-        gives: inspecting::list_schema,
+        gives: inspecting::kept_schema,
         run: Run::Slow(inspecting::list_shapes),
     },
     Command {
@@ -1562,6 +1619,15 @@ pub const COMMANDS: &[Command] = &[
         takes: nothing,
         gives: inspecting::design_gives,
         run: Run::Slow(inspecting::to_design),
+    },
+    Command {
+        id: "shape.datums",
+        label: "Name the datums",
+        doc: "Says which fitted shapes are the datums A, B and C of the drawing. This moves nothing: scan.align and compare.datums then take them. Kept with the scan, and shown in the window.",
+        mark: Mark::Changes,
+        takes: datums::name_takes,
+        gives: datums::name_gives,
+        run: Run::Slow(datums::name),
     },
     Command {
         id: "shape.rename",
@@ -1802,6 +1868,15 @@ pub const COMMANDS: &[Command] = &[
         }),
     },
     Command {
+        id: "compare.datums",
+        label: "Lay the design on datums",
+        doc: "Lays the design on the scan by one to three fitted shapes, the datums A, B and C of its drawing, instead of fitting all of it: A lies exactly on its face of the design, then B and C as far as the ones before leave it open. So what is off shows where it is off, seen from the datums. Needs a comparison with a STEP file or a SolidCraft design that lies about right already. Then state.wait for ready.",
+        mark: Mark::Changes,
+        takes: datums::lay_takes,
+        gives: datums::lay_gives,
+        run: Run::Slow(datums::lay_design),
+    },
+    Command {
         id: "compare.look",
         label: "Show the comparison",
         doc: "What the window shows of a comparison: the distances as colours, one of the ways while it is not sure how the reference lies, the scan or the reference alone, or nothing of it but the model as usual.",
@@ -2032,6 +2107,7 @@ fn state_schema() -> Value {
         "ready": typed("boolean", "No work on a saved scan is left and the model shows all that was scanned and chosen"),
         "message": { "type": ["string", "null"], "description": "What went wrong last" },
         "seen": { "type": ["object", "null"], "description": "How many stickers and tags are in view, and how many of them the scan knows. Null when they are not looked for, as with no kind ticked in markers.list. While the scanner is lost, a tag that is half in view may count as stickers" },
+        "outside": outside::told(),
         "scan": at_least(json!({
             "on": typed("boolean", "Frames are being joined"), "frames": typed("integer", "Joined so far"),
             "problem": { "type": ["string", "null"], "description": "Why the last frame was not joined" },
@@ -2219,7 +2295,7 @@ fn block(doc: &str) -> Value {
     let side = |doc: &str| list(json!({ "type": ["number", "null"] }), 3, 3, doc);
     let mut v = object(
         json!({
-            "low_mm": side("Where it begins along its own x and y and upwards, in the levelled model space; null where it is open. Only the last one: keeps what is above that height"),
+            "low_mm": side("Where it begins along its own x and y and upwards, as the scan is shown; null where it is open. Only the last one: keeps what is above that height"),
             "high_mm": side("Where it ends, the same way"),
             "turn_deg": number(-360.0, 360.0, "How far it is turned about the way up through the origin, from x towards y; 0 unless given"),
         }),
@@ -2508,11 +2584,17 @@ fn check_model(env: &Env, _: &Value) -> Answer {
     // A mesh does not know how often its places were seen; the points it was made of do.
     // EXStar does not keep this with its models.
     let scanned = if m.frames > 0 { Some(m.clone()) } else { env.shared.lock().joining.model.clone().filter(|m| m.frames > 0) };
-    let (low, high) = corners
-        .par_iter()
-        .map(|c| m.level.apply(position(c, m.spacing)))
-        .fold(|| ([f64::MAX; 3], [f64::MIN; 3]), |(low, high), p| (std::array::from_fn(|k| f64::min(low[k], p[k])), std::array::from_fn(|k| f64::max(high[k], p[k]))))
-        .reduce(|| ([f64::MAX; 3], [f64::MIN; 3]), |a, b| (std::array::from_fn(|k| f64::min(a.0[k], b.0[k])), std::array::from_fn(|k| f64::max(a.1[k], b.1[k]))));
+    let box_in = |level: &Pose| {
+        corners
+            .par_iter()
+            .map(|c| level.apply(position(c, m.spacing)))
+            .fold(|| ([f64::MAX; 3], [f64::MIN; 3]), |(low, high), p| (std::array::from_fn(|k| f64::min(low[k], p[k])), std::array::from_fn(|k| f64::max(high[k], p[k]))))
+            .reduce(|| ([f64::MAX; 3], [f64::MIN; 3]), |a, b| (std::array::from_fn(|k| f64::min(a.0[k], b.0[k])), std::array::from_fn(|k| f64::max(a.1[k], b.1[k]))))
+    };
+    let (low, high): (Vec3, Vec3) = box_in(&m.level);
+    // The table is at height 0 only as the program levelled it.
+    let table = env.shared.lock().joining.table;
+    let over = table.then(|| if m.base == m.level { (low, high) } else { box_in(&m.base) }).map(|(low, high)| [round(low[2]), round(high[2])]);
     let mut seen: Vec<u32> = scanned.iter().flat_map(|m| &m.mesh().corners).map(|c| c[3] & 0xff).collect();
     let seen = (!seen.is_empty()).then(|| {
         let little = seen.iter().filter(|&&v| v < 3 * 4).count() as f64 / seen.len() as f64;
@@ -2529,7 +2611,7 @@ fn check_model(env: &Env, _: &Value) -> Answer {
     let (surface, volume) = section::surface_and_volume(&m.mesh().positions(m.spacing), &m.mesh().triangles, around.is_empty());
     Ok(json!({
         "version": m.version, "ready": ready, "points": corners.len(), "triangles": m.mesh().triangles.len(), "spacing_mm": m.spacing,
-        "low_mm": low.map(round), "size_mm": std::array::from_fn::<f64, 3, _>(|k| round(high[k] - low[k])),
+        "low_mm": low.map(round), "size_mm": std::array::from_fn::<f64, 3, _>(|k| round(high[k] - low[k])), "over_table_mm": over,
         "seen": seen,
         "open_edges": { "count": around.len(), "longest_mm": longest },
         "surface_mm2": round(surface), "volume_mm3": volume.map(round),
@@ -3126,6 +3208,7 @@ impl Command {
             "scanner.color_light" => p["on"] == true,
             "model.uncut" => p["all"] == true,
             "calibration.use" => p["which"] != "factory",
+            "outside.use" => p["on"] == true && p["network"] == true,
             _ => matches!(self.mark, Mark::Lights | Mark::Overwrites) || p["overwrite"] == true || p["discard_unsaved"] == true || p["lose_edits"] == true,
         }
     }
@@ -3153,6 +3236,7 @@ impl Command {
         if self.unsure(p) && !sure {
             let what = match self.mark {
                 Mark::Lights => ("This switches lights of the scanner on", "Tell the person at the scanner first"),
+                _ if self.id == "outside.use" => ("This lets anybody on the same network send places to the program, without a password", "Ask the person first, and only for a network they trust"),
                 _ if self.id == "calibration.use" => ("This changes how everything is measured from now on", "The person at the scanner has to choose it"),
                 Mark::Overwrites => ("This replaces what is saved of the scan, and there is no way back", "scan.copy keeps a copy"),
                 _ => ("This replaces or loses something, and there is no way back", "Ask the person first"),
@@ -3413,6 +3497,9 @@ mod tests {
             ("dimension.change", json!({ "id": 2, "name": "Top" }), vec![json!({}), json!({ "id": 2, "name": " " })]),
             ("dimension.export", json!({}), vec![json!({ "path": "a.csv" }), json!({ "path": folder.join("a.txt") }), json!({ "format": "xls" })]),
             ("dimension.delete", json!({ "ids": [2] }), vec![json!({}), json!({ "ids": [] })]),
+            ("shape.datums", json!({ "datums": [{ "shape": 1, "face": "top" }] }), vec![json!({}), json!({ "datums": [{ "shape": 1, "face": "side" }] }), json!({ "datums": [{ "shape": 1, "along": "x" }] })]),
+            ("scan.align", json!({ "datums": [{ "shape": 1, "face": "top" }] }), vec![json!({ "datums": [] }), json!({ "datums": [{ "shape": 1, "face": "side" }] }), json!({ "datums": [{ "shape": 1, "along": "x" }] }), json!({ "datums": [{ "shape": 1 }, { "shape": 1 }] })]),
+            ("compare.datums", json!({ "shapes": [1] }), vec![json!({ "shapes": [] }), json!({ "shapes": [1, 1] }), json!({ "shapes": [1, 2, 3, 4] })]),
             ("shape.delete", json!({ "ids": [1] }), vec![json!({}), json!({ "ids": [] })]),
             ("model.picture", json!({ "from": "top", "show": "seen", "size": [200, 200] }), vec![json!({ "from": "inside" }), json!({ "size": [1, 1] }), json!({ "width_mm": 0 })]),
             ("camera.picture", json!({ "camera": "depth" }), vec![json!({}), json!({ "camera": "front" })]),
@@ -3477,6 +3564,7 @@ mod tests {
             ("mesh.keep", json!({}), vec![json!({ "x": 1 })]),
             ("mesh.make_printable", json!({ "foot": "none" }), vec![json!({ "foot": "round" }), json!({ "detail_mm": 0 })]),
             ("mesh.check_print", json!({ "for": "resin", "wall_mm": 1.2 }), vec![json!({ "wall_mm": 0 }), json!({ "for": "wood" })]),
+            ("mesh.show_walls", json!({ "for": "resin" }), vec![json!({ "on": 1 }), json!({ "wall_mm": 0 })]),
             ("mesh.undo", json!({ "steps": 2 }), vec![json!({ "steps": 0 })]),
             ("mesh.redo", json!({ "all": true }), vec![json!({ "all": 1 })]),
             ("compare.result", json!({ "within_mm": 0.3 }), vec![json!({ "within_mm": 0 }), json!({ "within_mm": 11 })]),
@@ -3514,6 +3602,10 @@ mod tests {
             ("project.open_file", json!({ "path": folder.join(format!("bike.{}", crate::packed::ENDING)) }), vec![json!({}), json!({ "path": "//server/share/bike.escan" })]),
             ("project.close", json!({}), vec![json!({ "x": 1 })]),
             ("project.delete", json!({ "project": "Bike", "scans": 1, "bytes": 8 }), vec![json!({}), json!({ "project": "Bike" })]),
+            ("outside.read", json!({}), vec![json!({ "x": 1 })]),
+            ("outside.use", json!({ "on": true }), vec![json!({}), json!({ "on": 1 }), json!({ "on": true, "network": "yes" })]),
+            ("outside.feed", json!({ "places": [{ "t": 1, "p": [0, 0, 0], "q": [0, 0, 0, 1] }] }), vec![json!({}), json!({ "places": [] }), json!({ "places": [{ "t": 1, "p": [0, 0], "q": [0, 0, 0, 1] }] })]),
+            ("outside.forget", json!({}), vec![json!({ "x": 1 })]),
             ("calibration.read", json!({ "wait_s": 0 }), vec![json!({ "wait_s": -1 })]),
             ("calibration.use", json!({ "which": "factory" }), vec![json!({}), json!({ "which": "best" }), json!({ "which": "made" }), json!({ "which": "new", "number": 1 })]),
             ("calibration.check", json!({}), vec![json!({ "x": 1 })]),
@@ -3685,7 +3777,15 @@ mod tests {
             if id == "shape.find" {
                 rig.shared.lock().joining.inspect = Default::default();
             }
-            if id == "shape.to_design" {
+            // Nobody here lays the design on the datums.
+            if id == "shape.delete" {
+                rig.shared.lock().joining.tasks.clear();
+            }
+            // What comes after says places on the plate where it was.
+            if id == "compare.datums" {
+                rig.run("scan.position_reset", json!({}), true).unwrap();
+            }
+            if matches!(id, "shape.to_design" | "compare.datums") {
                 let mut s = rig.shared.lock();
                 let basis = compare::Basis::of(&s.joining);
                 s.joining.comparing = Some(compare::tests::exchanged(crate::designed::tests::table(10.0), Pose::default(), basis));

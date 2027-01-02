@@ -187,10 +187,9 @@ impl Work {
             }
             Step::Table => {
                 // A flat side of the object can be taken for the table. Nothing much is under a real one.
-                // Once someone has moved the scan, height 0 tells nothing about that.
                 let all = self.ask("model.check", json!({}))?;
-                let low = all["low_mm"][2].as_f64().unwrap_or(0.0);
-                if !before.scan.stands.placed && -low > low + all["size_mm"][2].as_f64().unwrap_or(0.0) {
+                let over = |k: usize| all["over_table_mm"][k].as_f64().unwrap_or(0.0);
+                if -over(0) > over(1) {
                     return Ok(End { mark: Mark::Look, say: "Left as it is. More lies under it than on it, so it may be a side of the object. Hide Table hides it all the same".into(), cut: None });
                 }
                 self.ask("model.table", json!({ "hide": true }))?;
@@ -229,7 +228,7 @@ impl Work {
                 let all: Vec<String> = [some("holes", "hole", "holes"), some("bad", "bad spot", "bad spots"), some("loose", "loose bit", "loose bits")].into_iter().flatten().collect();
                 match all.is_empty() {
                     true => good("No holes and no bad spots".into()),
-                    false => Ok(End { mark: Mark::Look, say: format!("{} left. The tab Edit marks them, and its Repair mends them", all.join(", ")), cut: None }),
+                    false => Ok(End { mark: Mark::Look, say: format!("{} left. To look at it and measure it, that does no harm. To print it, press Make Printable in the tab DFM. The tab Edit shows where they are", all.join(", ")), cut: None }),
                 }
             }
             Step::Save => {
@@ -310,7 +309,8 @@ impl Finish {
         let steps = self.chosen(status);
         let Some((name, _)) = status.scan.saved.clone().filter(|_| !steps.is_empty() && !self.runs()) else { return };
         let mut settings = make.clone();
-        if status.scan.edit.as_ref().is_some_and(|e| e.done > 0) {
+        // Edits that could not be read are not given up here: the engine refuses then, and Make Mesh asks.
+        if status.scan.unread.is_none() && status.scan.edit.as_ref().is_some_and(|e| e.done > 0) {
             settings.insert("lose_edits".into(), Value::Bool(true));
         }
         let (out, news) = channel();
@@ -440,7 +440,7 @@ pub mod tests {
         refuses: &'static str,
         name: Mutex<String>,
         low: f64,
-        placed: bool,
+        over: [f64; 2],
     }
 
     impl Host for Fake {
@@ -449,12 +449,10 @@ pub mod tests {
         }
         fn command(&self, id: &str, with: &Value) -> Result<Value, String> {
             if id == "state.wait" {
-                let mut state = state(&self.name.lock().unwrap(), true);
-                state["scan"]["position"] = json!({ "placed": self.placed });
-                return Ok(json!({ "done": true, "state": state }));
+                return Ok(json!({ "done": true, "state": state(&self.name.lock().unwrap(), true) }));
             }
             if id == "model.check" {
-                return Ok(json!({ "low_mm": [0, 0, self.low], "size_mm": [50, 50, 20] }));
+                return Ok(json!({ "low_mm": [0, 0, self.low], "size_mm": [50, 50, 20], "over_table_mm": self.over }));
             }
             self.asked.lock().unwrap().push(if id == "scan.copy" { format!("{id} {}", with["to"].as_str().unwrap()) } else { id.into() });
             if id == self.refuses {
@@ -496,12 +494,12 @@ pub mod tests {
 
     /// Does all of them, saving too, and gives what was asked for and how the steps ended.
     fn done(refuses: &'static str, name: &str, stop: bool) -> (Vec<String>, Vec<(Step, Mark)>) {
-        on(-0.2, false, refuses, name, stop)
+        on(-0.2, [-0.2, 19.8], refuses, name, stop)
     }
 
-    /// The same for a scan of 20 mm that begins at this height, `placed` there by a person or not.
-    fn on(low: f64, placed: bool, refuses: &'static str, name: &str, stop: bool) -> (Vec<String>, Vec<(Step, Mark)>) {
-        let host = Arc::new(Fake { asked: Mutex::default(), refuses, name: Mutex::new(name.into()), low, placed });
+    /// The same for a scan of 20 mm that begins at the height `low` now, and which was so far `over` the table.
+    fn on(low: f64, over: [f64; 2], refuses: &'static str, name: &str, stop: bool) -> (Vec<String>, Vec<(Step, Mark)>) {
+        let host = Arc::new(Fake { asked: Mutex::default(), refuses, name: Mutex::new(name.into()), low, over });
         let work = Work { host: host.clone(), name: "job/two".into(), settings: Settings::new(), kind: "3mf", stop: Arc::new(AtomicBool::new(stop)) };
         let (out, news) = channel();
         work.all(&STEPS.map(|s| s.0), &out, &|| {});
@@ -531,10 +529,12 @@ pub mod tests {
 
     #[test]
     fn a_side_of_the_object_is_not_hidden_as_a_table() {
-        let (asked, ends) = on(-18.0, false, "", "job/two", false);
-        assert!(!asked.iter().any(|a| a == "model.table") && ends[1] == (Step::Table, Mark::Look), "{asked:?}");
-        // Moved there by a person, this says nothing.
-        let (asked, ends) = on(-18.0, true, "", "job/two", false);
+        // Where a person has put it since says nothing about that.
+        for low in [-18.0, 0.0] {
+            let (asked, ends) = on(low, [-18.0, 2.0], "", "job/two", false);
+            assert!(!asked.iter().any(|a| a == "model.table") && ends[1] == (Step::Table, Mark::Look), "{asked:?}");
+        }
+        let (asked, ends) = on(-18.0, [-0.2, 19.8], "", "job/two", false);
         assert!(asked.iter().any(|a| a == "model.table") && ends[1] == (Step::Table, Mark::Good), "{asked:?}");
     }
 

@@ -68,6 +68,8 @@ impl News {
         if fresh > 1 {
             ui.label(RichText::new(format!("{fresh} versions since you last looked")).size(t.font_label).color(t.text_dim));
         }
+        // The bar says that there is more, also before one scrolls.
+        ui.spacing_mut().scroll.dormant_handle_opacity = 0.5;
         ScrollArea::vertical().max_height(high).auto_shrink([false, true]).show(ui, |ui| {
             for (k, v) in self.all.iter().enumerate() {
                 if k > 0 {

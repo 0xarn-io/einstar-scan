@@ -191,7 +191,7 @@ pub fn brush_takes() -> Value {
     object(
         json!({
             "does": choice(&["smooth", "flatten", "push"], "smooth: evens out ripples narrower than the brush, edges too; flatten: draws the surface towards flat there; push: moves it out by mm, or in"),
-            "points": list(numbers(3, "x, y, z in mm"), 1, 10_000, "The line the brush goes along, on the mesh or up to its radius away from it, in the levelled space"),
+            "points": list(numbers(3, "x, y, z in mm"), 1, 10_000, "The line the brush goes along, on the mesh or up to its radius away from it, as the scan is shown"),
             "lines": list(list(numbers(3, "x, y, z in mm"), 1, 10_000, "As points"), 1, 1000, "Instead of points: several lines that are one stroke. Where they cross, it counts once"),
             "pixels": list(numbers(2, "x, y"), 1, 1000, "Instead of points, with picture"),
             "picture": whole(1, i64::MAX, "Number of the picture the pixels are in"),
@@ -243,7 +243,7 @@ pub fn scale_takes() -> Value {
     object(
         json!({
             "percent": named("To", number(1.0, 10_000.0, "Of the size it has now. 102 makes it 2 % larger")),
-            "xyz_percent": list(json!({ "type": "number", "minimum": 1, "maximum": 10_000 }), 3, 3, "Instead of percent, one for each of x, y and z"),
+            "xyz_percent": list(json!({ "type": "number", "minimum": 1, "maximum": 10_000 }), 3, 3, "Instead of percent, one for each of x, y and z, as the scan is shown"),
             "to_mm": number(0.1, 10_000.0, "Instead of percent: how long it becomes along `along`, and the rest with it"),
             "along": choice(&["longest", "x", "y", "z"], "Which length to_mm is; the longest of the three unless given")
         }),

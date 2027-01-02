@@ -54,7 +54,7 @@ impl Camera {
         self.width_mm / self.size[0] as f64
     }
 
-    /// From the levelled space to the picture, -1 to 1 both ways; column by column, as
+    /// From the space the scan is shown in to the picture, -1 to 1 both ways; column by column, as
     /// `finish::Cut` wants it.
     fn matrix(&self) -> [f64; 16] {
         let k = [2.0 / self.width_mm, 2.0 / (self.mm_per_pixel() * self.size[1] as f64), 0.0];

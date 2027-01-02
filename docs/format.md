@@ -141,10 +141,14 @@ Only in the file of a project; without it, a file with one scan opens as a scan 
 | `table` | Whether there is a table |
 | `poses` | By frame, a better pose than the one in `frames.bin`, or null for a frame that is not used. It may be shorter than there are frames: for the rest the pose in `frames.bin` counts |
 | `dropped` | Numbers of the frames that were taken back |
-| `finish` | What is left out of the model: `no_table`, `holes` (`keep`, `small`, `all`), `points`, and `cuts` |
+| `finish` | What is left out of the model: `no_table`, `holes` (`keep`, `small`, `all`), `points`, and `cuts`; and in `placing` where a person has put the scan |
 
 Each of `cuts` takes points away. One with `view` and `outline` takes all that lies inside an outline: `view` has 16 numbers, a matrix column by column
 from the levelled space to the picture, and `outline` the corners in that picture. One with `pieces` takes small pieces that lie apart; what is in it may still change.
+
+`placing` is missing or null when nobody has moved the scan. Otherwise `steps` has the moves in turn, each with `what` was done and `place`, a pose from the
+levelled space to where the scan was after that step. The first `holds` of them count, and the others were taken back. So the scan is shown at the `place` of step
+number `holds`, or at `from` if `holds` is 0. `cuts`, `level` and `poses` stay as they are when a scan is moved.
 
 Frames count from 0, in the order of `frames.bin`. Only `poses` and `dropped` are needed.
 

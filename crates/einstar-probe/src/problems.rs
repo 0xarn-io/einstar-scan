@@ -53,7 +53,7 @@ pub struct Problem {
     pub id: u64,
     pub what: What,
     pub why: &'static str,
-    /// Where it is, in the levelled space.
+    /// Where it is, in the space the scan is shown in.
     pub at: Vec3,
     /// How long the rim of a hole is, and how large the others are across, in mm.
     pub mm: f64,

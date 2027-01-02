@@ -10,7 +10,7 @@ use crate::shapes::{self, Ask};
 const HEIGHTS: [&str; 3] = ["stand", "middle", "keep"];
 const ABOUT: [&str; 2] = ["middle", "zero"];
 /// What a flat face can become, and where it faces then. Front is what one sees looking along y.
-const FACES: [(&str, Vec3); 6] = [("bottom", [0.0, 0.0, -1.0]), ("top", [0.0, 0.0, 1.0]), ("front", [0.0, -1.0, 0.0]), ("back", [0.0, 1.0, 0.0]), ("left", [-1.0, 0.0, 0.0]), ("right", [1.0, 0.0, 0.0])];
+pub(super) const FACES: [(&str, Vec3); 6] = [("bottom", [0.0, 0.0, -1.0]), ("top", [0.0, 0.0, 1.0]), ("front", [0.0, -1.0, 0.0]), ("back", [0.0, 1.0, 0.0]), ("left", [-1.0, 0.0, 0.0]), ("right", [1.0, 0.0, 0.0])];
 /// A direction that is less sure than this, in degrees, is none to set the axes by.
 const SURE: f64 = 1.0;
 /// From the zero point, in mm. What is further away can no longer be drawn exactly.
@@ -18,7 +18,7 @@ const FAR: f64 = 100_000.0;
 const STEP: f64 = 10_000.0;
 
 /// Whether the scan may be moved now.
-fn movable(s: &State) -> Result<(), Refusal> {
+pub(super) fn movable(s: &State) -> Result<(), Refusal> {
     changeable(s)?;
     let j = &s.joining;
     if j.on {
@@ -66,7 +66,7 @@ fn moved(env: &Env, what: &str, find: impl Fn([Vec3; 2], &Pose, bool) -> Pose + 
 }
 
 /// The same with the model itself; the first bool tells that its table is still in it.
-fn found(env: &Env, what: &str, find: impl Fn(&Model, bool, &Pose, bool) -> Result<Pose, Refusal> + Sync) -> Answer {
+pub(super) fn found(env: &Env, what: &str, find: impl Fn(&Model, bool, &Pose, bool) -> Result<Pose, Refusal> + Sync) -> Answer {
     movable(&env.shared.lock())?;
     catch_up(env)?;
     // Somebody else may move it meanwhile, or leave it.
@@ -419,6 +419,90 @@ mod tests {
         // A new scan stands where it was begun.
         rig.shared.update(|s| { s.joining.on = false; s.begin(); });
         assert!(rig.shared.lock().joining.finish.placing == Default::default() && run("scan.centre", json!({})).is_err());
+    }
+
+    #[test]
+    fn no_command_speaks_of_the_levelled_space() {
+        for c in COMMANDS {
+            let said = format!("{} {} {}", c.doc, (c.takes)(), (c.gives)());
+            assert!(!["levelled space", "levelled model"].iter().any(|w| said.contains(w)), "{}", c.id);
+        }
+    }
+
+    /// Two scans with the same mesh, the second one moved, and where it was moved to.
+    fn still_and_moved(name: &str) -> ([Rig; 2], Pose) {
+        let rigs = ["still", "moved"].map(|one| {
+            let rig = Rig::new(&format!("{name}-{one}"));
+            crate::commands::editing::tests::with_mesh(&rig);
+            rig
+        });
+        rigs[1].run("scan.turn", json!({ "about": "x", "degrees": 90, "around": "zero" }), false).unwrap();
+        rigs[1].run("scan.move", json!({ "x": 300, "y": -40, "z": 7 }), false).unwrap();
+        let place = rigs[1].shared.lock().joining.finish.placing.now();
+        (rigs, place)
+    }
+
+    /// Numbers are told with two digits or more.
+    fn close(p: Vec3, q: Vec3) -> bool {
+        (0..3).all(|k| (p[k] - q[k]).abs() < 0.03)
+    }
+
+    #[test]
+    fn a_moved_mesh_is_edited_where_it_is_shown() {
+        let (rigs, place) = still_and_moved("position-edit");
+        // The same on both, each where it stands.
+        let both = |id: &str, p: &dyn Fn(&Pose) -> Value| [(&rigs[0], Pose::default()), (&rigs[1], place)].map(|(rig, at)| rig.run(id, p(&at), false).unwrap_or_else(|e| panic!("{id}: {}", e.why)));
+        let same = |id: &str, what: &str, p: &dyn Fn(&Pose) -> Value| {
+            let [a, b] = both(id, p);
+            assert!(a[what] == b[what] && a[what].as_u64().is_some_and(|n| n > 0), "{id} {}: {a} {b}", p(&place));
+            a[what].clone()
+        };
+        let middle = [0.0, 50.0, 55.0];
+        for (by, more) in [("near", json!({ "radius_mm": 5 })), ("flat", json!({ "degrees": 3 })), ("smooth", json!({})), ("piece", json!({})), ("color", json!({}))] {
+            same("mesh.select", "chosen", &|at| { let mut p = json!({ "by": by, "points": [at.apply(middle)] }); p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); p });
+        }
+        same("mesh.select", "chosen", &|at| {
+            let ends = [[-20.0, 30.0, 0.0], [0.0, 60.0, 100.0]].map(|p| at.apply(p));
+            let end = |f: fn(f64, f64) -> f64| -> Vec3 { std::array::from_fn(|k| f(ends[0][k], ends[1][k])) };
+            json!({ "by": "box", "low_mm": end(f64::min), "high_mm": end(f64::max) })
+        });
+        let view: [f64; 16] = std::array::from_fn(|i| match i { 0 | 5 => 0.01, 10 => 0.001, 15 => 1.0, _ => 0.0 });
+        same("mesh.select", "chosen", &|at| json!({ "by": "outline", "view": placing::view_before(&view, &at.inverse()), "outline": [[-0.2, 0.3], [0.2, 0.3], [0.2, 0.6]], "through": true }));
+
+        same("mesh.brush", "before", &|at| json!({ "does": "push", "mm": 1, "radius_mm": 6, "points": [at.apply([-25.0, 40.0, 55.0]), at.apply([-25.0, 60.0, 55.0])] }));
+        same("mesh.select", "chosen", &|at| json!({ "by": "near", "points": [at.apply(middle)], "radius_mm": 8, "through": true }));
+        same("mesh.delete", "triangles", &|_| json!({}));
+        let [a, b] = both("mesh.problems", &|_| json!({ "what": "hole" }));
+        assert!(a["holes"] == 2 && b["holes"] == 2);
+        for k in 0..2 {
+            assert!(close(place.apply(vec(&a["list"][k]["at"])), vec(&b["list"][k]["at"])), "{a} {b}");
+        }
+        same("mesh.bridge", "triangles", &|at| json!({ "from": at.apply([-10.0, 50.0, 55.0]), "to": at.apply([10.0, 50.0, 55.0]) }));
+        same("mesh.fill", "triangles", &|at| json!({ "at": at.apply([0.0, 60.0, 55.0]) }));
+        // What was along y is upright now.
+        let sizes = [(&rigs[0], "y"), (&rigs[1], "z")].map(|(rig, along)| vec(&rig.run("mesh.scale", json!({ "to_mm": 50, "along": along }), false).unwrap()["size_mm"]));
+        assert!((sizes[0][1] - 50.0).abs() < 0.03 && close([sizes[0][0], sizes[0][2], sizes[0][1]], sizes[1]), "{sizes:?}");
+    }
+
+    #[test]
+    fn a_moved_scan_is_measured_where_it_is_shown() {
+        let (rigs, place) = still_and_moved("position-measure");
+        let both = |id: &str, p: &dyn Fn(&Pose) -> Value| [(&rigs[0], Pose::default()), (&rigs[1], place)].map(|(rig, at)| rig.run(id, p(&at), false).unwrap_or_else(|e| panic!("{id}: {}", e.why)));
+        let along = |p: &Value, q: &Value| close(place.apply(vec(p)), vec(q));
+        let [a, b] = both("model.measure", &|at| json!({ "points": [at.apply([-30.0, 30.0, 55.0]), at.apply([10.0, 60.0, 55.0])] }));
+        assert!((a["distance_mm"].as_f64().unwrap() - b["distance_mm"].as_f64().unwrap()).abs() < 0.03 && (0..2).all(|k| along(&a["points"][k], &b["points"][k])), "{a} {b}");
+        let fitted = both("shape.fit", &|at| json!({ "kind": "plane", "points": [at.apply([120.0, 121.0, 11.0])] }));
+        let listed = both("shape.list", &|_| json!({})).map(|v| v["shapes"][0].clone());
+        for [a, b] in [fitted, listed] {
+            assert!(along(&a["at"], &b["at"]) && close(mul(&place.r, vec(&a["facing"])), vec(&b["facing"])) && a["points"] == b["points"], "{a} {b}");
+        }
+        for rig in &rigs {
+            let mut s = rig.shared.lock();
+            let version = s.joining.model.as_ref().unwrap().version;
+            s.joining.thin = Some(Arc::new(crate::thin::Thin { version, ..Default::default() }));
+        }
+        let [a, b] = both("model.report", &|_| json!({})).map(|v| v["lines"].as_array().unwrap().iter().find(|l| l["id"] == "mesh").unwrap()["at"].clone());
+        assert!(along(&a, &b), "{a} {b}");
     }
 
     #[test]

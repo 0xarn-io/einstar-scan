@@ -20,7 +20,7 @@ use crate::infrared::chosen;
 use crate::markers::Ticked;
 use crate::planes::cross;
 use crate::rays;
-use crate::scan::{half_size, Scan, LITTLE};
+use crate::scan::{half_size, Scan, EARLY, LITTLE};
 use crate::stickers::{distance, Board, Pin, Sticker, PATTERN, TAG};
 use crate::tags::Seen;
 use crate::track::{Pose, Surface};
@@ -768,11 +768,91 @@ fn find_lost(scan: &mut Scan, recording: &Recording, poses: &mut [Option<Pose>],
     Ok(found)
 }
 
+/// Goes from the frames that have a place into the gaps next to them, as if scanning there: what
+/// is found comes into the model at once, so that the next frame finds ground that was not in it
+/// before. First backwards: a gap often begins with a jump, but ends where the scanner had found
+/// its way again. What was found elsewhere than it gets to is forgotten: one of the two is wrong.
+fn follow_gaps(scan: &mut Scan, recording: &Recording, poses: &mut [Option<Pose>], notes: &Notes, progress: Progress) -> Result<(), String> {
+    let usable: Vec<usize> = (0..poses.len()).filter(|&i| recording.usable(i, notes)).collect();
+    // Only what was placed while scanning is firm enough to start from. What was found since has to
+    // agree with the way that leads there.
+    let firm = |i: usize| notes.poses[i].is_some();
+    let lost = usable.iter().filter(|&&i| !firm(i)).count();
+    let mut done = 0;
+    for backward in [true, false] {
+        let order: Vec<usize> = if backward { usable.iter().rev().copied().collect() } else { usable.clone() };
+        let mut at = 1;
+        while at < order.len() {
+            if firm(order[at]) || !firm(order[at - 1]) {
+                at += 1;
+                continue;
+            }
+            let end = (at..order.len()).find(|&k| firm(order[k])).unwrap_or(order.len());
+            if order[at..end].iter().all(|&i| poses[i].is_some()) {
+                (done, at) = (done + end - at, end);
+                continue;
+            }
+            // Frame numbers go up in the way it walks.
+            let from = recording.read(order[at - 1])?;
+            let number = |id: u32| from.id.wrapping_add(id.abs_diff(from.id));
+            let pose = poses[order[at - 1]].unwrap();
+            let motion = match at.checked_sub(2).map(|k| order[k]) {
+                Some(k) if firm(k) => {
+                    let apart = recording.read(k)?.id.abs_diff(from.id).max(1);
+                    if apart <= 3 { poses[k].unwrap().inverse().after(&pose).times(1.0 / f64::from(apart)) } else { Pose::default() }
+                }
+                _ => Pose::default(),
+            };
+            scan.aim(from.lens, &from.camera);
+            let surface = scan.surface(&from.depth, from.size, from.lens, cores())?;
+            scan.go_on_from(from.id, &surface, from.color.as_deref(), pose, motion)?;
+            let mut missed = 0;
+            while at < end {
+                if done % 8 == 0 && !progress("Following lost frames", (done as f64 / (2 * lost.max(1)) as f64).min(1.0)) {
+                    return Err(STOPPED.into());
+                }
+                done += 1;
+                if missed < MISSED {
+                    let frame = recording.read(order[at])?;
+                    scan.aim(frame.lens, &frame.camera);
+                    let step = scan.add(number(frame.id), &frame.depth, frame.color.as_deref())?;
+                    if step.problem.is_none() {
+                        missed = 0;
+                        // What is a little off takes all that follow along with it.
+                        let firmly = step.fit.is_some_and(|f| f.agree > 0.95 || f.hold > 0.04 || f.whole.is_some_and(|a| a > 0.7));
+                        match poses[order[at]] {
+                            Some(known) => {
+                                let (shift, turn) = known.distance(&step.pose);
+                                if shift > 3.0 || turn > 1.0 {
+                                    (poses[order[at]], missed) = (None, MISSED);
+                                }
+                            }
+                            None if firmly => poses[order[at]] = Some(step.pose),
+                            None => missed = MISSED,
+                        }
+                    } else {
+                        missed += 1;
+                    }
+                }
+                at += 1;
+            }
+            scan.look_away();
+        }
+    }
+    Ok(())
+}
+
+/// Frames in a row that may find no place before a gap is left alone from that side.
+const MISSED: usize = 10;
+
 /// Whether a scan may reach further out than a grid with that spacing, as it was built coarser before
 /// and not only because there was no room for just that spacing.
 fn may_reach_further(notes: &Notes, spacing: f64) -> bool {
     notes.further || notes.spacing.is_some_and(|held| held > spacing) && notes.wanted.is_none_or(|w| w > spacing)
 }
+
+/// Set to anything, `refine` also follows lost frames over ground that is not in the model yet.
+const FOLLOW: &str = "EINSTAR_FOLLOW_GAPS";
 
 /// Refines a whole scan: better places for all frames, lost ones included where possible,
 /// and a new model with the given spacing.
@@ -784,8 +864,13 @@ pub fn refine(scan: &mut Scan, recording: &Recording, notes: &mut Notes, spacing
     (notes.wanted, notes.further) = (None, further);
     build(scan, recording, poses, notes, spacing, None, progress)?;
     let mut poses = notes.poses.clone();
-    let found = find_lost(scan, recording, &mut poses, notes, progress)?;
-    if found > 0 {
+    let mut found = find_lost(scan, recording, &mut poses, notes, progress)?;
+    let built = scan.frames;
+    if std::env::var_os(FOLLOW).is_some() && scan.frames >= EARLY {
+        follow_gaps(scan, recording, &mut poses, notes, progress)?;
+        found = poses.iter().zip(&notes.poses).filter(|(now, before)| now.is_some() && before.is_none()).count();
+    }
+    if found > 0 || scan.frames > built {
         settle(scan, recording, &mut poses, 4.0, progress)?;
         notes.further = further;
         build(scan, recording, poses, notes, spacing, None, progress)?;
@@ -992,6 +1077,36 @@ mod tests {
         // The next one has it again.
         rebuild(&mut scan, &recording, &mut Notes::default(), 0.5, &mut |_, _| true).unwrap();
         assert_eq!(scan.bricks(), all.0);
+        std::fs::remove_dir_all(&scans).unwrap();
+    }
+
+    /// A gap so wide that the model shows nothing of what was seen in its middle.
+    #[test]
+    fn follows_lost_frames_over_new_ground() {
+        let Some(mut scan) = start() else { return };
+        let scans = std::env::temp_dir().join(format!("einstar-gaps-{}", std::process::id()));
+        let recorder = Recorder::create(&scans).unwrap();
+        let camera = crate::calibration::Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
+        let truth: Vec<Pose> = (0..64).map(|i| place(f64::from(i) * 2.0)).collect();
+        for (i, at) in truth.iter().enumerate() {
+            let pose = (!(12..52).contains(&i)).then_some(*at);
+            let depth = photograph(at, true, i as u32);
+            recorder.keep(Frame { id: i as u32, run: 0, pose, lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth, color: None, stickers: Vec::new() }).unwrap();
+        }
+        let dir = recorder.dir.clone();
+        drop(recorder);
+        let recording = Recording::open(&dir).unwrap();
+        let mut notes = Notes::default();
+        let poses = recording.poses(&notes);
+        build(&mut scan, &recording, poses, &mut notes, 1.0, None, &mut |_, _| true).unwrap();
+        let mut poses = notes.poses.clone();
+        let first = poses[0].unwrap().after(&truth[0].inverse());
+        // As if found in the wrong place.
+        poses[40] = Some(first.after(&truth[40]).after(&Pose { t: [20.0, 0.0, 0.0], ..Pose::default() }));
+        follow_gaps(&mut scan, &recording, &mut poses, &notes, &mut |_, _| true).unwrap();
+        let off: Vec<(usize, f64, f64)> = (12..52).filter_map(|i| poses[i].map(|p| { let (mm, deg) = first.after(&truth[i]).distance(&p); (i, mm, deg) })).collect();
+        println!("{} of 40 found, off by at most {:.2} mm", off.len(), off.iter().map(|o| o.1).fold(0.0, f64::max));
+        assert!(off.len() >= 38 && off.iter().all(|o| o.1 < 1.5 && o.2 < 0.4), "{off:.2?}");
         std::fs::remove_dir_all(&scans).unwrap();
     }
 

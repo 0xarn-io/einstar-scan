@@ -5,6 +5,8 @@
 //! depth has sizes and lenses of its own, so its pictures are laid out anew here. Nothing after
 //! this needs to know what took them.
 
+use std::time::Instant;
+
 use rayon::prelude::*;
 
 use crate::calibration::Camera;
@@ -17,6 +19,9 @@ use crate::track::Pose;
 pub struct Ready {
     /// Counts the pictures of the camera, those left out included.
     pub id: u32,
+    /// When the picture came in, before anything was done with it: what else is fixed to the scanner
+    /// says where it was then. None for a recording, which nothing goes with that is there now.
+    pub at: Option<Instant>,
     pub lens: [f64; 3],
     /// Colour camera at twice the size of `PICTURE`, relative to the depth image's view.
     pub camera: Camera,

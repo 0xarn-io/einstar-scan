@@ -460,6 +460,11 @@ impl Recording {
         self.entries.last().is_some_and(|l| l.head["run"] == self.entries[i].head["run"]) && !notes.dropped.contains(&i)
     }
 
+    /// The camera's number of a frame.
+    pub fn id(&self, i: usize) -> Result<u32, String> {
+        self.entries[i].head["id"].as_u64().map(|id| id as u32).ok_or_else(|| format!("{}: frame {i} is damaged", self.dir.display()))
+    }
+
     pub fn has_color(&self, i: usize) -> bool {
         self.entries[i].head["color_bytes"].is_u64()
     }

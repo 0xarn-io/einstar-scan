@@ -1,5 +1,5 @@
 //! Ways to pick triangles of a mesh: what a brush went over, what an outline goes round, a
-//! loose piece, a flat area. Places are in the levelled space, in mm.
+//! loose piece, a flat area. Places are in the space the scan is shown in, in mm.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -98,7 +98,7 @@ impl Work {
         out
     }
 
-    /// What lies in a box along the axes of the levelled space.
+    /// What lies in a box along the axes of the space the scan is shown in.
     pub fn inside(&self, [low, high]: [Vec3; 2]) -> Vec<u32> {
         self.slots().filter(|&n| {
             let p = self.level.apply(self.middle(n));
@@ -217,7 +217,7 @@ impl Work {
         far
     }
 
-    /// What an outline on a view goes round. `view` takes the levelled space to the picture,
+    /// What an outline on a view goes round. `view` takes the space the scan is shown in to the picture,
     /// column by column, and the outline is in it, from -1 to 1 both ways. Without `through`
     /// only what can be seen there.
     pub fn outlined(&self, view: &[f64; 16], outline: &[[f64; 2]], through: bool) -> Vec<u32> {
@@ -322,7 +322,7 @@ struct Frame {
     perspective: bool,
     /// How many mm one of the last row is.
     scale: f64,
-    /// Where the eye looks, in the levelled space.
+    /// Where the eye looks, in the space the scan is shown in.
     ahead: Vec3,
     /// Where it is, if things further away look smaller.
     eye: Option<Vec3>,
@@ -422,7 +422,7 @@ mod tests {
     use crate::mesh::Mesh;
     use crate::volume::Corner;
 
-    /// A box of 40 x 30 x 20 mm around the origin of the levelled space, with corners every mm,
+    /// A box of 40 x 30 x 20 mm around the origin of the space the scan is shown in, with corners every mm,
     /// each side with corners of its own.
     fn block() -> Work {
         let size = [40u32, 30, 20];

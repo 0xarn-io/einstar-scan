@@ -99,6 +99,8 @@ pub struct Scan {
     pub mesh: Option<Mesh>,
     /// What was done to the mesh, and what is chosen of it.
     pub edit: Option<crate::edit::Edit>,
+    /// Why the mesh that was edited, or its edits, could not be read.
+    pub unread: Option<String>,
     /// The small pieces of the points that are marked.
     pub stray: Option<crate::edit::Stray>,
     /// The scanner lies still, so the scan waits by itself.
@@ -266,6 +268,7 @@ impl Status {
                 comparing: comparing(&s["compare"]),
                 make: s["make"].as_object().cloned(),
                 edit: crate::edit::Edit::read(&s["edit"]),
+                unread: text(&s["unread"]),
                 stray: crate::edit::Stray::read(&s["stray"]),
                 inspect: crate::features::Inspect::read(&s["inspect"]),
                 mesh: s["mesh"].as_object().map(|m| Mesh {
@@ -376,11 +379,16 @@ impl Status {
         }
     }
 
+    /// There is a scan that is nowhere but in the program.
+    pub fn unsaved(&self) -> bool {
+        self.some() && self.scan.saved.is_none() && !self.shown()
+    }
+
     /// What ends when the program does, if that is worth a question. `shared`: others use it too.
     pub fn at_stake(&self, shared: bool) -> Vec<String> {
         let s = &self.scan;
         let mut all = Vec::new();
-        if self.some() && s.saved.is_none() && !self.shown() {
+        if self.unsaved() {
             all.push("This scan is not saved. It will be lost.".into());
         } else if s.unwritten.is_some() {
             all.push("The last part of this scan is not saved yet, as the disk does not take it. It will be lost.".into());

@@ -57,8 +57,9 @@ impl Tabs {
         if now.scan.adding.is_some() && was.scan.adding.is_none() {
             self.open(here, "points");
         }
-        // Begun by an agent or from the tree, too.
-        if now.scan.comparing.as_ref().is_some_and(|c| was.scan.comparing.as_ref().is_none_or(|w| w.id != c.id)) {
+        // Begun by an agent or from the tree, too. One that only went along with the scan is no news.
+        let moved = was.scan.stands != now.scan.stands;
+        if now.scan.comparing.as_ref().is_some_and(|c| was.scan.comparing.as_ref().is_none_or(|w| w.id != c.id && !moved)) {
             self.open(Workspace::Inspection, "compare");
         }
         if now.scan.on && !was.scan.on {
@@ -126,6 +127,20 @@ mod tests {
             tabs.follow(was, now, true);
             assert_eq!(tabs.now(Workspace::Processing), "edit");
         }
+    }
+
+    #[test]
+    fn a_comparison_opens_its_tab_but_not_when_the_scan_is_moved() {
+        let with = |id: u64, placed: bool| state("inspection", true, json!({ "compare": { "id": id, "current": true, "shown": true, "look": "distance" }, "position": { "placed": placed, "undo": placed.then_some("Moved") } }));
+        let mut tabs = Tabs::default();
+        tabs.open(Workspace::Inspection, "features");
+        tabs.follow(&with(5, false), &with(6, true), false);
+        assert_eq!(tabs.now(Workspace::Inspection), "features");
+        tabs.follow(&with(6, true), &with(7, true), false);
+        assert_eq!(tabs.now(Workspace::Inspection), "compare");
+        tabs.open(Workspace::Inspection, "features");
+        tabs.follow(&state("inspection", true, json!({})), &with(5, true), false);
+        assert_eq!(tabs.now(Workspace::Inspection), "compare");
     }
 
     #[test]

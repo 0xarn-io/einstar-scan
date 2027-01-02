@@ -1,7 +1,7 @@
 //! Makes the mesh ready to be printed, and tells whether it is: one closed body, nothing
 //! through itself, walls that are thick enough, and something to stand on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -9,11 +9,12 @@ use serde_json::{json, Value};
 use crate::calibration::Vec3;
 use crate::edit::Work;
 use crate::fewer::Shape;
-use crate::finish::{length, minus};
+use crate::finish::{length, minus, Cut};
 use crate::history::Change;
 use crate::make::{mesh_of, singled, Tree};
 use crate::mend::Go;
-use crate::mesh::root;
+use crate::mesh::{root, Mesh};
+use crate::parts::{next_version, Model, ASIDE};
 use crate::planes::cross;
 use crate::problems::What;
 use crate::refine::STOPPED;
@@ -71,7 +72,7 @@ pub static PROCESSES: [Process; 3] = [
 #[derive(Clone, Copy)]
 pub struct Limits {
     process: Option<&'static Process>,
-    wall: f64,
+    pub wall: f64,
     gap: Option<f64>,
     opening: Option<f64>,
 }
@@ -94,6 +95,8 @@ impl Limits {
 pub fn processes() -> Value {
     PROCESSES.iter().map(|a| json!({ "id": a.id, "name": a.name, "wall_mm": a.wall, "gap_mm": a.gap, "opening_mm": a.opening })).collect()
 }
+/// Walls of so many times the thinnest there may be are as good as any.
+const CLEARLY: f64 = 3.0;
 /// Two faces are the sides of a wall when they look away from each other at least so much. At a
 /// corner they do so less, and it may be sharp.
 const ACROSS: f64 = -0.85;
@@ -113,11 +116,13 @@ pub enum Foot {
 }
 
 /// What to know about a mesh besides the mesh.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Want {
     pub foot: Foot,
     /// The height of the table, when that was taken away: 0 unless the scan was moved since.
     pub table: Option<f64>,
+    /// What a person cut away of the scan.
+    pub cuts: Vec<Cut>,
     /// Its holes were covered with large triangles, and the others are all small.
     pub covered: bool,
     /// How far corners are apart, in mm.
@@ -158,13 +163,19 @@ impl Work {
         let low = triangles.par_iter().map(|t| high(f64::INFINITY, t, false)).reduce(|| f64::INFINITY, f64::min);
         let top = triangles.par_iter().map(|t| high(f64::NEG_INFINITY, t, true)).reduce(|| f64::NEG_INFINITY, f64::max);
         let near = low + FOOT.0.max(FOOT.1 * (top - low));
-        let (mut open, mut below) = (0.0, 0.0);
-        for (a, b) in open_sides(&triangles) {
-            let (a, b) = (lifted[a as usize], lifted[b as usize]);
+        let (mut open, mut below, mut cut) = (0.0, 0.0, 0.0);
+        // Halfway down to the table, which cuts know at height 0.
+        let base = w.model().base;
+        let under = |c: u32| { let p = base.apply(w.point(c)); [p[0], p[1], p[2] / 2.0] };
+        for (i, j) in open_sides(&triangles) {
+            let (a, b) = (lifted[i as usize], lifted[j as usize]);
             let long = length(minus(a, b));
             open += long;
             if a[2].max(b[2]) < near {
                 below += long;
+                if want.cuts.iter().any(|c| c.hides(under(i))) {
+                    cut += long;
+                }
             }
         }
         let flat = match want.foot {
@@ -172,7 +183,8 @@ impl Work {
             Foot::Flat => true,
             Foot::Open => false,
         };
-        // Taking the table away takes the lowest mm of the thing as well.
+        // Taking the table away takes the lowest mm of the thing as well. What a person cut off
+        // there stays away.
         // Where the surface itself is the lowest, as in the middle of a cloth, it needs something
         // below it.
         let (up, near) = triangles.par_iter().map(|t| {
@@ -184,7 +196,7 @@ impl Work {
             (n[2] / 2.0, length(n) / 2.0)
         }).reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
         let foot = flat.then_some(match want.table {
-            Some(table) if (0.0..FOOT.0).contains(&(low - table)) => table,
+            Some(table) if (0.0..FOOT.0).contains(&(low - table)) && 2.0 * cut <= below => table,
             _ if up > 0.5 * near => low - BASE,
             _ => low,
         });
@@ -270,13 +282,17 @@ impl Work {
         let corners = |t: &[u32; 3]| t.map(|c| lifted[c as usize]);
         let used = || triangles.iter().flatten().map(|&c| lifted[c as usize]);
         let (low, high) = used().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(l, h), p| (std::array::from_fn(|k| l[k].min(p[k])), std::array::from_fn(|k| h[k].max(p[k]))));
-        let open: f64 = open_sides(&triangles).iter().map(|e| length(minus(lifted[e.0 as usize], lifted[e.1 as usize]))).sum();
+        let sides = open_sides(&triangles);
+        let open: f64 = sides.iter().map(|e| length(minus(lifted[e.0 as usize], lifted[e.1 as usize]))).sum();
         let mut volumes: HashMap<u32, f64> = HashMap::new();
         for t in &triangles {
             let [a, b, c] = corners(t).map(|p| minus(p, low));
             *volumes.entry(pieces[t[0] as usize]).or_default() += dot(a, cross(b, c)) / 6.0;
         }
-        let (parts, turned) = (volumes.values().filter(|v| **v > 0.0).count(), volumes.values().filter(|v| **v <= 0.0).count());
+        // Only what is closed has an inside, so an open piece is never turned inside out.
+        let ajar: HashSet<u32> = sides.iter().map(|e| pieces[e.0 as usize]).collect();
+        let turned = volumes.iter().filter(|(p, v)| **v <= 0.0 && !ajar.contains(p)).count();
+        let parts = volumes.len() - turned;
         let volume: f64 = volumes.values().sum();
         let (foot, steep) = triangles.par_iter().map(|t| {
             let p = corners(t);
@@ -374,6 +390,45 @@ impl Work {
     }
 }
 
+/// How thick it is behind each corner of a mesh, in mm, and `most` where it is that or more. None
+/// when it was stopped.
+fn thickness(points: &[Vec3], triangles: &[[u32; 3]], most: f64, go: Go) -> Option<Vec<f32>> {
+    let thick = walls(&Body::new(points, triangles), points, triangles, most, false, go)?;
+    let mut sum = vec![(0.0f32, 0.0f32); points.len()];
+    for (t, mm) in triangles.iter().zip(&thick) {
+        for &c in t {
+            let s = &mut sum[c as usize];
+            *s = (s.0 + mm.min(most as f32), s.1 + 1.0);
+        }
+    }
+    Some(sum.into_iter().map(|(all, n)| if n > 0.0 { all / n } else { most as f32 }).collect())
+}
+
+/// Dark red where there is next to nothing, orange at the thinnest wall there may be, then
+/// yellow, and grey from `most` on. Each is lighter than the one before.
+fn color(mm: f64, wall: f64, most: f64) -> [u8; 3] {
+    const COLORS: [Vec3; 4] = [[130.0, 10.0, 30.0], [232.0, 100.0, 50.0], [248.0, 205.0, 110.0], [206.0, 208.0, 204.0]];
+    let half = (wall + most) / 2.0;
+    let (k, t) = match mm {
+        _ if mm <= wall => (0, mm / wall),
+        _ if mm <= half => (1, (mm - wall) / (half - wall)),
+        _ => (2, ((mm - half) / (most - half)).min(1.0)),
+    };
+    std::array::from_fn(|i| (COLORS[k][i] + (COLORS[k + 1][i] - COLORS[k][i]) * t).round() as u8)
+}
+
+/// A copy of a mesh with the thickness of its walls as its colours, and up to how many mm those
+/// go. None when it was stopped.
+pub fn colored(m: &Model, limits: &Limits, go: Go) -> Option<(Model, f64)> {
+    let (mesh, most) = (m.mesh(), CLEARLY * limits.wall);
+    let thick = thickness(&mesh.positions(m.spacing), &mesh.triangles, most, go)?;
+    let corners = mesh.corners.iter().zip(&thick).map(|(c, mm)| {
+        let [r, g, b] = color(f64::from(*mm), limits.wall, most).map(u32::from);
+        [c[0], c[1], c[2] & 0xff00_0000 | r | g << 8 | b << 16, c[3]]
+    }).collect();
+    Some((Model::finished(Mesh { corners, triangles: mesh.triangles.clone() }, m.spacing, m.level, ASIDE + next_version()), most))
+}
+
 pub fn volume(points: &[Vec3], triangles: &[[u32; 3]]) -> f64 {
     let from = points.first().copied().unwrap_or_default();
     triangles.par_iter().map(|t| { let [a, b, c] = t.map(|c| minus(points[c as usize], from)); dot(a, cross(b, c)) / 6.0 }).sum()
@@ -447,11 +502,11 @@ fn together(triangles: &[[u32; 3]], thick: &[f32], points: &[Vec3]) -> Vec<(Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crop::Block;
     use crate::edit::tests::work;
-    use crate::mesh::Mesh;
     use crate::problems::tests::{ball, wrong_edges};
 
-    const USUAL: Want = Want { foot: Foot::Auto, table: None, covered: false, detail: None };
+    const USUAL: Want = Want { foot: Foot::Auto, table: None, cuts: Vec::new(), covered: false, detail: None };
 
     fn open_ball(wanted: impl Fn(Vec3) -> bool) -> Work {
         let mut mesh = Mesh::default();
@@ -485,6 +540,13 @@ mod tests {
         let low = done["foot"].as_f64().unwrap();
         for (under, foot) in [(2.0, low - 2.0), (50.0, low)] {
             let done = w.make_printable(Want { table: Some(low - under), ..USUAL }, &mut |_| true).unwrap();
+            assert!((done["foot"].as_f64().unwrap() - foot).abs() < 0.02, "{done}");
+            w.go_to(0).unwrap();
+        }
+        // Nor to one that a person cut it off from; a cut beside it changes nothing.
+        for (block, foot) in [(json!([null, null, low]), low), (json!([38.0, null, null]), low - 2.0)] {
+            let cuts = vec![Cut::Box(Block::from_json(&json!({ "low_mm": block, "high_mm": [null, null, null] })).unwrap())];
+            let done = w.make_printable(Want { table: Some(low - 2.0), cuts, ..USUAL }, &mut |_| true).unwrap();
             assert!((done["foot"].as_f64().unwrap() - foot).abs() < 0.02, "{done}");
             w.go_to(0).unwrap();
         }
@@ -569,6 +631,39 @@ mod tests {
     }
 
     #[test]
+    fn walls_get_colours_by_how_thick_they_are() {
+        assert_eq!([0.0, 0.8, 1.6, 2.4, 9.0].map(|mm| color(mm, 0.8, 2.4)[0]), [130, 232, 248, 206, 206]);
+        let light = |mm: f64| color(mm, 0.8, 2.4).iter().map(|v| u32::from(*v)).sum::<u32>();
+        assert!((0..24).all(|i| light(f64::from(i) / 10.0) <= light(f64::from(i + 1) / 10.0) + 1));
+        // The wall is 0.5 mm on the right and 9.5 mm on the left.
+        let mut mesh = Mesh::default();
+        ball(&mut mesh, [100.0; 3], 20.0, 40);
+        let first = mesh.triangles.len();
+        ball(&mut mesh, [104.5, 100.0, 100.0], 15.0, 30);
+        mesh.triangles[first..].iter_mut().for_each(|t| t.swap(1, 2));
+        let w = work(mesh, None);
+        let m = w.model().clone();
+        let (out, most) = colored(&m, &Limits::of(&Value::Null), &mut |_| true).unwrap();
+        assert!((most - 2.4).abs() < 1e-9 && out.version > ASIDE && out.mesh().triangles.len() == m.mesh().triangles.len());
+        let p = out.mesh().positions(out.spacing);
+        let ends = |right: bool| p.iter().zip(&out.mesh().corners).max_by(|a, b| { let v = a.0[0].total_cmp(&b.0[0]); if right { v } else { v.reverse() } }).unwrap().1[2] & 0xff_ffff;
+        assert_eq!(ends(false), 0xcc_d0ce);
+        let [r, g, b] = [0, 8, 16].map(|s| ends(true) >> s & 0xff);
+        assert!(r > 150 && g < 100 && b < 60, "{r} {g} {b}");
+        assert!(colored(&m, &Limits::of(&Value::Null), &mut |_| false).is_none());
+    }
+
+    #[test]
+    fn an_open_surface_is_one_piece_whichever_way_it_faces() {
+        for low in [true, false] {
+            let mut w = open_ball(|p| (p[0] + p[1] + p[2] < 285.0) == low);
+            let v = w.check_print(&Limits::of(&Value::Null), &mut |_| true).unwrap();
+            let one = v["list"].as_array().unwrap().iter().find(|l| l["id"] == "one").unwrap();
+            assert!(one["ok"] == true && one["say"] == "One piece" && ok(&v, "closed") == false, "{v}");
+        }
+    }
+
+    #[test]
     fn a_narrow_gap_is_told() {
         // Two balls with half a mm between them. Each side of the gap is a place.
         let mut mesh = Mesh::default();
@@ -590,8 +685,13 @@ mod tests {
         // Tells when each twentieth of it began.
         let clock = || { let (from, mut last) = (std::time::Instant::now(), 0); move |share: f64| { let now = (share * 20.0) as i32 + 1; if now > last { last = now; print!("{share:.2} at {} ms, ", from.elapsed().as_millis()); } true } };
         took("before", &mut w, &mut |w| w.check_print(&Limits::of(&json!({ "for": "filament" })), &mut clock()).unwrap());
-        took("make printable", &mut w, &mut |w| w.make_printable(Want { foot: Foot::Auto, table: made.no_table.then_some(0.0), covered: made.make.kind == crate::make::Kind::Watertight && plain, detail: None }, &mut clock()).unwrap());
+        took("make printable", &mut w, &mut |w| w.make_printable(Want { foot: Foot::Auto, table: made.no_table.then_some(0.0), cuts: made.cuts.clone(), covered: made.make.kind == crate::make::Kind::Watertight && plain, detail: None }, &mut clock()).unwrap());
         let v = took("after", &mut w, &mut |w| w.check_print(&Limits::of(&json!({ "for": "filament" })), &mut clock()).unwrap());
+        let from = std::time::Instant::now();
+        let (colors, _) = colored(w.model(), &Limits::of(&Value::Null), &mut |_| true).unwrap();
+        println!("colours of the walls: {} ms", from.elapsed().as_millis());
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("walls.ply"), colors.mesh().ply(colors.spacing, &colors.level)).unwrap();
         println!("wrong edges {}, problems {:?}", wrong_edges(w.model().mesh()), w.problems().iter().fold(HashMap::<&str, usize>::new(), |mut m, p| { *m.entry(p.why).or_default() += 1; m }));
         let kept = made.with(w.model().clone());
         std::fs::create_dir_all(&out).unwrap();

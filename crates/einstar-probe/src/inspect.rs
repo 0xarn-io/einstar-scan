@@ -55,6 +55,14 @@ pub struct Dimension {
     pub wanted: Option<Wanted>,
 }
 
+/// A shape that is a datum of the drawing, and what it becomes when the scan is lined up by it:
+/// a side for a plane, an axis for the others, in the words of the commands.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Datum {
+    pub shape: u64,
+    pub becomes: Option<String>,
+}
+
 pub use crate::report::Table;
 
 /// All that is measured on a scan.
@@ -67,6 +75,8 @@ pub struct Kept {
     next: u64,
     pub shapes: Vec<Shape>,
     pub dimensions: Vec<Dimension>,
+    /// A, B and C.
+    pub datums: Vec<Datum>,
 }
 
 fn moved(f: &Fitted, pose: &Pose) -> Fitted {
@@ -78,7 +88,7 @@ impl Shape {
         Ask { kind: self.kind, at: self.places.iter().map(|p| level.apply(*p)).collect(), near: self.near, grow: self.grow, within: self.within }
     }
 
-    /// As it lies in the levelled space.
+    /// As it lies in the space the scan is shown in.
     pub fn fitted(&self, level: &Pose) -> Result<Fitted, &str> {
         self.found.as_ref().map(|f| moved(f, level)).map_err(String::as_str)
     }
@@ -150,7 +160,25 @@ impl Dimension {
 }
 
 impl Kept {
-    /// What a dimension comes out as now, in the levelled space.
+    /// The datums, as the commands take them.
+    pub fn datums_told(&self) -> Value {
+        json!(self.datums.iter().map(|d| {
+            let mut v = json!({ "shape": d.shape });
+            if let Some(word) = &d.becomes {
+                v[if ["x", "y", "z"].contains(&word.as_str()) { "along" } else { "face" }] = json!(word);
+            }
+            v
+        }).collect::<Vec<_>>())
+    }
+
+    /// Forgets these shapes, also as datums.
+    pub fn forget(&mut self, ids: &[u64]) {
+        self.shapes.retain(|s| !ids.contains(&s.id));
+        self.datums.retain(|d| !ids.contains(&d.shape));
+        self.version += 1;
+    }
+
+    /// What a dimension comes out as now, in the space the scan is shown in.
     pub fn measure(&self, d: &Dimension, level: &Pose) -> Result<dims::Value, String> {
         let of: Vec<Fitted> = d.of.iter().map(|id| {
             let s = self.shapes.iter().find(|s| s.id == *id).ok_or("A shape it belongs to was deleted")?;
@@ -316,11 +344,15 @@ impl Kept {
                 }
                 (row, None)
             }).collect();
+            let named: Vec<String> = self.datums.iter().zip(["A", "B", "C"]).filter_map(|(d, letter)| Some(format!("{letter} {}", self.shapes.iter().find(|s| s.id == d.shape)?.name))).collect();
             let mut head = heads(&["Name", "Kind", "Size", "Points", "Scatter", "Seen"]);
             let mut note = "Scatter: how far the points lie from the shape, as a mean square. Seen: the share of the way round, or of the whole ball, that was scanned.".to_string();
             if design {
                 head.extend(heads(&["Design", "Off", "Aside"]));
                 note += " Design: the diameter of that face in the design. Aside: how far the shape lies from there, which also depends on how the scan and the design were laid together.";
+            }
+            if !named.is_empty() {
+                note += &format!(" Datums: {}.", named.join(", "));
             }
             out.push(Table {
                 title: "Shapes".into(), head, rows, note,
@@ -345,7 +377,10 @@ impl Kept {
             if shapes.len() > MOST || dimensions.len() > MOST || dimensions.iter().any(|d| d.of.len() > 2) {
                 return None;
             }
-            Some(Kept { version: 1, of: None, next: v["next"].as_u64()?, shapes, dimensions })
+            // Nor were there always datums. They are quickly chosen again, so one that cannot be read is none.
+            let datum = |d: &Value| Some(Datum { shape: d["shape"].as_u64()?, becomes: d["face"].as_str().or(d["along"].as_str()).map(str::to_string) });
+            let datums = v["datums"].as_array().into_iter().flatten().filter_map(datum).filter(|d| shapes.iter().any(|s| s.id == d.shape)).take(3).collect();
+            Some(Kept { version: 1, of: None, next: v["next"].as_u64()?, shapes, dimensions, datums })
         };
         match serde_json::from_slice(&text).ok().and_then(read) {
             Some(kept) => Ok(kept),
@@ -357,7 +392,7 @@ impl Kept {
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
-        let v = json!({ "format": 1, "next": self.next, "shapes": self.shapes.iter().map(Shape::kept).collect::<Vec<_>>(), "dimensions": self.dimensions.iter().map(Dimension::kept).collect::<Vec<_>>() });
+        let v = json!({ "format": 1, "next": self.next, "shapes": self.shapes.iter().map(Shape::kept).collect::<Vec<_>>(), "dimensions": self.dimensions.iter().map(Dimension::kept).collect::<Vec<_>>(), "datums": self.datums_told() });
         project::put(&dir.join(FILE), &v)
     }
 
@@ -456,7 +491,7 @@ impl Kept {
     }
 
     pub fn told(&self, m: &Model) -> Value {
-        json!({ "version": self.version, "current": self.current(m), "shapes": self.shapes.iter().map(|s| s.json(&m.level)).collect::<Vec<_>>(), "dimensions": self.dimensions.iter().map(|d| self.told_of(d, &m.level)).collect::<Vec<_>>() })
+        json!({ "version": self.version, "current": self.current(m), "shapes": self.shapes.iter().map(|s| s.json(&m.level)).collect::<Vec<_>>(), "dimensions": self.dimensions.iter().map(|d| self.told_of(d, &m.level)).collect::<Vec<_>>(), "datums": self.datums_told() })
     }
 }
 

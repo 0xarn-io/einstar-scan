@@ -12,7 +12,7 @@ use crate::{keys, themes};
 pub const KEY: &str = "Ctrl+K";
 
 /// Which command of the program a button stands for: what is said of that one counts as well.
-const SAME: [(&str, &str); 55] = [
+const SAME: [(&str, &str); 62] = [
     ("start", "scanner.start"),
     ("scan", "scan.start"),
     ("back", "scan.back"),
@@ -54,6 +54,13 @@ const SAME: [(&str, &str); 55] = [
     ("from exstar", "exstar.open"),
     ("show exstar", "exstar.show"),
     ("to exstar", "exstar.save"),
+    ("join all", "scan.join_all"),
+    ("centre", "scan.centre"),
+    ("position", "scan.move"),
+    ("axes", "scan.axes"),
+    ("square", "scan.square"),
+    ("position reset", "scan.position_reset"),
+    ("noise", "model.stray"),
     ("report", "model.report"),
     ("pack agent", "model.pack"),
     ("pack cad", "model.pack"),
@@ -71,7 +78,7 @@ const SAME: [(&str, &str); 55] = [
 ];
 
 /// Other words one may look for.
-const WORDS: [(&str, &str); 68] = [
+const WORDS: [(&str, &str); 75] = [
     ("start", "lights lamp on off connect"),
     ("scan", "record capture pause continue"),
     ("gaps", "holes missing coverage"),
@@ -81,7 +88,7 @@ const WORDS: [(&str, &str); 68] = [
     ("add", "merge join combine align other side turn over"),
     ("place", "align position register"),
     ("cut", "trim crop remove delete lasso rectangle circle polygon"),
-    ("stray", "noise floating clean dust islands"),
+    ("stray", "noise floating points clean dust islands"),
     ("uncut", "restore bring back"),
     ("table", "ground floor base"),
     ("make mesh", "surface watertight closed holes triangles 3d print"),
@@ -123,12 +130,19 @@ const WORDS: [(&str, &str); 68] = [
     ("colour distance", "color reach far near"),
     ("finish", "automatic everything wizard one press mesh"),
     ("report", "quality good judge coverage"),
+    ("join all", "merge combine several one scan"),
+    ("centre", "center middle origin zero ground height floor position"),
+    ("position", "rotate rotation translate shift turn angle degrees origin zero coordinates"),
+    ("axes", "axis x y z origin zero level orient up front lie flat"),
+    ("square", "straighten align axis axes rotate level orient"),
+    ("position reset", "origin zero undo original level"),
+    ("noise", "floating points outliers specks dust clean stray"),
     ("settle", "align register together project"),
     ("find shapes", "automatic holes planes posts features"),
     ("parallel", "orthographic perspective isometric"),
     ("open file", "project pack load import"),
     ("save file", "project pack backup copy send"),
-    ("news", "changes changelog versions updates release notes help"),
+    ("news", "whats new changes changelog versions updates release notes help"),
     ("solidcraft", "step cad design export"),
     ("stl", "export 3d print printer slicer"),
     ("3mf", "export 3d print printer slicer"),
@@ -258,6 +272,12 @@ impl Search {
 /// Words long enough to look for.
 fn said(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric()).any(|w| w.len() > 1)
+}
+
+/// Whether this is the name of it, or how a name of several words begins. Then it comes first.
+fn named(label: &str, text: &str) -> bool {
+    let (label, text) = (label.to_lowercase(), text.to_lowercase());
+    label == text || text.contains(' ') && label.starts_with(&text)
 }
 
 /// The value as the program takes it; None while it is none.
@@ -462,7 +482,8 @@ impl Window {
                 json!({ "id": e.id, "label": e.label, "doc": doc.join(" "), "params": of.map_or(Value::Null, |c| c["params"].clone()) })
             })
             .collect();
-        let ids = self.host.found(&list, &text);
+        let mut ids = self.host.found(&list, &text);
+        ids.sort_by_key(|id| !all.iter().any(|e| e.id == *id && named(&e.label, &text)));
         self.search.fits = Some((text, ids.clone()));
         ids
     }
@@ -553,6 +574,8 @@ impl Window {
                     }
                     ui.add_space(t.space_6 * progress);
                     CommandSearch::sheet(ui, size.x, progress, false, |ui| {
+                        // The bar says that there is more, also before one scrolls.
+                        ui.spacing_mut().scroll.dormant_handle_opacity = 0.5;
                         egui::ScrollArea::vertical().max_height((room - t.control_height * 3.0).clamp(t.control_height, 460.0)).show(ui, |ui| {
                             for (k, e) in rows.iter().enumerate() {
                                 if k == 0 && !recent.is_empty() {
@@ -760,6 +783,13 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_is_typed_comes_first() {
+        for (label, text, first) in [("Make One Scan", "make one", true), ("Make Mesh", "make one", false), ("Cut", "cut", true), ("Scanning", "scan", false)] {
+            assert_eq!(named(label, text), first, "{label}, {text}");
+        }
+    }
 
     #[test]
     fn values_are_what_the_program_takes() {

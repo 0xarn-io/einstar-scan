@@ -49,17 +49,21 @@ float, join as tabs or fold.
 
 - **Finish** goes from the scan to a finished mesh in one press and shows each step. Or take the steps yourself:
 - **Points.** Refine finds better places for all frames together. Hide the table, cut with a lasso, rectangle, circle
-  or polygon, paint scraps away with a brush, and delete small loose pieces and noise.
+  or polygon, keep only what is in a box, paint scraps away with a brush, and delete small loose pieces and noise.
 - **Position.** Centre the scan, turn it, set the zero point, and say which face is the bottom or the front, before it goes
   to CAD.
 - **Three types of mesh.** Open, as it was scanned; open and cleaned, with small holes filled and loose bits gone; or
   watertight, one closed surface for printing.
-- **Mesh tools.** Choose by painting, drawing around or by area. Erase and fill, bridge, find and repair problems,
-  smooth, flatten, sharpen edges, more or fewer triangles, scale, a wall for an open surface, hollow for a closed one.
-- **Save** as STL, 3MF, OBJ, PLY, GLB with the colour photos on the surface, or plain points. Or press Open in
+- **Mesh tools.** Choose by painting, drawing around or by area. Erase and fill, bridge, repair all problems in one step,
+  split into pieces, smooth, flatten, sharpen edges, more or fewer triangles, scale, a wall for an open surface, hollow for a closed one.
+- **Ready to print.** The tab DFM makes one closed body of the mesh and checks it for filament, resin or powder: walls that
+  are too thin, something flat to stand on, and how much of it is made up.
+- **Save** as STL, 3MF with colours, OBJ, PLY, GLB with the colour photos on the surface, or plain points. Or press Open in
   SolidCraft to go on in CAD, if you have it.
 - **Pack for an Agent** makes a folder that an AI agent without this program understands: a light mesh, measured shapes,
   cross-sections, views and photos, with a text that explains them.
+
+![DFM: the bracket was made printable, and the card says what was found](docs/pictures/dfm.png)
 
 ### Inspection
 
@@ -135,8 +139,9 @@ the scanner to a file for the printer or for CAD.
 - **Graphics cards** of other makers than NVIDIA are not tried. Where the card has little free memory, the model gets coarser.
   Large things need a coarser detail from the start.
 - **Cuts** can be undone, but not redone. A scan saved for EXStar does not take its cuts along.
-- **A full disk.** If the last frame or cut cannot be written, the window does not say so yet, and a project file made
-  afterwards can lack it. So do not keep a `.escan` file as the only copy of a scan.
+- **Made printable** does not mean as designed. What was not scanned is made up, and a hole that was seen badly can come out
+  closed.
+- **Stickers and tags** are found with the colour light off, too, but fewer and less exactly.
 - **STEP** files can be compared with, but not made: a scan does not become a solid with exact faces here.
 - **Setting up** the driver is done by hand. There is no installer.
 - **Agents.** Of those the panel knows, only Claude Code has been tried.

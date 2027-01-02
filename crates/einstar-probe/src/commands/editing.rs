@@ -10,7 +10,7 @@ use crate::dfm::{Foot, Limits, Want};
 use crate::edit::{About, Chosen, How, Work};
 use crate::fill::Follow;
 use crate::mend::Go;
-use crate::parts::{aside, next_version};
+use crate::parts::{aside, next_version, Model};
 use crate::problems::{Problem, What};
 use crate::refine::STOPPED;
 use crate::select::NEAR;
@@ -35,6 +35,9 @@ pub struct Editing {
     /// What was found when the mesh was last checked for printing, with what was done to make it
     /// printable if that came just before, and the mesh that was.
     print: Option<(std::sync::Weak<crate::parts::Model>, Arc<Value>)>,
+    /// The mesh coloured by how thick its walls are, while somebody looks at that, with what the
+    /// colours mean, and the mesh that was.
+    walls: Option<(std::sync::Weak<Model>, Arc<Model>, Value)>,
     /// The mesh could not be saved with the scan. What is there belongs to the one before, so
     /// its edits stay as they are and those of this mesh are not kept.
     unsaved: bool,
@@ -158,6 +161,12 @@ impl Editing {
     pub fn print(&self, made: Option<&Arc<crate::make::Made>>) -> Value {
         let same = |p: &&(std::sync::Weak<crate::parts::Model>, Arc<Value>)| made.is_some_and(|m| std::ptr::eq(p.0.as_ptr(), Arc::as_ptr(&m.model)));
         self.print.as_ref().filter(same).map_or(Value::Null, |p| (*p.1).clone())
+    }
+
+    /// The mesh with the colours of its walls, as long as it is still that one, and what those mean.
+    pub fn walls(&self, made: Option<&Arc<crate::make::Made>>) -> Option<(&Arc<Model>, &Value)> {
+        let same = |w: &&(std::sync::Weak<Model>, Arc<Model>, Value)| made.is_some_and(|m| std::ptr::eq(w.0.as_ptr(), Arc::as_ptr(&m.model)));
+        self.walls.as_ref().filter(same).map(|w| (&w.1, &w.2))
     }
 
     /// How many edits would be lost with this mesh.
@@ -338,6 +347,10 @@ pub(super) fn long_work(env: &Env, doing: &'static str, what: impl FnOnce(&mut W
         } else if (j.editing.about.done, j.editing.about.undone) != (about.done, about.undone) {
             j.editing.note = None;
         }
+        // Who chooses something wants to see it, and the colours of the walls hide that.
+        if j.editing.about.version != about.version {
+            j.editing.walls = None;
+        }
         (j.editing.about, j.editing.chosen, j.editing.found, j.editing.trouble) = (about, Some(work.shown().clone()), found, None);
         j.editing.long = None;
         j.show_mesh |= answer.is_ok();
@@ -372,14 +385,14 @@ pub fn select_takes() -> Value {
         json!({
             "by": choice(&["near", "box", "outline", "piece", "flat", "smooth", "color", "bent", "all"], "near: within radius_mm of a line through the points, as a brush does; box: between low_mm and high_mm; outline: what an outline in a picture goes round; piece: the loose pieces the points are on; flat: around each point as far as it faces the same way, up to degrees; smooth: around each point up to where the surface turns by more than degrees from one triangle to the next; color: what has the colour there is at the points; bent: sharp edges, where the surface turns by more than degrees from one triangle to the next; all"),
             "how": how(),
-            "points": list(numbers(3, "x, y, z in mm"), 1, 10_000, "On the mesh or up to 10 mm away from it, in the levelled space"),
+            "points": list(numbers(3, "x, y, z in mm"), 1, 10_000, "On the mesh or up to 10 mm away from it, as the scan is shown"),
             "pixels": list(numbers(2, "x, y"), 1, 1000, "Instead of points, with picture"),
             "radius_mm": named("Brush", number(0.05, 500.0, "With near")),
-            "low_mm": numbers(3, "With box: its lowest corner"),
+            "low_mm": numbers(3, "With box: its lowest corner, as the scan is shown"),
             "high_mm": numbers(3, "With box: its highest corner"),
             "outline": list(numbers(2, "x, y"), 3, 10_000, "With outline: its corners in turn, in pixels of the picture, or from -1 to 1 with a view"),
             "picture": whole(1, i64::MAX, "Number of the picture the outline or the pixels are in"),
-            "view": numbers(16, "With outline, instead of a picture: 4x4 matrix from the levelled space in mm to the view, column by column"),
+            "view": numbers(16, "With outline, instead of a picture: 4x4 matrix from the scan as it is shown, in mm, to the view, column by column"),
             "version": whole(0, i64::MAX, "With view: version of the model it was drawn on"),
             "through": typed("boolean", "With near and outline: right through, also what is behind. Otherwise only what hangs together under the brush, or what can be seen"),
             "degrees": named("Angle", number(0.5, 180.0, "With flat, 15 unless given, smooth, 8 unless given, and bent, 20 unless given")),
@@ -586,7 +599,7 @@ pub fn problems_gives() -> Value {
         "loose": typed("integer", "Pieces with less than 1 % of the surface of the largest"),
         "list": list(at_least(json!({
             "id": typed("integer", "For mesh.repair and mesh.fill"), "what": { "type": "string" }, "why": { "type": "string" },
-            "at": numbers(3, "Where, in the levelled space"), "mm": typed("number", "Around a hole; across the others"),
+            "at": numbers(3, "Where, as the scan is shown"), "mm": typed("number", "Around a hole; across the others"),
             "triangles": typed("integer", "How many are in it"), "failed": typed("boolean", "Repairing it was tried and did not work"),
         })), 0, 10_000, "Holes, then bad spots, then loose bits"),
     }))
@@ -711,7 +724,7 @@ pub fn fill_takes() -> Value {
     object(
         json!({
             "id": whole(0, i64::MAX, "Of a hole, from mesh.problems"),
-            "at": numbers(3, "Or a place on its rim, up to 10 mm away, in the levelled space"),
+            "at": numbers(3, "Or a place on its rim, up to 10 mm away, as the scan is shown"),
             "follow": follow_takes("slope"),
         }),
         &[],
@@ -753,7 +766,7 @@ pub fn fill(env: &Env, p: &Value) -> Answer {
 pub fn bridge_takes() -> Value {
     object(
         json!({
-            "from": numbers(3, "A place on the rim of a hole, up to 10 mm away"),
+            "from": numbers(3, "A place on the rim of a hole, up to 10 mm away, as the scan is shown"),
             "to": numbers(3, "Another one on the same rim, across the hole"),
             "width_mm": named("Width", number(0.1, 500.0, "How wide the bridge is; 3 unless given")),
         }),
@@ -775,7 +788,7 @@ pub fn bridge(env: &Env, p: &Value) -> Answer {
 
 pub fn plane_takes(closes: bool) -> Value {
     let mut all = json!({
-        "at": numbers(3, "A place the plane goes through, in the levelled space"),
+        "at": numbers(3, "A place the plane goes through, as the scan is shown"),
         "keep": numbers(3, "Which way from there is the side that stays; the plane stands across it. [0, 0, 1] keeps what is above"),
     });
     if closes {
@@ -858,14 +871,14 @@ pub fn make_printable(env: &Env, p: &Value) -> Answer {
         _ => Foot::Auto,
     };
     let made = env.shared.lock().joining.made.clone();
-    let (table, covered) = made.map_or((false, false), |m| (m.no_table, covered(&m.make)));
+    let (table, cuts, covered) = made.map_or((false, Vec::new(), false), |m| (m.no_table, m.cuts.clone(), covered(&m.make)));
     let detail = p["detail_mm"].as_f64();
     let limits = Limits::of(p);
     let mut of = None;
     let of_in = &mut of;
     let told = long_work(env, "Making it printable", move |w, go| {
         // The mesh stands where a person put it, and so does the foot.
-        let want = Want { foot, table: packing::height(table, &w.model().place), covered, detail };
+        let want = Want { foot, table: packing::height(table, &w.model().place), cuts, covered, detail };
         let done = w.make_printable(want, &mut |share| go(0.8 * share)).map_err(said)?;
         let mut told = json!({ "printable": done });
         // When it is stopped now, the body is there all the same.
@@ -891,10 +904,10 @@ pub fn check_gives() -> Value {
             "ok": { "type": ["boolean", "null"], "description": "null: not known, or not needed but good to know" },
             "say": typed("string", "The same for a person"),
         })), 4, 8, "What a print needs"),
-        "for": { "type": ["string", "null"] }, "wall_mm": { "type": "number" }, "gap_mm": { "type": ["number", "null"] }, "opening_mm": { "type": ["number", "null"] }, "size_mm": numbers(3, "In the levelled space"),
+        "for": { "type": ["string", "null"] }, "wall_mm": { "type": "number" }, "gap_mm": { "type": ["number", "null"] }, "opening_mm": { "type": ["number", "null"] }, "size_mm": numbers(3, "Along x, y and z, as the scan is shown"),
         "volume_cm3": { "type": ["number", "null"], "description": "null while it is open" },
         "foot_mm2": typed("number", "The flat face it stands on"), "thin_mm2": typed("number", "Surface where it is too thin"), "triangles": { "type": "integer" },
-        "spots": list(at_least(json!({ "at": numbers(3, "Where, in the levelled space"), "mm": typed("number", "How thick it is there"), "mm2": typed("number", "How large the place is") })), 0, 50, "Where it is too thin, the largest first"),
+        "spots": list(at_least(json!({ "at": numbers(3, "Where, as the scan is shown"), "mm": typed("number", "How thick it is there"), "mm2": typed("number", "How large the place is") })), 0, 50, "Where it is too thin, the largest first"),
     })) }))
 }
 
@@ -908,6 +921,44 @@ pub fn check_print(env: &Env, p: &Value) -> Answer {
         Ok(json!({ "check": found }))
     })?;
     env.shared.update(|s| s.joining.editing.print = of);
+    Ok(told)
+}
+
+pub fn walls_takes() -> Value {
+    object(
+        json!({
+            "on": named("Show", typed("boolean", "false: the mesh gets its own colours back. true unless given")),
+            "for": choice(&["filament", "resin", "powder"], "Takes the thinnest wall usual for it, unless wall_mm is given"),
+            "wall_mm": named("Thinnest wall", number(0.05, 50.0, "Thinner is dark red to orange. As in mesh.check_print unless given")),
+        }),
+        &[],
+    )
+}
+
+pub fn walls_gives() -> Value {
+    at_least(json!({ "walls": {
+        "type": ["object", "null"],
+        "description": "Dark red to orange: thinner than wall_mm; then yellow, and grey from up_to_mm on. null when it is not shown",
+        "properties": { "wall_mm": { "type": "number" }, "up_to_mm": { "type": "number" } },
+    } }))
+}
+
+pub fn show_walls(env: &Env, p: &Value) -> Answer {
+    if p["on"] == false {
+        env.shared.update(|s| s.joining.editing.walls = None);
+        return Ok(json!({ "walls": null }));
+    }
+    let limits = Limits::of(p);
+    let mut of = None;
+    let of_in = &mut of;
+    let told = long_work(env, "Measuring the walls", move |w, go| {
+        let m = w.model();
+        let Some((colored, most)) = crate::dfm::colored(m, &limits, go) else { return Err(said(STOPPED.into())) };
+        let told = json!({ "wall_mm": limits.wall, "up_to_mm": (most * 1000.0).round() / 1000.0 });
+        *of_in = Some((Arc::downgrade(m), Arc::new(colored), told.clone()));
+        Ok(json!({ "walls": told }))
+    })?;
+    env.shared.update(|s| s.joining.editing.walls = of);
     Ok(told)
 }
 
@@ -931,6 +982,7 @@ pub mod tests {
     use super::*;
     use crate::commands::tests::Rig;
     use crate::edit::tests::sheet;
+    use crate::live::AtEnd;
     use crate::make::Made;
 
     /// Gives it a mesh of a wavy sheet, kept in the folder of scan "one".
@@ -1074,11 +1126,13 @@ pub mod tests {
         rig.run("mesh.select", json!({ "by": "box", "low_mm": [-100, -100, -100], "high_mm": [0, 100, 100] }), false).unwrap();
         let env = Env { shared: &rig.shared, scans: &rig.folder.join("scans"), off: &never };
         let begun = std::sync::Barrier::new(2);
+        let over = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
+            let _end = AtEnd(|| over.store(true, Ordering::SeqCst));
             s.spawn(|| work(&env, |w| {
                 begun.wait();
                 // Until the one below waits for it.
-                while rig.shared.lock().joining.editing.busy.load(Ordering::SeqCst) < 2 {
+                while rig.shared.lock().joining.editing.busy.load(Ordering::SeqCst) < 2 && !over.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 w.delete().unwrap();
@@ -1100,11 +1154,13 @@ pub mod tests {
         assert!(choose(-45.0) > 0);
         let begun = std::sync::Barrier::new(2);
         let done = || rig.shared.lock().joining.editing.done();
+        let over = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
+            let _end = AtEnd(|| over.store(true, Ordering::SeqCst));
             s.spawn(|| long_work(&env, "Testing", |w, _| {
                 begun.wait();
                 // Until the other one waits for this.
-                while rig.shared.lock().joining.editing.busy.load(Ordering::SeqCst) < 2 {
+                while rig.shared.lock().joining.editing.busy.load(Ordering::SeqCst) < 2 && !over.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 w.delete().unwrap();
@@ -1138,6 +1194,22 @@ pub mod tests {
     }
 
     #[test]
+    fn a_moved_mesh_is_cut_flat_where_it_is_seen() {
+        let rig = rig("moved cut");
+        rig.run("mesh.make_printable", json!({ "foot": "flat" }), false).unwrap();
+        rig.shared.update(|s| s.joining.put("Move", Pose { t: [100.0, 0.0, 0.0], ..Pose::default() }));
+        let seen = |k: usize| {
+            let m = rig.shared.lock().joining.made.clone().unwrap().model.clone();
+            m.mesh().positions(m.spacing).iter().map(|p| m.level.apply(*p)[k]).fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], x| [a.min(x), b.max(x)])
+        };
+        let [low, high] = seen(0);
+        let middle = (low + high) / 2.0;
+        rig.run("mesh.cut_flat", json!({ "at": [middle, 0, 0], "keep": [1, 0, 0] }), false).unwrap();
+        let [now, same] = seen(0);
+        assert!((now - middle).abs() < 0.05 && (same - high).abs() < 0.05, "{now} {same}, cut at {middle} of {low} to {high}");
+    }
+
+    #[test]
     fn a_mesh_is_made_printable_and_what_the_check_said_goes_with_it() {
         let rig = rig("printable");
         let seen = |rig: &Rig| { let s = rig.shared.lock(); s.joining.editing.print(s.joining.made.as_ref()) };
@@ -1149,8 +1221,20 @@ pub mod tests {
         assert!(seen(&rig)["check"] == v["check"] && seen(&rig)["done"] == v["printable"] && !v["check"].is_null());
         let v = rig.run("mesh.check_print", json!({ "wall_mm": 0.4 }), false).unwrap();
         assert!(v["check"]["ready"] == true && seen(&rig)["check"] == v["check"], "{v}");
+        // The walls are shown in place of the mesh until they are not wanted or it changes.
+        let drawn = |rig: &Rig| { let s = rig.shared.lock(); (s.joining.the_mesh().unwrap().version, s.joining.drawn(false).unwrap().version) };
+        let v = rig.run("mesh.show_walls", json!({ "wall_mm": 1 }), false).unwrap();
+        assert_eq!(v["walls"], json!({ "wall_mm": 1.0, "up_to_mm": 3.0 }));
+        let colors = drawn(&rig).1;
+        let stands = |rig: &Rig| rig.shared.lock().joining.stands(colors);
+        assert!(drawn(&rig).0 != colors && !seen(&rig).is_null());
+        // What is drawn on the colours counts, and files are of the mesh itself.
+        assert!(stands(&rig) && rig.shared.filed("ply").unwrap().version == drawn(&rig).0);
+        rig.run("mesh.show_walls", json!({ "on": false }), false).unwrap();
+        assert!(drawn(&rig).0 == drawn(&rig).1 && !stands(&rig));
+        rig.run("mesh.show_walls", json!({}), false).unwrap();
         rig.run("mesh.undo", json!({}), false).unwrap();
-        assert!(seen(&rig).is_null());
+        assert!(seen(&rig).is_null() && drawn(&rig).0 == drawn(&rig).1);
     }
 
     #[test]
@@ -1159,9 +1243,11 @@ pub mod tests {
         assert_eq!(rig.run("scan.cancel", json!({}), false).unwrap()["cancelling"], false);
         let env = Env { shared: &rig.shared, scans: &rig.folder.join("scans"), off: &never };
         let stopped = "Stopped. The mesh is as it was before";
+        let over = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
+            let _end = AtEnd(|| over.store(true, Ordering::SeqCst));
             let long = s.spawn(|| long_work(&env, "Testing", |_, go| {
-                while go(0.5) {
+                while go(0.5) && !over.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(said(STOPPED.into()))

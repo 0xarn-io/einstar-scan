@@ -47,6 +47,8 @@ pub struct Edit {
     pub print: Option<crate::dfm::Print>,
     /// The ways of printing the program knows.
     pub processes: Vec<crate::dfm::Process>,
+    /// The thinnest wall and where the scale ends, while the walls are shown as colours.
+    pub walls: Option<[f64; 2]>,
 }
 
 /// How many holes, bad spots and loose bits there are.
@@ -195,6 +197,7 @@ impl Edit {
             long: v["long"]["what"].as_str().map(|what| (what.into(), v["long"]["share"].as_f64().unwrap_or(0.0))),
             print: crate::dfm::Print::read(&v["print"]),
             processes: crate::dfm::Process::list(&v["processes"]),
+            walls: v["walls"]["wall_mm"].as_f64().zip(v["walls"]["up_to_mm"].as_f64()).map(|(a, b)| [a, b]),
             problems: v["problems"].is_object().then(|| Problems { version: v["problems"]["version"].as_u64().unwrap_or(0), count: ["holes", "bad", "loose"].map(|k| v["problems"][k].as_u64().unwrap_or(0)) }),
         })
     }
@@ -652,11 +655,15 @@ impl Problems {
 }
 
 /// Asks whether the edits may go. Some(true) if they may.
-pub fn losing(ui: &mut Ui, done: u64) -> Option<bool> {
+pub fn losing(ui: &mut Ui, done: u64, unread: Option<&str>) -> Option<bool> {
     let many = if done == 1 { "that edit".into() } else { format!("those {done} edits") };
-    crate::themes::status_line(ui, &format!("You edited this mesh. If it is made again, {many} will be lost."), StatusTone::Warning);
+    let (text, again) = match unread {
+        Some(why) => (format!("{why}. Opening the scan again may help. If the mesh is made anyway, your edits are lost."), "Make it anyway"),
+        None => (format!("You edited this mesh. If it is made again, {many} will be lost."), "Make it again"),
+    };
+    crate::themes::status_line(ui, &text, StatusTone::Warning);
     ui.add_space(Tokens::get().space_6);
-    pair(ui, [("keep edits", "Keep the edits", true, Button::Primary, ""), ("lose edits", "Make it again", true, Button::DangerOutlined, "")]).map(|k| k == 1)
+    pair(ui, [("keep edits", "Keep the edits", true, Button::Primary, ""), ("lose edits", again, true, Button::DangerOutlined, "")]).map(|k| k == 1)
 }
 
 /// What is chosen, in the card's memory.

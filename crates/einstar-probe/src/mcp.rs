@@ -29,7 +29,7 @@ const FILES: [(&str, &str); 4] = [
     ("references/shell.md", include_str!("../../../skills/einstar-scanning/references/shell.md")),
 ];
 
-const INSTRUCTIONS: &str = "These tools drive the program of an Einstar handheld 3D scanner. A person holds the scanner; you run the program, watch how the scan goes and tell them what to do. Lengths are millimetres; the model stands upright with z up and the table at height 0.\n\
+const INSTRUCTIONS: &str = "These tools drive the program of an Einstar handheld 3D scanner. A person holds the scanner; you run the program, watch how the scan goes and tell them what to do. Lengths are millimetres; the model stands upright with z up and the table at height 0, unless somebody has moved it since (scan.position tells). Every place you give or get is where it is as the scan is shown now.\n\
 Start: read skill_reference {} once, then state {}.\n\
 Commands: find_commands {\"query\": words} gives ids and parameters; call_command {\"id\", \"params\"} runs one; batch runs several settings, all or none. Work that takes a while is only begun: use wait, never ask for the state again and again.\n\
 Safety: commands marked lights switch bright and infrared light on. Tell the person first, then give confirm: true. Commands marked overwrites change a saved scan for good: make a copy with scan.copy first unless the person says otherwise. Call scanner.stop when the scan is done. As a last resort the lights go off by themselves when nobody has the page of the live view open and you disconnect or have begun no call for 5 minutes, waiting included.\n\

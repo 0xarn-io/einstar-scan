@@ -97,6 +97,8 @@ pub struct View {
     fresh: bool,
     /// The model has colours that tell its parts apart.
     pub tinted: bool,
+    /// The colours of the model tell how thick its walls are.
+    pub walls: bool,
     /// Where the scans are that are shown beside the model.
     pub beside: Option<[V3; 2]>,
     /// They are to be read off a scale.
@@ -168,6 +170,7 @@ impl View {
             over: None,
             away: false,
             tinted: false,
+            walls: false,
             beside: None,
             even: false,
             undrawn: false,
@@ -238,6 +241,12 @@ impl View {
             let front = self.camera.axes().back[axis] >= 0.0;
             self.slice = Some(Slice { axis, at: (a[axis] + b[axis]) / 2.0, side: if front { 1.0 } else { -1.0 } });
         }
+        self.dirty = true;
+    }
+
+    /// Divides it just above its lowest place, and leaves out what is below.
+    pub fn cut_low(&mut self) {
+        self.slice = self.bounds().map(|[a, b]| Slice { axis: 2, at: (a[2] * 10.0 + b[2] - a[2]).round() / 10.0, side: -1.0 });
         self.dirty = true;
     }
 
@@ -976,7 +985,7 @@ impl View {
             let live = if self.joining { self.place.filter(|_| self.following) } else { Some(UPRIGHT) };
             scene.draw(&Look {
                 camera: &self.camera,
-                colours: if self.even { Colours::Even } else if self.tinted { Colours::Camera } else { self.colours },
+                colours: if self.even || self.walls { Colours::Even } else if self.tinted { Colours::Camera } else { self.colours },
                 size,
                 live: live.as_ref().filter(|_| !marking || lights),
                 marking,

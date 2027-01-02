@@ -6,6 +6,7 @@ use rayon::prelude::*;
 use crate::bake;
 use crate::calibration::{mul, Camera, Vec3};
 use crate::capture;
+use crate::edit::Scaled;
 use crate::frames::Recording;
 use crate::mesh::{direction, position};
 use crate::parts::Model;
@@ -30,7 +31,8 @@ pub struct Taken {
     pub rgb: Vec<u8>,
     pub f: f64,
     pub c: [f64; 2],
-    /// From the camera to the levelled space.
+    /// From the camera to the levelled space. If the mesh was stretched, its directions are
+    /// neither square to each other nor of length 1, and a place still shows where they say.
     pub from: Pose,
     /// The place on the surface in the middle of it.
     pub shows: Option<Vec3>,
@@ -49,11 +51,18 @@ fn seen(to_camera: &Pose, eye: Vec3, lens: &Camera, sharp: f64, (at, way): &(Vec
 }
 
 /// Up to `most` photos that show the most of the model between them, best first. With `cropped`
-/// only what is around the model in each. `poses` are the places of the frames in its space.
-pub fn choose(recording: &Recording, poses: &[Option<Pose>], m: &Model, most: usize, cropped: bool, progress: Progress) -> Result<Vec<Taken>, String> {
+/// only what is around the model in each. `poses` are the places of the frames in its space,
+/// before it was `scaled`.
+#[allow(clippy::too_many_arguments)]
+pub fn choose(recording: &Recording, poses: &[Option<Pose>], m: &Model, scaled: Option<&Scaled>, most: usize, cropped: bool, progress: Progress) -> Result<Vec<Taken>, String> {
     let all = bake::apart(recording, poses, &mut *progress)?;
     let corners = &m.mesh().corners;
     let surface: Vec<(Vec3, Vec3)> = corners.iter().step_by(corners.len() / PLACES + 1).map(|c| (position(c, m.spacing), direction(c).map(f64::from))).collect();
+    // The photos show the thing as large as it was.
+    let surface = match scaled {
+        Some(s) => s.undone(&surface.iter().map(|p| p.0).collect::<Vec<_>>()).into_iter().zip(surface).map(|(at, p)| (at, s.faced(p.1))).collect(),
+        None => surface,
+    };
     let first = recording.read(all[0].1)?.camera;
     let (lens, to_color) = (half_size(&first), Pose { r: first.r, t: first.t });
     let sharpest = all.iter().map(|g| f64::from(g.2)).fold(1e-6, f64::max);
@@ -83,7 +92,7 @@ pub fn choose(recording: &Recording, poses: &[Option<Pose>], m: &Model, most: us
         let (Some(pose), Some(mut rgb)) = (poses[*i], frame.color) else { continue };
         capture::balance(&mut rgb);
         let from = pose.after(&Pose { r: frame.camera.r, t: frame.camera.t }.inverse());
-        out.extend(straight(&rgb, &half_size(&frame.camera), &from, m, &surface, cropped));
+        out.extend(straight(&rgb, &half_size(&frame.camera), &from, m, scaled, &surface, cropped));
     }
     Ok(out)
 }
@@ -99,7 +108,8 @@ fn brighten(rgb: &mut [u8]) {
 }
 
 /// The photo as a camera without faults would have taken it.
-fn straight(rgb: &[u8], lens: &Camera, from: &Pose, m: &Model, surface: &[(Vec3, Vec3)], cropped: bool) -> Option<Taken> {
+#[allow(clippy::too_many_arguments)]
+fn straight(rgb: &[u8], lens: &Camera, from: &Pose, m: &Model, scaled: Option<&Scaled>, surface: &[(Vec3, Vec3)], cropped: bool) -> Option<Taken> {
     let (w, h) = (PICTURE.0 as f64, PICTURE.1 as f64);
     let f = (lens.fx + lens.fy) / 2.0;
     let level = m.level.after(from);
@@ -143,9 +153,16 @@ fn straight(rgb: &[u8], lens: &Camera, from: &Pose, m: &Model, surface: &[(Vec3,
     brighten(&mut out);
     // The camera's axes turn with the picture.
     let axes = [[right[0], right[1], 0.0], [below[0], below[1], 0.0], [0.0, 0.0, 1.0]];
-    let from = level.after(&Pose { r: std::array::from_fn(|i| std::array::from_fn(|k| axes[k][i])), t: [0.0; 3] });
+    let mut from = from.after(&Pose { r: std::array::from_fn(|i| std::array::from_fn(|k| axes[k][i])), t: [0.0; 3] });
+    if let Some(s) = scaled {
+        let ways: [Vec3; 3] = std::array::from_fn(|k| s.along(std::array::from_fn(|i| from.r[i][k])));
+        // Only how long they are beside each other counts.
+        let long = dot(ways[2], ways[2]).sqrt();
+        from = Pose { r: std::array::from_fn(|i| std::array::from_fn(|k| ways[k][i] / long)), t: s.done(from.t) };
+    }
+    let from = m.level.after(&from);
     let (middle, near) = ([0, 1].map(|k| low[k] + size[k] as f64 / 2.0), size[0].max(size[1]) as f64 * 0.06);
-    let shows = shown.iter().filter(|s| (s.0[0] - middle[0]).hypot(s.0[1] - middle[1]) < near).min_by(|a, b| a.1.total_cmp(&b.1)).map(|s| m.level.apply(s.2));
+    let shows = shown.iter().filter(|s| (s.0[0] - middle[0]).hypot(s.0[1] - middle[1]) < near).min_by(|a, b| a.1.total_cmp(&b.1)).map(|s| m.level.apply(scaled.map_or(s.2, |by| by.done(s.2))));
     Some(Taken { size, rgb: out, f, c: low.map(|v| -v), from, shows })
 }
 
@@ -194,9 +211,19 @@ mod tests {
         recorder.settle();
         let recording = Recording::open(&recorder.dir).unwrap();
         let poses = recording.poses(&crate::frames::Notes::default());
-        let few = choose(&recording, &poses, &m, 6, true, &mut |_, _| true).unwrap();
-        let whole = choose(&recording, &poses, &m, 6, false, &mut |_, _| true).unwrap();
-        assert_eq!(choose(&recording, &poses, &m, 6, true, &mut |_, _| false).err().as_deref(), Some(crate::refine::STOPPED));
+        let few = choose(&recording, &poses, &m, None, 6, true, &mut |_, _| true).unwrap();
+        let whole = choose(&recording, &poses, &m, None, 6, false, &mut |_, _| true).unwrap();
+        // The same ball made larger, and one that was stretched as well.
+        let after = |by: [f64; 3]| {
+            let made = crate::make::Made::test(Model::finished(crate::finish::tests::ball(|_| false), 0.5, level, next_version()));
+            let mut w = crate::edit::Work::new(&made, None).unwrap();
+            w.scaled(by, &mut |_| true).unwrap();
+            let s = w.about().scaled.unwrap();
+            (s, choose(&recording, &poses, &w.model().clone(), Some(&s), 6, true, &mut |_, _| true).unwrap())
+        };
+        let others = [after([1.25; 3]), after([1.25, 0.8, 1.0])];
+        assert!(others[0].0.times().is_some_and(|t| (t - 1.25).abs() < 1e-3) && others[1].0.times().is_none());
+        assert_eq!(choose(&recording, &poses, &m, None, 6, true, &mut |_, _| false).err().as_deref(), Some(crate::refine::STOPPED));
         drop(recorder);
         std::fs::remove_dir_all(&scans).ok();
         assert!(few.len() >= 4 && few.len() <= 6 && few.len() == whole.len(), "{}", few.len());
@@ -217,6 +244,23 @@ mod tests {
             shown += 1;
         }
         assert!(shown >= 2);
+        for (s, photos) in &others {
+            // A surface is known to face the way it did, which decides which photos show it well.
+            let faced = s.faced(normalize(s.along([0.6, 0.0, 0.8])));
+            assert!(minus(faced, [0.6, 0.0, 0.8]).iter().all(|v| v.abs() < 1e-6), "{faced:?}");
+            let spot = level.apply(s.done(spot));
+            let mut shown = 0;
+            for p in photos {
+                let ([right, down, ahead], q): ([Vec3; 3], _) = (std::array::from_fn(|k| p.from.r.map(|row| row[k])), minus(spot, p.from.t));
+                let at = [dot(q, right) / dot(q, ahead) * p.f + p.c[0], dot(q, down) / dot(q, ahead) * p.f + p.c[1]];
+                if dot(normalize(minus(p.from.t, spot)), way) < 0.4 {
+                    continue;
+                }
+                assert!(p.rgb[3 * ((at[1].round() as usize) * p.size[0] + at[0].round() as usize)] > 250, "{at:?} {:?}", p.size);
+                shown += 1;
+            }
+            assert!(shown >= 1 && (4..=6).contains(&photos.len()), "{shown} of {}, {}", photos.len(), few.len());
+        }
         // Cropped ones are smaller, and both are of the same frames.
         assert!(few.iter().zip(&whole).all(|(a, b)| a.from.t == b.from.t && a.size[0] * a.size[1] < b.size[0] * b.size[1]));
     }

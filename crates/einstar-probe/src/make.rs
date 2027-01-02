@@ -176,7 +176,7 @@ pub struct Made {
     /// Where the frames were, as the program levelled them, which is the same for every detail.
     pub places: Vec<Option<Pose>>,
     /// What was left out of it.
-    cuts: Vec<Cut>,
+    pub cuts: Vec<Cut>,
     pub no_table: bool,
     pub apart: Apart,
     pub seconds: f64,

@@ -203,7 +203,7 @@ pub fn ways(thing: &Thing, level: &Pose, points: &[Spot], reference: &Reference,
         let f = &fits[*k];
         ways.push(Way { against: f.against, hold: f.hold, part, ..settle(&surface, &few, level.after(&f.pose), 2.0) });
     }
-    let mut ways = judged(&pair, level, &few, ways);
+    let mut ways = judged(&pair, [thing, &model], level, &few, ways);
     if let Some(doubt) = ways[0].doubt() {
         return Ok(Err(format!("{doubt}. {size}")));
     }
@@ -211,10 +211,28 @@ pub fn ways(thing: &Thing, level: &Pose, points: &[Spot], reference: &Reference,
     Ok(Ok(ways))
 }
 
+/// From here on the shape of a detail holds it on a much larger reference. Below it may be the
+/// roughness of a flat strip that could as well lie further along.
+const FIRM: f64 = 0.01;
+
+/// What of a reference lies around the scan, if that is the smaller part of it. Seen from the
+/// middle of a large part, a detail of it always seems loose, and too few spots are near it to
+/// tell what speaks against the place.
+fn around(model: &Thing, place: &Pose, few: &[Spot]) -> Option<Thing> {
+    let ends: [[f64; 2]; 3] = std::array::from_fn(|k| few.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |e, s| [e[0].min(s.at[k]), e[1].max(s.at[k])]));
+    let more = 0.4 * ends.iter().map(|e| e[1] - e[0]).fold(0.0, f64::max);
+    let near = |s: &&Spot| {
+        let at = place.apply(s.at);
+        (0..3).all(|k| at[k] > ends[k][0] - more && at[k] < ends[k][1] + more)
+    };
+    let spots: Vec<Spot> = model.spots.iter().filter(near).copied().collect();
+    (!spots.is_empty() && spots.len() < model.spots.len() / 2).then(|| Thing::made(spots, Vec::new(), None, Default::default()))
+}
+
 /// Those that came to the same place are one, and each is judged by where it lies now, the best
 /// first. Until then it has what spoke against the place it started from, which may have been
 /// elsewhere: a mesh made from the scan itself was refused for that.
-fn judged(pair: &Pair, level: &Pose, few: &[Spot], mut ways: Vec<Way>) -> Vec<Way> {
+fn judged(pair: &Pair, things: [&Thing; 2], level: &Pose, few: &[Spot], mut ways: Vec<Way>) -> Vec<Way> {
     ways.sort_by(|a, b| a.off.total_cmp(&b.off));
     let apart = |a: &Way, b: &Way| few.iter().step_by(50).map(|s| minus(a.place.inverse().apply(s.at), b.place.inverse().apply(s.at))).map(|d| dot(d, d).sqrt()).fold(0.0, f64::max);
     let mut kept: Vec<Way> = Vec::new();
@@ -224,8 +242,16 @@ fn judged(pair: &Pair, level: &Pose, few: &[Spot], mut ways: Vec<Way>) -> Vec<Wa
         }
     }
     for w in &mut kept {
-        if let Some(f) = pair.at(level.inverse().after(&w.place), FINE) {
+        let there = level.inverse().after(&w.place);
+        if let Some(f) = pair.at(there, FINE) {
             (w.against, w.hold) = (f.against, f.hold);
+        }
+        let Some(near) = around(things[1], &w.place, few) else { continue };
+        if let Some(f) = Pair::new(things[0], &near).at(there, FINE) {
+            w.against = f.against;
+            if f.hold > FIRM {
+                w.hold = f.hold;
+            }
         }
     }
     kept
@@ -328,7 +354,6 @@ pub enum Told {
     Points(Vec<(Vec3, Vec3)>),
     /// Exactly there, by holes or faces named as datums: from the reference to the scan as it
     /// stands. Nothing is fitted any more.
-    #[allow(dead_code)]
     Datums(Pose),
 }
 
@@ -1418,9 +1443,32 @@ pub mod tests {
         // Both came to the right place, and the first one from a bad one.
         let started = vec![Way { against: 0.06, hold: 0.0, ..right }, Way { against: 0.0, hold: 0.05, ..right }];
         assert!(started[0].doubt().is_some());
-        let ways = judged(&Pair::new(&thing, &model), &m.level, &few, started);
+        let ways = judged(&Pair::new(&thing, &model), [&thing, &model], &m.level, &few, started);
         println!("{ways:?}");
         assert!(ways.len() == 1 && ways[0].doubt().is_none());
+    }
+
+    #[test]
+    fn a_detail_of_a_large_part_is_held_by_its_own_shape() {
+        // The block at one end of a plate of 1.6 m.
+        let r = steps();
+        let m = scanned(&r, |_| 0.0);
+        let thing = whole(&m);
+        let (mut points, mut triangles) = (r.points.clone(), r.triangles.clone());
+        for (x, y) in (0..320).flat_map(|x| (0..40).map(move |y| (x, y))) {
+            let first = points.len() as u32;
+            points.extend([[0, 0], [1, 0], [1, 1], [0, 1]].map(|[u, v]| [f64::from(x + u) * 5.0 - 5.0, f64::from(y + v) * 5.0 - 80.0, -6.0]));
+            triangles.extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
+        }
+        let large = Reference::new(points, triangles, 1.0).unwrap();
+        let model = Thing::made(coarse(&large.spots(FINE), FINE), Vec::new(), None, Default::default());
+        let few = few(&super::points(&m, &thing, &m.level));
+        let at = |place: Pose| settle(&Surface::new(&large), &few, place, 2.0);
+        let pair = Pair::new(&thing, &model);
+        let ways = judged(&pair, [&thing, &model], &m.level, &few, vec![at(Pose::default())]);
+        let before = pair.at(m.level.inverse().after(&ways[0].place), FINE).unwrap().hold;
+        println!("held {:.5}, from the middle of the large one {before:.5}", ways[0].hold);
+        assert!(ways[0].hold > FIRM && before < 0.2 * ways[0].hold && ways[0].doubt().is_none());
     }
 
     #[test]

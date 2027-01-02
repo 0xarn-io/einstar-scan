@@ -25,7 +25,7 @@
 //!                            offline: finds better places for all frames of a scan that
 //!                            --live saved, and saves the new model as SCAN/model.ply.
 //!                            Spacing is the scan's own unless given
-//!   einstar-probe --track SCAN [--spacing MM]
+//!   einstar-probe --track SCAN [--spacing MM] [--blind FROM-TO] [--places JSON --drift MM]
 //!                            offline: follows the frames of a saved scan again, one after
 //!                            the other, and prints where each was placed or why not.
 //!                            Changes nothing
@@ -142,11 +142,12 @@ mod cover;
 mod crop;
 #[cfg(test)]
 mod demo;
+mod datums;
 mod depth;
 mod depth_check;
 mod designed;
-mod device;
 mod dfm;
+mod device;
 mod dims;
 mod edit;
 mod even;
@@ -177,10 +178,12 @@ mod mend;
 mod mend_all;
 mod mesh;
 mod net;
+mod outside_device;
 mod packed;
 mod parts;
 mod photos;
 mod others;
+mod outside;
 mod picture;
 mod pieces;
 mod placing;
@@ -619,6 +622,10 @@ struct Options {
     join: Option<PathBuf>,
     refine: Option<PathBuf>,
     track: Option<PathBuf>,
+    /// What `--track` tries out.
+    places: Option<PathBuf>,
+    drift: Option<[f64; 6]>,
+    blind: Vec<std::ops::Range<usize>>,
     exstar: Option<PathBuf>,
     whole: bool,
     to_exstar: Option<PathBuf>,
@@ -672,6 +679,9 @@ fn parse_args() -> Result<Options, String> {
         join: None,
         refine: None,
         track: None,
+        places: None,
+        drift: None,
+        blind: Vec::new(),
         exstar: None,
         whole: false,
         to_exstar: None,
@@ -723,6 +733,22 @@ fn parse_args() -> Result<Options, String> {
             "--join" => o.join = Some(args.next().ok_or("--join needs a directory")?.into()),
             "--refine" => o.refine = Some(args.next().ok_or("--refine needs the folder of a scan")?.into()),
             "--track" => o.track = Some(args.next().ok_or("--track needs the folder of a scan")?.into()),
+            "--places" => o.places = Some(args.next().ok_or("--places needs the scan.json with the true places")?.into()),
+            "--drift" => {
+                let given = args.next().unwrap_or_default();
+                let n: Option<Vec<f64>> = given.split(',').map(|v| v.parse().ok().filter(|n| (0.0..=10_000.0).contains(n))).collect();
+                // mm per metre, degrees per minute, trembling in mm and degrees, which of the many ways to drift, and
+                // jumps of up to so many mm.
+                let mut all = [0.0, 1.0, 1.0, 0.1, 1.0, 0.0];
+                let n = n.filter(|n| !n.is_empty() && n.len() <= all.len()).ok_or("--drift needs MM[,DEGREES[,MM,DEGREES[,N[,MM]]]]")?;
+                all[..n.len()].copy_from_slice(&n);
+                o.drift = Some(all);
+            }
+            "--blind" => {
+                let given = args.next().unwrap_or_default();
+                let range = |part: &str| { let (a, b) = part.split_once('-')?; Some(a.parse().ok()?..b.parse::<usize>().ok()? + 1) };
+                o.blind = given.split(',').map(range).collect::<Option<_>>().ok_or("--blind needs frames as FROM-TO[,FROM-TO]...")?;
+            }
             "--exstar" => o.exstar = Some(args.next().ok_or("--exstar needs a project of EXStar")?.into()),
             "--whole" => o.whole = true,
             "--to-exstar" => o.to_exstar = Some(args.next().ok_or("--to-exstar needs the folder of a scan")?.into()),
@@ -820,6 +846,9 @@ fn parse_args() -> Result<Options, String> {
     if o.asc && o.join.is_none() && o.refine.is_none() {
         return Err("--asc goes with --join or --refine".into());
     }
+    if (o.places.is_some() || o.drift.is_some() || !o.blind.is_empty()) && o.track.is_none() || o.places.is_some() != o.drift.is_some() {
+        return Err("--places goes with --drift, and both and --blind with --track".into());
+    }
     if o.points && o.track.is_some() {
         return Err("--points does not go with --track".into());
     }
@@ -853,7 +882,7 @@ fn parse_args() -> Result<Options, String> {
 
 fn main() {
     let mut opts = parse_args().unwrap_or_else(|e| {
-        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --compare SCAN REFERENCE [--unit mm|cm|m|inch] [--within MM] [--out FILE.pdf]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --both SCAN OTHER [--scans DIR]\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --check-depth DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe [--app] FILE.escan [--scans DIR]\n       einstar-probe --file-type on|off [--scans DIR]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
+        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM] [--blind FROM-TO] [--places JSON --drift MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --compare SCAN REFERENCE [--unit mm|cm|m|inch] [--within MM] [--out FILE.pdf]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --both SCAN OTHER [--scans DIR]\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --check-depth DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe [--app] FILE.escan [--scans DIR]\n       einstar-probe --file-type on|off [--scans DIR]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
         std::process::exit(2);
     });
     if opts.version {
@@ -948,7 +977,13 @@ fn work(opts: &Options) {
         return finish(opts.calibration.as_deref().ok_or("--check-calibration needs --calibration".to_string()).and_then(calibration::load).and_then(|c| calibrate::run(&c, dir)));
     }
     if let Some(dir) = &opts.track {
-        return finish(scan::track(dir, opts.spacing));
+        let pretend = opts.places.as_deref().zip(opts.drift).map(|(file, [drift, turn, mm, deg, seed, jump])| {
+            let places = outside::places(file)?;
+            Ok::<_, String>((places, outside::Pretend { drift, turn, shake: [mm, deg], seed: seed as u32, jump }))
+        });
+        let tried = pretend.transpose().map(|pretend| scan::Tried { pretend, blind: opts.blind.clone() });
+        let some = opts.places.is_some() || !opts.blind.is_empty();
+        return finish(tried.and_then(|t| scan::track(dir, opts.spacing, some.then_some(&t))));
     }
     if let Some(file) = &opts.exstar {
         return finish(exstar::run(file, &opts.scans, opts.whole));

@@ -6,6 +6,7 @@ use std::io::Write;
 
 use super::*;
 use crate::closed::untangled;
+use crate::edit::Scaled;
 use crate::export::Baking;
 use crate::fewer::{self, Fewer};
 use crate::make::{apart, shape_of};
@@ -36,8 +37,9 @@ const OUTLINES: usize = 30;
 const CORNERS: usize = 300;
 
 const STOPPED: &str = "This was stopped, and nothing was saved";
-const SCALED: &str = "The mesh was made larger or smaller after it was scanned. It, its cross-sections, `box` and `own` have the new size. The shapes, \
-    distances, dimensions, gaps and the places of the photos have the size it was scanned in, and do not lie on this mesh.";
+const MOVED: &str = "The scan was moved or changed while this was being made, and nothing was saved. Try again";
+const STRETCHED: &str = "The mesh was stretched after it was scanned, by different amounts in different directions. Everything in this pack is of the stretched one, \
+    not of the real thing. Shapes and dimensions that were measured on the scan are left out. Round things may no longer be round.";
 const README: &str = include_str!("pack.md");
 const FOR_CAD: &str = include_str!("pack-cad.md");
 /// Many agents look for a file of this name first.
@@ -240,6 +242,44 @@ fn known(shapes: &[Value]) -> Vec<Known> {
         let kind = shapes::Kind::named(s["kind"].as_str()?)?;
         Some(Known { kind, at: three(&s["at"])?, way: three(&s["facing"]).or_else(|| three(&s["axis"])).unwrap_or_default(), area: point::<2>(&s["size_mm"]).map_or(0.0, |s| s[0] * s[1]) })
     }).collect()
+}
+
+/// What was measured on the scan, as it is on the mesh that was made larger after that. Lengths
+/// only change with `times`, which there is if it was made as much larger in every direction.
+fn resized(v: &mut Value, place: &dyn Fn(Vec3) -> Vec3, times: f64) {
+    fn lengths(v: &mut Value, times: f64) {
+        match v {
+            Value::Array(all) => all.iter_mut().for_each(|v| lengths(v, times)),
+            Value::Number(n) => *v = json!(round(n.as_f64().unwrap_or_default() * times)),
+            _ => {}
+        }
+    }
+    fn places(v: &mut Value, place: &dyn Fn(Vec3) -> Vec3) {
+        if let Some(at) = point::<3>(v) {
+            *v = json!(place(at).map(round));
+        } else if let Value::Array(all) = v {
+            all.iter_mut().for_each(|v| places(v, place));
+        }
+    }
+    match v {
+        Value::Array(all) => all.iter_mut().for_each(|v| resized(v, place, times)),
+        Value::Object(all) => {
+            // What it should be was said of the thing as it is.
+            let length = all.get("unit").is_some_and(|u| u == "mm");
+            if all.contains_key("unit") {
+                ["nominal", "limits", "design", "off", "verdict"].iter().for_each(|k| { all.remove(*k); });
+            }
+            for (key, v) in all.iter_mut() {
+                match key.as_str() {
+                    "at" | "tip" | "ends" | "edge" => places(v, place),
+                    "value" | "give_or_take" if length => lengths(v, times),
+                    key if key.ends_with("_mm") => lengths(v, times),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Shapes the program finds by itself, for a scan on which nobody has laid any.
@@ -450,9 +490,15 @@ pub fn pack(env: &Env, p: &Value) -> Answer {
     let (points, table, hidden, made, scaled, facts, dir) = {
         let s = env.shared.lock();
         let j = &s.joining;
+        // It can be moved, turned or cut while this waits for the gaps. Every change gives it a
+        // higher number, so with the same one all that was read since is of this model.
+        let now = j.made.as_ref().filter(|_| j.mesh_current()).map(|made| &made.model).or(j.model.as_ref());
+        if now.is_none_or(|now| now.version != m.version) {
+            return no(Kind::Conflict, MOVED, "");
+        }
         let facts = json!({ "detail_mm": j.spacing, "frames": j.frames, "cuts": j.finish.cuts.len() });
         let made = j.made.as_ref().filter(|made| made.model.version == m.version).map(|made| made.make.json());
-        let scaled = made.is_some() && j.editing.scaled().is_some();
+        let scaled = j.editing.scaled().filter(|_| made.is_some());
         (j.model.clone(), j.table, j.finish.no_table, made, scaled, facts, name_of(j).and_then(|n| frames::find(env.scans, n)))
     };
     let title = name.as_deref().unwrap_or("scan").replace('/', " - ");
@@ -485,8 +531,8 @@ struct Scanned<'a> {
     table: bool,
     hidden: bool,
     made: Option<Value>,
-    /// The mesh was made larger or smaller, which the scanned points are not.
-    scaled: bool,
+    /// How the mesh was made larger or smaller, which the scanned points were not.
+    scaled: Option<Scaled>,
     within: f64,
     title: &'a str,
     about: &'a str,
@@ -503,10 +549,22 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
     let mut put = |name: String, data: &[u8]| { folder.put(&name, data)?; files.push(name); Ok::<(), Refusal>(()) };
 
     let mut shapes: Vec<Value> = measured["shapes"].as_array().into_iter().flatten().filter(|s| s["lost"].is_null()).cloned().collect();
+    let mut dimensions = measured["dimensions"].clone();
+    // All in the pack has the size of the mesh.
+    let times = scaled.as_ref().and_then(Scaled::times);
+    let back = m.level.inverse();
+    let moved = |p: Vec3| scaled.as_ref().map_or(p, |s| m.level.apply(s.done(back.apply(p))));
+    if let Some(times) = times {
+        shapes.iter_mut().for_each(|s| resized(s, &moved, times));
+        resized(&mut dimensions, &moved, times);
+    } else if scaled.is_some() {
+        shapes.clear();
+        dimensions = json!([]);
+    }
     let by_person = !shapes.is_empty();
     if !by_person {
         let off = || !baking.goes_on("Looking for planes and cylinders", 0.02);
-        shapes = proposed(points.unwrap_or(m), &off).iter().enumerate().map(|(n, f)| {
+        shapes = proposed(points.filter(|_| scaled.is_none()).unwrap_or(m), &off).iter().enumerate().map(|(n, f)| {
             let mut v = f.json();
             v["name"] = json!(format!("{} {}", f.form.kind.name(), n + 1));
             v
@@ -569,18 +627,24 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
     }
 
     // Without the commands that help: whoever gets the pack does not have them.
-    let report: Vec<Value> = report.as_ref().ok().and_then(|v| v["lines"].as_array()).into_iter().flatten()
+    let mut report: Vec<Value> = report.as_ref().ok().and_then(|v| v["lines"].as_array()).into_iter().flatten()
         .map(|l| {
             if l["id"] == "covered" && l["mark"] == "good" && !open.is_empty() {
-                return json!({ "title": l["title"], "mark": "look", "say": "No gaps within the surface, but whole sides are open, see open_sides", "at": null });
+                return json!({ "id": l["id"], "title": l["title"], "mark": "look", "say": "No gaps within the surface, but whole sides are open, see open_sides", "at": null });
             }
-            json!({ "title": l["title"], "mark": l["mark"], "say": l["say"].as_str().map(|s| s.replace('×', "x")), "at": l["at"] })
+            json!({ "id": l["id"], "title": l["title"], "mark": l["mark"], "say": l["say"].as_str().map(|s| s.replace('×', "x")), "at": l["at"] })
         }).collect();
     notes.extend(report.iter().filter(|l| l["mark"] == "bad").map(|l| format!("{}: {}.", l["title"].as_str().unwrap_or_default(), l["say"].as_str().unwrap_or_default())));
-    let (spots, unlooked) = match gaps {
+    let (mut spots, unlooked): (Vec<Value>, _) = match gaps {
         Ok(v) => (v["spots"].as_array().cloned().unwrap_or_default().into_iter().map(|s| json!({ "at": s["at"], "facing": s["facing"], "radius_mm": s["radius_mm"], "edge": s["edge"] })).collect(), None),
         Err(e) => (Vec::new(), Some(e.why.clone())),
     };
+    if scaled.is_some() {
+        spots.iter_mut().for_each(|s| resized(s, &moved, times.unwrap_or(1.0)));
+        // That of the open edges was taken from the mesh itself.
+        report.iter_mut().filter(|l| l["id"] != "closed").for_each(|l| resized(l, &moved, 1.0));
+    }
+    report.iter_mut().for_each(|l| { l.as_object_mut().map(|l| l.remove("id")); });
 
     let coloured = m.mesh().corners.par_iter().any(|c| c[2] & 0xff_ffff != 0);
     let side = |name: &str| SIDES.iter().find(|s| s.0 == name).map_or([0.0; 2], |s| s.1);
@@ -605,7 +669,7 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
     if *photos != "none" {
         let found = match dir {
             None => Err("This model has none of its own".to_string()),
-            Some(dir) => export::taken(env.shared, dir, m).and_then(|(recording, poses)| crate::photos::choose(&recording, &poses, m, PHOTOS, *photos != "whole", &mut |what, share| baking.goes_on(what, 0.92 + 0.07 * share))),
+            Some(dir) => export::taken(env.shared, dir, m).and_then(|(recording, poses)| crate::photos::choose(&recording, &poses, m, scaled.as_ref(), PHOTOS, *photos != "whole", &mut |what, share| baking.goes_on(what, 0.92 + 0.07 * share))),
         };
         go("Saving photos", 0.99)?;
         match found {
@@ -651,8 +715,10 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
         }
     }
     notes.extend(bent(&shapes));
-    if *scaled {
-        notes.push(SCALED.into());
+    match times {
+        Some(times) => notes.push(format!("The mesh was made {0:.4} times as large as what was scanned. Everything in this pack has that size. For the size of the real thing, divide by {0:.4}.", times)),
+        None if scaled.is_some() => notes.push(STRETCHED.into()),
+        None => {}
     }
     let filled = made.as_ref().is_some_and(|v| v["type"].as_str().map_or(v["holes"] != "keep", |kind| kind != "open"));
     if filled {
@@ -674,7 +740,7 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
             "turned_deg": round(by.to_degrees()), "x_dir": turned([1.0, 0.0, 0.0], by).map(six), "y_dir": turned([0.0, 1.0, 0.0], by).map(six),
             "box": { "low": own[0].map(round), "high": own[1].map(round), "size": std::array::from_fn::<f64, 3, _>(|k| round(own[1][k] - own[0][k])) },
             "faces": faces,
-        }, "distances": distances(&shapes), "dimensions": measured["dimensions"], "sections": sections, "views": views, "photos": taken.len(), "compared": compared,
+        }, "distances": distances(&shapes), "dimensions": dimensions, "sections": sections, "views": views, "photos": taken.len(), "compared": compared,
         "report": report, "not_scanned": spots,
         "open_sides": open.iter().map(|(name, way, area)| json!({ "side": name, "facing": way.map(six), "about_mm2": round(*area) })).collect::<Vec<_>>(),
         "open_edges": { "count": holes.len(), "longest": holes.iter().take(20).map(|(around, at)| json!({ "at": at.map(round), "around_mm": round(*around) })).collect::<Vec<_>>() },
@@ -845,6 +911,31 @@ mod tests {
         assert!(!rig.folder.join("exports").exists());
     }
 
+    #[test]
+    fn a_scan_that_moves_while_it_waits_is_not_packed() {
+        let rig = Rig::new("pack moves");
+        editing::tests::with_mesh(&rig);
+        let env = Env { shared: &rig.shared, scans: &rig.folder.join("scans"), off: &|| false };
+        let why = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let begun = Instant::now();
+                while begun.elapsed() < Duration::from_secs(30) {
+                    if rig.shared.lock().joining.baking.as_ref().is_some_and(|b| b.1.what == "Looking for gaps") {
+                        rig.run("scan.move", json!({ "x": 30 }), false).unwrap();
+                        without_gaps(&rig);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            pack(&env, &json!({ "photos": "none" })).unwrap_err().why
+        });
+        assert!(why == MOVED && rig.shared.lock().joining.baking.is_none());
+        assert!(!rig.folder.join("exports").exists());
+        // Where it stands now it can be packed.
+        pack(&env, &json!({ "photos": "none" })).unwrap();
+    }
+
     /// Gaps are found by a thread that is not there in a test.
     fn without_gaps(rig: &Rig) {
         let mut s = rig.shared.lock();
@@ -908,16 +999,44 @@ mod tests {
         let shapes = features["shapes"].as_array().unwrap();
         assert!(!shapes.is_empty() && shapes.iter().any(|s| s["kind"] == "plane") && told["shapes"] == shapes.len(), "{told}");
         assert!(features["shapes_by"].as_str().unwrap().starts_with("found by the program"));
-        // A mesh of another size than the scan is told.
-        let warns = |folder: &Path| std::fs::read_to_string(folder.join("README.md")).unwrap().contains(SCALED);
-        assert!(!warns(&folder));
-        rig.run("mesh.scale", json!({ "percent": 90 }), false).unwrap();
-        let smaller = rig.run("model.pack", json!({ "photos": "none" }), false).unwrap();
-        assert!(warns(Path::new(smaller["folder"].as_str().unwrap())), "{smaller}");
         // They are only in the pack, and not laid on the scan.
         assert!(rig.run("shape.list", json!({}), false).unwrap()["shapes"].as_array().unwrap().is_empty());
         let report = features["report"].as_array().unwrap();
         assert!(report.iter().any(|l| l["title"].is_string() && l["mark"] == "good") && report.iter().all(|l| l.get("mend").is_none()), "{report:?}");
+    }
+
+    #[test]
+    fn a_smaller_mesh_has_one_size_in_the_pack() {
+        let rig = Rig::new("pack smaller");
+        editing::tests::with_mesh(&rig);
+        without_gaps(&rig);
+        rig.run("shape.fit", json!({ "kind": "plane", "points": [[120, 120, 10]], "name": "Top" }), false).unwrap();
+        let packed = || {
+            let told = rig.run("model.pack", json!({ "photos": "none" }), false).unwrap();
+            let folder = PathBuf::from(told["folder"].as_str().unwrap());
+            (serde_json::from_slice::<Value>(&std::fs::read(folder.join("features.json")).unwrap()).unwrap(), std::fs::read_to_string(folder.join("README.md")).unwrap())
+        };
+        // How high the face lies over the foot of the mesh, as a share of the mesh.
+        let high = |v: &Value| (v["shapes"][0]["at"][2].as_f64().unwrap() - v["box"]["low"][2].as_f64().unwrap()) / v["box"]["size"][2].as_f64().unwrap();
+        let (first, text) = packed();
+        assert!(!text.contains("as large as what was scanned") && first["report"].as_array().unwrap().iter().all(|l| l.get("id").is_none()));
+        rig.run("mesh.scale", json!({ "percent": 80 }), false).unwrap();
+        let (smaller, text) = packed();
+        assert!(text.contains("made 0.8000 times as large as what was scanned") && smaller["shapes_by"] == first["shapes_by"] && smaller["shapes"][0]["name"] == "Top");
+        assert!((high(&smaller) - high(&first)).abs() < 0.01, "{} {}", high(&smaller), high(&first));
+        let wide = |v: &Value| v["shapes"][0]["size_mm"][0].as_f64().unwrap();
+        assert!((wide(&smaller) - 0.8 * wide(&first)).abs() < 0.05);
+        // Stretched, what was measured on the scan says nothing any more.
+        rig.run("mesh.scale", json!({ "xyz_percent": [100, 100, 80] }), false).unwrap();
+        let (stretched, text) = packed();
+        assert!(text.contains(STRETCHED) && stretched["shapes"].as_array().unwrap().iter().all(|s| s["name"] != "Top"));
+    }
+
+    #[test]
+    fn what_was_measured_is_resized() {
+        let mut v = json!([{ "unit": "mm", "value": 10, "give_or_take": 0.1, "nominal": 10, "verdict": "good", "ends": [[1, 2, 3], [0, 0, 0]] }, { "unit": "deg", "value": 90 }, { "at": null, "axis": [0, 0, 1], "diameter_mm": 4 }]);
+        resized(&mut v, &|p| p.map(|v| 2.0 * v + 1.0), 2.0);
+        assert_eq!(v, json!([{ "unit": "mm", "value": 20.0, "give_or_take": 0.2, "ends": [[3.0, 5.0, 7.0], [1.0, 1.0, 1.0]] }, { "unit": "deg", "value": 90 }, { "at": null, "axis": [0, 0, 1], "diameter_mm": 8.0 }]));
     }
 
     #[test]

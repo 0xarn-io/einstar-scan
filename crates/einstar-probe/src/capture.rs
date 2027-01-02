@@ -49,13 +49,15 @@ pub struct Frame {
     pub camera: u8,
     pub id: u32,
     timestamp: u64,
+    /// When all of it was here. None for what was not taken just now.
+    pub at: Option<Instant>,
     pub data: Vec<u8>,
 }
 
 impl Frame {
     /// One that did not come from the scanner just now.
     pub fn new(camera: u8, id: u32, data: Vec<u8>) -> Self {
-        Frame { camera, id, timestamp: 0, data }
+        Frame { camera, id, timestamp: 0, at: None, data }
     }
 }
 
@@ -102,7 +104,7 @@ impl Assembler {
             None => sent,
         };
         self.last_id = Some(id);
-        Some(Frame { camera, id, timestamp: self.timestamp, data })
+        Some(Frame { camera, id, timestamp: self.timestamp, at: Some(Instant::now()), data })
     }
 }
 
@@ -749,7 +751,7 @@ mod tests {
                 (14.0 + f64::from(exposure) * 0.04 * dot * white).min(255.0) as u8
             })
             .collect();
-        Frame { camera, id, timestamp: 0, data }
+        Frame { camera, id, timestamp: 0, at: None, data }
     }
 
     /// How useful the desk and the object of `scene` are on average.
@@ -914,7 +916,7 @@ mod tests {
                 (14.5 + light + (0.7 + 0.034 * light).sqrt() * noise).clamp(0.0, 255.0) as u8
             })
             .collect();
-        Frame { camera, id, timestamp: 0, data }
+        Frame { camera, id, timestamp: 0, at: None, data }
     }
 
     /// Where it ends, from `start`.

@@ -22,7 +22,7 @@ pub fn gives() -> Value {
         "say": typed("string", "For the person, in plain words"),
         "mend": { "type": ["string", "null"], "description": "The command that helps. null when nothing needs help, or only the person can, by scanning more" },
     }));
-    line["properties"]["at"] = numbers(3, "Only when it is about one place: where that is, in the levelled space, to show it with window.view");
+    line["properties"]["at"] = numbers(3, "Only when it is about one place: where that is, as the scan is shown, to show it with window.view");
     at_least(json!({ "version": typed("integer", "The model it is about"), "lines": { "type": "array", "items": line } }))
 }
 
@@ -146,11 +146,11 @@ pub fn report(env: &Env, _: &Value) -> Answer {
 /// The report, with the gaps that scan.advice found.
 pub(super) fn card(env: &Env, gaps: &Answer) -> Answer {
     let check = check_model(env, &json!({}))?;
-    let (name, made, told, (table, as_levelled), frames, spacing) = {
+    let (name, made, told, table, frames, spacing) = {
         let s = env.shared.lock();
         let j = &s.joining;
         let made = j.made.clone().filter(|_| j.mesh_current());
-        (name_of(j).cloned(), made, j.report, (j.table && !j.finish.no_table, j.finish.placing.none()), j.frames, j.spacing)
+        (name_of(j).cloned(), made, j.report, j.table && !j.finish.no_table, j.frames, j.spacing)
     };
     let mut lines = vec![covered(gaps.as_ref().map_err(|e| e.why.as_str()))];
     // That of the points, not of a mesh made of them.
@@ -181,9 +181,8 @@ pub(super) fn card(env: &Env, gaps: &Answer) -> Answer {
     });
     lines.push(closed(edges.as_deref()));
     // Nothing much is under a real table; otherwise a flat side of the object was taken for one.
-    // Once someone has moved the scan, height 0 tells nothing about that.
-    let low = check["low_mm"][2].as_f64().unwrap_or(0.0);
-    let stands = !as_levelled || low + check["size_mm"][2].as_f64().unwrap_or(0.0) >= -low;
+    let over = |k: usize| check["over_table_mm"][k].as_f64().unwrap_or(0.0);
+    let stands = over(1) >= -over(0);
     lines.push(size(&check["size_mm"], table && stands));
     let told = |l: Line| {
         let mut v = json!({ "id": l.id, "mark": l.mark, "title": l.title, "say": l.say, "mend": l.mend });
@@ -247,6 +246,33 @@ mod tests {
         }
         let v = rig.run("model.report", json!({}), false).unwrap();
         assert!(v["lines"].as_array().unwrap().iter().any(|l| l["id"] == "size" && l["mend"] == "model.table"), "{v}");
+    }
+
+    #[test]
+    fn a_side_taken_for_a_table_is_none_wherever_the_scan_stands() {
+        let rig = Rig::new("report-side");
+        {
+            // All of it lies 20 mm under what was taken for a table.
+            let plate = crate::picture::tests::plate();
+            let mesh = crate::mesh::Mesh { corners: plate.mesh().corners.clone(), triangles: plate.mesh().triangles.clone() };
+            let mut m = Model::finished(mesh, 1.0, Pose { t: [0.0, 0.0, -30.0], ..Pose::default() }, crate::parts::next_version());
+            m.frames = 1;
+            let mut s = rig.shared.lock();
+            (s.joining.table, s.joining.model) = (true, Some(std::sync::Arc::new(m)));
+        }
+        for moved in [false, true] {
+            if moved {
+                rig.run("scan.centre", json!({ "height": "middle" }), false).unwrap();
+            }
+            let check = rig.run("model.check", json!({}), false).unwrap();
+            assert_eq!((&check["over_table_mm"], &check["low_mm"][2]), (&json!([-20.0, -20.0]), &json!(if moved { 0.0 } else { -20.0 })));
+            let mut s = rig.shared.lock();
+            let version = s.joining.model.as_ref().unwrap().version;
+            s.joining.thin = Some(std::sync::Arc::new(Thin { version, ..Default::default() }));
+            drop(s);
+            let v = rig.run("model.report", json!({}), false).unwrap();
+            assert!(v["lines"].as_array().unwrap().iter().any(|l| l["id"] == "size" && l["mend"].is_null()), "{v}");
+        }
     }
 
     #[test]
