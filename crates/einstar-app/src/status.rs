@@ -83,6 +83,8 @@ pub struct Scan {
     /// Name and size on disk.
     pub saved: Option<(String, f64)>,
     pub job: Option<(String, f64)>,
+    /// The shapes and dimensions measured on it.
+    pub inspect: Option<crate::features::Inspect>,
     pub refined: Option<Refined>,
     pub start: u64,
     pub model: Option<Size>,
@@ -254,6 +256,7 @@ impl Status {
                 make: s["make"].as_object().cloned(),
                 edit: crate::edit::Edit::read(&s["edit"]),
                 stray: crate::edit::Stray::read(&s["stray"]),
+                inspect: crate::features::Inspect::read(&s["inspect"]),
                 mesh: s["mesh"].as_object().map(|m| Mesh {
                     settings: m.get("settings").and_then(Value::as_object).cloned().unwrap_or_default(),
                     detail: number(&s["mesh"]["detail_mm"]),

@@ -31,6 +31,10 @@ pub enum Which {
 
 pub const ALL: &[Which] = &[Which::Project, Which::Settings, Which::Process, Which::Measure, Which::Task, Which::Pictures, Which::Assistant];
 
+/// The weight of a floating panel whose height was set by hand. Only at the sides does a weight
+/// do anything, and there it begins with 1.
+const BY_HAND: f32 = 2.0;
+
 /// The button in the header of the assistant.
 const NEW_TALK: &str = "new-chat";
 
@@ -85,9 +89,11 @@ impl Which {
         self == Which::Assistant
     }
 
-    /// The assistant needs room for a whole question, and for the warning under the message box.
+    /// The assistant needs room for a whole question, and for the warning under the message box,
+    /// every other panel for a row under its header.
     fn least_height(self) -> f32 {
-        if self.fills() { 300.0 } else { Tokens::get().control_height }
+        let t = Tokens::get();
+        if self.fills() { 300.0 } else { t.form_header_height + t.control_height }
     }
 
     fn instance(self) -> InstanceId {
@@ -147,6 +153,8 @@ pub struct Panels {
     kept: (u64, Layout),
     /// What went wrong last, so that it is told once.
     told: Option<PanelError>,
+    /// The panel that was held when this picture began.
+    held: Option<InstanceId>,
 }
 
 /// What the panel system asks for and these panels do not need: they are drawn by the window,
@@ -192,13 +200,15 @@ impl Panels {
         let mut options = HostOptions { content_header_height: 0.0, ..Default::default() };
         options.geometry.default_opaque = false;
         options.metrics.footer_height = 0.0;
+        // A low floating panel would become one row that has no place for what is in it.
+        options.metrics.inline_max_height = 0.0;
         let mut host = WorkspacePanelHost::new(options)?;
         host.set_live_drag(true);
         host.set_float_on_empty_drop(true);
         host.set_wide_grab(true);
         host.set_gap(SHELL_GAP)?;
         let kept = (0, runtime.layout().layout().clone());
-        let mut panels = Panels { runtime, host, shared, parts: Parts::default(), kept, told: None };
+        let mut panels = Panels { runtime, host, shared, parts: Parts::default(), kept, told: None, held: None };
         // Those that came with a newer version than the one that kept this.
         for which in ALL.iter().copied().filter(|w| panels.runtime.layout().layout().instance(&w.instance()).is_err()).collect::<Vec<_>>() {
             let destination = Some(panels.beside_others(which)?);
@@ -294,6 +304,12 @@ impl Panels {
         frame.layout.sections.iter().find(|s| s.instance == which.instance()).map(|s| egui_rect(s.outer))
     }
 
+    /// Where those are that float over the view.
+    pub fn floating(&self) -> Vec<Rect> {
+        let sections = self.host.frame().into_iter().flat_map(|f| &f.layout.sections);
+        sections.filter(|s| s.zone == Zone::Floating).map(|s| egui_rect(s.outer)).collect()
+    }
+
     /// Finds the places of the panels: inside of `room`, and off what stands in `taken`. Returns
     /// what those at the sides leave of `room`. Only those `offered` are there.
     pub fn prepare(&mut self, ctx: &egui::Context, view: Rect, room: Rect, taken: &[Rect], offered: &[Which]) -> Rect {
@@ -302,6 +318,9 @@ impl Panels {
         // Before the window has its size there may be no room at all.
         let room = Rect::from_min_max(room.min, room.max.max(room.min + egui::Vec2::splat(Tokens::get().space_16)));
         self.host.note_egui_context(ctx, false);
+        self.held = self.host.interaction().move_source().cloned();
+        let result = self.fit();
+        self.tell(result);
         let result = (|| {
             let (_, mut services) = self.parts.split();
             self.runtime.update(&mut services)?;
@@ -375,44 +394,81 @@ impl Panels {
         }
         let before = self.revision();
         let layout = self.runtime.layout().layout().clone();
-        let heights: Vec<_> = self.host.frame().iter().flat_map(|f| &f.layout.sections).map(|s| (s.instance.clone(), s.outer.size.height)).collect();
+        let places: Vec<_> = self.host.frame().iter().flat_map(|f| &f.layout.sections).map(|s| (s.instance.clone(), egui_rect(s.outer))).collect();
+        let pointer = ui.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
         let result = self.reconcile().and_then(|()| {
             let (native, mut services) = self.parts.split();
             self.host.finish(ui, &mut self.runtime, native, &mut services, &mut DirectLayoutStore)
         });
         self.tell(result);
-        let result = self.settle(&layout, &heights);
+        let result = self.settle(&layout, &places, pointer);
         self.tell(result);
         if self.revision() != before {
             ui.ctx().request_repaint();
         }
     }
 
+    /// A floating panel is as high as what is in it, as at the sides, until that is set by hand.
+    fn fit(&mut self) -> PanelResult<()> {
+        if self.host.interaction().is_captured() || self.host.has_pending() {
+            return Ok(());
+        }
+        let mut now = self.runtime.layout().layout().clone();
+        let chrome = HostMetrics::default().header_height + inset();
+        for section in now.sections.iter_mut().filter(|s| floats(s) && !s.collapsed && s.weight != BY_HAND) {
+            let Some(which) = Which::of(&section.active).filter(|w| !w.fills()) else { continue };
+            let extent = self.shared.borrow().extents.iter().find(|e| e.0 == which).map(|e| e.1);
+            let Some(extent) = extent.filter(|e| (e.width - section.size.width).abs() < 0.5) else { continue };
+            section.size.height = (chrome + extent.height).clamp(which.least_height(), MAX_LOGICAL);
+            for instance in now.instances.iter_mut().filter(|i| section.tabs.contains(&i.id)) {
+                instance.memory.size = section.size;
+            }
+        }
+        self.replace(now)
+    }
+
+    fn replace(&mut self, layout: Layout) -> PanelResult<()> {
+        if layout == *self.runtime.layout().layout() {
+            return Ok(());
+        }
+        self.ask(LayoutAction::Replace { expected_revision: Some(self.revision()), layout })
+    }
+
     /// A panel that was moved floats as high as it stood, and beside others at a side all are as
     /// high as what is in them again. By itself the layout gives it a fixed height and share.
-    fn settle(&mut self, before: &Layout, heights: &[(InstanceId, f32)]) -> PanelResult<()> {
+    /// `places` is where the panels stood.
+    fn settle(&mut self, before: &Layout, places: &[(InstanceId, Rect)], pointer: Option<egui::Pos2>) -> PanelResult<()> {
         let mut now = self.runtime.layout().layout().clone();
         let old = |section: &Section| before.containing(&section.active).ok();
-        let floats = |section: &Section| matches!(section.location, SectionLocation::Floating { .. });
+        let stood = |id: &InstanceId| places.iter().find(|p| p.0 == *id).map(|p| p.1);
+        // Let go over its own header, it was not to go anywhere.
+        if let Some(held) = self.held.take()
+            && now.containing(&held).is_ok_and(floats)
+            && before.containing(&held).is_ok_and(|o| !floats(o))
+            && let (Some(stood), Some(pointer)) = (stood(&held), pointer)
+            && stood.with_max_y(stood.top() + HostMetrics::default().header_height).expand(SHELL_GAP).contains(pointer)
+        {
+            return self.replace(before.clone());
+        }
         let joined: BTreeSet<_> = now.sections.iter().filter(|s| old(s).is_none_or(|o| o.column != s.column)).filter_map(|s| s.column.clone()).collect();
         for section in &mut now.sections {
             if section.column.as_ref().is_some_and(|c| joined.contains(c)) {
                 section.weight = 1.0;
             }
-            if floats(section)
-                && old(section).is_some_and(|o| !floats(o) && !o.collapsed)
-                && let Some((_, height)) = heights.iter().find(|h| h.0 == section.active)
-            {
-                section.size.height = *height;
+            if floats(section) {
+                let by_hand = old(section).is_some_and(|o| floats(o) && (o.weight == BY_HAND || o.size.height != section.size.height));
+                section.weight = if by_hand { BY_HAND } else { 1.0 };
+                if old(section).is_some_and(|o| !floats(o) && !o.collapsed)
+                    && let Some(stood) = stood(&section.active)
+                {
+                    section.size.height = stood.height();
+                }
             }
             for instance in now.instances.iter_mut().filter(|i| section.tabs.contains(&i.id)) {
                 (instance.memory.weight, instance.memory.size) = (section.weight, section.size);
             }
         }
-        if now == *self.runtime.layout().layout() {
-            return Ok(());
-        }
-        self.ask(LayoutAction::Replace { expected_revision: Some(self.revision()), layout: now })
+        self.replace(now)
     }
 
     pub fn is_open(&self, which: Which) -> bool {
@@ -450,6 +506,15 @@ impl Panels {
         let bytes = encode(&LayoutEnvelope::new(service.layout().clone()), service.registry());
         bytes.ok().and_then(|b| serde_json::from_slice(&b).ok())
     }
+}
+
+fn floats(section: &Section) -> bool {
+    matches!(section.location, SectionLocation::Floating { .. })
+}
+
+/// What a panel takes above and below its content, besides the header.
+fn inset() -> f32 {
+    Tokens::get().space_2 * 2.0
 }
 
 /// The arrangement in what was kept.
@@ -605,7 +670,7 @@ impl PanelController for Controller {
 
     fn measure(&self, _: &ContentOwner, _: &dyn PanelModels, spec: &PanelSpec) -> PanelResult<Arc<dyn HostContentMetrics>> {
         let extent = self.shared.borrow().extents.iter().find(|e| e.0 == self.which).map(|e| e.1);
-        Ok(Arc::new(Metrics { extent, inset: Tokens::get().space_2 * 2.0, policy: spec.side_height_policy }))
+        Ok(Arc::new(Metrics { extent, inset: inset(), policy: spec.side_height_policy }))
     }
 
     fn prepare_lifecycle(&self, _: &LifecycleEvent) -> PanelResult<()> {
@@ -915,6 +980,70 @@ mod tests {
         b.panels.reset();
         b.rest();
         assert_eq!(b.at().unwrap().0, Zone::Left);
+    }
+
+    #[test]
+    fn a_low_one_that_floats_has_a_header_and_a_body() {
+        let mut b = Bench::new(None);
+        b.inside = |_| 5.0;
+        b.rest();
+        let docked = b.at().unwrap().1;
+        assert!(docked.height() < 88.0, "{docked}");
+        // Let go where it stood, it stays there.
+        b.drag_to(docked.left_top() + vec2(90.0, 20.0));
+        assert_eq!(b.at().unwrap(), (Zone::Left, docked));
+        b.drag_to(pos2(600.0, 300.0));
+        let (zone, at) = b.at().unwrap();
+        assert!(zone == Zone::Floating && (at.height() - docked.height()).abs() < 1.0, "{at} {docked}");
+        let section = |b: &Bench| b.panels.host.frame().unwrap().layout.sections[0].clone();
+        assert!(section(&b).header.size.height < 40.0 && section(&b).body.is_some_and(|r| r.size.height > 30.0), "{:?}", section(&b));
+        // It grows with what is in it, also after the next start.
+        b.inside = |_| 300.0;
+        b.rest();
+        let high = b.at().unwrap().1.height();
+        assert!(high > 330.0 && high < 400.0, "{high}");
+        let mut next = Bench::new(Some(&b.panels.changed().unwrap()));
+        next.inside = |_| 5.0;
+        next.rest();
+        assert!((next.at().unwrap().1.height() - docked.height()).abs() < 1.0);
+        // Until its height is set by hand: then that stays, also where it is moved to.
+        let corner = b.at().unwrap().1.right_bottom() - vec2(3.0, 3.0);
+        b.run(vec![Event::PointerMoved(corner)]);
+        b.press(corner, true);
+        (1..=10).for_each(|k| b.run(vec![Event::PointerMoved(corner - vec2(0.0, 10.0 * k as f32))]));
+        b.press(corner - vec2(0.0, 100.0), false);
+        b.rest();
+        let low = b.at().unwrap().1.height();
+        assert!((high - low - 100.0).abs() < 4.0, "{high} {low}");
+        b.drag_to(pos2(500.0, 200.0));
+        b.inside = |_| 500.0;
+        b.rest();
+        assert!((b.at().unwrap().1.height() - low).abs() < 1.0, "{}", b.at().unwrap().1);
+        let next = Bench::new(Some(&b.panels.changed().unwrap()));
+        assert!((next.at().unwrap().1.height() - low).abs() < 1.0);
+    }
+
+    /// As it was kept by 0.6.3, where such a panel was a single row without what is in it.
+    #[test]
+    fn a_floating_row_that_was_kept_becomes_a_panel() {
+        let mut old = beginning().unwrap();
+        let section = old.sections.iter_mut().find(|s| s.active == Which::Pictures.instance()).unwrap();
+        section.location = SectionLocation::Floating { origin: Point { x: 800.0, y: 100.0 } };
+        (section.column, section.weight, section.size.height) = (None, 84.0, 84.0);
+        let (section, instance) = (section.clone(), old.instances.iter_mut().find(|i| i.id == Which::Pictures.instance()).unwrap());
+        let memory = &mut instance.memory;
+        (memory.location, memory.size, memory.weight) = (section.location, section.size, 84.0);
+        (memory.column, memory.column_width) = (None, None);
+        let kept = encode(&LayoutEnvelope::new(old), &registry().unwrap()).unwrap();
+        let mut b = Bench::new(Some(&serde_json::from_slice(&kept).unwrap()));
+        b.offered = &[Which::Pictures];
+        for (inside, least) in [(5.0, 70.0), (400.0, 430.0)] {
+            b.inside = if inside < 100.0 { |_| 5.0 } else { |_| 400.0 };
+            b.rest();
+            let section = b.panels.host.frame().unwrap().layout.sections[0].clone();
+            assert_eq!(section.zone, Zone::Floating);
+            assert!(section.outer.size.height > least && section.header.size.height < 40.0 && section.body.is_some(), "{section:?}");
+        }
     }
 
     #[test]

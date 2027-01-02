@@ -35,6 +35,10 @@ mod cleaning;
 mod editing;
 pub use editing::Editing;
 
+mod inspecting;
+mod reworking;
+pub use reworking::id as reworked;
+
 /// What a command works on.
 #[derive(Clone, Copy)]
 pub struct Env<'a> {
@@ -988,6 +992,114 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(editing::redo),
     },
     Command {
+        id: "mesh.smooth",
+        label: "Smooth",
+        doc: "Evens out ripples and noise on what is chosen on the mesh, or on all of it when nothing is. Larger shapes stay as they are.",
+        mark: Mark::Changes,
+        takes: reworking::smooth_takes,
+        gives: reworking::reworked,
+        run: Run::Slow(reworking::smooth),
+    },
+    Command {
+        id: "mesh.fewer",
+        label: "Fewer triangles",
+        doc: "Makes do with fewer triangles on what is chosen on the mesh, or on all of it when nothing is: few on flat places, more where it is curved.",
+        mark: Mark::Changes,
+        takes: reworking::fewer_takes,
+        gives: reworking::reworked,
+        run: Run::Slow(reworking::fewer),
+    },
+    Command {
+        id: "mesh.more",
+        label: "More triangles",
+        doc: "Divides the triangles of what is chosen on the mesh, or of all of it when nothing is, into smaller ones. The surface stays where it is.",
+        mark: Mark::Changes,
+        takes: reworking::more_takes,
+        gives: reworking::more_gives,
+        run: Run::Slow(reworking::more),
+    },
+    Command {
+        id: "mesh.flatten",
+        label: "Flatten",
+        doc: "Makes what is chosen on the mesh flat: all of it goes into the plane that fits it best.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: reworking::reworked,
+        run: Run::Slow(reworking::flatten),
+    },
+    Command {
+        id: "mesh.spikes",
+        label: "Remove spikes",
+        doc: "Takes back single points that stick out of the surface like needles, on what is chosen or on all of the mesh. Edges and corners of the object stay.",
+        mark: Mark::Changes,
+        takes: reworking::spikes_takes,
+        gives: reworking::spikes_gives,
+        run: Run::Slow(reworking::spikes),
+    },
+    Command {
+        id: "mesh.even",
+        label: "Even triangles",
+        doc: "Makes all triangles about the same size on what is chosen on the mesh, or on all of it when nothing is. The shape and its sharp edges stay.",
+        mark: Mark::Changes,
+        takes: reworking::even_takes,
+        gives: reworking::even_gives,
+        run: Run::Slow(reworking::even),
+    },
+    Command {
+        id: "mesh.thicken",
+        label: "Thicken",
+        doc: "Makes a wall of an open surface, so that it becomes a solid body: of whole pieces that are chosen, or of all of the mesh when nothing is.",
+        mark: Mark::Changes,
+        takes: reworking::thicken_takes,
+        gives: reworking::thicken_gives,
+        run: Run::Slow(reworking::thicken),
+    },
+    Command {
+        id: "mesh.hollow",
+        label: "Hollow",
+        doc: "Leaves only a wall of a closed mesh. Everything further in goes, to save material in a print.",
+        mark: Mark::Changes,
+        takes: reworking::hollow_takes,
+        gives: reworking::reworked,
+        run: Run::Slow(reworking::hollow),
+    },
+    Command {
+        id: "mesh.turn_over",
+        label: "Turn over",
+        doc: "Lets the surface face the other way, where it came out inside out: what is chosen, or all of it when nothing is.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: reworking::reworked,
+        run: Run::Slow(reworking::turn_over),
+    },
+    Command {
+        id: "mesh.brush",
+        label: "Brush",
+        doc: "Smooths, flattens or pushes the surface along a line, as a brush does. What is chosen has nothing to do with it and stays chosen.",
+        mark: Mark::Changes,
+        takes: reworking::brush_takes,
+        gives: reworking::reworked,
+        run: Run::Slow(reworking::brush),
+    },
+    Command {
+        id: "mesh.push",
+        label: "Push out or in",
+        doc: "Moves the surface out or in, everywhere by as much: what is chosen, with a slope to the rest around it, or all of the mesh when nothing is.",
+        mark: Mark::Changes,
+        takes: reworking::push_takes,
+        gives: reworking::thicken_gives,
+        run: Run::Slow(reworking::push),
+    },
+    Command {
+        id: "mesh.sharpen",
+        label: "Sharpen edges",
+        doc: "Makes a rounded edge sharp again: over the chosen strip the surfaces on both sides go on until they meet. Choose the rounding along the edge, all of it and little more.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: reworking::reworked,
+        run: Run::Slow(reworking::sharpen),
+    },
+    Command {
         id: "model.table",
         label: "Hide table",
         doc: "Leaves out the table the object stands on, and all below it, or shows it again.",
@@ -1152,6 +1264,87 @@ pub const COMMANDS: &[Command] = &[
         },
         gives: || at_least(json!({ "file": { "type": "string" }, "lines": { "type": "integer" }, "open_lines": typed("integer", "Those that do not close, where the surface has a hole"), "ready": typed("boolean", "The model shows all that was scanned and chosen") })),
         run: Run::Slow(save_section),
+    },
+    Command {
+        id: "shape.fit",
+        label: "Fit a shape",
+        doc: "Lays a plane, cylinder, sphere or cone through the scanned points at a place on the model, as far as the surface follows it, and gives its size, place and direction and how well it fits. It is kept with the scan, which itself stays as it is. A hole is a cylinder seen from inside.",
+        mark: Mark::Changes,
+        takes: inspecting::fit_takes,
+        gives: inspecting::fit_gives,
+        run: Run::Slow(inspecting::fit),
+    },
+    Command {
+        id: "shape.list",
+        label: "Fitted shapes",
+        doc: "All shapes that were fitted to this scan, measured again if the scan has changed since.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: inspecting::list_schema,
+        run: Run::Slow(inspecting::list_shapes),
+    },
+    Command {
+        id: "shape.rename",
+        label: "Rename a shape",
+        doc: "Gives a fitted shape another name, such as the one it has on a drawing.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "id": whole(1, i64::MAX, "As shape.list gives it"), "name": typed("string", "Up to 60 letters") }), &["id", "name"]),
+        gives: inspecting::fit_gives,
+        run: Run::Slow(inspecting::rename),
+    },
+    Command {
+        id: "shape.delete",
+        label: "Delete shapes",
+        doc: "Forgets fitted shapes. The scan stays as it is, so they can be fitted again.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "ids": list(whole(1, i64::MAX, ""), 1, crate::inspect::MOST, "As shape.list gives them") }), &["ids"]),
+        gives: || at_least(json!({ "left": typed("integer", "How many shapes there are still") })),
+        run: Run::Slow(inspecting::delete),
+    },
+    Command {
+        id: "dimension.add",
+        label: "Dimension",
+        doc: "Measures between fitted shapes as a drawing does: a distance or an angle between two, a diameter, or how flat, round or cylindrical one is. With a size it should have and a tolerance it says right or wrong. Kept with the scan.",
+        mark: Mark::Changes,
+        takes: inspecting::dimension_takes,
+        gives: inspecting::dimension_gives,
+        run: Run::Slow(inspecting::add_dimension),
+    },
+    Command {
+        id: "dimension.list",
+        label: "Dimensions",
+        doc: "All dimensions of this scan with what they measure now, and the shapes they belong to.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: inspecting::dimensions_schema,
+        run: Run::Slow(inspecting::list_shapes),
+    },
+    Command {
+        id: "dimension.change",
+        label: "Change a dimension",
+        doc: "Gives a dimension another name, or another size it should have and tolerance.",
+        mark: Mark::Changes,
+        takes: inspecting::change_takes,
+        gives: inspecting::dimension_gives,
+        run: Run::Slow(inspecting::change_dimension),
+    },
+    Command {
+        id: "dimension.delete",
+        label: "Delete dimensions",
+        doc: "Forgets dimensions. The shapes they were measured from stay.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "ids": list(whole(1, i64::MAX, ""), 1, crate::inspect::MOST, "As dimension.list gives them") }), &["ids"]),
+        gives: || at_least(json!({ "left": typed("integer", "How many there are still") })),
+        run: Run::Slow(inspecting::delete_dimensions),
+    },
+    Command {
+        id: "dimension.export",
+        label: "Table of dimensions",
+        doc: "Writes all dimensions and shapes of this scan into a table (CSV) that spreadsheets open. Without a path it goes into the folder exports beside the scans, under a new name.",
+        mark: Mark::Files,
+        takes: || object(json!({ "path": typed("string", "Full path on a drive of this computer, ending in csv; the folder must exist"), "overwrite": typed("boolean", "Replace the file if there is one") }), &[]),
+        gives: || at_least(json!({ "file": { "type": "string" }, "dimensions": typed("integer", "How many are in it") })),
+        run: Run::Slow(inspecting::save_table),
     },
     Command {
         id: "model.stickers",
@@ -1563,6 +1756,7 @@ fn state_schema() -> Value {
             "adding": { "type": ["object", "null"], "description": "Another scan is being added in the window, which asks the person how the two fit. Null otherwise" },
             "mesh": { "type": ["object", "null"], "description": "The mesh last made: whether it is current and shown, and how far the scanned points are from it" },
             "edit": { "type": ["object", "null"], "description": "What is chosen on the mesh, and how many edits of it hold and were taken back; long: an edit that takes a while, and the share done. Null while there is no current mesh" },
+            "inspect": { "type": ["object", "null"], "description": "The shapes fitted to the scan and the dimensions between them, as shape.list gives them; current: false when the scan has changed since, until shape.list measures them again. Null while there are none" },
             "compare": { "type": ["object", "null"], "description": "The reference the scan is compared with: whether that is of the scan as it is now, whether it is sure how it lies and if not why, the ways there are, and the result. Null while nothing is compared" },
         })),
     }))
@@ -2525,7 +2719,7 @@ impl Command {
             // Switching something off never waits for anybody.
             (_, "scanner.color_light") => Some("when on is true"),
             (Mark::Lights | Mark::Overwrites, _) => Some("always"),
-            (_, "model.export" | "model.save_section" | "tags.sheet" | "calibration.sheet") => Some("when overwrite is true"),
+            (_, "model.export" | "model.save_section" | "dimension.export" | "tags.sheet" | "calibration.sheet") => Some("when overwrite is true"),
             (_, "model.uncut") => Some("when all is true"),
             (_, "calibration.use") => Some("unless which is factory"),
             (_, "model.mesh") => Some("when lose_edits is true"),
@@ -2754,6 +2948,15 @@ mod tests {
             ("model.measure", json!({ "points": [[100, 100, 10], [130, 140, 10]] }), vec![json!({ "points": [[0, 0, 0]] }), json!({ "points": [[0, 0], [1, 1]] })]),
             ("model.section", json!({ "axis": "z", "at_mm": 10, "outline": true }), vec![json!({ "axis": "z" }), json!({ "axis": "up", "at_mm": 1 }), json!({ "axis": "x", "at_mm": "1" })]),
             ("model.save_section", json!({ "axis": "x", "at_mm": 110 }), vec![json!({ "axis": "x" }), json!({ "axis": "x", "at_mm": 110, "path": "a.dxf" })]),
+            ("shape.fit", json!({ "kind": "plane", "points": [[120, 120, 10]] }), vec![json!({}), json!({ "kind": "cube", "points": [[0, 0, 0]] }), json!({ "kind": "plane" }), json!({ "kind": "plane", "points": [[120, 120, 10]], "grow": false }), json!({ "kind": "plane", "points": [[120, 120, 10]], "name": " " })]),
+            ("shape.list", json!({}), vec![json!({ "x": 1 })]),
+            ("shape.rename", json!({ "id": 1, "name": "Top" }), vec![json!({ "id": 1 }), json!({ "id": 1, "name": "" })]),
+            ("dimension.add", json!({ "what": "flatness", "of": [1], "plus": 0.1 }), vec![json!({ "what": "flatness" }), json!({ "what": "weight", "of": [1] }), json!({ "what": "flatness", "of": [] }), json!({ "what": "flatness", "of": [1], "plus": -1 })]),
+            ("dimension.list", json!({}), vec![json!({ "x": 1 })]),
+            ("dimension.change", json!({ "id": 2, "name": "Top" }), vec![json!({}), json!({ "id": 2, "name": " " })]),
+            ("dimension.export", json!({}), vec![json!({ "path": "a.csv" }), json!({ "path": folder.join("a.txt") })]),
+            ("dimension.delete", json!({ "ids": [2] }), vec![json!({}), json!({ "ids": [] })]),
+            ("shape.delete", json!({ "ids": [1] }), vec![json!({}), json!({ "ids": [] })]),
             ("model.picture", json!({ "from": "top", "show": "seen", "size": [200, 200] }), vec![json!({ "from": "inside" }), json!({ "size": [1, 1] }), json!({ "width_mm": 0 })]),
             ("camera.picture", json!({ "camera": "depth" }), vec![json!({}), json!({ "camera": "front" })]),
             ("model.export", json!({ "format": "stl" }), vec![json!({}), json!({ "format": "exe" }), json!({ "format": "ply", "photos": true })]),
@@ -2785,6 +2988,7 @@ mod tests {
             ("scan.pause", json!({}), vec![json!({ "x": 1 })]),
             ("scanner.stop", json!({}), vec![json!({ "x": 1 })]),
             ("model.mesh", json!({ "detail_mm": 0.5, "holes": "all", "smooth": "off", "triangles": null, "within_mm": 0.05, "closed": true }), vec![json!({ "detail_mm": 9 }), json!({ "holes": "some" }), json!({ "smooth": "more" }), json!({ "triangles": 5 }), json!({ "within_mm": 0 }), json!({ "closed": 1 }), json!({ "shine": 1 })]),
+            ("mesh.hollow", json!({ "mm": 1 }), vec![json!({}), json!({ "mm": 0 })]),
             ("mesh.select", json!({ "by": "near", "points": [[0, 50, 55]], "radius_mm": 8 }), vec![json!({}), json!({ "by": "colour" })]),
             ("mesh.change_selection", json!({ "to": "grow", "mm": 2 }), vec![json!({}), json!({ "to": "turn" }), json!({ "to": "clear", "mm": 2 })]),
             ("mesh.delete", json!({}), vec![json!({ "x": 1 })]),
@@ -2794,6 +2998,17 @@ mod tests {
             ("mesh.repair", json!({ "what": "all", "most_mm": 90 }), vec![json!({}), json!({ "ids": [] }), json!({ "ids": [1], "what": "all" })]),
             ("mesh.erase", json!({ "follow": "slope" }), vec![json!({ "follow": "me" })]),
             ("mesh.stray", json!({ "triangles": 100 }), vec![json!({}), json!({ "mm": 0 })]),
+            ("mesh.smooth", json!({ "mm": 2, "keep_edges": false }), vec![json!({ "mm": 0 }), json!({ "keep_edges": 1 })]),
+            ("mesh.fewer", json!({ "keep_percent": 80 }), vec![json!({ "keep_percent": 100 }), json!({ "triangles": 50, "within_mm": 1 })]),
+            ("mesh.more", json!({}), vec![json!({ "mm": 0 })]),
+            ("mesh.flatten", json!({}), vec![json!({ "mm": 1 })]),
+            ("mesh.spikes", json!({}), vec![json!({ "mm": 0 })]),
+            ("mesh.even", json!({ "mm": 1 }), vec![json!({ "mm": 0 })]),
+            ("mesh.brush", json!({ "does": "smooth", "points": [[0, 45, 55]], "radius_mm": 8 }), vec![json!({ "does": "smooth", "radius_mm": 8 }), json!({ "does": "push", "points": [[0, 45, 55]], "radius_mm": 8 }), json!({ "does": "paint", "points": [[0, 45, 55]], "radius_mm": 8 })]),
+            ("mesh.push", json!({ "mm": 0.2 }), vec![json!({}), json!({ "mm": 1000 })]),
+            ("mesh.sharpen", json!({}), vec![json!({ "mm": 1 })]),
+            ("mesh.turn_over", json!({}), vec![json!({ "mm": 1 })]),
+            ("mesh.thicken", json!({ "mm": 1 }), vec![json!({}), json!({ "mm": 0 })]),
             ("mesh.undo", json!({ "steps": 2 }), vec![json!({ "steps": 0 })]),
             ("mesh.redo", json!({ "all": true }), vec![json!({ "all": 1 })]),
             ("compare.result", json!({ "within_mm": 0.3 }), vec![json!({ "within_mm": 0 }), json!({ "within_mm": 11 })]),
@@ -3002,6 +3217,9 @@ mod tests {
             if matches!(id, "scan.open" | "scan.join" | "scan.place" | "scan.delete" | "exstar.open" | "exstar.show") {
                 rig.shared.lock().joining.tasks.clear();
             }
+            if id == "mesh.hollow" {
+                editing::tests::with_ball(&rig);
+            }
             if id == "model.stray" {
                 // Nobody here builds the model anew after the cuts before.
                 let mut s = rig.shared.lock();
@@ -3012,6 +3230,13 @@ mod tests {
             }
             if id == "mesh.select" {
                 editing::tests::with_mesh(&rig);
+            }
+            // These work on a place that was chosen, and the next on all of it.
+            if matches!(id, "mesh.flatten" | "mesh.sharpen") {
+                rig.run("mesh.select", json!({ "by": "box", "low_mm": [-8, 45, 0], "high_mm": [-2, 55, 100] }), false).unwrap();
+            }
+            if matches!(id, "mesh.spikes" | "mesh.turn_over") {
+                rig.run("mesh.change_selection", json!({ "to": "clear" }), false).unwrap();
             }
             if id == "scan.advice" {
                 let mut s = rig.shared.lock();
@@ -3257,7 +3482,7 @@ mod tests {
         let of = |mark: Mark| COMMANDS.iter().filter(|c| c.mark == mark).map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(of(Mark::Lights), ["scanner.start", "scanner.color_light", "scan.start", "calibration.check", "calibration.guide"]);
         assert_eq!(of(Mark::Overwrites), ["scan.delete", "project.delete", "scan.back", "scan.refine"]);
-        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "model.export", "model.to_solidcraft", "compare.report", "calibration.sheet", "tags.sheet"]);
+        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "dimension.export", "model.export", "model.to_solidcraft", "compare.report", "calibration.sheet", "tags.sheet"]);
         let rig = Rig::new("marks");
         rig.shared.lock().joining.frames = 50;
         let file = rig.folder.join("a.ply");

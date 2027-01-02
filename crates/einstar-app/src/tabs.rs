@@ -20,7 +20,7 @@ pub struct Place {
 pub const PLACES: [Place; 3] = [
     Place { id: "scanning", name: "Scanning", icon: "scan", about: "Capture the object with the scanner", tabs: &[("scan", "Scan"), ("setup", "Setup"), ("view", "View")], ramp: AccentRamp::Main },
     Place { id: "processing", name: "Processing", icon: "mesh", about: "From the points to a finished mesh", tabs: &[("points", "Points"), ("mesh", "Mesh"), ("edit", "Edit"), ("view", "View")], ramp: AccentRamp::Surface },
-    Place { id: "inspection", name: "Inspection", icon: "measure", about: "Look at the result, measure it and compare it with a model", tabs: &[("measure", "Measure"), ("compare", "Compare"), ("view", "View")], ramp: AccentRamp::Render },
+    Place { id: "inspection", name: "Inspection", icon: "measure", about: "Look at the result, measure it and compare it with a model", tabs: &[("measure", "Measure"), ("features", "Features"), ("compare", "Compare"), ("view", "View")], ramp: AccentRamp::Render },
 ];
 
 /// Which tab is open in each workspace.

@@ -337,13 +337,32 @@ impl Work {
         }
         self.history.hold(count).map_err(|e| format!("this could not be saved with the scan: {e}"))?;
         if count < now {
+            // Where corners only moved, what is chosen stays.
+            let chosen = self.all_chosen();
             (count..now).rev().for_each(|n| self.swap(n, false));
-            let back: Vec<u32> = self.history.edits[count].gone.clone();
+            let only_moved = self.history.edits[count..now].iter().all(|e| e.gone.is_empty() && e.triangles.is_empty());
+            let back: Vec<u32> = if only_moved { chosen } else {
+                // What the first of them took away, but for what a later one had put there.
+                let first = self.history.edits[count..now].iter().map(|e| &e.gone).find(|g| !g.is_empty());
+                // Where things only came, what was chosen of the rest stays.
+                first.unwrap_or(&chosen).iter().copied().filter(|&n| self.gone.get(n as usize) == Some(&false)).collect()
+            };
+            // All of it was worked on when nothing was chosen.
+            let back = if back.len() == self.live && self.history.edits[count..now].iter().any(|e| !e.gone.is_empty()) { Vec::new() } else { back };
             self.renew();
             self.take(&back, How::Replace);
         } else {
+            let mut chosen = self.all_chosen();
             (now..count).for_each(|n| self.swap(n, true));
+            let edits = &self.history.edits[now..count];
+            if !edits.iter().all(|e| e.gone.is_empty() && e.triangles.is_empty()) {
+                // What it was done to was chosen, and now what came of it is.
+                let same = !chosen.is_empty() && edits[0].gone == chosen;
+                let new = edits[edits.len() - 1].triangles.len();
+                chosen = if edits.iter().all(|e| e.gone.is_empty()) { chosen } else if same { (self.triangles.len() - new..self.triangles.len()).map(|n| n as u32).filter(|&n| !self.gone[n as usize]).collect() } else { Vec::new() };
+            }
             self.renew();
+            self.take(&chosen, How::Replace);
         }
         Ok(())
     }

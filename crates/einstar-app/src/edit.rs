@@ -228,7 +228,24 @@ pub struct Tools {
     /// How wide a bridge is, and where it begins.
     wide: f64,
     pub begun: Option<V3>,
+    pub rework: crate::rework::Rework,
+    /// What the brush does, as in `BRUSH`, and how far it pushes.
+    pub brush: usize,
+    push: f64,
+    /// Where it went in this stroke, when it does more than choose.
+    went: Vec<Vec<V3>>,
+    /// What the brush did when it was put down, until it is lifted.
+    down: Option<usize>,
+    /// What an area ends at, as in `AREA`, and the numbers for the last two.
+    area: usize,
+    bend: f64,
+    colour: f64,
 }
+
+/// What the brush does: the program's name and ours.
+const BRUSH: [(&str, &str); 4] = [("choose", "Choose"), ("smooth", "Smooth"), ("flatten", "Flatten"), ("push", "Push")];
+/// How far an area goes.
+const AREA: [(&str, &str); 3] = [("flat", "Flat"), ("smooth", "To an edge"), ("color", "One colour")];
 
 /// How new surface goes: the program's name and ours.
 const FOLLOW: [(&str, &str); 3] = [("curve", "Curve"), ("slope", "Slope"), ("flat", "Flat")];
@@ -262,7 +279,7 @@ impl Tools {
                 }
             }
         });
-        Tools { tool: Tool::Brush, radius: 5.0, through: false, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, asked: 0.0, follow: 0, most: 100.0, wide: 3.0, begun: None }
+        Tools { tool: Tool::Brush, radius: 5.0, through: false, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, asked: 0.0, follow: 0, most: 100.0, wide: 3.0, begun: None, rework: Default::default(), brush: 0, push: 0.5, went: Vec::new(), down: None, area: 0, bend: 8.0, colour: 10.0 }
     }
 
     /// Marks small pieces of the points no longer.
@@ -289,6 +306,7 @@ impl Tools {
             Press::Repair => self.ask("/edit/repair", json!({ "what": "all", "most_mm": self.most, "follow": self.way() }), 0),
             Press::Undo => self.ask("/edit/undo", json!({}), 0),
             Press::Redo => self.ask("/edit/redo", json!({}), 0),
+            Press::Rework((path, body)) => self.ask(path, body, 0),
         }
     }
 
@@ -306,14 +324,48 @@ impl Tools {
     pub fn paint(&mut self, went: &[Option<V3>], begins: bool, away: bool) {
         if begins {
             (self.strokes, self.last) = (self.strokes + 1, None);
+            self.went.clear();
+            self.down = Some(self.brush);
         }
         let how = if away { "remove" } else { "add" };
         for line in lines(self.last, went, self.radius) {
+            if self.down.is_some_and(|does| does > 0) {
+                match self.went.last_mut().filter(|w| w.last() == line.first()) {
+                    Some(w) => w.extend(&line[1..]),
+                    None => self.went.push(line),
+                }
+                continue;
+            }
             self.ask("/edit/select", json!({ "by": "near", "how": how, "points": line, "radius_mm": self.radius, "through": self.through }), self.strokes);
         }
         if let Some(last) = went.last() {
             self.last = *last;
         }
+    }
+
+    /// The brush was lifted: what it went over is worked on as one edit.
+    pub fn brushed(&mut self, away: bool) {
+        let (went, does) = (std::mem::take(&mut self.went), self.down.take());
+        let Some(does) = does.filter(|d| *d > 0 && !went.is_empty()) else { return };
+        // Closer together than it takes to go along, and only as many as one message may hold.
+        let mut step = self.radius / 8.0;
+        let mut lines: Vec<Vec<V3>> = went.iter().map(|l| thinned(l, step)).collect();
+        while lines.iter().map(Vec::len).sum::<usize>() > 4000 && step < self.radius {
+            step *= 1.5;
+            lines = went.iter().map(|l| thinned(l, step)).collect();
+        }
+        lines.truncate(1000);
+        let mut body = json!({ "does": BRUSH[does.min(3)].0, "lines": lines, "radius_mm": self.radius });
+        if does == 3 {
+            body["mm"] = json!(if away { -self.push } else { self.push });
+        }
+        self.ask("/edit/brush", body, 0);
+    }
+
+    /// The brush was put away before it was lifted, or there is another mesh now.
+    pub fn forget(&mut self) {
+        (self.down, self.last) = (None, None);
+        self.went.clear();
     }
 
     pub fn round(&self, outline: &Outline, version: Option<u64>, away: bool) {
@@ -330,9 +382,13 @@ impl Tools {
             }
             return;
         }
-        let mut body = json!({ "by": if self.tool == Tool::Piece { "piece" } else { "flat" }, "how": if away { "remove" } else { "add" }, "points": [at] });
+        let mut body = json!({ "by": if self.tool == Tool::Piece { "piece" } else { AREA[self.area.min(2)].0 }, "how": if away { "remove" } else { "add" }, "points": [at] });
         if self.tool == Tool::Area {
-            body["degrees"] = json!(self.degrees);
+            match self.area {
+                0 => body["degrees"] = json!(self.degrees),
+                1 => body["degrees"] = json!(self.bend),
+                _ => body["tolerance"] = json!(self.colour),
+            }
         }
         self.ask("/edit/select", body, 0);
     }
@@ -340,6 +396,17 @@ impl Tools {
     pub fn wider(&mut self, by: f64) {
         self.radius = ((self.radius * by * 10.0).round() / 10.0).clamp(0.2, 200.0);
     }
+}
+
+/// Leaves out points closer than this to the one before, and never the last.
+fn thinned(line: &[V3], step: f64) -> Vec<V3> {
+    let mut all: Vec<V3> = Vec::new();
+    for (i, p) in line.iter().enumerate() {
+        if i + 1 == line.len() || all.last().is_none_or(|l| length(add(*p, *l, -1.0)) >= step) {
+            all.push(*p);
+        }
+    }
+    all
 }
 
 /// The lines that were painted: it goes on from the last point, and ends where there was nothing
@@ -371,10 +438,12 @@ pub enum Press {
     Repair,
     Undo,
     Redo,
+    /// One of the tools in `rework`.
+    Rework(crate::rework::Ask),
 }
 
 /// Two buttons beside each other: id, label, whether it can be pressed, its kind and its tip.
-fn pair(ui: &mut Ui, both: [(&str, &str, bool, Button, &str); 2]) -> Option<usize> {
+pub fn pair(ui: &mut Ui, both: [(&str, &str, bool, Button, &str); 2]) -> Option<usize> {
     let gap = Tokens::get().space_6;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
     let wide = (rect.width() - gap) / 2.0;
@@ -405,23 +474,37 @@ pub fn panel(ui: &mut Ui, tools: &mut Tools, edit: &Edit, tool: &mut Option<Tool
         (tools.tool, *tool) = (x.0, Some(x.0));
     }
     ui_kit::status_line(ui, match tools.tool {
+        Tool::Brush if tools.brush == 3 => "Paint over the mesh. It moves out when you let go, or in while you hold Ctrl.",
+        Tool::Brush if tools.brush > 0 => "Paint over the mesh. It changes when you let go.",
         Tool::Brush => "Paint over the mesh. Hold Ctrl to take away from what is chosen.",
         Tool::Lasso => "Draw around what you want. Hold Ctrl to take it away from what is chosen.",
+        Tool::Area if tools.area == 1 => "Press a place to choose all up to where the surface turns sharply. Hold Ctrl to take it away.",
+        Tool::Area if tools.area == 2 => "Press a place to choose what has its colour. Hold Ctrl to take it away.",
         Tool::Area => "Press a flat place to choose all of it. Hold Ctrl to take it away.",
         _ => "Press a loose piece to choose all of it. Hold Ctrl to take it away.",
     }, StatusTone::Dim);
     match tools.tool {
         Tool::Brush => {
+            ui_kit::row(ui, "It does", |ui| ui_kit::segmented(ui, &mut tools.brush, &BRUSH.map(|b| b.1), Segments::default()));
+            if tools.brush == 3 {
+                let tip = "How far the surface moves in the middle of the brush. Its edge stays";
+                ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Push by", |ui| ui_kit::number_field(ui, &mut tools.push, 0.05..=50.0, 0.1, " mm")));
+            }
             let tip = "How far the brush reaches around the pointer. The keys [ and ] change it too";
             ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Radius", |ui| ui_kit::number_field(ui, &mut tools.radius, 0.2..=200.0, 0.5, " mm")));
         }
         Tool::Area => {
-            let tip = "How much the surface may turn away from the place you press";
-            ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Up to", |ui| ui_kit::number_field(ui, &mut tools.degrees, 1.0..=90.0, 1.0, "°")));
+            ui_kit::row(ui, "What is", |ui| ui_kit::segmented(ui, &mut tools.area, &AREA.map(|a| a.1), Segments::default()));
+            let (tip, of, most, unit) = match tools.area {
+                0 => ("How much the surface may turn away from the place you press", &mut tools.degrees, 90.0, "°"),
+                1 => ("It ends where the surface turns by more than this from one triangle to the next", &mut tools.bend, 90.0, "°"),
+                _ => ("How much the colour may differ from the place you press", &mut tools.colour, 100.0, " %"),
+            };
+            ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Up to", |ui| ui_kit::number_field(ui, of, 1.0..=most, 1.0, unit)));
         }
         _ => {}
     }
-    if matches!(tools.tool, Tool::Brush | Tool::Lasso) {
+    if tools.tool == Tool::Lasso || tools.tool == Tool::Brush && tools.brush == 0 {
         ui_kit::checkbox(ui, "Right through", &mut tools.through).backing_on_hover_text("Also what is behind. Otherwise only what you see");
     }
     ui.add_space(t.space_6);
@@ -450,6 +533,10 @@ pub fn panel(ui: &mut Ui, tools: &mut Tools, edit: &Edit, tool: &mut Option<Tool
         }
     });
     ui_kit::row(ui, "Small is under", |ui| ui_kit::number_field(ui, &mut tools.small, 0.1..=1000.0, 0.5, " mm"));
+    ui.add_space(t.space_6);
+    if let Some(ask) = tools.rework.panel(ui, edit) {
+        press = Some(Press::Rework(ask));
+    }
     ui.add_space(t.space_6);
     ui_kit::section_heading(ui, "Repair");
     let tip = "Where a hole is closed: on with the curve of the surface around it, on with its slope, or straight across";
@@ -637,5 +724,13 @@ mod tests {
         assert!(!first.join(&mut ask(1, 7, 9)) && !first.join(&mut ask(2, 5, 6)));
         assert!(!ask(0, 0, 1).join(&mut ask(0, 1, 2)) && !first.join(&mut ask(1, 5, 3000)));
         assert_eq!(first.body["points"].as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn a_stroke_keeps_its_ends_when_it_is_thinned() {
+        let line: Vec<V3> = (0..=20).map(|i| [f64::from(i) * 0.1, 0.0, 0.0]).collect();
+        let thin = thinned(&line, 0.95);
+        assert!(thin.len() == 3 && thin[0] == line[0] && thin[2] == line[20], "{thin:?}");
+        assert_eq!(thinned(&line[..1], 1.0), line[..1]);
     }
 }

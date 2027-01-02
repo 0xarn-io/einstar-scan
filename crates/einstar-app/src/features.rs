@@ -1,0 +1,552 @@
+//! The card of what is measured like on a drawing: shapes laid through the scan where one
+//! pressed it, and dimensions between them. Both are kept by the program, with the scan.
+
+use std::f64::consts::TAU;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Sense, Shape as Drawn, Stroke, StrokeKind, Ui};
+use serde_json::{json, Value};
+use solidcraft_theme::Tokens;
+use solidcraft_ui_kit::{self as ui_kit, BackingTooltipExt as _, Button, Segments, StatusTone};
+
+use crate::camera::{add, cross, dot, length, V3};
+use crate::view::View;
+use crate::window::list_row;
+use crate::Host;
+
+/// What can be laid through the scan: the program's name, ours, and where to press for it.
+pub const KINDS: [(&str, &str, &str); 4] = [
+    ("plane", "Plane", "Press a flat face of the model."),
+    ("cylinder", "Cylinder", "Press the wall of a hole, or a round post."),
+    ("sphere", "Sphere", "Press a ball, or a hollow like one."),
+    ("cone", "Cone", "Press a cone, or a hole that narrows."),
+];
+/// Once round a ring, in so many steps.
+const ROUND: usize = 48;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Shape {
+    id: u64,
+    name: String,
+    kind: usize,
+    /// Why it is not found any more, and then nothing else is known.
+    lost: Option<String>,
+    at: V3,
+    /// Square to a plane, or along an axis.
+    way: V3,
+    along: V3,
+    size: [f64; 2],
+    diameter: f64,
+    tip: Option<V3>,
+    hollow: bool,
+    points: u64,
+    scatter: f64,
+    sure: f64,
+    seen: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Dimension {
+    id: u64,
+    name: String,
+    what: String,
+    unit: &'static str,
+    of: Vec<u64>,
+    lost: Option<String>,
+    value: f64,
+    sure: f64,
+    ends: [V3; 2],
+    /// What it should be, and how far it may be off below and above.
+    wanted: Option<(f64, [f64; 2])>,
+    verdict: String,
+}
+
+/// What the program has measured on this scan.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Inspect {
+    /// Nothing changed on the scan since.
+    current: bool,
+    shapes: Vec<Shape>,
+    dimensions: Vec<Dimension>,
+}
+
+fn place(v: &Value) -> Option<V3> {
+    v.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<_>>>()?.try_into().ok()
+}
+
+impl Inspect {
+    pub fn read(v: &Value) -> Option<Self> {
+        v.is_object().then(|| {
+            let all = |k: &str| v[k].as_array().into_iter().flatten();
+            Inspect { current: v["current"] == true, shapes: all("shapes").filter_map(Shape::read).collect(), dimensions: all("dimensions").filter_map(Dimension::read).collect() }
+        })
+    }
+
+    pub fn some(&self) -> bool {
+        !self.shapes.is_empty()
+    }
+
+    fn shape(&self, id: u64) -> Option<&Shape> {
+        self.shapes.iter().find(|s| s.id == id)
+    }
+}
+
+impl Shape {
+    fn read(v: &Value) -> Option<Self> {
+        let number = |k: &str| v[k].as_f64().unwrap_or(0.0);
+        let lost = v["lost"].as_str().map(str::to_string);
+        // One that is lost is nowhere.
+        let at = |k: &str| place(&v[k]).or(lost.as_ref().map(|_| [0.0; 3]));
+        let kind = KINDS.iter().position(|k| v["kind"] == k.0)?;
+        let flat = kind == 0;
+        Some(Shape {
+            id: v["id"].as_u64()?,
+            name: v["name"].as_str()?.into(),
+            kind,
+            at: at("at")?,
+            way: place(&v[if flat { "facing" } else { "axis" }]).unwrap_or([0.0, 0.0, 1.0]),
+            along: place(&v["along"]).unwrap_or([1.0, 0.0, 0.0]),
+            size: if flat { [0, 1].map(|k| v["size_mm"][k].as_f64().unwrap_or(0.0)) } else { [number("length_mm"); 2] },
+            diameter: number("diameter_mm"),
+            tip: place(&v["tip"]),
+            hollow: v["hollow"] == true,
+            points: v["points"].as_u64().unwrap_or(0),
+            scatter: number("scatter_mm"),
+            sure: number("give_or_take_mm"),
+            seen: v["seen_degrees"].as_f64(),
+            lost,
+        })
+    }
+
+    /// Its size, as it stands at the end of its row.
+    fn said(&self) -> String {
+        match self.kind {
+            _ if self.lost.is_some() => "not found".into(),
+            0 => format!("{:.0} × {:.0} mm", self.size[0], self.size[1]),
+            _ => format!("Ø {:.2} mm", self.diameter),
+        }
+    }
+
+    fn about(&self) -> String {
+        if let Some(why) = &self.lost {
+            return why.clone();
+        }
+        let hole = if self.hollow { "Hole, " } else { "" };
+        // A diameter from a narrow strip of the wall says little.
+        let seen = self.seen.filter(|s| *s < 180.0).map_or(String::new(), |s| format!(", only {s:.0}° of it seen"));
+        let sure = if self.kind == 0 { String::new() } else { format!("±{:.2} mm, ", self.sure) };
+        format!("{hole}{sure}points scatter {:.2} mm{seen}", self.scatter)
+    }
+
+    /// What can be measured of it alone: the program's word and ours.
+    fn measures(&self) -> &'static [(&'static str, &'static str)] {
+        match self.kind {
+            0 => &[("flatness", "Flatness")],
+            1 => &[("diameter", "Diameter"), ("roundness", "Roundness"), ("cylindricity", "Cylinder form")],
+            2 => &[("diameter", "Diameter")],
+            _ => &[("diameter", "Diameter"), ("angle", "Angle"), ("roundness", "Roundness")],
+        }
+    }
+
+    /// The lines it is drawn with, and where its name goes.
+    fn lines(&self, view: &View) -> (Vec<Vec<V3>>, V3) {
+        let go = |from: V3, u: V3, a: f64, v: V3, b: f64| add(add(from, u, a), v, b);
+        if self.kind == 0 {
+            let (u, v) = (self.along, cross(self.way, self.along));
+            let [a, b] = self.size.map(|s| s / 2.0);
+            return (vec![[(-a, -b), (a, -b), (a, b), (-a, b), (-a, -b)].map(|(x, y)| go(self.at, u, x, v, y)).to_vec()], self.at);
+        }
+        let ring = |middle: V3, u: V3, v: V3, r: f64| (0..=ROUND).map(|k| (k as f64 / ROUND as f64 * TAU).sin_cos()).map(|(s, c)| go(middle, u, c * r, v, s * r)).collect::<Vec<_>>();
+        let axes = view.camera.axes();
+        if self.kind == 2 {
+            // As one sees a ball.
+            let r = self.diameter / 2.0;
+            return (vec![ring(self.at, axes.right, axes.up, r)], self.at);
+        }
+        let side = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].into_iter().map(|a| cross(self.way, a)).max_by(|a, b| length(*a).total_cmp(&length(*b))).unwrap_or([1.0, 0.0, 0.0]);
+        let u = side.map(|k| k / length(side).max(1e-9));
+        let v = cross(self.way, u);
+        let half = self.size[0] / 2.0;
+        // How wide a cone is goes with how far it is from its tip.
+        let wide = |far: f64| match self.tip.map(|t| dot(add(t, self.at, -1.0), self.way)) {
+            Some(tip) if tip.abs() > 1e-6 => self.diameter / 2.0 * ((tip - far) / tip).max(0.0),
+            _ => self.diameter / 2.0,
+        };
+        let ends = [-half, half].map(|far| (add(self.at, self.way, far), wide(far)));
+        let mut lines: Vec<Vec<V3>> = ends.iter().map(|(middle, r)| ring(*middle, u, v, *r)).collect();
+        // The axis stands out a little.
+        lines.push([-half - 3.0, half + 3.0].map(|far| add(self.at, self.way, far)).to_vec());
+        (lines, self.at)
+    }
+}
+
+impl Dimension {
+    fn read(v: &Value) -> Option<Self> {
+        let number = |k: &str| v[k].as_f64().unwrap_or(0.0);
+        let lost = v["lost"].as_str().map(str::to_string);
+        Some(Dimension {
+            id: v["id"].as_u64()?,
+            name: v["name"].as_str()?.into(),
+            what: v["what"].as_str()?.into(),
+            unit: if v["unit"] == "degrees" { "°" } else { " mm" },
+            of: v["of"].as_array()?.iter().filter_map(Value::as_u64).collect(),
+            value: number("value"),
+            sure: number("give_or_take"),
+            ends: [0, 1].map(|k| place(&v["ends"][k]).unwrap_or([0.0; 3])),
+            wanted: v["nominal"].as_f64().map(|n| (n, [0, 1].map(|k| v["limits"][k].as_f64().unwrap_or(0.0)))),
+            verdict: v["verdict"].as_str().unwrap_or_default().into(),
+            lost,
+        })
+    }
+
+    fn said(&self) -> String {
+        if self.lost.is_some() { "not found".into() } else { format!("{:.2}{}", self.value, self.unit) }
+    }
+
+    fn about(&self) -> String {
+        if let Some(why) = &self.lost {
+            return why.clone();
+        }
+        let word = match self.verdict.as_str() {
+            "right" => "Within the tolerance",
+            "wrong" => "Out of the tolerance",
+            "" => return format!("±{:.2}{}", self.sure, self.unit),
+            _ => "Too close to the limit to tell",
+        };
+        match self.wanted {
+            Some((n, [low, high])) if n == 0.0 && low == 0.0 => format!("{word}: up to {high:.2}"),
+            Some((n, [low, high])) => format!("{word}: {n:.2} {high:+.2} {low:+.2}"),
+            None => word.into(),
+        }
+    }
+
+    fn color(&self, t: &Tokens) -> Option<Color32> {
+        match self.verdict.as_str() {
+            _ if self.lost.is_some() => Some(t.warning),
+            "right" => Some(t.form_success),
+            "wrong" => Some(t.error),
+            "" => None,
+            _ => Some(t.warning),
+        }
+    }
+}
+
+/// A number as somebody types it, also with a comma.
+fn typed(text: &str) -> Result<Option<f64>, ()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite()).map(Some).ok_or(())
+}
+
+/// The card, and the way to the program, which the window must not wait for.
+pub struct Features {
+    /// Which kind the next press on the model is for.
+    pub kind: usize,
+    /// Up to two shapes, in the order they were pressed, or a dimension.
+    chosen: Vec<u64>,
+    dimension: Option<u64>,
+    what: usize,
+    /// The size it should have, and the tolerance up and down, as typed.
+    typed: [String; 3],
+    /// How many things the program still has to do, and the last shape there is.
+    waits: usize,
+    newest: u64,
+    /// A shape was asked for here, and is to be chosen when it comes.
+    pick: bool,
+    /// The model it was asked for last to measure everything again on.
+    again: Option<u64>,
+    out: Sender<(&'static str, Value)>,
+    back: Receiver<Result<(), String>>,
+}
+
+impl Features {
+    pub fn new(host: Arc<dyn Host>, ctx: egui::Context) -> Self {
+        let (out, asked) = channel::<(&'static str, Value)>();
+        let (told, back) = channel();
+        std::thread::spawn(move || {
+            while let Ok((path, body)) = asked.recv() {
+                // If the program fails there, the card goes on working.
+                let sent = catch_unwind(AssertUnwindSafe(|| host.send(path, "", body.to_string().as_bytes())));
+                if told.send(sent.unwrap_or_else(|_| Err("Something went wrong in the program. The scan is as it was".into()))).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        });
+        Features { kind: 0, chosen: Vec::new(), dimension: None, what: 0, typed: Default::default(), waits: 0, newest: 0, pick: false, again: None, out, back }
+    }
+
+    /// Another scan: what was chosen is not in it.
+    pub fn forget(&mut self) {
+        (self.chosen, self.dimension, self.pick, self.again) = (Vec::new(), None, false, None);
+    }
+
+    fn ask(&mut self, path: &'static str, body: Value) {
+        self.waits += 1;
+        let _unused = self.out.send((path, body));
+    }
+
+    /// The model was pressed.
+    pub fn press(&mut self, at: V3) {
+        self.pick = true;
+        self.ask("/shape/fit", json!({ "kind": KINDS[self.kind].0, "points": [at] }));
+    }
+
+    /// Takes what the program answered. Returns why something did not work. `version`: of the
+    /// model that is shown, while it can be measured.
+    pub fn follow(&mut self, now: &Inspect, version: Option<u64>) -> Option<String> {
+        let mut why = None;
+        while let Ok(answer) = self.back.try_recv() {
+            self.waits = self.waits.saturating_sub(1);
+            why = answer.err().or(why);
+        }
+        self.chosen.retain(|id| now.shape(*id).is_some());
+        self.dimension = self.dimension.filter(|id| now.dimensions.iter().any(|d| d.id == *id));
+        // A new shape is what one goes on with: two in a row are what a distance is between.
+        let newest = now.shapes.iter().map(|s| s.id).max().unwrap_or(0);
+        if newest > self.newest && self.pick {
+            self.choose(newest);
+            self.pick = self.waits > 0;
+        }
+        self.newest = newest;
+        if let Some(version) = version {
+            if !now.current && now.some() && self.again != Some(version) {
+                self.ask("/shape/list", json!({}));
+            }
+            self.again = Some(version);
+        }
+        why
+    }
+
+    #[cfg(test)]
+    pub fn chosen(&self) -> &[u64] {
+        &self.chosen
+    }
+
+    fn choose(&mut self, id: u64) {
+        self.dimension = None;
+        if let Some(at) = self.chosen.iter().position(|c| *c == id) {
+            self.chosen.remove(at);
+        } else {
+            self.chosen.push(id);
+            if self.chosen.len() > 2 {
+                self.chosen.remove(0);
+            }
+        }
+        self.what = 0;
+    }
+
+    /// Shows the card. `in_hand`: a press on the model lays a shape through it.
+    pub fn panel(&mut self, ui: &mut Ui, now: &Inspect, in_hand: bool) {
+        let t = Tokens::get();
+        let (text, tone) = match () {
+            () if self.waits > 0 => ("Measuring…", StatusTone::Dim),
+            () if in_hand => (KINDS[self.kind].2, StatusTone::Dim),
+            () => ("Press Plane, Cylinder, Sphere or Cone above, then the model there.", StatusTone::Dim),
+        };
+        ui_kit::status_line(ui, text, tone);
+        if !now.some() {
+            return;
+        }
+        ui.add_space(t.space_6);
+        ui_kit::section_heading(ui, "Shapes");
+        for s in &now.shapes {
+            if row(ui, self.chosen.contains(&s.id), None, &s.name, &s.about(), &s.said()).backing_on_hover_text(format!("{} points. Press one or two to measure them", s.points)).clicked() {
+                self.choose(s.id);
+            }
+        }
+        self.measures(ui, now);
+        if !now.dimensions.is_empty() {
+            ui.add_space(t.space_6);
+            ui_kit::section_heading(ui, "Dimensions");
+            for d in &now.dimensions {
+                if row(ui, self.dimension == Some(d.id), d.color(&t), &d.name, &d.about(), &d.said()).clicked() {
+                    (self.dimension, self.chosen) = (Some(d.id).filter(|_| self.dimension != Some(d.id)), Vec::new());
+                }
+            }
+            if let Some(id) = self.dimension && button(ui, "delete dimension", "Delete Dimension", true) {
+                self.ask("/dimension/delete", json!({ "ids": [id] }));
+            }
+            ui.add_space(t.space_6);
+            ui_kit::status_line(ui, "A handheld scanner is good to about 0.1 mm at best, so this is no certified measurement.", StatusTone::Dim);
+        }
+    }
+
+    /// What can be measured of the shapes that are chosen.
+    fn measures(&mut self, ui: &mut Ui, now: &Inspect) {
+        let t = Tokens::get();
+        let chosen: Vec<&Shape> = self.chosen.iter().filter_map(|id| now.shape(*id)).collect();
+        let all: &[(&str, &str)] = match &chosen[..] {
+            [] => return,
+            [one] => one.measures(),
+            _ => &[("distance", "Distance"), ("angle", "Angle")],
+        };
+        ui.add_space(t.space_6);
+        ui_kit::section_heading(ui, "Measure");
+        ui_kit::status_line(ui, &chosen.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(" to "), StatusTone::Dim);
+        self.what = self.what.min(all.len() - 1);
+        if all.len() > 1 {
+            ui_kit::segmented(ui, &mut self.what, &all.iter().map(|a| a.1).collect::<Vec<_>>(), Segments::default());
+        }
+        let what = all[self.what].0;
+        let form = matches!(what, "flatness" | "roundness" | "cylindricity");
+        // A form should be nothing, and has one limit.
+        let rows: &[(usize, &str, &str)] = if form { &[(1, "At most", "any")] } else { &[(0, "Should be", "any"), (1, "Plus", "0.1"), (2, "Minus", "the same")] };
+        for (k, label, hint) in rows {
+            ui_kit::row(ui, label, |ui| ui_kit::hint_field(ui, &mut self.typed[*k], hint));
+        }
+        let asked = wanted(form, &self.typed);
+        if let Err(why) = &asked {
+            ui_kit::status_line(ui, why, StatusTone::Warning);
+        }
+        ui.add_space(t.space_6);
+        let free = self.waits == 0;
+        if button(ui, "add dimension", if all.len() > 1 { "Add Dimension" } else { ["Add Diameter", "Add Flatness"][usize::from(form)] }, free && asked.is_ok()) && let Ok(mut body) = asked {
+            (body["what"], body["of"]) = (json!(what), json!(self.chosen));
+            self.ask("/dimension/add", body);
+            self.typed = Default::default();
+        }
+        if button(ui, "delete shape", if chosen.len() > 1 { "Delete These Shapes" } else { "Delete Shape" }, free) {
+            self.ask("/shape/delete", json!({ "ids": self.chosen }));
+        }
+    }
+
+    /// The shapes and the dimensions, where they are on the model.
+    pub fn marks(&self, p: &egui::Painter, view: &View, now: &Inspect) {
+        let t = Tokens::view();
+        let dimension = self.dimension.and_then(|id| now.dimensions.iter().find(|d| d.id == id));
+        let screen = |line: &[V3]| line.iter().map(|c| view.on_screen(*c)).collect::<Option<Vec<Pos2>>>();
+        for s in now.shapes.iter().filter(|s| s.lost.is_none()) {
+            let chosen = self.chosen.contains(&s.id) || dimension.is_some_and(|d| d.of.contains(&s.id));
+            let color = if chosen { t.form_primary } else { Color32::from_white_alpha(170) };
+            let (lines, at) = s.lines(view);
+            for line in lines.iter().filter_map(|l| screen(l)) {
+                p.add(Drawn::line(line.clone(), Stroke::new(3.5, Color32::from_black_alpha(70))));
+                p.add(Drawn::line(line, Stroke::new(if chosen { 2.0 } else { 1.25 }, color)));
+            }
+            if let Some(at) = view.on_screen(at) {
+                label(p, at, &s.name, None);
+            }
+        }
+        for d in now.dimensions.iter().filter(|d| d.lost.is_none()) {
+            let Some(ends) = screen(&d.ends) else { continue };
+            let chosen = self.dimension == Some(d.id);
+            // Only the chosen one of a form or an angle, which is nowhere between two places.
+            if matches!(d.what.as_str(), "distance" | "diameter") {
+                let color = d.color(&t).unwrap_or(t.form_primary);
+                p.line_segment([ends[0], ends[1]], Stroke::new(4.5, Color32::from_black_alpha(70)));
+                p.line_segment([ends[0], ends[1]], Stroke::new(if chosen { 2.5 } else { 1.5 }, color));
+                for end in &ends {
+                    p.circle_filled(*end, 3.0, color);
+                }
+            } else if !chosen {
+                continue;
+            }
+            label(p, ends[0].lerp(ends[1], 0.5) - vec2(0.0, 16.0), &d.said(), d.color(&t));
+        }
+    }
+}
+
+/// What was typed, as the program takes it, or what is wrong with it.
+fn wanted(form: bool, text: &[String; 3]) -> Result<Value, &'static str> {
+    let number = |k: usize| typed(&text[k]).map_err(|()| "Type a number, such as 12.5");
+    if form {
+        return match number(1)? {
+            None => Ok(json!({})),
+            Some(most) if most > 0.0 => Ok(json!({ "plus": most })),
+            Some(_) => Err("This has to be more than 0"),
+        };
+    }
+    match (number(0)?, number(1)?, number(2)?) {
+        (None, None, None) => Ok(json!({})),
+        (None, ..) => Err("Type the size it should have, too"),
+        (Some(n), ..) if n < 0.0 => Err("A size is never less than 0"),
+        // The hint in the field is what counts then.
+        (Some(n), plus, minus) => {
+            let plus = plus.unwrap_or(0.1);
+            let minus = minus.unwrap_or(plus);
+            if -minus < plus { Ok(json!({ "nominal": n, "plus": plus, "minus": minus })) } else { Err("The tolerance leaves no room") }
+        }
+    }
+}
+
+/// A row that can be chosen, with a strip of colour for right or wrong.
+fn row(ui: &mut Ui, chosen: bool, color: Option<Color32>, name: &str, about: &str, end: &str) -> egui::Response {
+    let t = Tokens::get();
+    let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 44.0));
+    if chosen {
+        ui.painter().rect_filled(rect, t.radius_sm, t.form_primary.gamma_multiply(0.18));
+    }
+    let row = list_row(ui, name, about, end);
+    if let Some(color) = color {
+        ui.painter().rect_filled(Rect::from_min_size(row.rect.min + vec2(0.0, 6.0), vec2(3.0, row.rect.height() - 12.0)), 1.5, color);
+    }
+    row
+}
+
+fn button(ui: &mut Ui, id: &str, label: &str, enabled: bool) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    ui.add_enabled_ui(enabled, |ui| ui_kit::button_at(ui, id, rect, label, Button::Normal).clicked()).inner
+}
+
+/// A small word over the picture.
+fn label(p: &egui::Painter, at: Pos2, text: &str, color: Option<Color32>) {
+    let t = Tokens::view();
+    let laid = p.layout_no_wrap(text.into(), egui::FontId::proportional(t.font_small), t.text);
+    let card = Align2::CENTER_CENTER.anchor_size(at, laid.size() + vec2(12.0, 6.0));
+    p.rect(card, t.radius_sm, t.overlay, Stroke::new(1.0, color.unwrap_or(t.border)), StrokeKind::Inside);
+    p.galley(pos2(card.left() + 6.0, card.top() + 3.0), laid, t.text);
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// As the program tells it: a hole in a plate, and the plate.
+    pub fn told() -> Value {
+        json!({ "version": 3, "current": true, "shapes": [
+            { "id": 1, "name": "Top", "kind": "plane", "at": [0, 0, 5], "facing": [0, 0, 1], "along": [1, 0, 0], "size_mm": [60, 40], "points": 900, "scatter_mm": 0.04, "most_mm": 0.08 },
+            { "id": 2, "name": "Bore", "kind": "cylinder", "at": [10, 0, 2], "axis": [0, 0, 1], "diameter_mm": 8.02, "length_mm": 6, "give_or_take_mm": 0.1, "seen_degrees": 120, "hollow": true, "points": 300, "scatter_mm": 0.05, "most_mm": 0.1 },
+            { "id": 4, "name": "Gone", "kind": "sphere", "lost": "Nothing like it is there any more" },
+        ], "dimensions": [
+            { "id": 3, "name": "Diameter 1", "what": "diameter", "of": [2], "unit": "mm", "value": 8.02, "give_or_take": 0.1, "ends": [[6, 0, 2], [14, 0, 2]], "nominal": 8, "limits": [-0.3, 0.3], "off": 0.02, "verdict": "right" },
+        ] })
+    }
+
+    #[test]
+    fn reads_what_was_measured() {
+        let now = Inspect::read(&told()).unwrap();
+        assert_eq!((now.shapes.len(), now.dimensions.len(), now.current), (3, 1, true));
+        assert_eq!((now.shapes[0].said(), now.shapes[1].said(), now.shapes[2].said()), ("60 × 40 mm".into(), "Ø 8.02 mm".into(), "not found".into()));
+        assert_eq!(now.shapes[1].about(), "Hole, ±0.10 mm, points scatter 0.05 mm, only 120° of it seen");
+        assert_eq!((now.dimensions[0].said(), now.dimensions[0].about()), ("8.02 mm".into(), "Within the tolerance: 8.00 +0.30 -0.30".into()));
+        assert!(Inspect::read(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn takes_what_is_typed() {
+        let of = |a: [&str; 3]| a.map(str::to_string);
+        assert_eq!(wanted(false, &of(["", "", ""])), Ok(json!({})));
+        assert_eq!(wanted(false, &of(["8,5", "", ""])), Ok(json!({ "nominal": 8.5, "plus": 0.1, "minus": 0.1 })));
+        assert_eq!(wanted(false, &of(["8", "0.3", "0"])), Ok(json!({ "nominal": 8.0, "plus": 0.3, "minus": 0.0 })));
+        assert_eq!(wanted(true, &of(["", "0.2", ""])), Ok(json!({ "plus": 0.2 })));
+        assert!(wanted(false, &of(["eight", "", ""])).is_err() && wanted(false, &of(["", "0.1", ""])).is_err() && wanted(false, &of(["8", "0", ""])).is_err() && wanted(true, &of(["", "0", ""])).is_err());
+    }
+
+    #[test]
+    fn lines_lie_on_the_shape() {
+        let now = Inspect::read(&told()).unwrap();
+        let view = View::new();
+        let (lines, _) = now.shapes[1].lines(&view);
+        assert_eq!(lines.len(), 3);
+        for c in lines[..2].iter().flatten() {
+            assert!(((c[0] - 10.0).hypot(c[1]) - 4.01).abs() < 1e-6 && ((c[2] - 2.0).abs() - 3.0).abs() < 1e-6, "{c:?}");
+        }
+        let (plate, _) = now.shapes[0].lines(&view);
+        assert!(plate[0].iter().all(|c| (c[0].abs() - 30.0).abs() < 1e-9 && (c[1].abs() - 20.0).abs() < 1e-9 && c[2] == 5.0));
+    }
+}

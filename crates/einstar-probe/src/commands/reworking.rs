@@ -1,0 +1,258 @@
+//! The commands that work the surface of the mesh anew: what is chosen, or all of it when
+//! nothing is. See `rework`.
+
+use super::editing::{gives, long_work, places, said};
+use super::*;
+use crate::brush::Does;
+use crate::fewer::Fewer;
+use crate::rework::Reworked;
+
+/// The command behind a short way of the page and the window, without its "/edit/".
+pub fn id(short: &str) -> Option<&'static str> {
+    ["mesh.smooth", "mesh.fewer", "mesh.more", "mesh.flatten", "mesh.spikes", "mesh.even", "mesh.thicken", "mesh.hollow", "mesh.turn_over", "mesh.brush", "mesh.push", "mesh.sharpen"].into_iter().find(|id| id.strip_prefix("mesh.") == Some(short))
+}
+
+pub fn reworked() -> Value {
+    let mut all = gives();
+    all["properties"]["before"] = typed("integer", "Triangles there were in the part that was worked on");
+    all["properties"]["after"] = typed("integer", "And how many there are in it now");
+    all
+}
+
+fn told(r: Reworked) -> Value {
+    json!({ "before": r.before, "after": r.after })
+}
+
+pub fn smooth_takes() -> Value {
+    object(
+        json!({
+            "mm": named("Ripples up to", number(0.2, 50.0, "What goes up and down within this width is evened out, what is larger stays. 3 unless given")),
+            "keep_edges": named("Keep edges", typed("boolean", "Sharp edges stay sharp; true unless given. false evens them out as well")),
+        }),
+        &[],
+    )
+}
+
+pub fn smooth(env: &Env, p: &Value) -> Answer {
+    let (mm, edges) = (p["mm"].as_f64().unwrap_or(3.0), p["keep_edges"] != false);
+    long_work(env, "Smoothing", move |w, go| w.smoothed(mm, edges, go).map(told).map_err(said))
+}
+
+pub fn fewer_takes() -> Value {
+    object(
+        json!({
+            "keep_percent": named("Keep", number(0.1, 99.0, "So many of a hundred triangles are left, about. 50 unless one of these is given")),
+            "triangles": whole(1, i64::MAX, "Or so many in all in the part that is worked on"),
+            "within_mm": number(0.005, 20.0, "Or as few as keep the surface within this distance of where it is"),
+        }),
+        &[],
+    )
+}
+
+pub fn fewer(env: &Env, p: &Value) -> Answer {
+    let (percent, count, within) = (p["keep_percent"].as_f64(), p["triangles"].as_u64(), p["within_mm"].as_f64());
+    if usize::from(percent.is_some()) + usize::from(count.is_some()) + usize::from(within.is_some()) > 1 {
+        return no(Kind::Bad, "This says in more than one way how many are to stay", "Give one of keep_percent, triangles and within_mm");
+    }
+    long_work(env, "Taking triangles away", move |w, go| {
+        let now = if w.count == 0 { w.live } else { w.count };
+        let how = match (count, within) {
+            (Some(n), _) => Fewer::Count(n as usize),
+            (_, Some(mm)) => Fewer::Within(mm),
+            _ => Fewer::Count((now as f64 * percent.unwrap_or(50.0) / 100.0).round().max(1.0) as usize),
+        };
+        w.fewer(how, go).map(told).map_err(said)
+    })
+}
+
+pub fn more_takes() -> Value {
+    object(json!({ "mm": named("Longest side", number(0.02, 100.0, "Triangles are divided until no side is longer than this. Unless given, each becomes about four")) }), &[])
+}
+
+pub fn more_gives() -> Value {
+    let mut all = reworked();
+    all["properties"]["mm"] = typed("number", "No side is longer than this now, but for those that other triangles share");
+    all
+}
+
+pub fn more(env: &Env, p: &Value) -> Answer {
+    let mm = p["mm"].as_f64();
+    long_work(env, "Dividing triangles", move |w, go| {
+        let (r, mm) = w.more(mm, go).map_err(said)?;
+        let mut all = told(r);
+        all["mm"] = json!((mm * 1000.0).round() / 1000.0);
+        Ok(all)
+    })
+}
+
+pub fn flatten(env: &Env, _: &Value) -> Answer {
+    long_work(env, "Flattening", |w, _| w.flattened().map(told).map_err(said))
+}
+
+pub fn spikes_takes() -> Value {
+    object(json!({ "mm": number(0.05, 50.0, "Only what sticks out by more than this. Unless given, what sticks out far more than is usual there") }), &[])
+}
+
+pub fn spikes_gives() -> Value {
+    let mut all = reworked();
+    all["properties"]["spikes"] = typed("integer", "How many were taken back. With none the mesh stays as it is, and there is nothing to undo");
+    all
+}
+
+pub fn spikes(env: &Env, p: &Value) -> Answer {
+    let mm = p["mm"].as_f64();
+    long_work(env, "Looking for spikes", move |w, go| {
+        let (r, count) = w.despiked(mm, go).map_err(said)?;
+        let mut all = told(r);
+        all["spikes"] = json!(count);
+        Ok(all)
+    })
+}
+
+pub fn even_takes() -> Value {
+    object(json!({ "mm": named("Side", number(0.02, 100.0, "About how long the sides of the triangles become. Unless given, as long as they are now on average")) }), &[])
+}
+
+pub fn even_gives() -> Value {
+    let mut all = reworked();
+    all["properties"]["mm"] = typed("number", "About how long a side is now");
+    all
+}
+
+pub fn even(env: &Env, p: &Value) -> Answer {
+    let mm = p["mm"].as_f64();
+    long_work(env, "Making triangles even", move |w, go| {
+        let (r, mm) = w.evened(mm, go).map_err(said)?;
+        let mut all = told(r);
+        all["mm"] = json!((mm * 1000.0).round() / 1000.0);
+        Ok(all)
+    })
+}
+
+pub fn thicken_takes() -> Value {
+    object(
+        json!({
+            "mm": named("Wall", number(0.1, 100.0, "How thick")),
+            "outwards": typed("boolean", "The wall goes in front of the surface. Otherwise it goes behind it, and what was measured stays the outside"),
+        }),
+        &["mm"],
+    )
+}
+
+pub fn thicken_gives() -> Value {
+    let mut all = reworked();
+    all["properties"]["crossing"] = typed("integer", "Pairs of triangles that run through each other, in bends narrower than the wall. mesh.repair may mend them");
+    all
+}
+
+pub fn thicken(env: &Env, p: &Value) -> Answer {
+    let mm = p["mm"].as_f64().unwrap_or_default() * if p["outwards"] == true { -1.0 } else { 1.0 };
+    long_work(env, "Thickening", move |w, go| {
+        let (r, crossing) = w.thickened(mm, go).map_err(said)?;
+        let mut all = told(r);
+        all["crossing"] = json!(crossing);
+        Ok(all)
+    })
+}
+
+pub fn hollow_takes() -> Value {
+    object(json!({ "mm": named("Wall", number(0.1, 100.0, "How thick the wall is that stays")) }), &["mm"])
+}
+
+pub fn hollow(env: &Env, p: &Value) -> Answer {
+    let mm = p["mm"].as_f64().unwrap_or_default();
+    long_work(env, "Hollowing", move |w, go| w.hollowed(mm, go).map(told).map_err(said))
+}
+
+pub fn turn_over(env: &Env, _: &Value) -> Answer {
+    long_work(env, "Turning over", |w, _| w.turned_over().map(told).map_err(said))
+}
+
+pub fn brush_takes() -> Value {
+    object(
+        json!({
+            "does": choice(&["smooth", "flatten", "push"], "smooth: evens out ripples narrower than the brush, edges too; flatten: draws the surface towards flat there; push: moves it out by mm, or in"),
+            "points": list(numbers(3, "x, y, z in mm"), 1, 10_000, "The line the brush goes along, on the mesh or up to its radius away from it, in the levelled space"),
+            "lines": list(list(numbers(3, "x, y, z in mm"), 1, 10_000, "As points"), 1, 1000, "Instead of points: several lines that are one stroke. Where they cross, it counts once"),
+            "pixels": list(numbers(2, "x, y"), 1, 1000, "Instead of points, with picture"),
+            "picture": whole(1, i64::MAX, "Number of the picture the pixels are in"),
+            "radius_mm": named("Radius", number(0.05, 500.0, "How far the brush reaches around the line: most in the middle, nothing at its edge")),
+            "strength": named("Strength", number(0.01, 1.0, "1 unless given")),
+            "mm": named("Push by", number(-100.0, 100.0, "With push: out by so much, or in when it is below 0")),
+        }),
+        &["does", "radius_mm"],
+    )
+}
+
+pub fn brush(env: &Env, p: &Value) -> Answer {
+    let (radius, strength) = (p["radius_mm"].as_f64().unwrap_or(5.0), p["strength"].as_f64().unwrap_or(1.0));
+    let does = match (p["does"].as_str(), p["mm"].as_f64()) {
+        (Some("push"), Some(mm)) if mm != 0.0 => Does::Push(mm),
+        (Some("push"), _) => return no(Kind::Bad, "This does not say how far the surface is to be pushed", "Give mm, below 0 for in"),
+        (_, Some(_)) => return no(Kind::Bad, "A distance goes only with pushing", "mm goes with does: push"),
+        (Some("flatten"), _) => Does::Flatten,
+        _ => Does::Smooth,
+    };
+    let several: Vec<Vec<Vec3>> = p["lines"].as_array().into_iter().flatten().map(points).collect();
+    let lines = match (several.is_empty(), p["points"].is_null() && p["pixels"].is_null()) {
+        (true, _) => vec![places(env, p)?],
+        (false, true) => several,
+        _ => return no(Kind::Bad, "This gives the stroke in two ways", "Give lines, points or pixels"),
+    };
+    long_work(env, "Brushing", move |w, go| w.brushed(&lines, radius, does, strength, go).map(told).map_err(said))
+}
+
+pub fn sharpen(env: &Env, _: &Value) -> Answer {
+    long_work(env, "Sharpening edges", |w, go| w.sharpened(go).map(told).map_err(said))
+}
+
+pub fn push_takes() -> Value {
+    object(json!({ "mm": named("By", number(-100.0, 100.0, "Out by so much, or in when it is below 0")) }), &["mm"])
+}
+
+pub fn push(env: &Env, p: &Value) -> Answer {
+    let mm = p["mm"].as_f64().unwrap_or_default();
+    long_work(env, "Pushing", move |w, go| {
+        let (r, crossing) = w.pushed(mm, go).map_err(said)?;
+        let mut all = told(r);
+        all["crossing"] = json!(crossing);
+        Ok(all)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::editing::tests::with_mesh;
+    use crate::commands::tests::Rig;
+
+    #[test]
+    fn a_part_is_reworked_and_taken_back() {
+        let rig = Rig::new("reworking");
+        with_mesh(&rig);
+        let whole = 149 * 149 * 2;
+        let chosen = rig.run("mesh.select", json!({ "by": "box", "low_mm": [-30, 30, 0], "high_mm": [0, 60, 100] }), false).unwrap()["chosen"].clone();
+        let v = rig.run("mesh.smooth", json!({ "mm": 4 }), false).unwrap();
+        assert_eq!((&v["chosen"], &v["before"], &v["after"], &v["undo"], &v["triangles"]), (&chosen, &chosen, &chosen, &json!("Smooth"), &json!(whole)));
+        let v = rig.run("mesh.fewer", json!({ "keep_percent": 40 }), false).unwrap();
+        assert!(v["before"] == chosen && v["after"] == v["chosen"] && v["after"].as_f64().unwrap() < chosen.as_f64().unwrap() * 0.5, "{v}");
+        let fewer = v["after"].clone();
+        let v = rig.run("mesh.more", json!({}), false).unwrap();
+        assert!(v["before"] == fewer && v["after"].as_f64() > fewer.as_f64() && v["mm"].as_f64().unwrap() > 0.2, "{v}");
+        assert_eq!(rig.run("mesh.fewer", json!({ "keep_percent": 40, "within_mm": 1 }), false).unwrap_err().kind, Kind::Bad);
+        assert!(rig.run("mesh.more", json!({ "mm": 0.02 }), false).unwrap_err().why.starts_with("Sides shorter"));
+        let v = rig.run("mesh.undo", json!({ "steps": 2 }), false).unwrap();
+        assert!(v["triangles"] == whole && v["undo"] == "Smooth" && v["chosen"] == chosen, "{v}");
+        let all = |p: Value| rig.run("mesh.select", p, false).unwrap()["chosen"].clone();
+        assert_eq!(all(json!({ "by": "color", "points": [[-10, 50, 55]], "tolerance": 100 })), whole);
+        assert_eq!(all(json!({ "by": "bent", "degrees": 170 })), 0);
+        assert_eq!(rig.run("mesh.select", json!({ "by": "bent", "tolerance": 3 }), false).unwrap_err().kind, Kind::Bad);
+        rig.run("mesh.select", json!({ "by": "box", "low_mm": [-30, 30, 0], "high_mm": [0, 60, 100] }), false).unwrap();
+        // Without a choice it is the whole mesh. Smoothing that is taken back leaves what is chosen.
+        rig.run("mesh.undo", json!({}), false).unwrap();
+        assert_eq!(rig.seen()["scan"]["edit"]["chosen"], chosen);
+        rig.run("mesh.change_selection", json!({ "to": "clear" }), false).unwrap();
+        let v = rig.run("mesh.fewer", json!({ "within_mm": 0.05 }), false).unwrap();
+        assert!(v["before"] == whole && v["chosen"] == 0 && v["after"] == v["triangles"] && v["after"].as_u64().unwrap() < whole as u64 / 2, "{v}");
+    }
+}

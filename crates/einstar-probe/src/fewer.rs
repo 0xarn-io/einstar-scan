@@ -138,6 +138,8 @@ struct Corner {
     at: Vec3,
     look: [f32; 4],
     error: Error,
+    /// Its number when it has to stay where it is, or NONE.
+    held: u32,
 }
 
 /// Corners and triangles that are needed again and again, kept to save asking for memory.
@@ -335,7 +337,7 @@ impl Block {
         // The looks are those of the place on the edge that is nearest.
         let edge = minus(q.at, p.at);
         let share = (dot(minus(to, p.at), edge) / dot(edge, edge).max(1e-12)).clamp(0.0, 1.0) as f32;
-        self.corners[a as usize] = Corner { at: to, look: std::array::from_fn(|k| p.look[k] + (q.look[k] - p.look[k]) * share), error: p.error.plus(&q.error) };
+        self.corners[a as usize] = Corner { at: to, look: std::array::from_fn(|k| p.look[k] + (q.look[k] - p.look[k]) * share), error: p.error.plus(&q.error), held: NONE };
         for &t in &*shared {
             for k in 0..3 {
                 self.unlink(self.triangles[t as usize][k], t * 3 + k as u32);
@@ -414,7 +416,7 @@ impl Whole {
                 }
                 let goal = (triangles.len() as f64 * share) as usize;
                 let corners = used.iter().map(|&c| self.corners[c as usize]).collect();
-                let fixed = used.iter().map(|&c| user[c as usize] == NONE - 1).collect();
+                let fixed = used.iter().map(|&c| user[c as usize] == NONE - 1 || self.corners[c as usize].held != NONE).collect();
                 let mut block = Block::new(corners, fixed, triangles, &points);
                 block.reduce(most, goal, within, step, list.len());
                 (used, block)
@@ -451,10 +453,16 @@ impl Whole {
 /// Takes triangles away. Corners are put at whole steps of `step` mm, as they are kept later.
 /// `go` gets the share done.
 pub fn fewer(shape: Shape, how: Fewer, step: f64, go: &mut dyn FnMut(f64) -> Result<(), String>) -> Result<Shape, String> {
+    fewer_held(shape, &[], how, step, go).map(|s| s.0)
+}
+
+/// The same where some corners have to stay as they are, such as those other triangles use too.
+/// Also returns which of these each corner is that is left, or NONE. An empty list holds none.
+pub fn fewer_held(shape: Shape, held: &[bool], how: Fewer, step: f64, go: &mut dyn FnMut(f64) -> Result<(), String>) -> Result<(Shape, Vec<u32>), String> {
     go(0.0)?;
     let all = shape.triangles.len();
     let error = errors(&shape.points, &shape.triangles);
-    let corners: Vec<Corner> = shape.points.iter().zip(&shape.looks).zip(error).map(|((&at, &look), error)| Corner { at, look, error }).collect();
+    let corners: Vec<Corner> = shape.points.iter().zip(&shape.looks).zip(error).zip(0u32..).map(|(((&at, &look), error), n)| Corner { at, look, error, held: if held.get(n as usize) == Some(&true) { n } else { NONE } }).collect();
     let mut whole = Whole { corners, triangles: shape.triangles, points: Vec::new() };
     let (goal, within) = match how {
         Fewer::Count(n) => (n, f64::INFINITY),
@@ -490,7 +498,7 @@ pub fn fewer(shape: Shape, how: Fewer, step: f64, go: &mut dyn FnMut(f64) -> Res
         // big one that would take long, and its blocks are much alike anyway.
         if let Fewer::Count(n) = how && (now <= 3 * n && now <= ONE || now <= BLOCK) {
             let used = (0..whole.corners.len() as u32).collect();
-            let fixed = vec![false; whole.corners.len()];
+            let fixed = whole.corners.iter().map(|c| c.held != NONE).collect();
             let (corners, mut left) = (whole.corners.len(), now);
             let mut block = Block::new(whole.corners, fixed, whole.triangles, &[]);
             // Not at any price: some edges can not be pulled together, and others would pay for them.
@@ -524,7 +532,8 @@ pub fn fewer(shape: Shape, how: Fewer, step: f64, go: &mut dyn FnMut(f64) -> Res
             most = (most * if near { 1.3 } else if gone < 0.3 { 2.5 } else { 1.5 }).min(last);
         }
     }
-    Ok(Shape { points: whole.corners.iter().map(|c| c.at).collect(), looks: whole.corners.iter().map(|c| c.look).collect(), triangles: whole.triangles })
+    let from = whole.corners.iter().map(|c| c.held).collect();
+    Ok((Shape { points: whole.corners.iter().map(|c| c.at).collect(), looks: whole.corners.iter().map(|c| c.look).collect(), triangles: whole.triangles }, from))
 }
 
 /// How many edges do not have exactly two triangles, one in each direction.

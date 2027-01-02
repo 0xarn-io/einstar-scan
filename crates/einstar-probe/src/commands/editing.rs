@@ -189,7 +189,7 @@ fn work(env: &Env, what: impl FnOnce(&mut Work) -> Answer + Send) -> Answer {
 
 /// The same for what can take many seconds. `what` is given something to tell the share that is
 /// done, which answers whether to go on.
-fn long_work(env: &Env, doing: &'static str, what: impl FnOnce(&mut Work, Go) -> Answer + Send) -> Answer {
+pub(super) fn long_work(env: &Env, doing: &'static str, what: impl FnOnce(&mut Work, Go) -> Answer + Send) -> Answer {
     let editing = {
         let s = env.shared.lock();
         editable(&s)?;
@@ -290,7 +290,7 @@ pub fn how() -> Value {
 pub fn select_takes() -> Value {
     object(
         json!({
-            "by": choice(&["near", "box", "outline", "piece", "flat", "smooth", "all"], "near: within radius_mm of a line through the points, as a brush does; box: between low_mm and high_mm; outline: what an outline in a picture goes round; piece: the loose pieces the points are on; flat: around each point as far as it faces the same way, up to degrees; smooth: around each point up to where the surface turns by more than degrees from one triangle to the next; all"),
+            "by": choice(&["near", "box", "outline", "piece", "flat", "smooth", "color", "bent", "all"], "near: within radius_mm of a line through the points, as a brush does; box: between low_mm and high_mm; outline: what an outline in a picture goes round; piece: the loose pieces the points are on; flat: around each point as far as it faces the same way, up to degrees; smooth: around each point up to where the surface turns by more than degrees from one triangle to the next; color: what has the colour there is at the points; bent: sharp edges, where the surface turns by more than degrees from one triangle to the next; all"),
             "how": how(),
             "points": list(numbers(3, "x, y, z in mm"), 1, 10_000, "On the mesh or up to 10 mm away from it, in the levelled space"),
             "pixels": list(numbers(2, "x, y"), 1, 1000, "Instead of points, with picture"),
@@ -302,7 +302,9 @@ pub fn select_takes() -> Value {
             "view": numbers(16, "With outline, instead of a picture: 4x4 matrix from the levelled space in mm to the view, column by column"),
             "version": whole(0, i64::MAX, "With view: version of the model it was drawn on"),
             "through": typed("boolean", "With near and outline: right through, also what is behind. Otherwise only what hangs together under the brush, or what can be seen"),
-            "degrees": named("Angle", number(0.5, 180.0, "With flat, 15 unless given, and smooth, 8 unless given")),
+            "degrees": named("Angle", number(0.5, 180.0, "With flat, 15 unless given, smooth, 8 unless given, and bent, 20 unless given")),
+            "tolerance": named("Tolerance", number(0.5, 100.0, "With color: how much it may differ, in hundredths of the way from black to white. 10 unless given")),
+            "everywhere": typed("boolean", "With color: wherever on the mesh. Otherwise only what hangs together with the points"),
         }),
         &["by"],
     )
@@ -313,7 +315,7 @@ fn stale<T>(hint: &str) -> Result<T, Refusal> {
 }
 
 /// The places asked for, as points or as pixels of a picture.
-fn places(env: &Env, p: &Value) -> Result<Vec<Vec3>, Refusal> {
+pub fn places(env: &Env, p: &Value) -> Result<Vec<Vec3>, Refusal> {
     let (given, pixels) = (points::<3>(&p["points"]), points::<2>(&p["pixels"]));
     match (given.is_empty(), p["picture"].as_u64()) {
         (false, None) if pixels.is_empty() => Ok(given),
@@ -344,6 +346,8 @@ pub fn select(env: &Env, p: &Value) -> Answer {
         "outline" => &["outline", "picture", "view", "version", "through"],
         "flat" | "smooth" => &["points", "pixels", "picture", "degrees"],
         "piece" => &["points", "pixels", "picture"],
+        "color" => &["points", "pixels", "picture", "tolerance", "everywhere"],
+        "bent" => &["degrees"],
         _ => &[],
     };
     if let Some(other) = p.as_object().into_iter().flatten().map(|e| e.0.as_str()).find(|k| !matches!(*k, "by" | "how") && !fitting.contains(k)) {
@@ -374,7 +378,12 @@ pub fn select(env: &Env, p: &Value) -> Answer {
             Box::new(move |w| Ok(w.outlined(&view, &outline, through)))
         }
         "all" => Box::new(|w| Ok(w.slots().collect())),
+        "bent" => {
+            let degrees = p["degrees"].as_f64().unwrap_or(20.0);
+            Box::new(move |w| Ok(w.bent(degrees)))
+        }
         _ => {
+            let (tolerance, everywhere) = (p["tolerance"].as_f64().unwrap_or(10.0), p["everywhere"] == true);
             let (places, degrees, by) = (places(env, p)?, p["degrees"].as_f64(), by.to_string());
             Box::new(move |w| {
                 let mut seeds = Vec::new();
@@ -384,6 +393,9 @@ pub fn select(env: &Env, p: &Value) -> Answer {
                 }
                 if by == "piece" {
                     return Ok(w.whole_pieces(&seeds));
+                }
+                if by == "color" {
+                    return Ok(w.alike(&seeds, tolerance, everywhere));
                 }
                 Ok(seeds.into_iter().flat_map(|n| if by == "flat" { w.flat(n, degrees.unwrap_or(15.0)) } else { w.smooth(n, degrees.unwrap_or(8.0)) }).collect())
             })
@@ -428,7 +440,7 @@ pub fn change_selection(env: &Env, p: &Value) -> Answer {
 }
 
 /// So that a person can read it.
-fn said(e: String) -> Refusal {
+pub(super) fn said(e: String) -> Refusal {
     if e == STOPPED {
         return Refusal { kind: Kind::Conflict, why: "Stopped. The mesh is as it was before".into(), hint: String::new() };
     }
@@ -707,6 +719,13 @@ pub mod tests {
     pub fn with_mesh(rig: &Rig) {
         let level = Pose { t: [-50.0, 10.0, 5.0], ..Pose::default() };
         let made = Made::test(Model::finished(sheet(150), 0.5, level, next_version()));
+        made.save(&rig.folder.join("scans/one")).unwrap();
+        show(rig, made, Editing::default());
+    }
+
+    /// The same with a closed mesh.
+    pub fn with_ball(rig: &Rig) {
+        let made = Made::test(Model::finished(crate::finish::tests::ball(|_| false), 0.5, Pose::default(), next_version()));
         made.save(&rig.folder.join("scans/one")).unwrap();
         show(rig, made, Editing::default());
     }

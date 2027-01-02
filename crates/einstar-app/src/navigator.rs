@@ -153,6 +153,20 @@ impl Settings {
         }
     }
 
+    /// The same, but beside or under the panels that float in its corner, where there is room.
+    pub fn clear(&self, free: Rect, gap: f32, floating: &[Rect]) -> Pos2 {
+        let (corner, room, off) = (self.place(free, gap), free.shrink(self.half() + gap), self.half() + gap);
+        let (mut across, mut down) = (vec![corner.x], vec![corner.y]);
+        for r in floating {
+            across.extend([r.left() - off, r.right() + off]);
+            down.extend([r.top() - off, r.bottom() + off]);
+        }
+        let places = across.iter().flat_map(|x| down.iter().map(|y| Pos2::new(*x, *y)));
+        let fits = |p: &Pos2| *p == corner || room.contains(*p);
+        let seen = |p: &Pos2| floating.iter().all(|r| !r.intersects(Rect::from_center_size(*p, Vec2::splat(2.0 * off - 1.0))));
+        places.filter(|p| fits(p) && seen(p)).min_by(|a, b| a.distance(corner).total_cmp(&b.distance(corner))).unwrap_or(corner)
+    }
+
     /// The pointer there is not for the 3D view.
     pub fn covers(&self, centre: Pos2, p: Pos2) -> bool {
         if self.solid { Rect::from_center_size(centre, Vec2::splat(2.0 * SOLID)).contains(p) } else { p.distance(centre) <= AXES + 24.0 }
@@ -530,6 +544,27 @@ mod tests {
                 assert!(free.contains_rect(Rect::from_center_size(c, Vec2::splat(2.0 * set.half()))));
                 assert!(set.covers(c, c) && !set.covers(c, free.center()));
                 assert_eq!((c.x < 650.0, c.y < 400.0), (matches!(corner, Corner::TopLeft | Corner::BottomLeft), matches!(corner, Corner::TopLeft | Corner::TopRight)));
+            }
+        }
+    }
+
+    #[test]
+    fn steps_aside_for_what_floats_in_its_corner() {
+        let free = Rect::from_min_max(pos2(300.0, 100.0), pos2(1000.0, 700.0));
+        for (corner, _, _) in CORNERS {
+            for solid in [false, true] {
+                let set = Settings { corner, solid, ..Default::default() };
+                let own = set.place(free, 8.0);
+                let far = Rect::from_center_size(free.center(), vec2(60.0, 60.0));
+                assert_eq!(set.clear(free, 8.0, &[far]), own);
+                let low = Rect::from_center_size(own, vec2(300.0, 84.0));
+                let high = Rect::from_center_size(own, vec2(300.0, 900.0));
+                for floating in [vec![low], vec![high], vec![low, high]] {
+                    let c = set.clear(free, 8.0, &floating);
+                    let whole = Rect::from_center_size(c, vec2(2.0, 2.0) * set.half());
+                    assert!(free.contains_rect(whole) && floating.iter().all(|r| !r.intersects(whole)), "{c} {floating:?}");
+                }
+                assert_eq!(set.clear(free, 8.0, &[free]), own, "there is no room anywhere");
             }
         }
     }

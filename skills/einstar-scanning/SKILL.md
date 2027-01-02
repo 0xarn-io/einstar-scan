@@ -177,6 +177,27 @@ The reference is laid where most of it fits best, not by holes or faces named in
 bent or has another size, the error is spread over all of it. Of a part scanned mostly from one side, an even error
 can stay hidden, as fitting takes it for a shift: say so, or scan the other sides, too.
 
+## Measure holes, faces and axes
+
+For the diameter of a hole or a shaft, or the place and direction of a face or an axis, fit a shape: it rests on
+hundreds of points or more, where `model.measure` rests on two.
+1. Take a `screenshot` in which the surface can be seen well, and find a pixel in the middle of it, not at its edge.
+2. `shape.fit {"kind": "cylinder", "picture": 7, "pixels": [[412, 300]]}`. A hole is a cylinder with `hollow`. For a face
+   that is interrupted give a pixel on each part of it. If the shape stops too early or runs over an edge, give
+   `radius_mm` or `within_mm`, and delete the wrong one with `shape.delete`.
+3. Look whether the result makes sense: `length_mm` or `size_mm` near what can be seen, `scatter_mm` well under 0.2.
+   `seen_degrees` tells how much of the way round was scanned; under 90 the diameter is hardly known.
+4. Tell the diameter with `give_or_take_mm`, on how many points it rests, and how much was seen. Say that this is a
+   handheld scanner, good to about 0.1 mm at best, and no certified measurement: an even error of the scan, as from
+   spray or a shiny surface, is not in that number.
+
+For what a drawing asks: `dimension.add {"what": "distance", "of": [1, 2], "nominal": 40, "plus": 0.2}` between shapes 1
+and 2. `verdict` is right, wrong, or too close to tell: then the value is nearer to a limit than the scanner can
+tell, so say that it needs a better measuring tool, never that it is right. Flatness, roundness and cylindricity come
+out a little too large, as some of the scanner's own scatter counts as form. `dimension.export {}` writes the table.
+
+The shapes stay with the scan. `shape.list` gives them and measures them again when the scan has changed.
+
 ## Repair and edit the mesh
 
 After `model.mesh`, and only when something is wrong or the person asks. Edits never change the scan, and each one can be
@@ -196,7 +217,10 @@ taken back with `mesh.undo`, also after the scan was closed.
    [[x, y, z]], "radius_mm": 3}` is a brush, `{"by": "piece", ...}` a whole loose piece. `mesh.stray {"mm": 5}` chooses
    all small pieces. Then `mesh.delete` leaves a hole; `mesh.erase` closes the place the way the surface around it goes,
    for a sticker or a scar.
-4. Take a `screenshot` after each edit, and `model.check` at the end.
+4. To work a place over, choose it and use `mesh.smooth {"mm": 3}` for noise and ripples, `mesh.fewer {"keep_percent": 50}`
+   or `mesh.more {}` for its triangles. With nothing chosen these take the WHOLE mesh, so look at `chosen` first. Smoothing
+   takes away measured detail under `mm`: say so when sizes matter.
+5. Take a `screenshot` after each edit, and `model.check` at the end.
 
 Making the mesh anew loses all edits: `model.mesh` is refused then until the person agreed and you give
 `lose_edits: true`. So choose detail and smoothing first, and edit last.

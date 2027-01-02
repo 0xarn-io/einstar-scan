@@ -20,6 +20,7 @@ use crate::calibrate::{self, Desk, Press, Room, Step};
 use crate::camera::{dot, M4, UPRIGHT};
 use crate::chat::Chat;
 use crate::edit;
+use crate::features::{self, Features};
 use crate::follow::{follow, loader, others, News};
 use crate::measure::Measure;
 use crate::pictures::{advice, Mark, Spot};
@@ -32,6 +33,7 @@ use crate::tree::{Show, Tree};
 use crate::view::{Tool, View};
 use crate::panels::{Panels, Which};
 use crate::prefs::{self, Prefs};
+use crate::rework;
 use crate::start::{self, StartPage};
 use crate::tabs::{Tabs, PLACES};
 use crate::body::Body;
@@ -196,6 +198,7 @@ struct Window {
     make: make::Settings,
     measure: Measure,
     compare: Compare,
+    features: Features,
     first: StartPage,
     tabs: Tabs,
     /// The scan and its model the last small picture was made of.
@@ -271,6 +274,7 @@ impl Window {
         };
         Window {
             tools: edit::Tools::new(host.clone(), ctx.clone()),
+            features: Features::new(host.clone(), ctx.clone()),
             editing: false,
             flaws: (0, Vec::new()),
             strays: (0, Vec::new()),
@@ -381,6 +385,7 @@ impl Window {
             if other {
                 self.view.forget();
                 self.measure.forget();
+                self.features.forget();
             }
             self.start = Some(status.scan.start);
             // What is drawn while another scan is added has colours of its own, and places to press.
@@ -608,6 +613,7 @@ impl Window {
     fn leave_editing(&mut self) {
         self.editing = false;
         self.tools.begun = None;
+        self.tools.forget();
         if self.tabs.now(Workspace::Processing) == "edit" {
             self.tabs.open(Workspace::Processing, "mesh");
         }
@@ -808,6 +814,22 @@ impl Window {
             }
             "across x" | "across y" | "across z" => self.measure.across(what),
             "save cut" => self.save_cut(ctx),
+            "fit plane" | "fit cylinder" | "fit sphere" | "fit cone" => {
+                let kind = features::KINDS.iter().position(|k| what.ends_with(k.0)).unwrap_or(0);
+                let same = self.view.tool == Some(Tool::Fit) && self.features.kind == kind;
+                self.features.kind = kind;
+                self.view.pick_up(Some(Tool::Fit).filter(|_| !same));
+                // What is found is told there.
+                if let Some(panels) = self.panels.as_mut().filter(|_| !same) {
+                    panels.set_open(Which::Measure, true);
+                    panels.unfold(Which::Measure);
+                }
+            }
+            "save table" => {
+                let host = self.host.clone();
+                // The file dialog has asked already whether a file may be replaced.
+                self.store(ctx, format!("{} dimensions", self.scan_name()), "csv", "", move |path| host.ask("dimension.export", &json!({ "path": path, "overwrite": true })).map(|_| ()));
+            }
             "navigator" => self.prefs.open_page(&self.status, "prefs:page:Navigation"),
             "reset panels" => {
                 if let Some(panels) = &mut self.panels {
@@ -906,6 +928,11 @@ impl Window {
             "mesh undo" => self.tools.send(edit::Press::Undo),
             "mesh redo" => self.tools.send(edit::Press::Redo),
             "mesh delete" => self.tools.send(edit::Press::Delete),
+            _ if rework::tip(what).is_some() => {
+                if let Some(ask) = self.tools.rework.ask(what) {
+                    self.tools.send(edit::Press::Rework(ask));
+                }
+            }
             "add" => {
                 self.big = None;
                 self.stop_looking(now);
@@ -927,6 +954,9 @@ impl Window {
             "cut" | "measure" => {
                 let tool = if what == "cut" { Tool::Cut } else { Tool::Measure };
                 self.big = None;
+                if what == "measure" {
+                    self.tabs.open(Workspace::Inspection, "measure");
+                }
                 self.view.pick_up(if self.view.tool == Some(tool) { None } else { Some(tool) });
             }
             // Opens it, and never closes it.
@@ -1034,6 +1064,12 @@ impl Window {
             "compare colours" => (true, "Shows on the scan how far it is from the model. Press again to hide it"),
             "compare report" => when(!self.saving && s.job.is_none(), "Saves the numbers with two views as a page (PDF)"),
             "compare close" => (s.comparing.is_some(), "Forgets the model. The scan stays as it is"),
+            "fit plane" => when(can(Do::Measure) && !s.on, "Lays a flat face through the scan where you press it"),
+            "fit cylinder" => when(can(Do::Measure) && !s.on, "For a hole or a round post: its diameter and its axis"),
+            "fit sphere" => when(can(Do::Measure) && !s.on, "For a ball: its diameter and its middle"),
+            "fit cone" => when(can(Do::Measure) && !s.on, "For a cone or a countersink: its angle, its diameter and its axis"),
+            "save table" if !s.inspect.as_ref().is_some_and(features::Inspect::some) => (false, "Lay a shape through the scan first"),
+            "save table" => when(can(Do::Measure) && !s.on && !self.saving, "Saves the shapes and dimensions as a table (CSV) for a spreadsheet"),
             "navigator" => (true, "What stands in the corner of the 3D view, and where"),
             "panel own" if self.task().is_some() => (false, "Something else is in its place now"),
             "panel project" | "panel own" | "panel pictures" => (true, "Shows this panel, or closes it"),
@@ -1057,7 +1093,7 @@ impl Window {
             "mesh undo" | "mesh redo" if self.status.workspace != Workspace::Processing => (false, "The mesh is edited in Processing"),
             "mesh undo" => when(can(Do::Edit) && s.edit.as_ref().is_some_and(|e| e.done > 0), "Takes back the last edit of the mesh (Ctrl+Z)"),
             "mesh redo" => when(can(Do::Edit) && s.edit.as_ref().is_some_and(|e| e.undone > 0), "Does it again (Ctrl+Y)"),
-            "mesh delete" | "erase" if self.editing && !s.edit.as_ref().is_some_and(|e| e.chosen > 0) => (false, "Choose a part of the mesh first"),
+            "mesh delete" | "erase" | "flatten" | "sharpen" if self.editing && !s.edit.as_ref().is_some_and(|e| e.chosen > 0) => (false, "Choose a part of the mesh first"),
             "mesh delete" => when(self.editing && can(Do::Edit), "Takes what is chosen out of the mesh, which leaves a hole (Del)"),
             "erase" => when(self.editing && can(Do::Edit), "Takes what is chosen away and lets the surface around it go on there"),
             "find" => when(self.editing && can(Do::Edit), "Marks every hole, bad spot and loose bit on the mesh. Press again to hide the marks"),
@@ -1065,6 +1101,7 @@ impl Window {
             "with lasso" => when(self.editing && can(Do::Edit), "Draw around what you want to choose"),
             "with area" => when(self.editing && can(Do::Edit), "Press a flat place to choose all of it"),
             "with piece" => when(self.editing && can(Do::Edit), "Press a loose piece to choose all of it"),
+            _ if rework::tip(id).is_some() => when(self.editing && can(Do::Edit), rework::tip(id).unwrap_or_default()),
             "bridge" => when(self.editing && can(Do::Edit), "Lays a strip across a long hole, which leaves two smaller ones"),
             "cut" => when(can(Do::Cut), "Draw around what should go"),
             "uncut" if self.status.workspace != Workspace::Processing => (false, "Cuts are undone in Processing"),
@@ -1318,6 +1355,7 @@ impl Window {
         let open_panel = |which| self.panels.as_ref().is_some_and(|p| p.is_open(which));
         let (own, [title, icon]) = (self.own(), self.own_face());
         let across = |k: usize, label| button(["across x", "across y", "across z"][k], label, "section", self.measure.axis() == Some(k));
+        let shape = |k: usize, id| button(id, features::KINDS[k].1, features::KINDS[k].0, self.view.tool == Some(Tool::Fit) && self.features.kind == k);
         let mut groups = match tab {
             "scan" => vec![
                 group("Scanner", "lamp", vec![button("start", if !s.scanner { "Connect" } else if running { "Stop" } else { "Start" }, if running { "stop" } else { "lamp" }, false)]),
@@ -1354,6 +1392,7 @@ impl Window {
                 group("Choose", "edit", vec![with("with brush", "Paint", "edit", Tool::Brush), with("with lasso", "Draw Around", "lasso", Tool::Lasso), with("with area", "Area", "area", Tool::Area), with("with piece", "Loose Piece", "piece", Tool::Piece)]),
                 group("Chosen Part", "delete", vec![button("mesh delete", "Delete", "delete", false), button("erase", "Erase and Fill", "fill", false)]),
                 group("Repair", "gaps", vec![button("find", "Find Problems", "gaps", s.scan.edit.as_ref().is_some_and(|e| e.problems.is_some())), with("bridge", "Bridge", "bridge", Tool::Bridge)]),
+                group("Surface", "smooth", rework::TOOLS.iter().filter(|t| !rework::BODY.contains(&t.id)).map(|t| button(t.id, t.name, t.icon, false)).collect()),
                 group("Steps", "undo", vec![button("mesh undo", "Undo", "undo", false), button("mesh redo", "Redo", "redo", false)]),
                 group("File", "export", vec![save(), cad()]),
             ],
@@ -1369,6 +1408,11 @@ impl Window {
             "compare" => vec![
                 group("Model", "mesh", vec![button("compare model", "Choose Model", "open", false), button("compare close", "Close", "close", false)]),
                 group("Result", "colours", vec![button("compare colours", "Distances", "colours", s.scan.comparing.as_ref().is_some_and(|c| c.shown && c.found.is_some())), button("compare report", "Save Report", "export", false)]),
+                group("File", "export", vec![open, save()]),
+            ],
+            "features" => vec![
+                group("Lay a Shape", "plane", vec![shape(0, "fit plane"), shape(1, "fit cylinder"), shape(2, "fit sphere"), shape(3, "fit cone")]),
+                group("Table", "export", vec![button("save table", "Save CSV", "export", false)]),
                 group("File", "export", vec![open, save()]),
             ],
             _ => vec![
@@ -1565,12 +1609,17 @@ impl Window {
         match self.own() {
             Which::Process if self.to_mesh() => ["Mesh", "mesh"],
             Which::Measure if self.to_compare() => ["Compare", "colours"],
+            Which::Measure if self.to_features() => ["Features", "plane"],
             own => [own.title(), own.icon()],
         }
     }
 
     fn to_compare(&self) -> bool {
         self.tabs.now(Workspace::Inspection) == "compare"
+    }
+
+    fn to_features(&self) -> bool {
+        self.status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) == "features"
     }
 
     /// What is being done in the panel that stands in for that one.
@@ -1664,6 +1713,7 @@ impl Window {
             Which::Settings => self.settings(ui),
             Which::Process => self.process(ui),
             Which::Measure if self.to_compare() => self.comparison(ui),
+            Which::Measure if self.to_features() => self.features(ui),
             Which::Measure => self.measures(ui),
             Which::Pictures => pointed = self.pictures(ui),
             Which::Assistant => self.assistant(ui),
@@ -1943,6 +1993,45 @@ impl Window {
         }
     }
 
+    /// What is between two pictures: what the program answered about shapes, and the press that
+    /// asks for one. Not with the panel, which may be closed.
+    fn attend_features(&mut self, ctx: &egui::Context) {
+        if !self.to_features() {
+            // The tool belongs to that tab.
+            if self.view.tool == Some(Tool::Fit) {
+                self.view.pick_up(None);
+            }
+            return;
+        }
+        if self.view.tool == Some(Tool::Measure) {
+            self.view.pick_up(None);
+        }
+        let scan = &self.status.scan;
+        let none = features::Inspect::default();
+        let version = scan.model.filter(|m| m.corners > 0 && !scan.on && scan.job.is_none()).map(|m| m.version);
+        if let Some(why) = self.features.follow(scan.inspect.as_ref().unwrap_or(&none), version) {
+            self.notice = Some((why, ctx.input(|i| i.time) + 8.0, true));
+        }
+        if self.view.tool == Some(Tool::Fit) && let Some(at) = self.view.pressed.take() && version.is_some() && self.task().is_none() {
+            self.features.press(at);
+        }
+    }
+
+    /// Shapes and dimensions.
+    fn features(&mut self, ui: &mut Ui) {
+        let in_hand = self.view.tool == Some(Tool::Fit);
+        ui.scope(|ui| {
+            if !self.status.some() {
+                ui_kit::status_line(ui, "Open a saved scan, or scan something first.", StatusTone::Dim);
+            } else if self.status.scan.on {
+                ui_kit::status_line(ui, "Pause the scan to measure it.", StatusTone::Dim);
+            } else {
+                let none = features::Inspect::default();
+                self.features.panel(ui, self.status.scan.inspect.as_ref().unwrap_or(&none), in_hand);
+            }
+        });
+    }
+
     /// What measures.
     fn measures(&mut self, ui: &mut Ui) {
         if let Some(m) = self.status.scan.model.filter(|_| !self.status.scan.on) {
@@ -1994,11 +2083,16 @@ impl Window {
     fn choose(&mut self) {
         let (painted, pressed) = (std::mem::take(&mut self.view.painted), self.view.pressed.take());
         // Only the mesh itself can be chosen from, not the points.
-        if !self.status.can(Do::Edit) || !self.status.scan.mesh.as_ref().is_some_and(|m| m.shown) {
-            return;
+        // A stroke that changes the surface goes on while the one before is worked on.
+        let waits = self.tools.brush > 0 && self.status.scan.edit.as_ref().is_some_and(|e| e.long.is_some()) && self.status.scan.mesh.as_ref().is_some_and(|m| m.current);
+        if !(self.status.can(Do::Edit) || waits) || !self.status.scan.mesh.as_ref().is_some_and(|m| m.shown) {
+            return self.tools.forget();
         }
         if !painted.is_empty() {
             self.tools.paint(&painted, std::mem::take(&mut self.view.begins), self.view.away);
+        }
+        if !self.view.paints() {
+            self.tools.brushed(self.view.away);
         }
         if let (Some(at), Some(tool)) = (pressed, self.view.tool) {
             self.tools.press(tool, at, self.view.away);
@@ -2294,6 +2388,7 @@ impl Window {
             let hint = match self.view.tool {
                 _ if self.calibrating && self.desk.guide.is_some() => "Drag to turn the drawing",
                 Some(Tool::Cut) => "Draw around what should go; it is cut right through. Right-drag turns, Esc ends",
+                Some(Tool::Brush) if self.tools.brush > 0 => "Paint over the surface, it changes when you let go. Right-drag turns, wheel zooms",
                 Some(Tool::Brush) => "Paint to choose, Ctrl takes away. Right-drag turns, wheel zooms",
                 Some(Tool::Lasso) => "Draw around what you want, Ctrl takes away. Right-drag turns",
                 Some(Tool::Area | Tool::Piece) => "Press a place to choose, Ctrl takes away. Drag still turns",
@@ -2301,6 +2396,7 @@ impl Window {
                 Some(Tool::Match) if self.status.scan.adding.is_none() => "Press the same places on the scan and on the model. Drag still turns",
                 Some(Tool::Match) => "Press the same places on both scans. Drag still turns",
                 Some(Tool::Measure) => "Press two points of the model. Drag still turns, Esc ends",
+                Some(Tool::Fit) => "Press the surface the shape belongs to. Drag still turns, Esc ends",
                 None => "Drag to turn, wheel to zoom, middle-drag to move",
             };
             let mut right = hint.to_string();
@@ -2879,6 +2975,9 @@ impl Window {
             let scan = &self.status.scan;
             let shown = scan.model.as_ref().filter(|_| !scan.on && scan.adding.is_none()).map(|m| m.version);
             self.measure.marks(p, &self.view, shown);
+            if let Some(now) = scan.inspect.as_ref().filter(|_| shown.is_some() && self.tabs.now(Workspace::Inspection) == "features") {
+                self.features.marks(p, &self.view, now);
+            }
         }
         // How far the brush reaches.
         if let Some(over) = self.view.over.filter(|_| self.view.tool == Some(Tool::Brush))
@@ -3025,6 +3124,8 @@ impl Window {
         self.mark_flaws(ui);
         if self.view.tool.is_some_and(Tool::chooses) {
             self.choose();
+        } else {
+            self.tools.forget();
         }
         if let Some(cut) = outline {
             // Of the model that the outline was drawn on; there may be a newer one already.
@@ -3406,11 +3507,12 @@ impl Window {
             let room = Rect::from_min_max(cards.min + vec2(SHELL_GAP, 0.0), cards.max - vec2(SHELL_GAP, SHELL_GAP));
             self.place_panels(&ctx, space, room, &[ribbon, Rect::from_min_max(pos2(space.left(), cards.bottom()), space.max)])
         };
+        let floating = self.panels.as_ref().map_or_else(Vec::new, Panels::floating);
         let set = self.prefs.navigator();
         let (corner, half) = (set.corner, set.half());
         // At the bottom it stands above the bar there when there is no room beside that.
         let low = if free.width() < 640.0 && matches!(corner, Corner::BottomLeft | Corner::BottomRight) { 44.0 } else { 0.0 };
-        let compass = set.place(Rect::from_min_max(free.min, free.max - vec2(0.0, low)), SHELL_GAP);
+        let compass = set.clear(Rect::from_min_max(free.min, free.max - vec2(0.0, low)), SHELL_GAP, &floating);
 
         let guided = self.calibrating && self.desk.guide.is_some();
         self.view.free = free;
@@ -3460,6 +3562,7 @@ impl Window {
         if self.desk.busy() {
             self.view.pressed = None;
         }
+        self.attend_features(ui.ctx());
         self.show_panels(ui);
         if !guided {
             self.navigation(ui, free.center_bottom());
@@ -3519,7 +3622,7 @@ mod tests {
             let now = self.0.lock().unwrap();
             let size = json!({ "version": 1, "corners": 7, "triangles": 9 });
             let mesh = json!({ "settings": {}, "detail_mm": 1, "triangles": 9, "current": true, "shown": now.2 });
-            let scan = json!({ "frames": 9, "model": size, "mesh": mesh, "edit": { "version": 1 }, "make": {}, "saved": { "name": "one", "bytes": 9 }, "saves": ["ply", "stl"] });
+            let scan = json!({ "frames": 9, "model": size, "mesh": mesh, "edit": { "version": 1 }, "inspect": features::tests::told(), "make": {}, "saved": { "name": "one", "bytes": 9 }, "saves": ["ply", "stl"] });
             crate::Next { seq: now.0, state: json!({ "phase": "off", "workspace": now.1, "scan": scan, "chat": {} }), pictures: Vec::new() }
         }
         fn send(&self, path: &str, query: &str, _: &[u8]) -> Result<(), String> {
@@ -3592,6 +3695,13 @@ mod tests {
             for (id, name) in place.tabs {
                 press(&mut window, name);
                 assert_eq!((window.tabs.now(window.status.workspace), window.editing, window.ticking), (*id, *id == "edit", *id == "setup"), "{name}");
+                if *id == "features" {
+                    press(&mut window, "Cylinder");
+                    assert_eq!((window.view.tool, window.features.kind), (Some(Tool::Fit), 1));
+                    press(&mut window, "Bore");
+                    press(&mut window, "Top");
+                    assert_eq!(window.features.chosen(), [2, 1]);
+                }
             }
         }
         // Now the tab View of Scanning is open.

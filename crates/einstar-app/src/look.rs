@@ -100,6 +100,11 @@ const MASTERS: &[(&str, &str)] = &[
     ("table", "<path d='M2 42L32 28L62 42L32 56Z' fill='Y'/><path d='M22 16L32 11L42 16L42 36L32 42L22 36Z' fill='A'/><path d='M32 21L42 16L42 36L32 42Z' fill='B'/>"),
     // A body with a plane through it.
     ("section", "<path d='M14 18L32 8L50 18L50 46L32 56L14 46Z' fill='A'/><path d='M32 28L50 18L50 46L32 56Z' fill='B'/><path d='M4 34L32 22L60 34L32 46Z' fill='Y'/>"),
+    // The shapes that are laid through a scan.
+    ("plane", "<path d='M4 38L36 18L60 30L28 50Z' fill='A'/><path d='M32 34L32 12' stroke='Y' stroke-width='5'/><path d='M24 18L32 4L40 18Z' fill='Y'/>"),
+    ("cylinder", "<path d='M14 16L50 16L50 48C50 60 14 60 14 48Z' fill='A'/><path d='M14 16C14 4 50 4 50 16C50 28 14 28 14 16Z' fill='Y'/>"),
+    ("sphere", "<circle cx='32' cy='32' r='25' fill='A'/><path d='M7 32C7 44 57 44 57 32' stroke='Y' stroke-width='5'/>"),
+    ("cone", "<path d='M32 4L54 46C54 60 10 60 10 46Z' fill='A'/><path d='M10 46C10 36 54 36 54 46C54 58 10 58 10 46Z' fill='Y'/>"),
     ("lasso", "<path d='M10 26C10 6 54 6 54 26C54 44 30 48 20 40' $/><path d='M14 36L26 42L18 58Z' fill='Y'/>"),
     ("area", "<path d='M6 40L32 24L58 40L32 56Z' fill='Y'/><path d='M6 26L32 10L58 26L32 42Z' fill='A'/>"),
     ("piece", "<path d='M6 20L26 10L40 18L40 42L22 52L6 42Z' fill='A'/><path d='M46 42L56 37L62 42L62 54L52 59L46 54Z' fill='Y'/>"),
@@ -118,6 +123,19 @@ const MASTERS: &[(&str, &str)] = &[
     ("print", "<path d='M16 6L48 6L48 22L16 22Z' fill='A'/><path d='M6 22L58 22L58 46L6 46Z' fill='B'/><path d='M16 38L48 38L48 58L16 58Z' fill='Y'/>"),
     // The sheet with the dots to calibrate with.
     ("board", "<path d='M8 8L56 8L56 56L8 56Z' fill='A'/><circle cx='20' cy='20' r='4' fill='I'/><circle cx='32' cy='20' r='4' fill='I'/><circle cx='44' cy='20' r='4' fill='I'/><circle cx='20' cy='32' r='4' fill='I'/><circle cx='32' cy='32' r='6' fill='Y'/><circle cx='44' cy='32' r='4' fill='I'/><circle cx='20' cy='44' r='4' fill='I'/><circle cx='32' cy='44' r='4' fill='I'/><circle cx='44' cy='44' r='4' fill='I'/>"),
+    // A rough line over a smooth one; a large triangle; the same one divided.
+    ("smooth", "<path d='M6 24L14 12L22 26L30 10L38 26L46 12L58 24' stroke='C' stroke-width='5'/><path d='M6 46C22 34 42 34 58 46' stroke='Y' stroke-width='7'/>"),
+    ("fewer", "<path d='M32 6L60 56L4 56Z' fill='A'/><path d='M32 6L60 56L4 56Z' stroke='Y' stroke-width='4'/>"),
+    ("more", "<path d='M32 6L60 56L4 56Z' fill='A'/><path d='M32 6L60 56L4 56ZM18 31L46 31L32 56Z' stroke='Y' stroke-width='4'/>"),
+    // A dent pressed flat; a needle on a surface; triangles of one size.
+    ("flatten", "<path d='M6 40L58 40L58 54L6 54Z' fill='A'/><path d='M6 38L58 38' stroke='Y' stroke-width='7'/><path d='M32 6L32 20' stroke='L' stroke-width='6'/><path d='M22 18L32 30L42 18Z' fill='L'/>"),
+    ("spikes", "<path d='M6 46L58 46L58 56L6 56Z' fill='A'/><path d='M25 46L32 6L39 46Z' fill='Y'/>"),
+    ("even", "<path d='M8 32L20 12L44 12L56 32L44 52L20 52Z' fill='A'/><path d='M8 32L20 12L44 12L56 32L44 52L20 52ZM8 32L56 32M20 12L44 52M44 12L20 52' stroke='Y' stroke-width='4'/>"),
+    // A surface with a second side; a body with a room in it; an arrow round an edge.
+    ("sharpen", "<path d='M8 56L8 30C8 16 16 8 30 8L56 8' %/><path d='M8 30L8 8L30 8' stroke='Y' stroke-width='6'/>"),
+    ("thicken", "<path d='M6 26C20 12 44 12 58 26L58 44C44 30 20 30 6 44Z' fill='A'/><path d='M6 26C20 12 44 12 58 26' stroke='Y' stroke-width='6'/>"),
+    ("hollow", "<path d='M8 8L56 8L56 56L8 56Z' fill='A'/><path d='M20 20L44 20L44 44L20 44Z' fill='O'/><path d='M20 20L44 20L44 44L20 44Z' stroke='Y' stroke-width='4'/>"),
+    ("turn_over", "<path d='M6 36L58 36L50 56L14 56Z' fill='A'/><path d='M14 28C18 8 46 8 50 24' %/><path d='M42 20L60 20L51 34Z' fill='L'/>"),
     ("zoom", "<circle cx='27' cy='27' r='17' %/><path d='M40 40L57 57' stroke='L' stroke-width='7'/>"),
     ("turn_around", "<path d='M14 20A22 22 0 1 1 10 36' %/><path d='M8 6L14 24L30 18Z' fill='L'/>"),
     ("delete", "<path d='M10 16L54 16M24 16L24 8L40 8L40 16' $/><path d='M14 20L50 20L46 58L18 58Z' fill='B'/>"),
@@ -155,6 +173,11 @@ fn masters() -> &'static [(&'static str, &'static str, &'static str)] {
         })
         .collect();
     made.leak()
+}
+
+#[cfg(test)]
+pub fn has_icon(name: &str) -> bool {
+    MASTERS.iter().any(|m| m.0 == name)
 }
 
 /// A mark for the steps of a history, which this program has none of.

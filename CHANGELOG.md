@@ -1,5 +1,23 @@
 # Changes
 
+## 0.6.5 (2 January 2027)
+
+- A floating panel shows its whole title and what is in it, also when that is little, and grows with it. A panel let go
+  where it stood stays docked. The navigator steps aside for floating panels.
+- Inspection has a new tab, Features: shapes fitted to the scan. Press a hole, a shaft, a face or a ball, and a cylinder,
+  plane, sphere or cone is laid through all of that surface: its diameter, place and direction, on how many points it
+  rests, how far they scatter, and how much of it was seen. They stay with the scan, which itself does not change.
+- Dimensions between those shapes, as on a drawing: distance, angle, diameter, flatness, roundness and cylindricity,
+  with the size it should have and a tolerance. Each says right, wrong, or too close for this scanner to tell. All of
+  them can be saved as a table for spreadsheets (CSV).
+- Mesh tools in Processing, under Edit, in the group Surface: Smooth, Flatten, Fewer, More and Even triangles, Remove
+  Spikes and Sharpen work on what is chosen, or on the whole mesh when nothing is. Each is one step of Undo.
+- The brush can do more than choose: it smooths, flattens or pushes the surface under it. Area can also take what is
+  flat, what reaches to an edge, or what has one colour.
+- Thicken gives an open surface a wall, Hollow makes a closed mesh hollow with a wall you set, and Turn Over turns a
+  surface that faces the wrong way. They are in the Edit card.
+- Undo and Redo of the mesh bring back what was chosen.
+
 ## 0.6.4 (2 January 2027)
 
 - The tab View looks at the model from the top, the front or the side with one press, shows or hides the lines on the

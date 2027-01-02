@@ -16,6 +16,8 @@ use crate::spacemouse::Push;
 pub enum Tool {
     Cut,
     Measure,
+    /// Lays a shape through the scan where it is pressed.
+    Fit,
     /// Marks places on two scans.
     Match,
     /// These choose parts of the mesh: painting, drawing around, and pressing a place.
@@ -428,6 +430,11 @@ impl View {
         }
     }
 
+    /// The brush is down.
+    pub fn paints(&self) -> bool {
+        self.painting.is_some()
+    }
+
     /// Another session begins.
     pub fn restart(&mut self) {
         self.middle = None;
@@ -612,7 +619,7 @@ impl View {
             }
             if pointer.button_down(grip.button) {
                 self.grip = Some(grip);
-            } else if matches!(self.tool, Some(Tool::Measure | Tool::Match | Tool::Area | Tool::Piece | Tool::Bridge)) && !grip.pan && grip.button == PointerButton::Primary && !grip.far && let Some(point) = grip.touched {
+            } else if matches!(self.tool, Some(Tool::Measure | Tool::Fit | Tool::Match | Tool::Area | Tool::Piece | Tool::Bridge)) && !grip.pan && grip.button == PointerButton::Primary && !grip.far && let Some(point) = grip.touched {
                 // A press that did not turn the view marks a point.
                 if self.tool != Some(Tool::Measure) {
                     self.pressed = Some(point);
@@ -708,7 +715,7 @@ impl View {
             self.moved = now;
         }
         // Measuring needs the exact points.
-        let measuring = matches!(self.tool, Some(Tool::Measure | Tool::Match));
+        let measuring = matches!(self.tool, Some(Tool::Measure | Tool::Fit | Tool::Match));
         let coarse = !measuring && (scan.0 || now - self.moved < 0.2);
         let enough = if measuring { 0.0 } else if coarse { 2.6 } else { 1.3 };
         self.dirty |= enough < self.enough;

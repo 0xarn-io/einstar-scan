@@ -45,7 +45,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.join` *b* | files | Makes one new scan of two and opens it, without the table; then wait for ready |
 | `scan.back` *b* | overwrites | Takes the last frames out for good |
 | `scan.refine` *b* | overwrites | Better places for all frames, then wait for ready |
-| `scan.cancel` *b* | changes | Stops opening, joining two scans, refining, taking back, making a mesh, repairing or erasing on it, comparing or saving for EXStar |
+| `scan.cancel` *b* | changes | Stops opening, joining two scans, refining, taking back, making a mesh, repairing, erasing, smoothing or dividing on it, comparing or saving for EXStar |
 | `window.workspace` *b* | changes | Shows Scanning (scanner and points), Processing (from the points to the saved mesh) or Inspection (looking and measuring). Only Scanning while scanning is on |
 | `model.result` *b* | changes | Shows points, a quick surface, or the mesh |
 | `model.mesh` *b* | changes | Makes the finished mesh, with its own detail, holes, smoothing, number of triangles, closed for printing; then wait for ready |
@@ -55,7 +55,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.uncut` *b* | changes | Takes back the last cut; `all` needs `confirm: true`, and there is no redo |
 | `model.stray` | changes | Finds and marks the pieces of the points under `mm` (5) across that lie apart, lone points too, to look at before `model.delete_stray`; `hide` takes the marks off |
 | `model.delete_stray` *b* | changes | Deletes those. It counts as a cut: `model.uncut` takes it back |
-| `mesh.select` *b* | changes | Chooses triangles of the made mesh: near points, in a box, inside an outline, a whole loose piece, a flat or a smooth area, or all; replaces, adds or removes |
+| `mesh.select` *b* | changes | Chooses triangles of the made mesh: near points, in a box, inside an outline, a whole loose piece, a flat or a smooth area, what has the colour of a place, sharp bends, or all; replaces, adds or removes |
 | `mesh.change_selection` *b* | changes | More, less, whole pieces, the others, or nothing |
 | `mesh.delete` *b* | changes | Takes the chosen triangles out of the mesh. The scan stays as it is |
 | `mesh.problems` *b* | reads | Lists holes, bad spots and loose bits of the made mesh, each with its place and an `id`, and marks them in the window |
@@ -64,11 +64,32 @@ those marked with *b*; when one step is refused, none of it is done.
 | `mesh.erase` *b* | changes | Takes the chosen bump or scar away and closes the place the way the surface around it goes |
 | `mesh.fill` *b* | changes | Closes one hole, by `id` or `at` a place on its rim; `follow`: flat, slope or curve |
 | `mesh.bridge` *b* | changes | Lays a strip across a long hole, `from` one place on its rim `to` another |
+| `mesh.smooth` *b* | changes | Evens out ripples up to `mm` wide (3) on the chosen part, or on all of the mesh when nothing is chosen; `keep_edges: false` rounds sharp edges too |
+| `mesh.fewer` *b* | changes | Fewer triangles there: `keep_percent` (50), `triangles` in that part, or as few as stay `within_mm` of the surface |
+| `mesh.more` *b* | changes | Divides the triangles there until no side is longer than `mm`, or each into about four; the surface stays where it is |
+| `mesh.flatten` *b* | changes | Puts the chosen part into the plane that fits it best. Needs something chosen |
+| `mesh.spikes` *b* | changes | Takes back points that stick out like needles, there or on all of the mesh; `spikes` says how many |
+| `mesh.even` *b* | changes | Triangles of about one size, with sides of about `mm`; the shape and its sharp edges stay |
+| `mesh.brush` *b* | changes | `does` smooth, flatten or push along `points` (or `lines`, or `pixels` of a `picture`) with `radius_mm`, `strength`; push needs `mm`, below 0 for in |
+| `mesh.push` *b* | changes | Moves the surface by `mm`, out or in (below 0): room for a fit, or a place that stands out. `crossing` as in `mesh.thicken` |
+| `mesh.sharpen` *b* | changes | Makes a rounded edge sharp: choose the rounding along it first, for example with `mesh.select` by `bent` and `mesh.change_selection` grow |
+| `mesh.thicken` *b* | changes | Makes an open surface a solid wall of `mm`, behind it or `outwards`; whole pieces only. `crossing` above 0: the wall runs through itself in narrow bends |
+| `mesh.hollow` *b* | changes | Leaves a wall of `mm` of a closed mesh. There is no opening in it: a print in resin or powder needs one |
+| `mesh.turn_over` *b* | changes | Lets the surface face the other way |
 | `mesh.undo` *b*, `mesh.redo` *b* | changes | Takes back or does again one edit of the mesh, `steps` of them or `all`; kept with the scan |
 | `model.check` | reads | Size, surface, volume if closed, how well seen, open edges |
 | `model.measure` | reads | Distance between two points |
 | `model.section` | reads | Size, length and area of the outline where a flat plane cuts the model |
 | `model.save_section` | files | Saves that outline as a DXF drawing for CAD. Needs a confirmation only to replace a file |
+| `shape.fit` | changes | Lays a `kind` (plane, cylinder, sphere, cone) through the scan at `points`, or `pixels` of a `picture`: diameter, place, direction, how well it fits. One place is enough; kept with the scan |
+| `shape.list` | reads | The fitted shapes, measured again if the scan has changed |
+| `shape.rename` | changes | Another name for the shape `id` |
+| `shape.delete` | changes | Forgets the shapes `ids` |
+| `dimension.add` | changes | A `distance` or `angle` between two shapes, or `diameter`, `flatness`, `roundness`, `cylindricity` of one, with `nominal`, `plus` and `minus` if there are any |
+| `dimension.list` | reads | All of them with value, give or take, and right, wrong or too close to tell |
+| `dimension.change` | changes | Another name or tolerance |
+| `dimension.delete` | changes | Forgets the dimensions `ids` |
+| `dimension.export` | files | Saves dimensions and shapes as a table (CSV). Needs a confirmation only to replace a file |
 | `model.stickers` | reads | Stickers and tags the scan knows, and where |
 | `model.picture` | reads | The model from any side (tool `screenshot`) |
 | `model.export` | files | Saves PLY, STL, OBJ, ASC, GLB or 3MF; the mesh if there is a current one. STL and 3MF need one, or the model shown as a surface. `photos` puts the colour photos on GLB and OBJ. Needs a confirmation only to replace a file |

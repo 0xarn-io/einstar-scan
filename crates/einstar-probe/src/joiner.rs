@@ -21,6 +21,7 @@ use crate::finish::Finish;
 use crate::frames::{self, Frame, Notes, Recorder, Recording};
 use crate::gpu::Card;
 use crate::history::History;
+use crate::inspect::Kept;
 use crate::live::{self, Job, Shared, DEPTH};
 use crate::make::{self, Made, Make};
 use crate::markers::Ticked;
@@ -721,6 +722,7 @@ impl Joiner {
             });
             let fits = mesh.as_ref().is_some_and(|m| m.fits(&make::places(&recording, &notes, &scan.level)));
             let (mesh, editing) = mesh.map(|m| Editing::load(m, dir)).unzip();
+            let (inspect, unread) = Kept::load(dir).map_or_else(|e| (Kept::default(), Some(e)), |kept| (kept, None));
             self.notes = notes;
             self.recorder = Some(recorder);
             let (finish, range, markers) = (self.finish.clone(), scan.range, scan.markers.clone());
@@ -729,8 +731,9 @@ impl Joiner {
                     (s.joining.kept, s.joining.finish, s.joining.range, s.joining.markers) = (finish.clone(), finish, range, markers);
                     (s.joining.made, s.joining.fits) = (mesh.map(Arc::new), fits);
                     s.joining.editing = editing.unwrap_or_default();
+                    s.joining.inspect = Arc::new(inspect);
                 }
-                let said = made.or(s.joining.editing.trouble.clone()).or(s.message.take());
+                let said = made.or(s.joining.editing.trouble.clone()).or(unread).or(s.message.take());
                 s.message = match (said, less) {
                     (Some(said), Some(less)) => Some(format!("{}. {less}", said.trim_end_matches('.'))),
                     (said, less) => said.or(less),

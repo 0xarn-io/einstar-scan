@@ -32,6 +32,7 @@ use crate::marks::Count;
 use crate::parts::{Model, ASIDE};
 use crate::both::Adding;
 use crate::compare::{Basis, Comparing};
+use crate::inspect::Kept;
 use crate::others::{self, Others};
 use crate::refine::Report;
 use crate::stray::Stray;
@@ -174,6 +175,8 @@ pub struct Joining {
     pub comparing: Option<Comparing>,
     /// The small pieces that were found last, to be marked.
     pub stray: Option<Arc<Stray>>,
+    /// What somebody measured on it. Kept with the scan.
+    pub inspect: Arc<Kept>,
 }
 
 impl Joining {
@@ -238,7 +241,7 @@ impl Joining {
         self.drop_mesh();
         self.until = None;
         self.opening = false;
-        (self.adding, self.putting, self.comparing, self.stray) = (None, false, None, None);
+        (self.adding, self.putting, self.comparing, self.stray, self.inspect) = (None, false, None, None, Arc::default());
         self.tasks.clear();
         self.cancel = self.job.is_some();
     }
@@ -550,6 +553,7 @@ impl Shared {
                 adding: None,
                 comparing: None,
                 stray: None,
+                inspect: Arc::default(),
                 matching: false,
                 putting: false,
                 fits: false,

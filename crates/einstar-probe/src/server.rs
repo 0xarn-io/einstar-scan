@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use crate::coach::Hint;
 use crate::commands::{self, Env, Kind, Refusal};
 use crate::export;
+use crate::inspect::Kept;
 use crate::live::{Shared, State, DEPTH, VIEWS};
 use crate::make::Make;
 use crate::parts::{Model, Part};
@@ -90,6 +91,8 @@ pub fn state_json(s: &State) -> Value {
             "compare": j.comparing.as_ref().map(|c| c.json(c.current(j))),
             // The small pieces that are marked; null while none are.
             "stray": j.stray.as_ref().filter(|_| j.stray_now()).map(|f| f.count()),
+            // Null while nothing was measured on the scan.
+            "inspect": Kept::json(&j.inspect, j),
             "start": j.start,
             "model": s.drawn().map(|m| json!({ "version": m.version, "corners": m.corners, "triangles": m.triangles })),
             "make": j.unavailable.is_none().then(|| j.made.as_ref().map_or_else(Make::default, |m| m.make.clone()).json()),
@@ -448,7 +451,7 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
                 "erase" => "mesh.erase",
                 "fill" => "mesh.fill",
                 "bridge" => "mesh.bridge",
-                _ => return None,
+                other => commands::reworked(other)?,
             };
             (id, if body.is_empty() { json!({}) } else { serde_json::from_slice(body).unwrap_or_default() })
         }
@@ -456,6 +459,11 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
         "/compare/open" | "/compare/place" | "/compare/look" | "/compare/result" | "/compare/report" | "/compare/close" => {
             let Ok(sent @ Value::Object(_)) = serde_json::from_slice(if body.is_empty() { b"{}" } else { body }) else { return Some(Answer::no("400 Bad Request", "this takes a JSON object")) };
             let id = commands::COMMANDS.iter().map(|c| c.id).find(|id| id.strip_prefix("compare.") == path.strip_prefix("/compare/"))?;
+            (id, sent)
+        }
+        "/shape/fit" | "/shape/list" | "/shape/rename" | "/shape/delete" | "/dimension/add" | "/dimension/change" | "/dimension/delete" => {
+            let Ok(sent @ Value::Object(_)) = serde_json::from_slice(if body.is_empty() { b"{}" } else { body }) else { return Some(Answer::no("400 Bad Request", "this takes a JSON object")) };
+            let id = commands::COMMANDS.iter().map(|c| c.id).find(|id| path.strip_prefix('/').is_some_and(|p| p.replace('/', ".") == *id))?;
             (id, sent)
         }
         "/detail" => ("scan.detail", json!({ "mm": number(query) })),
