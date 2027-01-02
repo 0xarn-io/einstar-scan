@@ -395,6 +395,10 @@ pub struct Comparing {
     pub shown: bool,
     /// The scan was put upright since, which leaves this behind.
     pub turned: bool,
+    /// Where a person has put the scan, and the scan alone there. All is laid and measured as the
+    /// program levelled it; only what is shown and told goes along.
+    place: Pose,
+    scan: Arc<Model>,
 }
 
 /// Another way has to be clearly worse for the best one to be sure.
@@ -443,8 +447,9 @@ impl Comparing {
         } else {
             Vec::new()
         };
+        let scan = alone[0].clone();
         let sides = Arc::new(Sides { reference, model, thing, points, alone });
-        let c = Comparing { file: file.into(), basis, sides, how: "shape", why, note, ways, drawn, look: 0, within, found: None, numbers: Value::Null, colored: None, shown: true, turned: false };
+        let c = Comparing { place: Pose::default(), scan, file: file.into(), basis, sides, how: "shape", why, note, ways, drawn, look: 0, within, found: None, numbers: Value::Null, colored: None, shown: true, turned: false };
         if c.why.is_none() { c.measured(progress) } else { Ok(c) }
     }
 
@@ -456,10 +461,15 @@ impl Comparing {
         let mut c = self.clone();
         let (way, how) = match told {
             Told::Way(k) => (*self.ways.get(*k).ok_or("There is no such way")?, "chosen"),
-            Told::Points(points) => (told_by(&self.sides.points, &self.sides.reference, both::by_points(points)?), "points"),
+            Told::Points(points) => {
+                let back = self.place.inverse();
+                let points: Vec<_> = points.iter().map(|(ours, theirs)| (back.apply(*ours), *theirs)).collect();
+                (told_by(&self.sides.points, &self.sides.reference, both::by_points(&points)?), "points")
+            }
             Told::Datums(place) => {
+                let place = self.place.inverse().after(place);
                 let s = &self.sides;
-                (Way { place: *place, part: part_of(&s.reference, &s.points), ..settled(&Surface::new(&s.reference), &few(&s.points), *place, 6.0, 0) }, "datums")
+                (Way { place, part: part_of(&s.reference, &s.points), ..settled(&Surface::new(&s.reference), &few(&s.points), place, 6.0, 0) }, "datums")
             }
         };
         if way.near < 0.3 * way.part {
@@ -475,7 +485,7 @@ impl Comparing {
         }
         let s = &self.sides;
         let found = Arc::new(measure(&s.model, &s.thing, &s.model.level, &s.reference, &self.ways[0].place)?);
-        (self.numbers, self.colored) = (found.numbers(self.within), Some(Arc::new(found.model(self.within))));
+        (self.numbers, self.colored) = (found.numbers(self.within), Some(self.there(found.model(self.within))));
         self.found = Some(found);
         Ok(self)
     }
@@ -485,14 +495,32 @@ impl Comparing {
         let mut c = self.clone();
         c.within = within;
         if let Some(found) = &self.found {
-            (c.numbers, c.colored) = (found.numbers(within), Some(Arc::new(found.model(within))));
+            (c.numbers, c.colored) = (found.numbers(within), Some(c.there(found.model(within))));
         }
         c
     }
 
+    /// A model as it was compared, where the scan is now.
+    fn there(&self, model: Model) -> Arc<Model> {
+        Arc::new(if self.place == Pose::default() { model } else { model.standing(&self.place) })
+    }
+
+    /// Goes where a person has put the scan. The reference alone stays as in its file.
+    pub fn stand(&mut self, place: &Pose) {
+        if self.place == *place {
+            return;
+        }
+        self.place = *place;
+        for m in self.drawn.iter_mut().chain(&mut self.colored).chain([&mut self.scan]) {
+            *m = Arc::new(m.standing(place));
+        }
+    }
+
     /// The numbers and colours of the other one, looked at as this is.
     pub fn taking(&self, new: &Self) -> Self {
-        Comparing { look: self.look, shown: self.shown, turned: self.turned, ..new.clone() }
+        let mut c = Comparing { look: self.look, shown: self.shown, turned: self.turned, ..new.clone() };
+        c.stand(&self.place);
+        c
     }
 
     /// Whether both are of the same comparison, and nothing was told since.
@@ -538,7 +566,8 @@ impl Comparing {
 
     pub fn model(&self) -> &Arc<Model> {
         match self.look.checked_sub(self.ways.len()) {
-            Some(k) => &self.sides.alone[k.min(1)],
+            Some(0) => &self.scan,
+            Some(_) => &self.sides.alone[1],
             None => self.colored.as_ref().unwrap_or_else(|| &self.drawn[self.look]),
         }
     }
@@ -548,16 +577,16 @@ impl Comparing {
         let look = if self.look >= n { json!(["scan", "reference"][(self.look - n).min(1)]) } else if self.sure() { json!("distance") } else { json!(self.look) };
         json!({
             "file": self.file.file_name().map(|n| n.to_string_lossy()), "current": current, "shown": self.shown && current,
-            "sure": self.sure(), "how": self.how, "why": self.why, "note": self.note, "id": self.sides.alone[0].version,
+            "sure": self.sure(), "how": self.how, "why": self.why, "note": self.note, "id": self.scan.version,
             "step": if self.sure() { "done" } else if self.look < n { "way" } else { "points" }, "look": look,
-            "ways": self.ways.iter().map(Way::json).collect::<Vec<_>>(),
-            "within_mm": self.within, "result": self.numbers,
+            "ways": self.ways.iter().map(|w| Way { place: self.place.after(&w.place), ..*w }.json()).collect::<Vec<_>>(),
+            "within_mm": self.within, "result": placed(&self.numbers, &self.place),
         })
     }
 
     /// What was drawn on this version stands on the scan as it is.
     pub fn stands(&self, version: u64) -> bool {
-        self.sides.alone[0].version == version || self.colored.as_ref().is_some_and(|m| m.version == version)
+        self.scan.version == version || self.colored.as_ref().is_some_and(|m| m.version == version)
     }
 
     /// The page to save, once it is sure.
@@ -569,7 +598,7 @@ impl Comparing {
     pub fn pages(&self, scan: &str, tables: &[Table]) -> Option<Result<Vec<u8>, String>> {
         let (title, mut told) = headline(&self.file, scan, self.within, self.how);
         told.extend(self.note.map(String::from));
-        self.found.as_ref().map(|f| f.pages(self.within, self.how == "datums", &title, &told, tables))
+        self.found.as_ref().map(|f| f.pages(self.within, self.how == "datums", &title, &told, tables, &self.place))
     }
 }
 
@@ -751,6 +780,27 @@ fn color(off: f64, within: f64) -> [u8; 3] {
     std::array::from_fn(|i| (way[k][i] + (way[k + 1][i] - way[k][i]) * (t - k as f64)) as u8)
 }
 
+/// The numbers, with the places they name where the scan was put.
+fn placed(numbers: &Value, place: &Pose) -> Value {
+    // There are none while it is not sure, and asking for one would make some.
+    if numbers.is_null() {
+        return Value::Null;
+    }
+    let mut n = numbers.clone();
+    for end in ["outside_at", "inside_at"] {
+        if let Some(at) = crate::frames::numbers::<3>(&n[end]) {
+            n[end] = json!(place.apply(at).map(round));
+        }
+    }
+    for spot in n["places"].as_array_mut().into_iter().flatten() {
+        if let (Some(at), Some(facing)) = (crate::frames::numbers::<3>(&spot["at"]), crate::frames::numbers::<3>(&spot["facing"])) {
+            spot["at"] = json!(place.apply(at).map(round));
+            spot["facing"] = json!(mul(&place.r, facing).map(round));
+        }
+    }
+    n
+}
+
 fn round(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
@@ -852,9 +902,9 @@ impl Found {
     }
 
     /// The two sides to look from that show most of it, those with something wrong first.
-    fn sides(&self, within: f64) -> [(f64, f64); 2] {
+    fn sides(&self, within: f64, place: &Pose) -> [(f64, f64); 2] {
         let every = self.off.len() / 20_000 + 1;
-        let some: Vec<(Vec3, f64)> = self.mesh.corners.iter().zip(&self.off).step_by(every).filter(|s| s.1.is_finite()).map(|(c, f)| (mul(&self.level.r, direction(c).map(f64::from)), 1.0 + 2.0 * f64::from(f.abs()) / within.max(1e-9))).map(|(n, w)| (n, w.min(10.0))).collect();
+        let some: Vec<(Vec3, f64)> = self.mesh.corners.iter().zip(&self.off).step_by(every).filter(|s| s.1.is_finite()).map(|(c, f)| (mul(&place.r, mul(&self.level.r, direction(c).map(f64::from))), 1.0 + 2.0 * f64::from(f.abs()) / within.max(1e-9))).map(|(n, w)| (n, w.min(10.0))).collect();
         let from: Vec<(f64, f64)> = [-25.0, 25.0, 60.0].into_iter().flat_map(|pitch| (0..8).map(move |k| (f64::from(k) * 45.0 + 20.0, pitch))).collect();
         let shows = |(yaw, pitch): (f64, f64), n: Vec3| (-dot(Camera::new(yaw, pitch, [1, 1]).forward, n)).max(0.0);
         let best = |but: Option<(f64, f64)>| {
@@ -868,9 +918,9 @@ impl Found {
     /// A page with the numbers and two views, as PDF, and after it the places that are too far
     /// off and these tables. `told` is what it says below the title, `datums` that the
     /// reference lies by datums.
-    pub fn pages(&self, within: f64, datums: bool, title: &str, told: &[String], tables: &[Table]) -> Result<Vec<u8>, String> {
-        let model = self.model(within);
-        let views = self.sides(within).map(|(yaw, pitch)| picture::model(&model, Camera::new(yaw, pitch, [1100, 960]), None, None, Show::Scale));
+    pub fn pages(&self, within: f64, datums: bool, title: &str, told: &[String], tables: &[Table], place: &Pose) -> Result<Vec<u8>, String> {
+        let model = self.model(within).standing(place);
+        let views = self.sides(within, place).map(|(yaw, pitch)| picture::model(&model, Camera::new(yaw, pitch, [1100, 960]), None, None, Show::Scale));
         let mut page = Report::new(title);
         for (k, view) in views.into_iter().enumerate() {
             let view = view?;
@@ -881,7 +931,7 @@ impl Found {
             // They take 89 x 77.7 mm each.
             page.image(view.camera.size, out, [15.0 + 91.0 * k as f64, 63.0, 89.0, 89.0 * 960.0 / 1100.0]);
         }
-        let n = self.numbers(within);
+        let n = placed(&self.numbers(within), place);
         let number = |name: &str| n[name].as_f64().unwrap_or_default();
         let share = |v: f64| format!("{:.1} %", v * 100.0);
         page.lines(told, 3.4);
@@ -1190,6 +1240,38 @@ pub mod tests {
     }
 
     #[test]
+    fn a_comparison_goes_along_when_the_scan_is_moved() {
+        let mut go = |_: &'static str, _: f64| true;
+        let plain = compared(32, nothing());
+        let told = plain.json(true);
+        let place = crate::placing::turn(0, 90.0, [5.0; 3]).after(&crate::placing::shift([100.0, 0.0, 7.0]));
+        let mut moved = plain.clone();
+        moved.stand(&place);
+        let now = moved.json(true);
+        let at = |v: &Value| crate::frames::numbers::<3>(&v["result"]["inside_at"]).unwrap();
+        let same = |a: Vec3, b: Vec3| (0..3).all(|k| (a[k] - b[k]).abs() < 0.01);
+        assert!(same(place.apply(at(&told)), at(&now)) && now["result"]["inside_mm"] == told["result"]["inside_mm"] && now["id"] != told["id"]);
+        let worst = |v: &Value, of: &str| crate::frames::numbers::<3>(&v["result"]["places"][0][of]).unwrap();
+        assert!(same(place.apply(worst(&told, "at")), worst(&now, "at")) && same(mul(&place.r, worst(&told, "facing")), worst(&now, "facing")));
+        let level = |c: &Comparing| c.model().level;
+        assert!(level(&moved) == place.after(&level(&plain)) && moved.model().version > ASIDE && moved.stands(moved.model().version) && !moved.stands(plain.model().version));
+        // Another tolerance and places told on it as it stands.
+        let other = moved.with(0.4);
+        assert!(level(&other) == level(&moved) && same(at(&other.json(true)), at(&now)) && level(&moved.taking(&plain.with(0.3))) == level(&moved));
+        let back = turned().inverse();
+        let pairs = [[60.0, 0.0, 0.0], [0.0, 40.0, 0.0], [0.0, 0.0, 20.0]].map(|p| (place.apply(p), back.apply(p))).to_vec();
+        let by_points = moved.placed(&Told::Points(pairs), &mut go).unwrap();
+        assert!(same(at(&by_points.json(true)), at(&now)) && level(&by_points) == level(&moved), "{:#}", by_points.json(true));
+        // By datums named on it as it stands.
+        let fixed = moved.placed(&Told::Datums(place.after(&turned())), &mut go).unwrap();
+        let unmoved = plain.placed(&Told::Datums(turned()), &mut go).unwrap();
+        assert!(same(at(&fixed.json(true)), place.apply(at(&unmoved.json(true)))) && level(&fixed) == level(&moved) && fixed.ways()[0].place.distance(&turned()).0 < 1e-6);
+        assert!(moved.page("x").unwrap().is_ok());
+        moved.stand(&Pose::default());
+        assert_eq!(moved.json(true)["result"], told["result"]);
+    }
+
+    #[test]
     fn what_goes_on_past_the_border_of_a_part_is_not_compared() {
         let r = steps();
         let m = scanned(&r, |_| 0.0);
@@ -1228,7 +1310,7 @@ pub mod tests {
         let drawn = found.model(0.1);
         let reds = drawn.mesh().corners.iter().filter(|c| c[2] & 0xff > 220 && c[2] >> 16 & 0xff < 150).count();
         assert!(reds > 20, "{reds}");
-        let page = found.pages(0.1, false, "Block (1).stl", &["Scan: one".into()], &[]).unwrap();
+        let page = found.pages(0.1, false, "Block (1).stl", &["Scan: one".into()], &[], &Pose::default()).unwrap();
         if let Ok(out) = std::env::var("PAGE") {
             std::fs::write(out, &page).unwrap();
         }

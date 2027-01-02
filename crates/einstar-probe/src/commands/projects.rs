@@ -234,7 +234,7 @@ pub fn place(env: &Env, p: &Value) -> Answer {
         (way @ (Place::Tags | Place::Stickers | Place::Shape), _) => Some((way, Default::default())),
         (told, [to]) => {
             // As both stand now, which is what was told goes by.
-            let stands = |d: &Path| frames::Notes::load(d).map(|n| n.level.map(|l| l.0).unwrap_or_default()).or_else(|e| no(Kind::Conflict, e, ""));
+            let stands = |d: &Path| frames::Notes::load(d).map(|n| n.stands()).or_else(|e| no(Kind::Conflict, e, ""));
             Some((told, [stands(to)?, stands(&dir)?]))
         }
         _ => return no(Kind::Bad, "Say against which scan", "Give to, too"),

@@ -166,6 +166,14 @@ pub struct Notes {
     pub read: Value,
 }
 
+impl Notes {
+    /// From the space the places are in to where files and the window have the scan.
+    pub fn stands(&self) -> Pose {
+        let level = self.level.map(|l| l.0).unwrap_or_default();
+        crate::placing::Placing::from_json(&self.finish["placing"]).now().after(&level)
+    }
+}
+
 /// A place in the notes. A newer version may say more after its numbers.
 fn place_from(v: &Value) -> Option<Pose> {
     pose_from(&json!(v.as_array()?.get(..12)?))

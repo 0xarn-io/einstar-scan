@@ -28,6 +28,8 @@ pub enum Tool {
     Piece,
     /// Lays a strip across a hole between two places.
     Bridge,
+    /// Takes the place that is to be the zero point.
+    Zero,
 }
 
 impl Tool {
@@ -773,7 +775,7 @@ impl View {
                 ctx.memory_mut(|m| if let Some(id) = m.focused() { m.surrender_focus(id) });
             }
             // A place counts only for the model it was pressed on.
-            let touch = |v: &Self| pick(v, at).filter(|_| v.tool != Some(Tool::Match) || !v.undrawn);
+            let touch = |v: &Self| pick(v, at).filter(|_| !matches!(v.tool, Some(Tool::Match | Tool::Zero)) || !v.undrawn);
             if draws && plain && !matches!(self.shape(), Shape::Polygon | Shape::Brush) {
                 self.begin(at, pick(self, at));
             } else if self.brushes() && plain && let Some(first) = touch(self) {
@@ -839,7 +841,7 @@ impl View {
             }
             if pointer.button_down(grip.button) {
                 self.grip = Some(grip);
-            } else if matches!(self.tool, Some(Tool::Measure | Tool::Fit | Tool::Match | Tool::Area | Tool::Piece | Tool::Bridge)) && !grip.pan && grip.button == PointerButton::Primary && !grip.far && let Some(point) = grip.touched {
+            } else if matches!(self.tool, Some(Tool::Measure | Tool::Fit | Tool::Match | Tool::Area | Tool::Piece | Tool::Bridge | Tool::Zero)) && !grip.pan && grip.button == PointerButton::Primary && !grip.far && let Some(point) = grip.touched {
                 // A press that did not turn the view marks a point.
                 if self.tool != Some(Tool::Measure) {
                     self.pressed = Some(point);
@@ -954,7 +956,7 @@ impl View {
             self.moved = now;
         }
         // Measuring needs the exact points.
-        let measuring = matches!(self.tool, Some(Tool::Measure | Tool::Fit | Tool::Match));
+        let measuring = matches!(self.tool, Some(Tool::Measure | Tool::Fit | Tool::Match | Tool::Zero));
         let coarse = !measuring && (scan.0 || now - self.moved < 0.2);
         let enough = if measuring { 0.0 } else if coarse { 2.6 } else { 1.3 };
         self.dirty |= enough < self.enough;

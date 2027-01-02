@@ -121,6 +121,12 @@ const MASTERS: &[(&str, &str)] = &[
     ("inside", "<path d='M6 18L6 6L18 6M46 6L58 6L58 18M58 46L58 58L46 58M18 58L6 58L6 46' $/><circle cx='32' cy='32' r='14' fill='Y'/>"),
     ("lasso", "<path d='M10 26C10 6 54 6 54 26C54 44 30 48 20 40' $/><path d='M14 36L26 42L18 58Z' fill='Y'/>"),
     ("area", "<path d='M6 40L32 24L58 40L32 56Z' fill='Y'/><path d='M6 26L32 10L58 26L32 42Z' fill='A'/>"),
+    // A cross on the floor, and a body over it.
+    ("centre", "<path d='M4 50L60 50M32 38L32 62' stroke='Y' stroke-width='5'/><path d='M18 10L32 4L46 10L46 28L32 35L18 28Z' fill='A'/><path d='M32 17L46 10L46 28L32 35Z' fill='B'/>"),
+    // Arrows four ways.
+    ("move", "<path d='M32 12L32 52M12 32L52 32' stroke='Y' stroke-width='6'/><path d='M32 2L41 15L23 15ZM32 62L41 49L23 49ZM2 32L15 23L15 41ZM62 32L49 23L49 41Z' fill='L'/>"),
+    ("square", "<path d='M8 56L8 8M8 56L58 56' stroke='Y' stroke-width='5'/><path d='M16 24L50 24L50 48L16 48Z' fill='A'/><path d='M34 24L50 24L50 48L34 48Z' fill='B'/>"),
+    ("reset", "<path d='M14 20A22 22 0 1 1 10 36' %/><path d='M8 6L14 24L30 18Z' fill='L'/><circle cx='32' cy='32' r='6' fill='Y'/>"),
     ("piece", "<path d='M6 20L26 10L40 18L40 42L22 52L6 42Z' fill='A'/><path d='M46 42L56 37L62 42L62 54L52 59L46 54Z' fill='Y'/>"),
     // A surface that closes over a place.
     ("fill", "<path d='M6 36C18 22 46 22 58 36L58 54L6 54Z' fill='A'/><path d='M20 29C27 25 37 25 44 29L44 54L20 54Z' fill='Y'/>"),

@@ -17,6 +17,7 @@ use crate::depth::cores;
 use crate::finish::{patches, unmatched, Finish};
 use crate::markers::Ticked;
 use crate::mesh::{position, root, smallest_piece, Mesh};
+use crate::placing::sticker;
 use crate::stickers::Sticker;
 use crate::track::Pose;
 use crate::volume::{cube, cube_id, tile_of, Corner, Tiles, TILE, TILES};
@@ -75,9 +76,13 @@ pub struct Model {
     /// Parts belong together only while this stays the same.
     pub epoch: u64,
     pub spacing: f64,
-    /// From grid space to the levelled space files and pages use.
+    /// From grid space to where files and pages have it: first `base`, then `place`.
     pub level: Pose,
-    /// Where most of it is, in the levelled space.
+    /// As the program levelled it. Cuts and the table are in that space.
+    pub base: Pose,
+    /// Where a person put it after that; see `Placing`.
+    pub place: Pose,
+    /// Where most of it is, as it stands.
     pub bounds: Option<[[f64; 3]; 2]>,
     /// How many corners and triangles it has altogether.
     pub corners: usize,
@@ -91,13 +96,13 @@ pub struct Model {
     pub frames: usize,
     pub asked: u64,
     pub markers: Ticked,
-    /// Those the scan knows, in the levelled space. The corners of a tag are four of them.
+    /// Those the scan knows, as it stands. The corners of a tag are four of them.
     pub stickers: Vec<Sticker>,
     /// Which way is up will be looked at again without waiting for more frames.
     pub unchecked: bool,
     /// Some tiles or fillings are not up to date yet; another model follows.
     pub behind: bool,
-    whole: OnceLock<Mesh>,
+    whole: Arc<OnceLock<Mesh>>,
 }
 
 /// Does work on the model apart from the threads that follow the scanner, which would have to
@@ -140,7 +145,7 @@ impl Model {
 
     #[cfg(test)]
     pub fn of(mesh: Mesh, spacing: f64) -> Self {
-        Model { spacing, corners: mesh.corners.len(), triangles: mesh.triangles.len(), whole: mesh.into(), ..Self::default() }
+        Model { spacing, corners: mesh.corners.len(), triangles: mesh.triangles.len(), whole: Arc::new(mesh.into()), ..Self::default() }
     }
 
     /// One that was made elsewhere and stays as it is.
@@ -169,11 +174,12 @@ impl Model {
             epoch: now(),
             spacing,
             level,
+            base: level,
             bounds: bounds(parts.values(), mesh.corners.len(), spacing, &level),
             corners: mesh.corners.len(),
             triangles: mesh.triangles.len(),
             parts: parts.into_values().collect(),
-            whole: mesh.into(),
+            whole: Arc::new(mesh.into()),
             ..Self::default()
         }
     }
@@ -188,13 +194,44 @@ impl Model {
             epoch: self.epoch,
             spacing: self.spacing,
             level: self.level,
+            base: self.base,
+            place: self.place,
             bounds: bounds(parts.iter(), mesh.corners.len(), self.spacing, &self.level),
             corners: mesh.corners.len(),
             triangles: mesh.triangles.len(),
             parts,
             stickers: self.stickers.clone(),
-            whole: mesh.into(),
+            whole: Arc::new(mesh.into()),
             ..Self::default()
+        }
+    }
+
+    /// The same model in another place. Whoever shows it has all its parts already.
+    pub fn standing(&self, place: &Pose) -> Self {
+        let level = place.after(&self.base);
+        let by = place.after(&self.place.inverse());
+        let aside = if self.version >= ASIDE { ASIDE } else { 0 };
+        Model {
+            version: aside + next_version(),
+            epoch: self.epoch,
+            spacing: self.spacing,
+            level,
+            base: self.base,
+            place: *place,
+            bounds: bounds(self.parts.iter(), self.corners, self.spacing, &level),
+            corners: self.corners,
+            triangles: self.triangles,
+            parts: self.parts.clone(),
+            tiles: self.tiles.clone(),
+            finish: self.finish.clone(),
+            table: self.table,
+            frames: self.frames,
+            asked: self.asked,
+            markers: self.markers.clone(),
+            stickers: self.stickers.iter().map(|s| sticker(*s, &by)).collect(),
+            unchecked: self.unchecked,
+            behind: self.behind,
+            whole: self.whole.clone(),
         }
     }
 
@@ -207,7 +244,7 @@ impl Model {
         let whole = aside(|| {
             let mut corners: Vec<Corner> = self.tiles.values().flat_map(|t| t.iter().copied()).collect();
             corners.par_sort_unstable_by_key(cube_id);
-            self.finish.build(corners, self.spacing, &self.level, self.table)
+            self.finish.build(corners, self.spacing, &self.base, self.table)
         });
         self.whole.get_or_init(|| whole)
     }
@@ -669,11 +706,15 @@ impl Parts {
 
         let mut parts: Vec<Arc<Part>> = self.parts.values().cloned().collect();
         parts.sort_unstable_by_key(|p| p.stamp);
+        let place = finish.placing.now();
+        let (base, level) = (level, place.after(&level));
         Model {
             version: self.version,
             epoch: self.epoch,
             spacing,
             level,
+            base,
+            place,
             bounds: bounds(self.parts.values(), corners, spacing, &level),
             corners,
             triangles,

@@ -28,9 +28,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::commands::{self, Command, Edits, Env};
+use crate::commands::{self, Command, Edits, Env, Of};
 use crate::live::{Shared, State};
-use crate::{log, server};
+use crate::track::Pose;
+use crate::{log, placing, server};
 use gate::{Level, Question};
 use process::Told;
 
@@ -241,13 +242,6 @@ struct Did {
     to: usize,
 }
 
-/// What a change was made to.
-#[derive(Clone, PartialEq)]
-enum Of {
-    /// The cuts of a scan, which each new start makes another one.
-    Cuts(u64),
-    Mesh(Edits),
-}
 
 /// How many changes there are now that can be taken back.
 struct Depth {
@@ -269,20 +263,6 @@ impl Depth {
             Of::Cuts(start) => (*start == self.start).then_some(self.cuts),
             Of::Mesh(mark) => self.mesh.as_ref().filter(|m| m.0 == *mark).map(|m| m.1),
         }
-    }
-
-    /// What was added since.
-    fn added(&self, before: &Depth) -> Vec<(Of, usize, usize)> {
-        let mut all = Vec::new();
-        if self.start == before.start && self.cuts > before.cuts {
-            all.push((Of::Cuts(self.start), before.cuts, self.cuts));
-        }
-        if let (Some((mark, now)), Some((was, then))) = (&self.mesh, &before.mesh)
-            && mark == was && now > then
-        {
-            all.push((Of::Mesh(mark.clone()), *then, *now));
-        }
-        all
     }
 }
 
@@ -635,10 +615,8 @@ impl Inner {
             return Err(over());
         }
         let back = known.iter().any(|k| can_go_back(k.0.id));
-        let depth = || Depth::now(&self.shared.lock());
-        let was = back.then(depth);
-        let did = |t: &mut Talk| {
-            for (of, from, to) in was.as_ref().map(|was| depth().added(was)).unwrap_or_default() {
+        let did = |t: &mut Talk, added: Vec<(Of, usize, usize)>| {
+            for (of, from, to) in added.into_iter().filter(|_| back) {
                 t.did.push(Did { n: None, asked: asked.clone(), of, from, to });
             }
         };
@@ -647,12 +625,12 @@ impl Inner {
             // in between, so that it always knows what there is to end.
             let goes = || Goes::now(&self.shared.lock());
             let before = goes();
-            let answer = commands::ask(&env, path, &body);
+            let (answer, added) = commands::noting(|| commands::ask(&env, path, &body));
             let new = goes().each(before, |now, before| now && !before);
             t.began = t.began.each(new, |a, b| a || b);
             t.lit |= new.lit;
             t.last = Instant::now();
-            did(&mut t);
+            did(&mut t, added);
             return done(answer);
         }
         let waits = known.iter().any(|k| k.0.id == "state.wait");
@@ -661,13 +639,14 @@ impl Inner {
         drop(t);
         let work = || commands::ask(&Env { off: &|| on.load(Ordering::SeqCst) != turn, ..env }, path, &body);
         // Later messages wait for the end of this, so it has to come whatever happens.
-        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|_| {
+        let (answer, added) = commands::noting(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
+        let answer = answer.map_err(|_| {
             log::note("a command of the assistant failed");
             json!({ "kind": "conflict", "error": "This did not work: the program had a fault" })
         });
         let mut t = self.lock();
         t.running -= usize::from(!waits);
-        did(&mut t);
+        did(&mut t, added);
         if let ([(command, _)], Ok(Some(Ok(v)))) = (&known[..], &answer)
             && command.mark == commands::Mark::Files
             && let Some(at) = [&v["file"], &v["folder"]].into_iter().find(|at| at.is_string())
@@ -945,7 +924,12 @@ impl Worker {
             return;
         }
         let Some((of, from)) = t.did.iter().find(|d| d.n == Some(n)).map(|d| (d.of.clone(), d.from)) else { return };
-        let Some(now) = Depth::now(&self.inner.shared.lock()).of(&of) else { return };
+        let (now, busy) = { let s = self.inner.shared.lock(); (Depth::now(&s).of(&of), s.joining.editing.busy()) };
+        let Some(now) = now else { return };
+        // Undo would come after that edit and take it back instead.
+        if busy && matches!(of, Of::Mesh(_)) {
+            return t.say("The mesh is still being worked on, so nothing was taken back. Press Undo again when that is done.", true);
+        }
         t.undoing = true;
         drop(t);
         let inner = self.inner.clone();
@@ -1401,12 +1385,22 @@ impl Worker {
         self.inner.changed.notify_all();
     }
 
+    /// Where a person has put the scan.
+    fn placed(&self) -> Pose {
+        self.inner.shared.lock().joining.finish.placing.now()
+    }
+
     fn say(&mut self, with: &Value) {
         let mut t = self.inner.lock();
         let n = t.put(json!({ "kind": "user", "text": with["text"], "picture": with["picture"] == true, "queued": true }));
         let (state, known) = (t.state, t.chosen().is_some());
         drop(t);
-        self.queue.push_back((n, with.clone()));
+        // Until its turn comes the scan may be moved, so this is kept for the scan as it was levelled.
+        let mut with = with.clone();
+        if with["view"].is_object() {
+            with["view"] = placing::view_along(&with["view"], &self.placed().inverse());
+        }
+        self.queue.push_back((n, with));
         match state {
             "ready" => self.next(),
             "busy" | "starting" => {}
@@ -1429,7 +1423,7 @@ impl Worker {
         let Some((n, with)) = self.queue.pop_front() else { return };
         let mut parts = vec![Part::Text(with["text"].as_str().unwrap_or_default().into())];
         if with["picture"] == true && self.pictures {
-            let view = Some(&with["view"]).filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+            let view = Some(&with["view"]).filter(|v| v.is_object()).map_or_else(|| json!({}), |v| placing::view_along(v, &self.placed()));
             match self.inner.run("model.picture", &view) {
                 Ok(v) => {
                     let of = |name: &str| v["images"][0][name].as_str().unwrap_or_default().to_string();

@@ -410,6 +410,28 @@ impl Move {
     }
 }
 
+/// What turns and shifts back again what `m` turns and shifts.
+pub fn undone(m: &M4) -> M4 {
+    let t = [m[12], m[13], m[14]];
+    let back = |k: usize| dot([m[4 * k], m[4 * k + 1], m[4 * k + 2]], t);
+    [m[0], m[4], m[8], 0.0, m[1], m[5], m[9], 0.0, m[2], m[6], m[10], 0.0, -back(0), -back(1), -back(2), 1.0]
+}
+
+/// Degrees to the right of the front, and up, from where one sees what was moved as from these
+/// before. It cannot be seen askew, so how it is turned in the picture can be another.
+pub fn looking_along(by: &M4, [yaw, pitch]: [f64; 2]) -> [f64; 2] {
+    let ((sy, cy), (sp, cp)) = (yaw.to_radians().sin_cos(), pitch.to_radians().sin_cos());
+    let [x, y, z] = turn(by, [sy * cp, -cy * cp, sp]);
+    let yaw = if x.hypot(y) > 1e-6 {
+        x.atan2(-y)
+    } else {
+        // Straight from above or below, what is up in the picture tells it.
+        let up = turn(by, [-sy * sp, cy * sp, cp]).map(|v| v * z.signum());
+        (-up[0]).atan2(up[1])
+    };
+    [yaw.to_degrees(), z.clamp(-1.0, 1.0).asin().to_degrees()]
+}
+
 /// Yaw and pitch that look along an axis, or from a corner, seen from the end that `direction` points to.
 pub fn along_axis(direction: V3) -> (f64, f64) {
     let [x, y, z] = direction;
@@ -419,6 +441,18 @@ pub fn along_axis(direction: V3) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_moved_is_seen_as_before() {
+        // A quarter turn about z, and a shift.
+        let by: M4 = [0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 6.0, 7.0, 1.0];
+        let near = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+        assert!(near(&multiply(&undone(&by), &by), &multiply(&by, &undone(&by))) && near(&place(&undone(&by), place(&by, [1.0, 2.0, 3.0])), &[1.0, 2.0, 3.0]));
+        assert!(near(&looking_along(&by, [30.0, 20.0]), &[120.0, 20.0]) && near(&looking_along(&by, [30.0, 90.0]), &[120.0, 90.0]) && near(&looking_along(&by, [30.0, -90.0]), &[120.0, -90.0]));
+        // Laid on its front: what was seen from above is seen from the front.
+        let laid: M4 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        assert!(near(&looking_along(&laid, [0.0, 90.0]), &[0.0, 0.0]));
+    }
 
     fn on_screen(c: &Camera, p: V3, aspect: f64) -> [f64; 3] {
         let m = c.view(aspect);

@@ -417,7 +417,7 @@ fn placed(points: &[([f32; 3], (u32, u32))], triangles: Vec<[u32; 3]>, first: Po
     let r = upright::axes(above, &first);
     let middle: Vec3 = std::array::from_fn(|k| f64::from(high[k] - low[k]) / 2.0);
     let level = Pose { r, t: mul(&r, middle).map(|v| -v) };
-    let level = upright::better(&corners, spacing, above, &first, &level, false).map_or(level, |l| l.0);
+    let level = upright::better(&corners, spacing, above, &first, (&level, false), false).map_or(level, |l| l.0);
     Model::finished(Mesh { corners, triangles }, spacing, level, version)
 }
 

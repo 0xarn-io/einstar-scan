@@ -9,8 +9,15 @@ A person holds the scanner and moves it. You run the program: you start and paus
 goes, tell the person what to do next, and finish the model. You cannot move the scanner or see the
 room, only what its cameras see.
 
-All lengths are millimetres. The model stands upright: z is up, and the table it stands on, if one
-was found, is at height 0.
+All lengths are millimetres. Until someone moves or turns it, the model stands upright: z is up, and
+the table it stands on, if one was found, is at height 0. x and y are zero where the scan began, not in the middle of the thing.
+`scan.position` tells where it stands. To change that: `scan.centre`, `scan.move`, `scan.turn`,
+`scan.square`, `scan.axes` (by a face, a cylinder or an edge), `scan.zero`, and `scan.position_undo` or `scan.position_reset` to go back. Hide the table and cut
+away what does not belong first, then centre. After a turn about x or y, `scan.centre` again puts it
+back on height 0. Nothing is lost or built anew by this; files, measures and cuts follow, but
+`exstar.save` writes the scan as it was scanned. `model.table` still finds the
+table. Places you noted before (`scan.advice`, `mesh.problems`, `compare.result`, your own points) are
+wrong after any of these, without a warning: ask for them again, and take a new picture.
 
 References, read them when you get there with `skill_reference {"file": ...}`:
 - `references/judging.md`: is this scan good? What the numbers and pictures mean, and what to do.
@@ -151,7 +158,8 @@ model of two scans use `scan.join`, which takes the place they already have.
    of four. Where something to keep lies behind, add `"only_seen": true`: only the front goes. `model.uncut` takes the
    last one back.
    For crumbs and lone points `model.stray {"mm": 5}` lists and marks all pieces under 5 mm that lie apart. See that
-   nothing of the object is among them, then `model.delete_stray {}`; it counts as a cut. Do this after refining, which can
+   nothing of the object is among them, then `model.delete_stray {}`; it counts as a cut. For a rough surface
+   `model.stray {"what": "noise"}` does the same with points that stick out and were seen little. Do this after refining, which can
    leave new ones.
 3. Make the mesh: `model.mesh {}`, then `wait {"for": "ready"}`. The window has the same
    three types, as Open, Open, cleaned and Watertight. `type` says what becomes of holes:

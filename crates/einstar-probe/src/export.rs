@@ -513,7 +513,7 @@ impl Drop for Baking<'_> {
 /// Where the frames are in the grid of a made mesh, which can be another one than the scan's.
 /// Those that came later found no place.
 fn places(made: &Made, frames: usize) -> Vec<Option<Pose>> {
-    let back = made.model.level.inverse();
+    let back = made.model.base.inverse();
     made.places.iter().map(|p| p.as_ref().map(|p| back.after(p))).chain(std::iter::repeat(None)).take(frames).collect()
 }
 
@@ -644,6 +644,7 @@ pub fn run(dir: &Path, out: &Path, photos: bool) -> Result<Value, String> {
     // A picture needs a surface.
     let finish = Finish { points: finish.points && !photos && format != "3mf" && format != "stl", ..finish };
     let mesh = finish.build(scan.corners()?, spacing, &level, scan.table);
+    let level = finish.placing.now().after(&level);
     drop(scan);
     if mesh.corners.is_empty() {
         return Err("there is nothing in this scan to save".into());

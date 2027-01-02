@@ -178,6 +178,7 @@ mod parts;
 mod photos;
 mod others;
 mod picture;
+mod placing;
 mod planes;
 mod problems;
 mod project;

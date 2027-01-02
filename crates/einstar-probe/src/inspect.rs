@@ -366,6 +366,14 @@ impl Kept {
         self.of == Some(model.version) || self.shapes.is_empty()
     }
 
+    /// The model stands somewhere else now and has another number. All is kept as it lies on the
+    /// scan, so there is nothing to measure again.
+    pub fn stood(&mut self, from: u64, to: u64) {
+        if self.of == Some(from) {
+            (self.of, self.version) = (Some(to), self.version + 1);
+        }
+    }
+
     /// Measures everything again on another model. Whatever is not found keeps its place in the
     /// list with why. Returns whether anything came out otherwise than before.
     pub fn again(&mut self, model: &Model, dots: &[Dot]) -> bool {

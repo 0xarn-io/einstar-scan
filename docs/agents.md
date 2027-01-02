@@ -36,7 +36,8 @@ How much it may do without asking is your choice:
 | Do everything | Everything else, also lights, files and replacing | Only deleting scans and projects |
 
 **Do everything** lets the agent switch the scanner's bright and infrared lights on, and overwrite, export and replace,
-without asking you. Use it only with an agent you trust. What follows holds for every choice:
+without asking you. It asks only before it deletes a scan or a project. Use it only with an agent you trust. What
+follows holds for every choice:
 
 - **Stop** ends at once what it is doing. Lights it switched on for that message go off, and what was scanned is kept.
 - Lights it switched on go off when nothing has happened for 5 minutes, also while the window is open.

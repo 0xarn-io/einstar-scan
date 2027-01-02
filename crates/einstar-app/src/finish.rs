@@ -184,9 +184,10 @@ impl Work {
             }
             Step::Table => {
                 // A flat side of the object can be taken for the table. Nothing much is under a real one.
+                // Once someone has moved the scan, height 0 tells nothing about that.
                 let all = self.ask("model.check", json!({}))?;
                 let low = all["low_mm"][2].as_f64().unwrap_or(0.0);
-                if -low > low + all["size_mm"][2].as_f64().unwrap_or(0.0) {
+                if !before.scan.stands.placed && -low > low + all["size_mm"][2].as_f64().unwrap_or(0.0) {
                     return Ok(End { mark: Mark::Look, say: "Left as it is. More lies under it than on it, so it may be a side of the object. Hide Table hides it all the same".into(), cut: None });
                 }
                 self.ask("model.table", json!({ "hide": true }))?;
@@ -435,6 +436,7 @@ pub mod tests {
         refuses: &'static str,
         name: Mutex<String>,
         low: f64,
+        placed: bool,
     }
 
     impl Host for Fake {
@@ -443,7 +445,9 @@ pub mod tests {
         }
         fn command(&self, id: &str, with: &Value) -> Result<Value, String> {
             if id == "state.wait" {
-                return Ok(json!({ "done": true, "state": state(&self.name.lock().unwrap(), true) }));
+                let mut state = state(&self.name.lock().unwrap(), true);
+                state["scan"]["position"] = json!({ "placed": self.placed });
+                return Ok(json!({ "done": true, "state": state }));
             }
             if id == "model.check" {
                 return Ok(json!({ "low_mm": [0, 0, self.low], "size_mm": [50, 50, 20] }));
@@ -488,12 +492,12 @@ pub mod tests {
 
     /// Does all of them, saving too, and gives what was asked for and how the steps ended.
     fn done(refuses: &'static str, name: &str, stop: bool) -> (Vec<String>, Vec<(Step, Mark)>) {
-        on(-0.2, refuses, name, stop)
+        on(-0.2, false, refuses, name, stop)
     }
 
-    /// The same for a scan of 20 mm that begins at this height.
-    fn on(low: f64, refuses: &'static str, name: &str, stop: bool) -> (Vec<String>, Vec<(Step, Mark)>) {
-        let host = Arc::new(Fake { asked: Mutex::default(), refuses, name: Mutex::new(name.into()), low });
+    /// The same for a scan of 20 mm that begins at this height, `placed` there by a person or not.
+    fn on(low: f64, placed: bool, refuses: &'static str, name: &str, stop: bool) -> (Vec<String>, Vec<(Step, Mark)>) {
+        let host = Arc::new(Fake { asked: Mutex::default(), refuses, name: Mutex::new(name.into()), low, placed });
         let work = Work { host: host.clone(), name: "job/two".into(), settings: Settings::new(), kind: "3mf", stop: Arc::new(AtomicBool::new(stop)) };
         let (out, news) = channel();
         work.all(&STEPS.map(|s| s.0), &out, &|| {});
@@ -523,8 +527,11 @@ pub mod tests {
 
     #[test]
     fn a_side_of_the_object_is_not_hidden_as_a_table() {
-        let (asked, ends) = on(-18.0, "", "job/two", false);
+        let (asked, ends) = on(-18.0, false, "", "job/two", false);
         assert!(!asked.iter().any(|a| a == "model.table") && ends[1] == (Step::Table, Mark::Look), "{asked:?}");
+        // Moved there by a person, this says nothing.
+        let (asked, ends) = on(-18.0, true, "", "job/two", false);
+        assert!(asked.iter().any(|a| a == "model.table") && ends[1] == (Step::Table, Mark::Good), "{asked:?}");
     }
 
     #[test]

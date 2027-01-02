@@ -1,5 +1,6 @@
-//! Finds the small pieces of the points that lie apart from the rest, and keeps what was
-//! deleted of them: as the places where they were, so that it holds after refining as well.
+//! Finds the small pieces of the points that lie apart from the rest, and the noise: points that
+//! stick out of the surface around them and were seen little. Keeps what was deleted of them as
+//! the places where they were. For pieces that holds after refining as well.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +12,7 @@ use serde_json::{json, Value};
 use crate::calibration::Vec3;
 use crate::compare::Basis;
 use crate::finish::{length, minus};
-use crate::mesh::position;
+use crate::mesh::{direction, position};
 use crate::track::Pose;
 use crate::volume::Corner;
 
@@ -22,6 +23,16 @@ const WIDE: f64 = 2.0;
 const LEAST: f64 = 1.0;
 /// So many cubes can be deleted at once. They are kept with the scan, whose notes are written often.
 const MOST: usize = 100_000;
+/// Noise is looked for among points that were seen less than this, counted as frames taken
+/// squarely from 300 mm. What was seen better and still sticks out belongs to the thing.
+const LITTLE: u32 = 3;
+/// Each is compared with the points this many times as far away as the points are apart.
+const NEAR: f64 = 2.5;
+/// With fewer of them on its side of the surface, a point hangs on nearly nothing.
+const FEW: usize = 3;
+/// Noise lies in the middle of what stays. So its cubes are this small, in the same measure, and
+/// what lies beside them stays.
+const FINE: f64 = 0.25;
 /// Cubes lie at most this many from the middle, each way.
 const REACH: i32 = 1 << 20;
 
@@ -36,6 +47,8 @@ pub struct Places {
     /// All that is hidden, in order: those cubes and the ones beside them, as refining moves
     /// the points a little, but not the spared ones.
     hidden: Vec<u64>,
+    /// Only those cubes are hidden, and none beside them.
+    only: bool,
 }
 
 fn cube(p: Vec3, wide: u32) -> Option<[i32; 3]> {
@@ -65,7 +78,13 @@ impl Places {
         let mut hidden: Vec<u64> = cubes.iter().flat_map(|c| around(*c)).map(number).filter(|n| not.binary_search(n).is_err()).collect();
         hidden.sort_unstable();
         hidden.dedup();
-        Places { wide, cubes, spared, hidden }
+        Places { wide, cubes, spared, hidden, only: false }
+    }
+
+    fn only(wide: u32, cubes: Vec<[i32; 3]>) -> Self {
+        let mut hidden: Vec<u64> = cubes.iter().map(|c| number(*c)).collect();
+        hidden.sort_unstable();
+        Places { wide, cubes, spared: Vec::new(), hidden, only: true }
     }
 
     pub fn hides(&self, p: Vec3) -> bool {
@@ -73,7 +92,11 @@ impl Places {
     }
 
     pub fn json(&self) -> Value {
-        json!({ "wide_um": self.wide, "cubes": self.cubes.as_flattened(), "spared": self.spared.as_flattened() })
+        let mut all = json!({ "wide_um": self.wide, "cubes": self.cubes.as_flattened(), "spared": self.spared.as_flattened() });
+        if self.only {
+            all["only"] = json!(true);
+        }
+        all
     }
 
     /// None when these are not such places.
@@ -84,16 +107,17 @@ impl Places {
             (all.len() % 3 == 0).then(|| all.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
         };
         let wide = u32::try_from(v["wide_um"].as_u64()?).ok().filter(|w| *w > 0)?;
-        Some(Self::new(wide, cubes(&v["cubes"])?, cubes(&v["spared"])?))
+        let (gone, spared) = (cubes(&v["cubes"])?, cubes(&v["spared"])?);
+        Some(if v["only"] == true { Self::only(wide, gone) } else { Self::new(wide, gone, spared) })
     }
 }
 
-/// One piece that lies apart.
+/// One piece that lies apart, or one point of noise.
 #[derive(Clone, Debug)]
 pub struct Piece {
     /// Its middle, in the levelled space.
     pub at: Vec3,
-    /// Across it from corner to corner.
+    /// Across it from corner to corner; for noise, how far it sticks out.
     pub mm: f64,
     pub points: usize,
 }
@@ -102,9 +126,11 @@ pub struct Piece {
 pub struct Stray {
     /// Counts the searches.
     pub version: u64,
-    /// Pieces under this size, in mm.
+    /// Noise, and not pieces that lie apart.
+    pub noise: bool,
+    /// Pieces under this size, or noise that sticks out by more, in mm.
     pub under: f64,
-    /// Those with the most points first.
+    /// Those with the most points first, or the noise that sticks out furthest.
     pub pieces: Vec<Piece>,
     pub points: usize,
     places: Arc<Places>,
@@ -120,7 +146,7 @@ impl Stray {
 
     /// How many, for the state.
     pub fn count(&self) -> Value {
-        json!({ "version": self.version, "mm": self.under, "pieces": self.pieces.len(), "points": self.points })
+        json!({ "version": self.version, "what": if self.noise { "noise" } else { "pieces" }, "mm": self.under, "pieces": self.pieces.len(), "points": self.points })
     }
 
     pub fn list(&self, most: usize) -> Value {
@@ -131,12 +157,67 @@ impl Stray {
     /// Pieces of these corners that are less than `under` mm across. The one with the most
     /// points is never one of them. None when they take up too much to be small pieces.
     pub fn find(corners: &[Corner], spacing: f64, level: &Pose, under: f64, model: u64, basis: Basis) -> Option<Self> {
-        static VERSION: AtomicU64 = AtomicU64::new(1);
         let wide = ((WIDE * spacing).max(LEAST) * 1000.0).round() as u32;
         let (pieces, cubes, spared) = small(corners, spacing, level, under, wide)?;
         let points = pieces.iter().map(|p| p.points).sum();
-        Some(Stray { version: VERSION.fetch_add(1, Ordering::Relaxed), under, pieces, points, places: Arc::new(Places::new(wide, cubes, spared)), model, basis })
+        Some(Stray { version: VERSION.fetch_add(1, Ordering::Relaxed), noise: false, under, pieces, points, places: Arc::new(Places::new(wide, cubes, spared)), model, basis })
     }
+
+    /// Points that lie more than `out` mm off the surface around them and were seen little.
+    /// None when they are too many to be noise.
+    pub fn noise(corners: &[Corner], spacing: f64, level: &Pose, out: f64, model: u64, basis: Basis) -> Option<Self> {
+        let mut pieces: Vec<Piece> = off(corners, spacing, out).into_iter().map(|(i, mm)| Piece { at: level.apply(position(&corners[i as usize], spacing)), mm, points: 1 }).collect();
+        pieces.sort_by(|a, b| b.mm.total_cmp(&a.mm));
+        let wide = (FINE * spacing * 1000.0).round().max(1.0) as u32;
+        let mut cubes: Cubes = pieces.iter().filter_map(|p| cube(p.at, wide)).collect();
+        cubes.sort_unstable();
+        cubes.dedup();
+        if cubes.len() > MOST {
+            return None;
+        }
+        Some(Stray { version: VERSION.fetch_add(1, Ordering::Relaxed), noise: true, under: out, points: pieces.len(), pieces, places: Arc::new(Places::only(wide, cubes)), model, basis })
+    }
+}
+
+static VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// How well a point was seen: 4 for every frame taken squarely from 300 mm.
+fn seen(c: &Corner) -> u32 {
+    c[3] & 0xff
+}
+
+/// The points that lie off the surface around them and were seen little, and how far.
+fn off(corners: &[Corner], spacing: f64, out: f64) -> Vec<(u32, f64)> {
+    let (reach, wide) = (NEAR * spacing, (NEAR * spacing * 1000.0).ceil() as u32);
+    let mut at: Vec<(u64, u32)> = (0..corners.len() as u32).into_par_iter().filter_map(|i| Some((number(cube(position(&corners[i as usize], spacing), wide)?), i))).collect();
+    at.par_sort_unstable();
+    let dot = |a: Vec3, b: Vec3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let sticks_out = |(n, i): &(u64, u32)| -> Option<(u32, f64)> {
+        let c = &corners[*i as usize];
+        if seen(c) >= LITTLE * 4 {
+            return None;
+        }
+        let (p, way, [x, y, z]) = (position(c, spacing), direction(c).map(f64::from), cube_of(*n));
+        // How far it lies from the plane through each of the others, which count as well as they
+        // were seen. On an edge that is nothing for the ones of both sides.
+        let (mut sum, mut all, mut count) = (0.0, 0.0, 0);
+        for k in 0..9 {
+            let from = number([x - 1, y + k % 3 - 1, z + k / 3 - 1]);
+            let first = at.partition_point(|a| a.0 < from);
+            for (_, j) in at[first..].iter().take_while(|a| a.0 <= from + 2) {
+                let other = &corners[*j as usize];
+                let (d, facing) = (minus(p, position(other, spacing)), direction(other).map(f64::from));
+                // The far side of something thin is another surface.
+                if j != i && dot(d, d) < reach * reach && dot(way, facing) > 0.0 {
+                    let well = f64::from(seen(other).max(1));
+                    (sum, all, count) = (sum + well * dot(d, facing), all + well, count + 1);
+                }
+            }
+        }
+        let far = if count < FEW { reach } else { (sum / all).abs() };
+        (count < FEW || far > out).then_some((*i, far))
+    };
+    at.par_iter().filter_map(sticks_out).collect()
 }
 
 /// How many points there are, and the box around them.
@@ -278,6 +359,44 @@ pub mod tests {
             let left = finish.build(all.clone(), 0.5, &moved, false).corners.len();
             assert!(left >= 10_000 && (z != 0.0 || left == all.len() - stray.points), "{z}: {left}");
         }
+    }
+
+    /// The same point, facing this way along x or up, and seen so well.
+    fn faced(p: [f64; 3], up: bool, well: u32) -> Corner {
+        let mut c = point(p);
+        c[1] = c[1] & 0xffff | crate::mesh::folded(if up { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }) << 16;
+        c[3] = c[3] & !0xff | well * 4;
+        c
+    }
+
+    #[test]
+    fn noise_is_found_and_edges_stay() {
+        // The top and a side of a box that meet in a sharp edge, all seen little.
+        let mut all = Vec::new();
+        for i in 0..40 {
+            for j in 0..40 {
+                let (u, v) = (f64::from(i) * 0.5, f64::from(j) * 0.5);
+                all.push(faced([100.0 + u, 100.0 + v, 120.0], true, 2));
+                all.push(faced([120.0, 100.0 + v, 100.0 + u], false, 2));
+            }
+        }
+        let noise = |all: &[Corner], out| Stray::noise(all, 0.5, &Pose::default(), out, 1, Basis::none()).unwrap();
+        assert_eq!(noise(&all, 0.25).points, 0);
+        // Two that stick out beside each other and one that lies too deep; one sticks out, but was
+        // seen well, and one only a little.
+        let clean = all.len();
+        all.extend([faced([106.1, 106.1, 120.5], true, 1), faced([106.6, 106.1, 120.5], true, 1), faced([112.1, 112.1, 119.4], true, 2)]);
+        all.extend([faced([103.1, 115.1, 120.5], true, 9), faced([115.1, 103.1, 120.1], true, 1)]);
+        let found = noise(&all, 0.25);
+        // The deep one is the furthest off: what sticks out beside another counts for that one, too.
+        assert!(found.points == 3 && found.pieces.len() == 3 && found.noise && found.pieces[0].at[0] > 110.0);
+        assert!(found.pieces.iter().all(|p| (0.4..0.61).contains(&p.mm)), "{:?}", found.pieces);
+        let finish = Finish { points: true, cuts: vec![Cut::Pieces(found.places())], ..Finish::default() };
+        let read = Finish::from_json(&serde_json::from_str(&finish.json().to_string()).unwrap());
+        assert_eq!(read, finish);
+        let left = read.build(all.clone(), 0.5, &Pose::default(), false).corners;
+        assert_eq!((left.len(), left.iter().filter(|c| all[clean..clean + 3].contains(c)).count()), (all.len() - 3, 0));
+        assert_eq!((noise(&[], 0.25).points, noise(&all[..1], 0.25).points), (0, 1));
     }
 
     #[test]

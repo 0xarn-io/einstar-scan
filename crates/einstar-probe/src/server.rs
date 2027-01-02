@@ -72,6 +72,8 @@ pub fn state_json(s: &State) -> Value {
             "no_table": j.finish.no_table,
             "holes": j.finish.holes.name(),
             "cuts": j.finish.cuts.len(),
+            // Whether and how a person has moved it, and what can be undone of that.
+            "position": j.finish.placing.told(),
             // The kinds of files there can be now.
             "saves": j.model.as_ref().filter(|m| m.corners > 0).map_or(Vec::new(), |m| commands::KINDS.into_iter().filter(|k| m.triangles > 0 || j.mesh_current() || !matches!(*k, "stl" | "3mf")).collect()),
             // The project that is open, by its folder; null when the scan is on its own.

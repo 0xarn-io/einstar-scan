@@ -12,6 +12,7 @@ use crate::calibration::Vec3;
 use crate::depth::cores;
 use crate::mesh::{direction, position, Mesh};
 use crate::picture::{base64, from_base64};
+use crate::placing::Placing;
 use crate::planes::cross;
 use crate::stray::Places;
 use crate::track::Pose;
@@ -314,14 +315,32 @@ pub struct Finish {
     pub cuts: Vec<Cut>,
     /// Points only, no triangles.
     pub points: bool,
+    /// Where a person put it. Nothing else depends on that.
+    pub placing: Placing,
 }
 
 impl Finish {
     pub fn json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "no_table": self.no_table, "holes": self.holes.name(), "points": self.points,
             "cuts": self.cuts.iter().map(Cut::json).collect::<Vec<_>>(),
-        })
+        });
+        if let placing @ Value::Object(_) = self.placing.json() {
+            v["placing"] = placing;
+        }
+        v
+    }
+
+    /// Cuts and places that were drawn or chosen on the model as it was levelled, so that must
+    /// not change any more.
+    pub fn stays(&self) -> bool {
+        !self.cuts.is_empty() || !self.placing.none()
+    }
+
+    /// Whether the other one makes the same model, wherever that stands.
+    pub fn same_model(&self, other: &Self) -> bool {
+        let Finish { no_table, holes, cuts, points, placing: _ } = self;
+        (*no_table, *holes, *points) == (other.no_table, other.holes, other.points) && *cuts == other.cuts
     }
 
     pub fn from_json(v: &Value) -> Self {
@@ -345,6 +364,7 @@ impl Finish {
             holes: v["holes"].as_str().and_then(Holes::named).unwrap_or_default(),
             points: v["points"] == true,
             cuts: v["cuts"].as_array().into_iter().flatten().filter_map(|c| if c["strokes"].is_array() { strokes(&c["strokes"]) } else if c["pieces"].is_object() { Places::from_json(&c["pieces"]).map(|p| Cut::Pieces(Arc::new(p))) } else { outline(c) }).collect(),
+            placing: Placing::from_json(&v["placing"]),
         }
     }
 
@@ -728,7 +748,7 @@ pub mod tests {
         (view[0], view[5], view[10], view[15]) = (0.01, 0.01, 0.01, 1.0);
         let cut = Cut::new(&view, &[-0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5]).unwrap();
         assert!(cut.hides([0.0, 0.0, 30.0]) && cut.hides([49.0, -49.0, 0.0]) && !cut.hides([51.0, 0.0, 0.0]));
-        let finish = Finish { no_table: true, holes: Holes::Small, cuts: vec![cut], points: true };
+        let finish = Finish { no_table: true, holes: Holes::Small, cuts: vec![cut], points: true, placing: Placing::default() };
         assert_eq!(Finish::from_json(&finish.json()), finish);
         assert_eq!(Finish::from_json(&Value::Null), Finish::default());
         // Heights 0 and 5 mm at x = 60: only the upper one is left; x = 10 is cut away.

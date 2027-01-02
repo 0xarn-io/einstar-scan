@@ -1,9 +1,34 @@
 # Builds the program and runs the tests that need no graphics card, as on GitHub's machines, which have none.
-#   powershell -ExecutionPolicy Bypass -File tools/checks.ps1 [-Quick]
+#   powershell -ExecutionPolicy Bypass -File tools/checks.ps1 [-Quick] [-Fresh [-Version v1.2.3]]
 # The graphics card is kept out of reach, so this takes nothing of it here either. What needs it is counted, not run.
 # -Quick leaves out the slowest of the other tests.
-param([switch] $Quick)
+# -Fresh is for before a version goes out: it checks what is committed, not the files as they lie here, in a new clone with
+# the line ends that git gives on GitHub's Windows. -Version names a tag or a branch; if not given, it is what is checked out.
+# The clone is target/fresh. What was built in it stays for the next time, and the folder can be deleted.
+param([switch] $Quick, [switch] $Fresh, [string] $Version)
 $ErrorActionPreference = 'Stop'
+if ($Version -and -not $Fresh) { throw '-Version goes with -Fresh.' }
+if ($Fresh) {
+    $folder = Split-Path $PSScriptRoot
+    $clone = Join-Path $folder 'target/fresh'
+    $new = "$clone.new"
+    if (Test-Path $new) { Remove-Item -Recurse -Force $new }
+    $which = @(if ($Version) { '--branch', $Version })
+    # Through an address and not a path, or git would not take only the newest commit.
+    & git -c advice.detachedHead=false clone --quiet --depth 1 --config core.autocrlf=true @which "file://$($folder.Replace('\', '/'))" $new
+    if ($LASTEXITCODE -ne 0) { throw 'Cloning failed.' }
+    if (Test-Path "$clone/target") { Move-Item "$clone/target" "$new/target" }
+    if (Test-Path $clone) { Remove-Item -Recurse -Force $clone }
+    Move-Item $new $clone
+    "Checking $(& git -C $clone log -1 '--format=%h %s')"
+    $env:CARGO_INCREMENTAL = '0'
+    $began = Get-Date
+    # The script of that version, as on GitHub.
+    & powershell -NoProfile -ExecutionPolicy Bypass -File "$clone/tools/checks.ps1" @(if ($Quick) { '-Quick' })
+    $exit = $LASTEXITCODE
+    "$(if ($exit) { 'FAILED' } else { 'All well' }) after $([math]::Round(((Get-Date) - $began).TotalMinutes, 1)) minutes."
+    exit $exit
+}
 $env:EINSTAR_CARD_MB = 'none'
 $env:VK_LOADER_DRIVERS_DISABLE = '*'
 # What a test says that had no card: our own words, and those of wgpu.

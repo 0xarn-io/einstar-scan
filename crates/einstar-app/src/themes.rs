@@ -162,10 +162,12 @@ pub fn tokens(file: &ThemeFile, chosen: &Chosen) -> Tokens {
 }
 
 /// SolidCraft's icons have lines around their areas, ours are made of the areas: in themes of two
-/// colours these would be lost on the cards, and get the third colour of their kind.
+/// colours these would be lost on the cards, and get the third colour of their kind. The light
+/// areas, which have parts drawn over them, get an outline instead.
 fn seen_icons(mut palette: icons::Palette) -> icons::Palette {
     let card = Tokens::get().panel.to_opaque();
-    let lost = |[r, g, b]: [u8; 3]| contrast_ratio(Color32::from_rgb(r, g, b), card) < 1.3;
+    let contrast = |[r, g, b]: [u8; 3]| contrast_ratio(Color32::from_rgb(r, g, b), card);
+    let lost = |c| contrast(c) < 1.3;
     for ramp in palette.accents.iter_mut().flatten() {
         let clear = ramp[2];
         ramp.iter_mut().filter(|c| lost(**c)).for_each(|c| *c = clear);
@@ -176,6 +178,9 @@ fn seen_icons(mut palette: icons::Palette) -> icons::Palette {
         for k in ["active-1", "active-2"].into_iter().filter_map(role) {
             palette.roles[k] = palette.roles[k].map(|c| if lost(c) { clear } else { c });
         }
+    }
+    for k in ["passive-1", "passive-2", "passive-3"].into_iter().filter_map(role) {
+        palette.outlined[k] = palette.roles[k].is_some_and(|c| contrast(c) < 1.05);
     }
     palette
 }
@@ -210,6 +215,12 @@ pub fn readable(color: Color32, ground: Color32, enough: f64) -> Color32 {
     let ground = composite(ground, Tokens::view().viewport_top);
     let end = if contrast_ratio(Color32::WHITE, ground) >= contrast_ratio(Color32::BLACK, ground) { Color32::WHITE } else { Color32::BLACK };
     (0..20).map(|k| color.lerp_to_gamma(end, k as f32 / 20.0)).find(|c| contrast_ratio(*c, ground) >= enough).unwrap_or(end)
+}
+
+/// Whether a colour cannot be told from the cards it is drawn on.
+pub fn lost(color: Color32) -> bool {
+    let card = Tokens::get().panel.to_opaque();
+    contrast_ratio(composite(color, card), card) < 1.05
 }
 
 /// Whether light lines show better on this ground than dark ones.
@@ -376,6 +387,36 @@ pub mod tests {
             let icons = theme_files::resolve_icon_palette(named(id, &[]).unwrap(), &Chosen::new()).unwrap_or_else(|| panic!("{id}"));
             assert!(icons.accents[..4].iter().all(Option::is_some), "{id}: {:?}", icons.accents);
         }
+    }
+
+    /// How far an icon reaches on a ground, in parts of 64.
+    fn reach(name: &str, dark: bool, ground: Color32) -> Option<[u32; 4]> {
+        let set = icons::installed();
+        let look = icons::Look::themed(dark, set.resolve(name).accent, Default::default());
+        let drawn = icons::render(set.doc_for(name, 64)?, look, 64)?;
+        let seen = (0..64 * 64).map(|k| (k % 64, k / 64)).filter(|(x, y)| {
+            let p = drawn.pixel(*x, *y).unwrap();
+            p.alpha() > 128 && contrast_ratio(composite(Color32::from_rgba_premultiplied(p.red(), p.green(), p.blue(), p.alpha()), ground), ground) > 1.5
+        });
+        seen.fold(None, |r: Option<[u32; 4]>, (x, y)| Some(r.map_or([x, y, x, y], |r| [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)])))
+    }
+
+    #[test]
+    fn icons_keep_their_shape_in_two_colours() {
+        crate::look::install();
+        // The dark theme's own colours all show on black.
+        wear("dark", &[], None);
+        let names = icons::installed().master_ids();
+        let whole: Vec<_> = names.iter().map(|n| reach(n, true, Color32::BLACK)).collect();
+        for id in ["1-bit", "1-bit-dark"] {
+            let dark = wear(id, &[], None);
+            for (name, whole) in names.iter().zip(&whole) {
+                let now = reach(name, dark, Tokens::get().panel.to_opaque());
+                let same = matches!((now, whole), (Some(a), Some(b)) if a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 4));
+                assert!(same, "{id}: {name} reaches {now:?}, not {whole:?}");
+            }
+        }
+        wear("dark", &[], None);
     }
 
     #[test]

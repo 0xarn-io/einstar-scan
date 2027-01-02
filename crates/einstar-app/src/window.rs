@@ -18,7 +18,7 @@ use solidcraft_window_gpu::runner::{self, App, Frame, RunOptions};
 
 use crate::calibrate::{self, Desk, Press, Room, Step};
 use crate::camera::{dot, M4, UPRIGHT, V3};
-use crate::chat::{Chat, Place};
+use crate::chat::{Chat, Place as Named};
 use crate::edit;
 use crate::features::{self, Features};
 use crate::follow::{follow, loader, others, News};
@@ -32,8 +32,10 @@ use crate::status::{scan_title, size, Adding, Ask, Comparing, Do, Look, Status, 
 use crate::opened::{Opened, Tab};
 use crate::packs::{self, Packs};
 use crate::tree::{Show, Tree};
+use crate::versions::News as Versions;
 use crate::view::{Tool, View};
 use crate::panels::{Panels, Which};
+use crate::place::{Place, Press as Placing};
 use crate::prefs::{self, Prefs};
 use crate::finish::{self, Finish};
 use crate::report::{self, Report};
@@ -45,6 +47,11 @@ use crate::navigator::{self, Act, Corner, Navigator};
 use crate::spacemouse::{self, Job};
 use crate::themes::{in_view, readable};
 use crate::{look, make, stickers, Gpu, Host, Lay, Marker};
+
+#[path = "search.rs"]
+mod search;
+pub use search::known;
+use search::Search;
 
 pub const NAME: &str = "Einstar Scan";
 
@@ -197,6 +204,9 @@ struct Window {
     report: Report,
     /// The tab to open as soon as its workspace is there.
     bound: Option<(Workspace, &'static str)>,
+    /// The card that moves and turns the scan is open.
+    placing: bool,
+    place: Place,
     /// Which kind of tags to print, and the number of the first one on the sheet.
     sheet: Option<usize>,
     first_tag: u64,
@@ -223,6 +233,9 @@ struct Window {
     pictured: Option<(String, u64)>,
     /// The program tells about itself.
     about: bool,
+    /// What is new in the versions of it.
+    versions: Option<Versions>,
+    search: Search,
     /// The card for editing the mesh is open in place of the settings.
     editing: bool,
     tools: edit::Tools,
@@ -313,6 +326,7 @@ impl Window {
             news: follow(host.clone(), ctx),
             markers: host.markers(),
             tree: Tree::new(host.clone()),
+            place: Place::new(host.clone()),
             opened,
             packs,
             host,
@@ -350,6 +364,7 @@ impl Window {
             reporting: false,
             report: Report::default(),
             bound: None,
+            placing: false,
             sheet: None,
             first_tag: 0,
             files: channel(),
@@ -370,6 +385,8 @@ impl Window {
             tabs: Tabs::default(),
             pictured: None,
             about: false,
+            versions: None,
+            search: Search::default(),
             chat: Chat::default(),
             covered: false,
             panels: Some(panels),
@@ -455,6 +472,7 @@ impl Window {
             // What belongs to one workspace does not go along to the other.
             if status.workspace != self.status.workspace {
                 self.reporting = false;
+                self.leave_placing();
                 if self.editing {
                     self.leave_editing();
                 }
@@ -541,6 +559,8 @@ impl Window {
             self.take_desk(news.desk);
             if let Some(chat) = news.chat {
                 let first = !self.chat.there;
+                // First how the scan stands now: what the agent says in the same news is said of that.
+                self.chat.follow(&status);
                 self.chat.take(&chat);
                 if let Some(panels) = self.panels.as_mut().filter(|_| first && self.chat.there) {
                     panels.set_width(Which::Assistant, self.chat.width);
@@ -666,6 +686,14 @@ impl Window {
             self.tabs.open(Workspace::Processing, "mesh");
         }
         if self.view.tool.is_some_and(Tool::chooses) {
+            self.view.pick_up(None);
+        }
+    }
+
+    /// Closes the card that moves the scan, and puts its tool away.
+    fn leave_placing(&mut self) {
+        self.placing = false;
+        if self.view.tool == Some(Tool::Zero) {
             self.view.pick_up(None);
         }
     }
@@ -891,7 +919,33 @@ impl Window {
         if matches!(what, "scan" | "open" | "add" | "calibrate" | "show points") {
             self.leave_editing();
         }
+        if matches!(what, "scan" | "open" | "new" | "fresh" | "add" | "place" | "calibrate" | "ticks" | "edit" | "make mesh" | "refine" | "finish" | "report") {
+            self.leave_placing();
+        }
         match what {
+            "centre" => self.place.run(ctx, ("scan.centre", json!({}))),
+            "square" => self.place.run(ctx, ("scan.square", json!({}))),
+            "position reset" => self.place.run(ctx, ("scan.position_reset", json!({}))),
+            "axes" if self.view.tool == Some(Tool::Zero) && self.place.press == Placing::Axes => self.view.pick_up(None),
+            "axes" => {
+                if !self.placing {
+                    self.act(ctx, "position");
+                }
+                if self.placing {
+                    self.place.press = Placing::Axes;
+                    self.view.pick_up(Some(Tool::Zero));
+                }
+            }
+            "position" if self.placing => self.leave_placing(),
+            "position" => {
+                self.stop_looking(now);
+                (self.big, self.chooser, self.ticking, self.calibrating, self.adding) = (None, None, false, false, None);
+                if self.editing {
+                    self.leave_editing();
+                }
+                (self.finishing, self.reporting) = (false, false);
+                self.placing = true;
+            }
             "start" if !self.status.scanner => match self.stake().is_empty() {
                 true => self.host.again(),
                 false => self.asking = Some(Leave::Again),
@@ -909,6 +963,13 @@ impl Window {
             "uncut" => self.send(now, "/uncut", ""),
             "preferences" => self.prefs.toggle(&self.status),
             "about" => self.about = true,
+            "news" => {
+                self.versions = Some(Versions::open(&self.status.version, self.prefs.news.as_deref()));
+                // Read from now on.
+                if !self.status.version.is_empty() {
+                    self.prefs.news = Some(self.status.version.clone());
+                }
+            }
             "keys" => self.prefs.open_page(&self.status, "prefs:page:Keys"),
             "first" => {
                 // A press on the page is none on the view under it.
@@ -939,8 +1000,9 @@ impl Window {
                 (self.reporting, self.finishing) = (!self.reporting, false);
                 (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
             }
-            "stray" if self.status.scan.stray.is_some() => self.tools.hide_stray(),
+            "stray" | "noise" if self.status.scan.stray.as_ref().is_some_and(|f| f.noise == (what == "noise")) => self.tools.hide_stray(),
             "stray" => self.tools.find_stray(),
+            "noise" => self.tools.find_noise(self.status.scan.spacing / 2.0),
             "table" => self.send(now, "/table", if self.status.scan.no_table { "keep" } else { "remove" }),
             "ticks" => {
                 (self.chooser, self.calibrating, self.adding) = (None, self.calibrating && self.desk.busy(), None);
@@ -1227,11 +1289,19 @@ impl Window {
             // The points alone have a kind of their own.
             "ply" | "obj" | "glb" if can(Do::Save) && !surface => (false, "This needs a surface; make the mesh first"),
             "cut" if self.status.finished() && !self.status.shown() => (false, "Show the points first: this cuts the scan, not the mesh"),
-            "stray" if self.status.finished() && !self.status.shown() => (false, "Show the points first: this cleans the points. The mesh has Find Problems, under Edit"),
+            "stray" | "noise" if self.status.finished() && !self.status.shown() => (false, "Show the points first: this cleans the points. The mesh has Find Problems, under Edit"),
             "finish" if self.status.scan.on => (false, "Pause the scan first"),
             "finish" => when(self.finishing || self.finish.runs() || s.frames > 0 && s.job.is_none(), "From the scan to a finished mesh in one press: a list of steps to tick, done one after the other"),
             "report" => when(self.reporting || self.status.some() && !s.on && s.job.is_none(), "Says in a few lines how good the scan is, and what would make it better"),
+            "centre" => when(can(Do::Position), "Brings the middle of the scan over the zero point and stands it at height 0. What is cut away or hidden does not count"),
+            "position" => when(can(Do::Position) || self.placing, "Moves and turns the scan by numbers, and sets its zero point"),
+            "axes" => when(can(Do::Position), "Says which way is up, front and along: press a flat face that becomes the bottom or the front, or a cylinder or an edge that lies along X, Y or Z"),
+            "square" => when(can(Do::Position), "Turns the scan about Z so that its sides lie along X and Y, the longer ones along X"),
+            "position reset" if can(Do::Position) && !s.stands.placed => (false, "The scan stands where the program put it"),
+            "position reset" => when(can(Do::Position), "Puts the scan back to how the program levelled it"),
             "stray" => when(can(Do::Stray), "Marks all small pieces of the points that lie apart, to look at before you delete them. Press again to hide the marks"),
+            "noise" => when(can(Do::Stray), "Marks points that stick out of the surface around them and were seen little, to look at before you delete them. Press again to hide the marks"),
+            "table" if !s.table && s.frames > 0 && !self.status.shown() => (s.no_table, "No table was found under this scan, so there is nothing to leave out"),
             "table" => when(can(Do::Table), if s.no_table { "Shows the flat surface the object stands on again" } else { "Leaves out the flat surface the object stands on" }),
             "ticks" => (true, "Which stickers and numbered tags are looked for, and sheets of tags to print"),
             "across x" | "across y" | "across z" => when(can(Do::Measure) && !s.on, "Cuts the model there with a flat plane and shows the outline. The model stays whole"),
@@ -1403,7 +1473,7 @@ impl Window {
                 Item::sep(),
             ];
             items.extend(self.save_items("Save as "));
-            items.extend([Item::sep(), entry("preferences", "Preferences…", "settings").key("Ctrl+,"), entry("about", "About", "help")]);
+            items.extend([Item::sep(), entry("preferences", "Preferences…", "settings").key("Ctrl+,"), entry("news", "What is new…", "help"), entry("about", "About", "help")]);
             chosen = Menu::button_items(&file, &items).map(|i| i.id);
             for (id, icon, tip) in [("open", "folder", "Open a saved scan"), ("save", "save", "Save the model (Ctrl+S)"), (if self.edited() { "mesh undo" } else { "uncut" }, "undo", if self.edited() { "Takes back the last edit of the mesh (Ctrl+Z)" } else { "Undo the last cut (Ctrl+Z)" }), ("mesh redo", "redo", "Does the edit of the mesh again (Ctrl+Y)")] {
                 let (enabled, why) = self.command(id);
@@ -1433,6 +1503,8 @@ impl Window {
             if item(ui, &mut right, "preferences icon", control, "Preferences (Ctrl+,)").clicked() {
                 chosen = Some("preferences".to_string());
             }
+            // The tabs of what is open come before the words in it.
+            let end = self.search_field(ui, bar, end, x + 560.0) - t.space_16;
             let at = ui.painter().text(pos2(end, content.center().y), Align2::RIGHT_CENTER, self.status.lights(), font.clone(), t.app_bar_text);
             let dot = at.left_center() - vec2(t.space_10, 0.0);
             ui.painter().circle_filled(dot, 4.0, readable(color, t.app_bar, 3.0));
@@ -1517,14 +1589,18 @@ impl Window {
         }
     }
 
-    fn ribbon(&mut self, ui: &mut Ui, rect: Rect) {
-        let t = Tokens::get();
+    /// What the button that takes back a cut is called.
+    fn uncut(&self) -> String {
+        let cuts = self.status.scan.cuts;
+        if cuts > 1 { format!("Undo Cut ({cuts})") } else { "Undo Cut".to_string() }
+    }
+
+    /// What the toolbar shows in a tab of the workspace.
+    fn groups<'a>(&'a self, painter: &egui::Painter, tab: &str, uncut: &'a str) -> Vec<ribbon::Group<'a>> {
         let s = &self.status;
         let running = s.running();
-        let uncut = if s.scan.cuts > 1 { format!("Undo Cut ({})", s.scan.cuts) } else { "Undo Cut".to_string() };
         // No word of a name is cut in a narrow window; two words go on two lines.
-        let painter = ui.painter().clone();
-        let least = |label: &str| label.split(' ').map(|word| ribbon::button_width(&painter, word)).fold(ribbon::BUTTON_MIN_WIDTH, f32::max);
+        let least = |label: &str| label.split(' ').map(|word| ribbon::button_width(painter, word)).fold(ribbon::BUTTON_MIN_WIDTH, f32::max);
         let button = |id, label, icon, pressed| ribbon::Button {
             id,
             run: id,
@@ -1544,8 +1620,6 @@ impl Window {
         let save = || button("save as", "Save", "export", false);
         let cad = || button("solidcraft", "Open in SolidCraft", "cad", false);
         let pack = || button("pack", "Pack for an Agent", "pack", false);
-        let place = &PLACES[s.workspace as usize];
-        let tab = self.tabs.now(s.workspace);
         let colour = |k: usize, label, icon| {
             let id = ["colour plain", "colour camera", "colour quality", "colour distance"][k];
             button(id, label, icon, self.view.colours == COLOURS[k].0)
@@ -1556,7 +1630,7 @@ impl Window {
         let across = |k: usize, label| button(["across x", "across y", "across z"][k], label, "section", self.measure.axis() == Some(k));
         let inside = |k: usize, label| button(["inside x", "inside y", "inside z"][k], label, "section", self.view.slice.is_some_and(|s| s.axis == k));
         let shape = |k: usize, id| button(id, features::KINDS[k].1, features::KINDS[k].0, self.view.tool == Some(Tool::Fit) && self.features.kind == k);
-        let mut groups = match tab {
+        match tab {
             "scan" => vec![
                 group("Scanner", "lamp", vec![button("start", if !s.scanner { "Connect" } else if running { "Stop" } else { "Start" }, if running { "stop" } else { "lamp" }, false)]),
                 group(
@@ -1588,7 +1662,12 @@ impl Window {
                         .chain(self.tree.undoes(&self.status).map(|_| button("undo places", "Undo Places", "undo", false)))
                         .collect(),
                 ),
-                group("Clean Up", "cut", vec![button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)), button("stray", "Small Pieces", "piece", s.scan.stray.is_some()), button("uncut", &uncut, "undo", false), button("table", "Hide Table", "table", s.scan.no_table)]),
+                group(
+                    "Position",
+                    "move",
+                    vec![button("centre", "Centre", "centre", false), button("position", "Move and Turn", "move", self.placing), button("axes", "Axes", "axes", self.view.tool == Some(Tool::Zero) && self.place.press == Placing::Axes), button("square", "Square It", "square", false), button("position reset", "Reset Position", "reset", false)],
+                ),
+                group("Clean Up", "cut", vec![button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)), button("stray", "Small Pieces", "piece", s.scan.stray.as_ref().is_some_and(|f| !f.noise)), button("noise", "Noise", "smooth", s.scan.stray.as_ref().is_some_and(|f| f.noise)), button("uncut", uncut, "undo", false), button("table", "Hide Table", "table", s.scan.no_table)]),
                 group("File", "export", vec![open, save(), cad(), pack()]),
             ],
             "edit" => vec![
@@ -1649,7 +1728,13 @@ impl Window {
                         .collect(),
                 ),
             ],
-        };
+        }
+    }
+
+    fn ribbon(&mut self, ui: &mut Ui, rect: Rect) {
+        let t = Tokens::get();
+        let (place, tab, uncut) = (&PLACES[self.status.workspace as usize], self.tabs.now(self.status.workspace), self.uncut());
+        let mut groups = self.groups(ui.painter(), tab, &uncut);
         // In a narrow window what these buttons offer stands in the menu of the group itself.
         for (id, before) in [("save as", "Save as "), ("pack", "Pack: "), ("background", "Background: "), ("print tags", "Tags of ")] {
             for group in groups.iter_mut().filter(|g| g.more.iter().any(|i| i.id == id)) {
@@ -1849,6 +1934,7 @@ impl Window {
             () if self.finishing => Some(Task::Finish),
             () if self.reporting => Some(Task::Report),
             () if self.editing && self.status.workspace != Workspace::Inspection => Some(Task::Edit),
+            () if self.placing && self.status.workspace == Workspace::Processing && !self.to_mesh() => Some(Task::Position),
             () => None,
         }
     }
@@ -1869,6 +1955,7 @@ impl Window {
             Task::Finish => self.finishing = false,
             Task::Report => self.reporting = false,
             Task::Edit => self.leave_editing(),
+            Task::Position => self.leave_placing(),
         }
     }
 
@@ -1947,6 +2034,7 @@ impl Window {
                 Some(Task::Finish) => self.complete(ui),
                 Some(Task::Report) => self.judge(ui),
                 Some(Task::Edit) => self.edit(ui),
+                Some(Task::Position) => self.position(ui),
                 None => {}
             },
         });
@@ -2355,6 +2443,26 @@ impl Window {
         }
     }
 
+    /// Moves and turns the scan.
+    fn position(&mut self, ui: &mut Ui) {
+        let (ready, current) = (self.status.can(Do::Position), self.up_to_date());
+        let mut tool = self.view.tool;
+        if tool == Some(Tool::Zero)
+            && let (Some(at), true, Some(m)) = (self.view.pressed.take(), ready && current, self.status.scan.model)
+        {
+            tool = tool.filter(|_| !self.place.take(ui.ctx(), at, m.version));
+        }
+        let back = back_button(ui);
+        let (place, stands) = (&mut self.place, &self.status.scan.stands);
+        ui.add_enabled_ui(ready, |ui| place.panel(ui, stands, &mut tool));
+        if tool != self.view.tool {
+            self.view.pick_up(tool);
+        }
+        if back {
+            self.leave_placing();
+        }
+    }
+
     /// What works on the mesh.
     fn edit(&mut self, ui: &mut Ui) {
         let (mut back, mut press, mut tool) = (false, None, self.view.tool);
@@ -2442,7 +2550,7 @@ impl Window {
     }
 
     /// Turns the view to a place that an answer names, and puts a ring around it.
-    fn show_place(&mut self, place: Place, now: f64) {
+    fn show_place(&mut self, place: Named, now: f64) {
         let scan = &self.status.scan;
         let why = if scan.model.is_none() {
             "There is no scan to show this on"
@@ -2728,6 +2836,7 @@ impl Window {
                 Some(Tool::Match) => "Press the same places on both scans. Drag still turns",
                 Some(Tool::Measure) => "Press two points of the model. Drag still turns, Esc ends",
                 Some(Tool::Fit) => "Press the surface the shape belongs to. Drag still turns, Esc ends",
+                Some(Tool::Zero) => self.place.asks(),
                 None => "Drag to turn, wheel to zoom, middle-drag to move",
             };
             let lost = self.status.lost();
@@ -2972,7 +3081,7 @@ impl Window {
     /// Something is being typed or asked, or a window of its own is open.
     fn busy(&self, ctx: &egui::Context) -> bool {
         // Also while the project's card asks something: a button of the SpaceMouse must not act behind the question.
-        self.asking.is_some() || self.tree.asks() || self.packs.asks() || self.desk.busy() || self.prefs.open() || self.about || ui_kit::Menu::any_open(ctx) || ctx.memory(|m| m.focused().is_some())
+        self.asking.is_some() || self.tree.asks() || self.packs.asks() || self.search.busy() || self.desk.busy() || self.prefs.open() || self.about || self.versions.is_some() || ui_kit::Menu::any_open(ctx) || ctx.memory(|m| m.focused().is_some())
     }
 
     /// Does what a key or a button stands for, or says why not.
@@ -3088,7 +3197,7 @@ impl Window {
             problem: notice.as_deref().or(message),
             can: &can,
             save_file: self.save_file_label(),
-            covered: self.about || self.asking.is_some() || self.packs.asks(),
+            covered: self.about || self.versions.is_some() || self.asking.is_some() || self.packs.asks(),
         };
         let host = self.host.clone();
         let pressed = ui.scope_builder(egui::UiBuilder::new().max_rect(space), |ui| page.draw(ui, &facts, |name| host.picture(name), |name| self.tree.title(name))).inner;
@@ -3096,7 +3205,7 @@ impl Window {
         let Some(pressed) = pressed else { return };
         // What only shows something over the page leaves it there.
         // For a file it stays until that is being opened.
-        self.first.open = matches!(pressed, start::Press::Folder(_) | start::Press::Act("preferences" | "keys" | "about" | "open file" | "save file"));
+        self.first.open = matches!(pressed, start::Press::Folder(_) | start::Press::Act("preferences" | "keys" | "about" | "news" | "open file" | "save file"));
         match pressed {
             start::Press::Act(id) if !self.first.open && self.leave_first(id) => {}
             start::Press::Act(id) => self.act(&ui.ctx().clone(), id),
@@ -3123,8 +3232,21 @@ impl Window {
         self.pictured = Some(now);
     }
 
+    /// What is new in this version and in those before it.
+    fn versions(&mut self, ctx: &egui::Context) {
+        let Some(news) = &self.versions else { return };
+        let mut ask = ui_kit::Confirm::new(Id::unique("news"), "help", "What is new").actions("OK", "Close", None);
+        ask.window = ask.window.cards(2.0);
+        let high = (ctx.content_rect().height() - 220.0).clamp(160.0, 560.0);
+        let (closed, action) = ask.show(ctx, true, |ui| news.show(ui, high));
+        if closed || action != ui_kit::Action::None {
+            self.versions = None;
+        }
+    }
+
     /// What the program is and what it is made of.
     fn about(&mut self, ctx: &egui::Context) {
+        self.versions(ctx);
         if !self.about {
             return;
         }
@@ -3208,6 +3330,9 @@ impl Window {
 
     /// What the tree with the projects did by itself.
     fn follow_tree(&mut self, ctx: &egui::Context, now: f64) {
+        if let Some(why) = self.place.follow() {
+            self.notice = Some((why, now + 6.0, true));
+        }
         let out = self.tree.follow(ctx, &self.status);
         self.show_part(ctx, out.show);
         if let Some(why) = out.failed {
@@ -3360,8 +3485,14 @@ impl Window {
         }
         // A lone point can hardly be seen, so each small piece has a ring around it.
         if !self.status.scan.mesh.as_ref().is_some_and(|m| m.shown) {
+            let noise = self.status.scan.stray.as_ref().is_some_and(|f| f.noise);
             for (at, mm) in &self.strays.1 {
                 let Some(middle) = self.view.on_screen(*at) else { continue };
+                // Of noise there can be thousands all over the surface; rings would hide it.
+                if noise {
+                    p.circle_filled(middle, 2.0, Color32::from_rgb(226, 140, 200));
+                    continue;
+                }
                 let edge = self.view.on_screen(std::array::from_fn(|k| at[k] + axes.right[k] * mm * 0.5));
                 let radius = edge.map_or(5.0, |e| e.distance(middle) + 2.0).clamp(5.0, 200.0);
                 p.circle_stroke(middle, radius, Stroke::new(1.25, Color32::from_rgb(226, 140, 200)));
@@ -3799,6 +3930,7 @@ enum Task {
     Finish,
     Report,
     Edit,
+    Position,
 }
 
 impl Task {
@@ -3813,6 +3945,7 @@ impl Task {
             Task::Finish => ["Finish", "finish"],
             Task::Report => ["Report card", "report"],
             Task::Edit => ["Edit mesh", "edit"],
+            Task::Position => ["Move and turn", "move"],
         }
     }
 }
@@ -4020,7 +4153,7 @@ fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 /// Whether what the program says is about something that went wrong.
 fn is_bad(message: &str) -> bool {
-    !["Saved for EXStar", "Made one scan of both"].iter().any(|good| message.starts_with(good))
+    !["Saved for EXStar", "Made one scan of"].iter().any(|good| message.starts_with(good))
 }
 
 impl App for Window {
@@ -4063,6 +4196,7 @@ impl Window {
         self.take_files(&ctx, now);
         self.preferences(&ctx, now);
         self.arrive(&ctx);
+        self.searching(&ctx, now);
         self.portrait();
         // The scanner's own button, a page or an agent may have begun something.
         if self.first.open && !self.status.phase.is_empty() {
@@ -4071,7 +4205,7 @@ impl Window {
         }
         self.chat.follow(&self.status);
         // A question counts as read only while nothing lies over it.
-        let over = self.prefs.open() || self.asking.is_some() || self.tree.asks() || self.packs.asks() || Menu::any_open(&ctx) || egui::Popup::is_any_open(&ctx);
+        let over = self.search.busy() || self.prefs.open() || self.asking.is_some() || self.tree.asks() || self.packs.asks() || Menu::any_open(&ctx) || egui::Popup::is_any_open(&ctx);
         let covered = !self.chat.open || over || ctx.input(|i| i.viewport().focused == Some(false));
         // Also in the first frame after it: there may have been none for a while.
         if std::mem::replace(&mut self.covered, covered) || covered {
@@ -4217,7 +4351,8 @@ mod tests {
     }
 
     /// A program that only knows its workspace and a scan with a mesh.
-    struct Fake(Mutex<(u64, String, bool)>);
+    /// The second is what it was told to do.
+    struct Fake(Mutex<(u64, String, bool)>, Mutex<Vec<(String, Value)>>);
 
     impl Host for Fake {
         fn next(&self, _: u64) -> crate::Next {
@@ -4238,12 +4373,14 @@ mod tests {
             Ok(())
         }
         fn command(&self, id: &str, with: &Value) -> Result<Value, String> {
+            self.1.lock().unwrap().push((id.into(), with.clone()));
             match id {
                 "project.file_info" => Ok(json!({ "title": "Bike", "kind": "project", "here": "Bike" })),
                 "project.open_file" => {
                     self.0.lock().unwrap().1 = with.to_string();
                     Ok(json!({ "title": "Bike" }))
                 }
+                _ if id.starts_with("scan.") => Ok(Value::Null),
                 _ => Err("not here".into()),
             }
         }
@@ -4263,6 +4400,10 @@ mod tests {
         fn away(&self, _: bool) {}
         fn again(&self) {}
         fn ask(&self, id: &str, _: &Value) -> Result<Value, String> { if id == "model.report" { Ok(report::tests::told()) } else { Err(String::new()) } }
+        fn found(&self, all: &[Value], words: &str) -> Vec<String> {
+            let has = |c: &&Value| c["label"].as_str().is_some_and(|l| l.to_lowercase().contains(words));
+            all.iter().filter(has).filter_map(|c| c["id"].as_str().map(String::from)).collect()
+        }
     }
 
     /// Brings the window its state before every frame. The thread that does it in the program can be
@@ -4285,7 +4426,7 @@ mod tests {
     fn the_handle_moves_where_one_looks_inside() {
         look::install();
         let ctx = egui::Context::default();
-        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)))), ctx.clone(), None);
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::default())), ctx.clone(), None);
         window.view = View::of_a_box();
         let mut time = 0.0;
         let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
@@ -4315,7 +4456,7 @@ mod tests {
     #[test]
     fn the_list_and_the_tabs_can_be_pressed() {
         look::install();
-        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false))));
+        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::default()));
         let ctx = egui::Context::default();
         let mut window = Window::new(host.clone(), ctx.clone(), None);
         window.first.open = false;
@@ -4331,7 +4472,13 @@ mod tests {
         };
         // Presses the topmost of these words.
         let mut press = |window: &mut Window, text: &str| {
-            let seen = (0..4).map(|_| frame(window, Vec::new())).last().unwrap();
+            let mut seen = (0..4).map(|_| frame(window, Vec::new())).last().unwrap();
+            // What a thread of its own has to find out first, as for the report card, can be late on a busy computer.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !seen.iter().any(|w| w.0 == text) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                seen = (0..4).map(|_| frame(window, Vec::new())).last().unwrap();
+            }
             let at = seen.iter().filter(|w| w.0 == text).map(|w| w.1).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or_else(|| panic!("no {text} in {seen:?}"));
             let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
             for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
@@ -4381,13 +4528,60 @@ mod tests {
             press(&mut window, line);
             assert_eq!((window.status.workspace, window.tabs.now(place), window.reporting), (place, tab, false), "{line}");
         }
+
+        // The scan is moved by the buttons and the card.
+        let open = PLACES[window.status.workspace as usize].name;
+        press(&mut window, open);
+        press(&mut window, "Processing");
+        press(&mut window, "Points");
+        let told = |host: &Fake| std::mem::take(&mut *host.1.lock().unwrap()).into_iter().filter(|c| c.0.starts_with("scan.")).collect::<Vec<_>>();
+        _ = told(&host);
+        // Each step is done beside the drawing, and the next one waits for it.
+        press(&mut window, "Centre");
+        window.place.finish();
+        assert_eq!(told(&host), [("scan.centre".to_string(), json!({}))]);
+        window.act(&ctx, "position");
+        press(&mut window, "+90°");
+        window.place.finish();
+        assert_eq!(told(&host), [("scan.turn".to_string(), json!({ "about": "z", "degrees": 90.0 }))]);
+        press(&mut window, "Press a place");
+        assert!(window.placing && window.view.tool == Some(Tool::Zero));
+        // The axes: first what it is laid by, then the places that are pressed.
+        window.act(&ctx, "axes");
+        assert!(window.placing && window.view.tool == Some(Tool::Zero) && window.place.press == Placing::Axes);
+        window.place.finish();
+        assert!(window.place.take(&ctx, [1.0, 2.0, 3.0], 7));
+        window.place.finish();
+        // Too narrow for three words in a row, this is a list.
+        press(&mut window, "Face");
+        press(&mut window, "Edge");
+        assert!(!window.place.take(&ctx, [1.0, 2.0, 3.0], 7) && !window.place.take(&ctx, [1.0, 2.0, 3.0], 8) && window.place.take(&ctx, [4.0, 2.0, 3.0], 8));
+        window.place.finish();
+        assert_eq!(told(&host), [
+            ("scan.axes".to_string(), json!({ "at": [1.0, 2.0, 3.0], "version": 7, "face": "bottom" })),
+            ("scan.axes".to_string(), json!({ "at": [1.0, 2.0, 3.0], "to": [4.0, 2.0, 3.0], "version": 8, "along": "x" })),
+        ]);
+        press(&mut window, "‹ Back");
+        assert!(!window.placing && window.view.tool.is_none() && told(&host).is_empty());
+        // Another card takes its place.
+        window.act(&ctx, "position");
+        window.act(&ctx, "ticks");
+        assert!(window.ticking && !window.placing);
+        for other in ["finish", "report"] {
+            window.act(&ctx, "position");
+            assert!(window.placing && !window.ticking && !window.finishing && !window.reporting);
+            window.act(&ctx, other);
+            assert!((window.finishing || window.reporting) && !window.placing, "{other}");
+        }
+        window.act(&ctx, "position");
+        assert!(window.placing && !window.finishing && !window.reporting);
     }
 
     /// Folded or closed, the panel that says what to press would leave the tool without a word.
     #[test]
     fn what_is_begun_opens_its_panel_once() {
         let ctx = egui::Context::default();
-        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "inspection".into(), false)))), ctx.clone(), None);
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "inspection".into(), false)), Mutex::default())), ctx.clone(), None);
         window.first.open = false;
         window.tabs.open(Workspace::Inspection, "compare");
         let fold = |window: &mut Window, which| window.panels.as_mut().unwrap().fold(which);
@@ -4406,6 +4600,68 @@ mod tests {
     }
 
     #[test]
+    fn what_is_found_is_pressed_in_its_tab() {
+        look::install();
+        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::new(Vec::new())));
+        let ctx = egui::Context::default();
+        let mut window = Window::new(host.clone(), ctx.clone(), None);
+        window.first.open = false;
+        let tell = by_hand(host, &mut window);
+        let mut time = 0.0;
+        let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
+            tell();
+            time += 0.1;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(time), events, ..Default::default() };
+            let mut seen = Vec::new();
+            ctx.run_ui(raw, |ui| window.whole(ui)).shapes.iter().for_each(|s| words(&s.shape, &mut seen));
+            seen
+        };
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        // A click within one frame, as when drawing is slow, opens it and does not close it again.
+        (0..4).for_each(|_| drop(frame(&mut window, Vec::new())));
+        let at = window.search.slot.unwrap().center();
+        frame(&mut window, vec![egui::Event::PointerMoved(at)]);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut window, vec![button(true), button(false)]);
+        frame(&mut window, Vec::new());
+        assert!(window.search.open);
+        frame(&mut window, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(!window.search.open);
+        let mut find = |window: &mut Window, text: &str| {
+            (0..4).for_each(|_| drop(frame(window, Vec::new())));
+            frame(window, vec![key(egui::Key::K, egui::Modifiers::COMMAND)]);
+            assert!(window.search.open);
+            (0..3).for_each(|_| drop(frame(window, Vec::new())));
+            let typed = frame(window, vec![egui::Event::Text(text.into())]);
+            frame(window, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+            assert!(!window.search.open);
+            (0..6).for_each(|_| drop(frame(window, Vec::new())));
+            typed
+        };
+        // In another workspace, and behind a card that has to open first.
+        let seen = find(&mut window, "draw around");
+        assert!(seen.iter().any(|w| w.0 == "Draw Around"), "{seen:?}");
+        assert_eq!((window.status.workspace, window.tabs.now(Workspace::Processing), window.editing, window.view.tool), (Workspace::Processing, "edit", true, Some(Tool::Lasso)));
+        // Also what a narrow window has no room for, with what stands under it.
+        let all = window.entries(&ctx);
+        assert!(all.iter().any(|e| e.id == "inside x" && e.path.ends_with("View, Look Inside")));
+        // In a tab of the same one; the mesh that was shown makes way for the points.
+        find(&mut window, "cut");
+        assert_eq!((window.tabs.now(Workspace::Processing), window.editing, window.view.tool), ("points", false, Some(Tool::Cut)));
+        let grid = window.prefs.grid();
+        find(&mut window, "grid");
+        assert!(window.prefs.grid() != grid && window.status.workspace == Workspace::Processing);
+        find(&mut window, "navigation");
+        assert!(window.prefs.open());
+        window.prefs.toggle(&window.status.clone());
+        // One without a button asks first. What is typed goes into its field, and presses nothing.
+        find(&mut window, "detail");
+        assert!(window.search.asks());
+        frame(&mut window, vec![egui::Event::Text("c".into())]);
+        assert!(window.search.asks());
+    }
+
+    #[test]
     fn a_dropped_project_is_opened_after_a_question() {
         #[derive(Debug)]
         struct Dropped(PathBuf);
@@ -4414,7 +4670,7 @@ mod tests {
             fn bytes(&self) -> Result<Vec<u8>, String> { Err(String::new()) }
         }
         look::install();
-        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false))));
+        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::default()));
         let ctx = egui::Context::default();
         let mut window = Window::new(host.clone(), ctx.clone(), None);
         let mut time = 0.0;
@@ -4452,7 +4708,7 @@ mod tests {
     fn the_name_of_a_group_opens_its_menu() {
         look::install();
         let ctx = egui::Context::default();
-        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)))), ctx.clone(), None);
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::default())), ctx.clone(), None);
         window.first.open = false;
         window.tabs.open(Workspace::Scanning, "view");
         let mut time = 0.0;
@@ -4483,7 +4739,7 @@ mod tests {
     fn the_assistant_is_as_wide_as_it_was_made() {
         look::install();
         let ctx = egui::Context::default();
-        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)))), ctx.clone(), None);
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::default())), ctx.clone(), None);
         window.first.open = false;
         let mut time = 0.0;
         let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
@@ -4518,7 +4774,7 @@ mod tests {
     fn a_panel_is_dragged_over_the_view_closed_and_put_back() {
         look::install();
         let ctx = egui::Context::default();
-        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false))));
+        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::default()));
         let mut window = Window::new(host.clone(), ctx.clone(), None);
         window.first.open = false;
         let tell = by_hand(host, &mut window);
@@ -4629,5 +4885,10 @@ mod tests {
             assert!(place(&window, which).unwrap().left() < 20.0);
         }
         assert!(place(&window, Which::Pictures).unwrap().right() > 1380.0);
+    }
+
+    #[test]
+    fn one_scan_made_of_many_is_no_trouble() {
+        assert!(!is_bad("Made one scan of both") && !is_bad("Made one scan of 3, which are all still there") && is_bad("There is not enough room on the disk"));
     }
 }

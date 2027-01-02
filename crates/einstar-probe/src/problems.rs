@@ -11,7 +11,7 @@ use crate::edit::Work;
 use crate::finish::{length, minus, rims};
 use crate::mesh::root;
 use crate::planes::cross;
-use crate::track::dot;
+use crate::track::{dot, Pose};
 use crate::volume::{steps, Corner};
 
 /// A piece with less surface than this share of the largest is a loose bit.
@@ -68,6 +68,12 @@ impl Problem {
         let round = |v: f64| (v * 100.0).round() / 100.0;
         json!({ "id": self.id, "what": self.what.name(), "why": self.why, "at": self.at.map(round), "mm": round(self.mm), "triangles": self.slots.len() })
     }
+}
+
+/// The same after the mesh was put from one place to another.
+pub fn moved(all: &[Problem], from: &Pose, to: &Pose) -> Vec<Problem> {
+    let by = to.after(&from.inverse());
+    all.iter().map(|p| Problem { at: by.apply(p.at), ..p.clone() }).collect()
 }
 
 fn sides(t: [u32; 3]) -> [(u32, u32); 3] {

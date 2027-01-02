@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use crate::align;
 use crate::calibration::{mul, transpose, Vec3};
 use crate::exstar;
+use crate::finish::Finish;
 use crate::frames::{self, Frame, Notes, Recording};
 use crate::markers::Ticked;
 use crate::mesh::{folded, Mesh};
@@ -72,7 +73,7 @@ impl Side {
     }
 
     pub fn level(&self) -> Pose {
-        self.notes.level.map(|l| l.0).unwrap_or_default()
+        self.notes.stands()
     }
 
     fn markers(&self) -> Ticked {
@@ -432,10 +433,13 @@ fn write(one: &Side, other: &Side, fit: &Pose, scans: &Path, progress: Progress)
             Some((level, _)) => level.after(&middle.inverse()),
             None => exstar::stand(recording, &poses)?.0,
         };
+        // And where it was put.
+        let placing = Finish::from_json(&one.notes.finish).placing;
+        let finish = if placing.none() || one.notes.level.is_none() { Default::default() } else { Finish { placing, ..Finish::default() }.json() };
         // The table is still there when it was not taken out of the first one.
         let table = one.thing.table.is_none() && one.notes.level.is_some_and(|l| l.1);
         let [a, b] = [range(one), range(other)];
-        Ok(Notes { spacing: Some(spacing), wanted, further: wanted.is_some(), range: Some([a[0].min(b[0]), a[1].max(b[1])]), level: Some((level, table)), markers: Some(markers), poses, ..Notes::default() })
+        Ok(Notes { finish, spacing: Some(spacing), wanted, further: wanted.is_some(), range: Some([a[0].min(b[0]), a[1].max(b[1])]), level: Some((level, table)), markers: Some(markers), poses, ..Notes::default() })
     };
     let dir = frames::write(scans, &format!("{} joined", frames::time_name()), all.len(), make, notes, &mut |share| progress("Writing the scan", share))?;
     Ok((dir, [before, after], frames))

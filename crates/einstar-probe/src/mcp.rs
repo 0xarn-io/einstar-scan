@@ -74,7 +74,7 @@ pub fn names() -> Vec<String> {
 }
 
 /// The commands that fit the words best, the best first.
-fn found(all: &[Value], query: &str, limit: usize) -> Value {
+pub fn found(all: &[Value], query: &str, limit: usize) -> Value {
     if query.trim().is_empty() {
         let short: Vec<_> = all.iter().map(|c| json!({ "id": c["id"], "doc": c["doc"], "mark": c["mark"], "confirm": c["confirm"] })).collect();
         return json!({ "commands": short });

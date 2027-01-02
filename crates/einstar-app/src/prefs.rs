@@ -253,6 +253,8 @@ pub struct Prefs {
     last: Option<String>,
     /// How the panels are arranged, if not as in the beginning.
     pub panels: Option<Value>,
+    /// The version whose news were read last.
+    pub news: Option<String>,
     /// What was open beside it.
     pub tabs: Value,
     /// The scan to open again, until that was asked for.
@@ -534,32 +536,16 @@ fn light(ui: &mut Ui, p: &mut Prefs) {
 
 fn keys(ui: &mut Ui, p: &mut Prefs) {
     ui_kit::settings_page(ui, |ui| {
-        ui_kit::settings_heading(ui, "Mouse and keys", "How the view is moved, and the keys there are.");
-        ui_kit::settings_section(ui, "mouse", "3D view", |ui| {
-            ui_kit::settings_bindings(
-                ui,
-                &[(&["Left drag"], "Turn"), (&["Middle drag"], "Move"), (&["Wheel"], "Zoom to the pointer"), (&["Double click"], "Show everything"), (&["Home"], "Show everything")],
-            );
-            ui_kit::checkbox(ui, "Turn the wheel the other way to zoom in", &mut p.now.wheel_back);
-        });
-        ui_kit::settings_section(ui, "keys", "Keys", |ui| {
-            ui_kit::settings_bindings(
-                ui,
-                &[
-                    (&["Space"], "Scan or pause, in Scanning"),
-                    (&["Ctrl", "O"], "Open a saved scan"),
-                    (&["Ctrl", "S"], "Save the model"),
-                    (&["Ctrl", "Z"], "Undo the last cut, or the last edit of the mesh"),
-                    (&["Ctrl", "Y"], "Do the edit of the mesh again"),
-                    (&["Delete"], "Delete what is chosen on the mesh"),
-                    (&["[", "]"], "Smaller and larger brush"),
-                    (&["Ctrl", ","], "Preferences"),
-                    (&["Ctrl", "+"], "Larger window contents"),
-                    (&["Ctrl", "-"], "Smaller window contents"),
-                    (&["F12"], "Show how long drawing takes"),
-                ],
-            );
-        });
+        ui_kit::settings_heading(ui, "Mouse and keys", "How the view is moved, and every key there is, by where it works. The search at the top finds them, too.");
+        for (key, title, rows) in crate::keys::ALL {
+            ui_kit::settings_section(ui, key, title, |ui| {
+                let rows: Vec<_> = rows.iter().map(|r| (r.1, r.2)).collect();
+                ui_kit::settings_bindings(ui, &rows);
+                if key == "mouse" {
+                    ui_kit::checkbox(ui, "Turn the wheel the other way to zoom in", &mut p.now.wheel_back);
+                }
+            });
+        }
     });
 }
 
@@ -597,12 +583,19 @@ fn files(ui: &mut Ui, p: &mut Prefs) {
     });
 }
 
+/// The pages there are: how each is opened, its name and its icon.
+pub fn pages(assistant: bool) -> Vec<(&'static str, String, &'static str)> {
+    let host = |p: &Page<Prefs>| if let Page::Host(HostPage { icon: Icon::Kit(icon), label, handle, .. }) = p { Some((*handle, solidcraft_ui_text::tr_by_id(label).to_string(), *icon)) } else { None };
+    PAGES.iter().filter_map(host).filter(|p| assistant || p.0 != ASSISTANT).collect()
+}
+
 impl Prefs {
     /// What the program kept from the last time.
     pub fn read(&mut self, kept: Value) {
         self.now.read(&kept);
         self.last = kept["last"].as_str().map(str::to_string);
         self.panels = kept.get("panels").cloned();
+        self.news = kept["news"].as_str().map(str::to_string);
         self.tabs = if self.now.reopen { kept["tabs"].clone() } else { Value::Null };
         self.again = self.last.clone().filter(|_| self.now.reopen && kept["opening"] != true);
         self.kept = kept;
@@ -819,6 +812,9 @@ impl Prefs {
         }
         if let Some(panels) = &self.panels {
             now.insert("panels".into(), panels.clone());
+        }
+        if let Some(news) = &self.news {
+            now.insert("news".into(), json!(news));
         }
         if self.now.reopen && self.tabs.as_array().is_some_and(|t| !t.is_empty()) {
             now.insert("tabs".into(), self.tabs.clone());

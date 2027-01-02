@@ -53,13 +53,22 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.refine` *b* | overwrites | Better places for all frames, then wait for ready |
 | `scan.cancel` *b* | changes | Stops opening, joining two scans, refining, taking back, making a mesh, repairing, erasing, smoothing or dividing on it, comparing, saving or opening a project file, or saving for EXStar |
 | `window.workspace` *b* | changes | Shows Scanning (scanner and points), Processing (from the points to the saved mesh) or Inspection (looking and measuring). Only Scanning while scanning is on |
+| `scan.position` | reads | The box around the scan, its middle, and how it was moved from where the program put it |
+| `scan.centre` | changes | Brings its middle over the zero point and stands it at height 0; `height`: stand, middle or keep |
+| `scan.move` *b* | changes | Moves it by `x`, `y`, `z` mm |
+| `scan.turn` | changes | Turns it `about` x, y or z by `degrees`, around its middle or the zero point |
+| `scan.square` | changes | Turns it about z until its sides lie along x and y, the longer ones along x |
+| `scan.axes` | changes | Lays the axes by something `at` a place: the flat `face` there becomes bottom, top, front, back, left or right; or the cylinder there, or the edge from `at` to `to`, lies `along` x, y or z. Bottom first, then front or an axis |
+| `scan.zero` *b* | changes | Puts the zero point on a place `at` the scan |
+| `scan.position_undo` *b*, `scan.position_redo` *b* | changes | Takes back or does again one of these steps; kept with the scan |
+| `scan.position_reset` *b* | changes | Back to how the program levelled it |
 | `model.result` *b* | changes | Shows points, a quick surface, or the mesh |
 | `model.mesh` *b* | changes | Makes the finished mesh, of the `type` open, clean or watertight, with its own detail, smoothing and number of triangles; then wait for ready |
 | `model.table` *b* | changes | Hides the table, or shows it again |
 | `model.holes` *b* | changes | The same for the quick surface: fills no holes, small ones or all |
 | `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth or with `only_seen` only what is in front; or with `strokes` only what is within `radius_mm` of a line, as a brush does |
 | `model.uncut` *b* | changes | Takes back the last cut; `all` needs `confirm: true`, and there is no redo |
-| `model.stray` | changes | Finds and marks the pieces of the points under `mm` (5) across that lie apart, lone points too, to look at before `model.delete_stray`; `hide` takes the marks off |
+| `model.stray` | changes | Finds and marks the pieces of the points under `mm` (5) across that lie apart, lone points too, to look at before `model.delete_stray`; `hide` takes the marks off. With `what: "noise"` instead the points that stick out of the surface by more than `mm` (half the detail) and were seen little |
 | `model.delete_stray` *b* | changes | Deletes those. It counts as a cut: `model.uncut` takes it back |
 | `mesh.select` *b* | changes | Chooses triangles of the made mesh: near points, in a box, inside an outline, a whole loose piece, a flat or a smooth area, what has the colour of a place, sharp bends, or all; replaces, adds or removes |
 | `mesh.change_selection` *b* | changes | More, less, whole pieces, the others, or nothing |

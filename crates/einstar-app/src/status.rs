@@ -72,6 +72,8 @@ pub struct Scan {
     pub points: bool,
     pub table: bool,
     pub no_table: bool,
+    /// Where a person put it.
+    pub stands: crate::place::Stands,
     pub holes: String,
     pub cuts: u64,
     /// The project that is open, by its folder.
@@ -153,6 +155,8 @@ pub enum Do {
     Cut,
     /// Finding small pieces of the points, and deleting them.
     Stray,
+    /// Moving and turning the scan.
+    Position,
     Uncut,
     Measure,
     Gaps,
@@ -229,6 +233,7 @@ impl Status {
                 points: s["result"] == "points",
                 table: yes(&s["table"]),
                 no_table: yes(&s["no_table"]),
+                stands: crate::place::Stands::read(&s["position"]),
                 holes: text(&s["holes"]).unwrap_or_default(),
                 cuts: count(&s["cuts"]),
                 project: text(&s["project"]),
@@ -342,6 +347,7 @@ impl Status {
             Do::Back => !busy && saved && s.frames > TAKE_BACK,
             Do::Refine => !busy && saved && s.frames >= 3,
             Do::Cut => model.is_some() && !self.shown(),
+            Do::Position => model.is_some() && !self.shown() && !busy && !s.on && s.adding.is_none(),
             Do::Stray => model.is_some() && !self.shown() && !busy && !s.on,
             Do::Gaps => s.frames > 0 && !busy && (!s.on || s.resting),
             Do::Measure | Do::Save => model.is_some(),

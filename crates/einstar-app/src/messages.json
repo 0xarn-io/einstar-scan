@@ -106,6 +106,7 @@
  "render.stage_output": "Output",
  "search.command_keys": "Enter run     Shift+Enter run and keep open     Esc close",
  "search.commands": "Commands",
+ "search.recent": "Chosen last",
  "search.keys": "↑ ↓ choose     Enter run     Tab fill name     Esc close",
  "sketch_mode.announcement": "{view}, sketch mode",
  "ui.activate": "Activate",

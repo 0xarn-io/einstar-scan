@@ -47,14 +47,19 @@ float, join as tabs or fold.
 
 ### Processing
 
+- **Finish** goes from the scan to a finished mesh in one press and shows each step. Or take the steps yourself:
 - **Points.** Refine finds better places for all frames together. Hide the table, cut with a lasso, rectangle, circle
-  or polygon, paint scraps away with a brush, and delete small loose pieces.
-- **Three types of mesh.** Open, as it was scanned; open and cleaned, with small holes filled and loose bits gone; or watertight, one closed
-  surface for printing.
+  or polygon, paint scraps away with a brush, and delete small loose pieces and noise.
+- **Position.** Centre the scan, turn it, set the zero point, and say which face is the bottom or the front, before it goes
+  to CAD.
+- **Three types of mesh.** Open, as it was scanned; open and cleaned, with small holes filled and loose bits gone; or
+  watertight, one closed surface for printing.
 - **Mesh tools.** Choose by painting, drawing around or by area. Erase and fill, bridge, find and repair problems,
   smooth, flatten, sharpen edges, more or fewer triangles, scale, a wall for an open surface, hollow for a closed one.
 - **Save** as STL, 3MF, OBJ, PLY, GLB with the colour photos on the surface, or plain points. Or press Open in
   SolidCraft to go on in CAD, if you have it.
+- **Pack for an Agent** makes a folder that an AI agent without this program understands: a light mesh, measured shapes,
+  cross-sections, views and photos, with a text that explains them.
 
 ### Inspection
 
@@ -66,22 +71,22 @@ float, join as tabs or fold.
   or cone and press that place on the model. Dimensions between them have a tolerance and say right, wrong, or too close
   for this scanner to tell.
 - **Measure** between two points, or cut across the model and save the outline as DXF. Look Inside hides half of the model
-  to show what is in it.
+  to show what is in it. A report card says what was covered, where gaps are and how far the scan can be trusted.
 
 ### Projects
 
 Put several scans together in one project, like the parts of an assembly. Put in Place lays each of them where it belongs,
-by numbered tags, by stickers or by its surfaces, and shows them together. From three scans on, Fit All Together lays them
-on each other at once, so that small errors do not add up. Two scans of the same object, such as its two
-sides, can become one. Projects stay open as tabs at the top. EXStar's projects open as scans, and a scan can be saved as a
-new EXStar project. A whole project also fits into one file (`.escan`), to open on another computer, and
-[its format](docs/format.md) is written down for other programs.
+by numbered tags, by stickers or by its surfaces, and shows them together. Fit All Together lays them on each other at once, so
+that small errors do not add up, and Make One Scan makes one scan of them all, such as of the two sides of an object.
+Projects stay open as tabs at the top. EXStar's projects open as scans, and a scan can be saved as a new EXStar project.
+A whole project also fits into one file (`.escan`), to open on another computer, and [its format](docs/format.md) is written
+down for other programs.
 
 ### The assistant, and other agents
 
 ![The assistant: told to make the scan watertight, an agent does it and says what came out](docs/pictures/assistant.png)
 
-What the buttons do, an AI agent can do too, while you hold the scanner and watch: there are 113 commands for it. Write to
+What the buttons do, an AI agent can do too, while you hold the scanner and watch: there are 126 commands for it. Write to
 one in the Assistant panel (Claude Code or another agent, under your own sign-in, or an API key of your own), or connect
 one over MCP or from a script. In the panel, its commands here ask you before the lights go on, before a file is written and
 before anything is replaced, unless you choose otherwise. [docs/agents.md](docs/agents.md) says how to set one up, what it
@@ -90,6 +95,8 @@ has to ask first and what it can never do.
 And it can look the way you like: 27 themes, dark and light, or your own.
 
 The scan in these pictures is [made up](docs/pictures/README.md), and a small script stands in for the AI.
+
+Ctrl+K finds every button, setting and command by a few words, such as "hole" or "stl".
 
 ## Get it
 
@@ -100,6 +107,9 @@ NVIDIA has been tried. To scan you need an Einstar. Saved scans open without it.
 2. Open `Start Einstar Scan.cmd`. The program is not signed, so Windows may ask before it runs.
 3. Once only: give the scanner Windows' general USB driver, WinUSB. [The guide](docs/guide.md#the-driver-once) says how,
    and how to go back to EXStar.
+
+**No scanner?** Take the zip whose name ends in `try-without-a-scanner` instead. It is the same program with a recording of a
+made-up part, and [you scan that](docs/guide.md#try-it-without-a-scanner) as if a scanner were connected.
 
 To build it yourself, install [Rust](https://rustup.rs) 1.98 or newer, run `cargo build --release`, and start
 `target/release/einstar-probe.exe --app`.
@@ -113,8 +123,8 @@ To build it yourself, install [Rust](https://rustup.rs) 1.98 or newer, run `carg
 3. **Scan.** Press Scan and move slowly around the object, about a hand's width a second. Keep some of what is already
    scanned in view. If the scanner is lost, go back to a place it has seen and hold still.
 4. **Finish.** Pause. Find Gaps shows where another pass would help. Then press Stop, which switches the lights off.
-5. **Save.** Choose Processing with the large button at the left of the toolbar. Under Points, press Refine,
-   hide the table and cut away what you do not want. Under Mesh, press Make Mesh, then Save.
+5. **Save.** Choose Processing with the large button at the left of the toolbar. Cut away what you
+   do not want, press Finish, and then Save.
 
 Every scan is saved while you make it. [The guide](docs/guide.md) takes you through all of this slowly, from plugging in
 the scanner to a file for the printer or for CAD.

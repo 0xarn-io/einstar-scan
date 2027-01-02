@@ -175,6 +175,20 @@ impl Work {
         Ok(work)
     }
 
+    /// Goes where the mesh that is shown stands.
+    pub fn stand(&mut self, shown: &Arc<Model>) {
+        let newest = |m: &Model| (m.epoch, m.parts.last().map(|p| p.stamp));
+        if newest(shown) == newest(&self.model) {
+            self.model = shown.clone();
+        } else if shown.place != self.model.place {
+            self.model = Arc::new(self.model.standing(&shown.place));
+        }
+        let from = std::mem::replace(&mut self.level, self.model.level);
+        if let Some(all) = self.problems.as_mut().filter(|_| from != self.model.level) {
+            *all = Arc::new(crate::problems::moved(all, &from, &self.model.level));
+        }
+    }
+
     /// Finds out which triangles are in which part and around which corner.
     fn sort(&mut self) {
         let count = self.triangles.len();

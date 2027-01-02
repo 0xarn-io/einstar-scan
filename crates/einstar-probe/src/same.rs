@@ -20,7 +20,7 @@ const FRAMES: usize = 400;
 /// The stickers and tags of a saved scan, in its own space, and how its files are levelled.
 fn board(dir: &Path) -> Result<(Board, Option<Pose>), String> {
     let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
-    Ok((learn(&recording, &notes, None, &mut |_, _| true)?, notes.level.map(|l| l.0)))
+    Ok((learn(&recording, &notes, None, &mut |_, _| true)?, notes.level.is_some().then(|| notes.stands())))
 }
 
 /// The stickers and tags of a saved scan, all or only those on an object.

@@ -417,6 +417,9 @@ impl IconSet {
 pub struct Palette {
     pub roles: [Option<[u8; 3]>; MAX_ROLES],
     pub accents: [Option<[[u8; 3]; 3]>; MAX_ACCENTS + 1],
+    /// Einstar Scan: roles that cannot be told from the ground. Areas in them that have no stroke
+    /// get an outline in the line colour, strokes in them take it.
+    pub outlined: [bool; MAX_ROLES],
 }
 
 thread_local! {
@@ -490,6 +493,11 @@ struct PaintLook {
 }
 
 impl PaintLook {
+    /// Einstar Scan: see [`Palette::outlined`].
+    fn outlined(self, paint: Paint) -> bool {
+        matches!((paint, self.look.palette), (Paint::Role(r), Some(p)) if p.outlined.get(r) == Some(&true))
+    }
+
     fn resolve(self, paint: Paint) -> Option<[u8; 3]> {
         if self.tint_passive
             && let Paint::Role(role) = paint
@@ -549,9 +557,11 @@ fn draw_node(pm: &mut sk::Pixmap, n: &Node, look: PaintLook, tf: sk::Transform, 
     if let Some(paint) = shape_paint(n.fill, look, alpha) {
         pm.fill_path(&n.path, &paint, n.rule, tf, mask);
     }
-    if let Some(paint) = shape_paint(n.stroke, look, alpha) {
+    let outline = n.stroke == Paint::None && look.outlined(n.fill);
+    let stroke = if outline || look.outlined(n.stroke) { Paint::Line } else { n.stroke };
+    if let Some(paint) = shape_paint(stroke, look, alpha) {
         let stroke = sk::Stroke {
-            width: n.width,
+            width: if outline { 4.0 } else { n.width },
             line_cap: sk::LineCap::Round,
             line_join: sk::LineJoin::Round,
             dash: if n.dash.is_empty() { None } else { sk::StrokeDash::new(n.dash.clone(), 0.0) },

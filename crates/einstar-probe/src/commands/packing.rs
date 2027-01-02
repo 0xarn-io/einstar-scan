@@ -236,6 +236,12 @@ fn proposed(_model: &Model, _off: &(dyn Fn() -> bool + Sync)) -> Vec<Fitted> {
     Vec::new()
 }
 
+/// How high the table lies that was found under the scan, where a person may have put that since.
+/// None when it does not lie level any more.
+fn height(table: bool, place: &Pose) -> Option<f64> {
+    (table && place.r[2][2] > 1.0 - 1e-9).then_some(place.t[2])
+}
+
 /// A new folder that is there as a whole or not at all.
 struct Folder {
     part: PathBuf,
@@ -501,8 +507,12 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
         }
     }
 
+    let height = height(*table, &m.place);
     if *table && !hidden {
-        notes.push("The table it stood on is still in the model. Leave out what is at height 0.".into());
+        notes.push(match height {
+            Some(h) => format!("The table it stood on is still in the model. Leave out what is at height {}.", round(h)),
+            None => "The table it stood on is still in the model, and the scan was turned since, so that it does not lie level. Leave it out.".into(),
+        });
     } else if !table {
         notes.push("No table was found under it, so height 0 and the direction of z may have nothing to do with how the part stands.".into());
     }
@@ -522,7 +532,7 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
     let features = json!({
         "format": 1, "name": title, "scan": facts, "unit": "mm", "axes": "z is up, x to the right and y away from whoever looks from the front. The same in every file here.",
         "box": { "low": low.map(round), "high": high.map(round), "size": std::array::from_fn::<f64, 3, _>(|k| round(high[k] - low[k])) },
-        "table": { "found": table, "height": 0, "in_the_mesh": *table && !hidden },
+        "table": { "found": table, "height": height.map(round), "in_the_mesh": *table && !hidden },
         "mesh": mesh,
         "shapes_by": if shapes.is_empty() { Value::Null } else if by_person { json!("measured by whoever scanned it") } else { json!("found by the program, looked at by nobody") },
         "shapes": shapes, "turned_deg": round(by.to_degrees()), "distances": distances(&shapes), "dimensions": measured["dimensions"], "sections": sections, "views": views, "photos": taken.len(), "compared": compared,
@@ -646,6 +656,14 @@ mod tests {
         let flat = |name: &str, x: f64, way: f64| json!({ "kind": "plane", "name": name, "at": [x, 3.0, 1.0], "facing": [way, 0.0, 0.0] });
         let told = distances(&[flat("a", 0.0, -1.0), flat("b", 26.3, 1.0), json!({ "kind": "plane", "name": "c", "at": [0, 0, 0], "facing": [0, 0, 1] })]);
         assert_eq!(told, [json!({ "of": ["a", "b"], "facing": "opposite ways", "mm": 26.3 })]);
+    }
+
+    #[test]
+    fn the_table_is_where_the_scan_was_put() {
+        use crate::placing::{shift, turn};
+        assert_eq!((height(true, &Pose::default()), height(false, &Pose::default())), (Some(0.0), None));
+        let put = shift([3.0, 4.0, 12.5]).after(&turn(2, 30.0, [5.0; 3]));
+        assert_eq!((height(true, &put), height(true, &turn(0, 180.0, [0.0; 3]))), (Some(12.5), None));
     }
 
     /// As the format of skills asks for.

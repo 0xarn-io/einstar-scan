@@ -207,6 +207,21 @@ fn a_conversation_from_hello_to_an_answer() {
 }
 
 #[test]
+fn a_view_that_waits_goes_along_when_the_scan_is_moved() {
+    let mut r = Rig::busy("view");
+    r.press("say", json!({ "text": "look", "picture": true, "view": { "yaw": 30, "pitch": 20, "centre": [1, 2, 3], "width_mm": 50 } }));
+    let quarter = crate::placing::turn(2, 90.0, [0.0; 3]);
+    r.worker.inner.shared.update(|s| s.joining.put("Turned", quarter));
+    r.answer("session/prompt", json!({ "stopReason": "end_turn" }));
+    let said = r.wire.last("session/prompt")["params"]["prompt"].clone();
+    let told = said[2]["text"].as_str().unwrap();
+    let view: Value = serde_json::from_str(&told[told.find('{').unwrap()..=told.rfind('}').unwrap()]).unwrap();
+    assert!((view["yaw"].as_f64().unwrap() - 120.0).abs() < 1e-6 && (view["pitch"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{told}");
+    let at = crate::frames::numbers::<3>(&view["centre"]).unwrap();
+    assert!(crate::placing::tests::near(at, [-2.0, 1.0, 3.0]), "{told}");
+}
+
+#[test]
 fn only_what_changed_is_told() {
     let mut r = Rig::busy("parts");
     r.worker.told = Instant::now() - Duration::from_secs(1);

@@ -38,6 +38,7 @@ use crate::others::{self, Others};
 use crate::refine::Report;
 use crate::stray::Stray;
 use crate::thin::{self, Thin};
+use crate::track::Pose;
 use crate::{depth, scan, server, Link};
 
 /// Without a request for images for this long, the lights go off.
@@ -272,6 +273,56 @@ impl Joining {
         (self.fits, self.editing) = (false, self.editing.next());
     }
 
+    /// Puts the scan somewhere else; `what` is for the person who may want to take that back.
+    pub fn put(&mut self, what: &str, place: Pose) {
+        self.finish.placing.put(what, place);
+        self.stand();
+    }
+
+    /// Everything there is of the scan goes where it was put.
+    pub fn stand(&mut self) {
+        let place = self.finish.placing.now();
+        if let Some(m) = self.model.as_mut().filter(|m| m.place != place) {
+            let from = m.version;
+            *m = Arc::new(m.standing(&place));
+            Arc::make_mut(&mut self.inspect).stood(from, m.version);
+            // Until the program has put it upright, nothing that is drawn on it will do.
+            if self.turned != u64::MAX {
+                self.turned = m.version;
+            }
+        }
+        if let Some(made) = self.made.as_mut().filter(|m| m.model.place != place) {
+            let (from, model) = (made.model.level, Arc::new(made.model.standing(&place)));
+            self.editing.moved(&from, &model.level);
+            *made = Arc::new(made.with(model));
+        }
+        if let Some(c) = &mut self.comparing {
+            c.stand(&place);
+        }
+    }
+
+    /// The scan may have been moved since this began to be built.
+    fn standing(&self, m: &Arc<Model>, before: Option<u64>) -> Arc<Model> {
+        let place = self.finish.placing.now();
+        // A later model always has a higher number.
+        if m.place == place && before.is_none_or(|v| m.version >= v) { m.clone() } else { Arc::new(m.standing(&place)) }
+    }
+
+    /// Shows a model that was just built. `turned` tells that the program levelled it anew.
+    pub fn take_model(&mut self, model: &Arc<Model>, turned: bool) {
+        let model = self.standing(model, self.model.as_ref().map(|m| m.version));
+        if turned {
+            self.turned = model.version;
+        }
+        self.model = Some(model);
+    }
+
+    /// The same for a mesh that was made, read or edited.
+    pub fn take_mesh(&mut self, made: Arc<Made>) {
+        let model = self.standing(&made.model, self.made.as_ref().map(|m| m.model.version));
+        self.made = Some(if Arc::ptr_eq(&model, &made.model) { made } else { Arc::new(made.with(model)) });
+    }
+
     /// What was drawn on this version of the model still fits the one there is. The mesh has a
     /// number of its own, and fits as long as the frames are where they were.
     pub fn stands(&self, version: u64) -> bool {
@@ -296,7 +347,7 @@ impl Joining {
 
     /// Nothing is being worked on, and the model shows all that was scanned and chosen.
     pub fn ready(&self) -> bool {
-        let current = |m: &Arc<Model>| !m.behind && !m.unchecked && m.frames == self.frames && m.asked == self.asked && m.markers == self.markers && m.finish == self.finish;
+        let current = |m: &Arc<Model>| !m.behind && !m.unchecked && m.frames == self.frames && m.asked == self.asked && m.markers == self.markers && m.finish.same_model(&self.finish);
         !self.busy() && (self.frames == 0 || self.model.as_ref().is_some_and(current))
     }
 }
@@ -439,6 +490,7 @@ impl State {
         self.joining.forget();
         (self.place, self.joining.show_mesh) = (Workspace::Scanning, false);
         self.joining.finish.cuts.clear();
+        self.joining.finish.placing = Default::default();
         self.fresh();
     }
 

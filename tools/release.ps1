@@ -38,8 +38,8 @@ function Invoke-Checked([string] $what, [scriptblock] $run) {
     $answer
 }
 
-# Builds the program for other computers from the files in $tree, and gives its path.
-function Build-Program([string] $tree, [string] $target) {
+# Runs cargo on the files in $tree, for other computers.
+function Invoke-Cargo([string] $tree, [string] $target, [string] $line) {
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
     # Where two fit, the later one counts.
     $flags = @('-Ctarget-feature=+crt-static') + (@(
@@ -50,13 +50,13 @@ function Build-Program([string] $tree, [string] $target) {
     Push-Location $tree
     try {
         # With the target named, the flags are for the program and not for what only helps to build it.
-        cmd /c "cargo build --release --locked -j $Jobs -p einstar-probe --target x86_64-pc-windows-msvc --target-dir `"$target`" 2>&1" | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw 'Building the program failed.' }
+        $line = $line -replace '^\S+', "`$0 --release --locked -j $Jobs -p einstar-probe --target x86_64-pc-windows-msvc --target-dir `"$target`""
+        cmd /c "cargo $line 2>&1" | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "cargo $line failed." }
     } finally {
         Pop-Location
         $env:CARGO_ENCODED_RUSTFLAGS = $before
     }
-    Join-Path $target 'x86_64-pc-windows-msvc/release/einstar-probe.exe'
 }
 
 # One character for each byte, and back.
@@ -121,7 +121,8 @@ try {
 
         $target = Join-Path $Out 'target'
         $program = Join-Path $pack 'einstar-probe.exe'
-        Copy-Item -LiteralPath (Build-Program $tree $target) $program
+        Invoke-Cargo $tree $target 'build'
+        Copy-Item -LiteralPath (Join-Path $target 'x86_64-pc-windows-msvc/release/einstar-probe.exe') $program
         Hide-User $program
         $says = & $program --version
         if ($says -ne "einstar-probe $Version") { throw "The built program says '$says', not version $Version." }
@@ -137,12 +138,31 @@ try {
         Confirm-Nameless $pack
         $zip = Join-Path $Out "$name.zip"
         [void] (Invoke-Checked 'Packing' { & $tar -a -cf $zip -C $Out $name })
+        $zips = @($zip)
+
+        # The same once more, with a recording of a made-up part for who has no scanner. Versions before 0.6.13 have none.
+        $trial = "einstar-scan-$Version-try-without-a-scanner"
+        $making = 'a_recording_to_try_without_a_scanner'
+        if (Select-String -Quiet -SimpleMatch $making "$tree/crates/einstar-probe/src/demo.rs") {
+            $pack = Join-Path $Out $trial
+            Copy-Item -Recurse (Join-Path $Out $name) $pack
+            $before = $env:EINSTAR_DEMO
+            $env:EINSTAR_DEMO = Join-Path $pack 'example'
+            try { Invoke-Cargo $tree $target "test -- --ignored $making" } finally { $env:EINSTAR_DEMO = $before }
+            # cargo is content, too, when it finds no such test.
+            if (-not (Test-Path "$pack/example/recording/stream.json")) { throw 'The recording was not made.' }
+            # Scans, settings and port of its own, so that nothing of it gets among real scans.
+            [IO.File]::WriteAllText((Join-Path $pack 'Try Without a Scanner.cmd'), "@cd /d `"%~dp0`"`r`n@start `"`" einstar-probe.exe --app --replay example\recording --scans example\scans --port 8327`r`n")
+            Confirm-Nameless $pack
+            $zips += Join-Path $Out "$trial.zip"
+            [void] (Invoke-Checked 'Packing' { & $tar -a -cf $zips[1] -C $Out $trial })
+        }
         Remove-Item -Recurse -Force $tree, $target, "$Out/tree.tar"
 
         $sums = Join-Path $Out 'SHA256SUMS.txt'
-        $sum = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower()
-        [IO.File]::WriteAllText($sums, "$sum  $name.zip`n")
-        $assets = $zip, $sums
+        $lines = $zips | ForEach-Object { "$((Get-FileHash -Algorithm SHA256 -LiteralPath $_).Hash.ToLower())  $(Split-Path -Leaf $_)`n" }
+        [IO.File]::WriteAllText($sums, -join $lines)
+        $assets = $zips + $sums
         $notes += @"
 
 ## To start it
@@ -153,6 +173,15 @@ For Windows 11 and a graphics card with Vulkan; the scanner needs the WinUSB dri
 - The program is not signed. Windows may say "Windows protected your PC": **More info**, then **Run anyway**. Do that only
   with a file from this page whose checksum is right: ``Get-FileHash $name.zip`` must give the one in ``SHA256SUMS.txt``.
 "@.Replace("`r`n", "`n") + "`n"
+        if ($zips.Count -gt 1) {
+            $notes += @"
+
+## No scanner?
+
+``$trial.zip`` is the same program with a recording of a made-up part. Unzip it and open ``Try Without a Scanner.cmd``: you
+scan the part as if a scanner were connected. It needs the same graphics card. The README in it says what to press.
+"@.Replace("`r`n", "`n") + "`n"
+        }
     }
     # GitHub keeps the line breaks of a release's text, so wrapped lines are joined.
     $notes = [regex]::Replace($notes, '(?<=\S)\n *(?=[^\s\-#])', ' ')

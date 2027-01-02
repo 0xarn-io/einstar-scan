@@ -1,5 +1,36 @@
 # Changes
 
+## 0.6.13 (2 January 2027)
+
+- Search finds every button, tab, setting and command by a few words: press Ctrl+K or the field in the title bar, type
+  "smooth", "hole" or "stl", and choose with the arrows and Enter. Each line says in which workspace and tab it is and
+  which key it has. The tab opens and the button is pressed. What cannot be used now is grey and says why. Commands
+  without a button, such as Copy the Scan, ask for what they need.
+- Preferences, Mouse and keys, shows every key by the workspace it works in.
+- What is new, in the File menu, tells what each version brought, and marks those that came since you last looked.
+- The icons keep their whole shape in the 1-bit themes: light areas that vanished there now have an outline.
+- After Make One Scan the program no longer tells you to press Refine: that can also move frames that lie well. It sends
+  you to the Report Card first. The message no longer looks as if something had gone wrong.
+- Each release has a second download to try the program without a scanner: a made-up part, recorded, that you scan,
+  finish and compare with its drawing.
+- A flat side of the object is no longer taken for the table, which made Hide Table take away most of the object. Only
+  what something stands on counts as a table, with next to nothing below it, and where it reaches beyond what stands on
+  it. Otherwise there is no table, and Hide Table says so. Scans saved with a wrong one come right when they are opened;
+  under a cut the scan stays as it stood.
+- Undo beside a step takes back what the agent did there, not what you changed while it worked.
+- "Do everything" says what it does: it asks only before it deletes a scan or a project. Until now it said that it never
+  asks.
+- Noise, beside Small Pieces, finds points that stick out of the surface around them and were seen little. They get a
+  dot each, so that you see what goes before you press Delete; Undo Cut brings them back. "Sticks out over" says by how
+  much. Edges of the object stay. Do it after Refine, which moves the points, so that some would show again.
+- Centre, move, turn and square a scan, set the zero point, and put it back: in Processing, under Points, in the group Position.
+  Move and Turn opens a card with the numbers. The assistant and other agents can do it, too. Centring brings the middle of what is left after cuts over zero and stands it at height 0.
+  Measures, cuts, the mesh with its edits, a comparison and saved files all follow. It is quick, kept with the scan, and
+  can be undone step by step, also after opening the scan again.
+- Set the axes of a scan: press a flat face and it becomes the bottom, top, front, back, left or right, or press a cylinder or the
+  two ends of an edge that should lie along X, Y or Z.
+- EXStar projects are still saved as they were scanned.
+
 ## 0.6.12 (2 January 2027)
 
 - Scans of a project lie where they belong in the picture also when they were never opened there. Until now such a scan

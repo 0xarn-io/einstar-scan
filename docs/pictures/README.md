@@ -17,6 +17,9 @@ cargo test --release -p einstar-probe -- --ignored a_recording_of_a_made_up_brac
 tools\pictures.ps1 -Demo $env:EINSTAR_DEMO
 ```
 
+The same file makes a second, small recording of the bracket (15 MB), which a release has in its zip for trying the program
+without a scanner. `tools/release.ps1` does that by itself.
+
 The test makes the recording once (about 350 MB); it stays good until the scanner's cameras or the bracket are
 changed in `crates/einstar-probe/src/demo.rs`. The script opens the program for some minutes behind your other windows and writes
 `scanning.png`, `processing.png`, `inspection.png` and `assistant.png` here. Look at each before you publish it.

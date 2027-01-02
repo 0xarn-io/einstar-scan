@@ -16,6 +16,22 @@ window. Agents have [a page of their own](agents.md).
 - [Your files](#your-files), [what it does to the scanner](#what-it-does-to-the-scanner), [command line](#command-line),
   [tests](#tests)
 
+## Try it without a scanner
+
+Each release has a second zip, whose name ends in `try-without-a-scanner`. It is the same program with a recording of a
+made-up part: a bracket on a table. You need the graphics card, but no scanner and no driver.
+
+1. Unzip it into a folder of its own and open `Try Without a Scanner.cmd`.
+2. Press **New scan**, then **Scan** at the top. The bracket grows for about 25 seconds, until **The recording has ended**
+   shows. Start alone only plays the recording; what is in the scan is what comes after you press Scan.
+3. Press **Finish**, then **Do it** in the panel that opens; if you do not see that button, scroll the panel. The table goes,
+   and the mesh is made.
+4. Choose **Inspection** with the large button at the left, then **Compare** > **Choose Model**, and take `bracket.stl` from
+   the folder `example`. That is the bracket as it was drawn. The scanned one has three mistakes, on purpose: can you find them?
+
+For another go press **New Scan** in Scanning. What you scan here is kept in `example\scans`, apart from real scans. If you have an
+Einstar later, `Start Einstar Scan.cmd` in the same folder uses it.
+
 ## The driver, once
 
 Windows has to use its general USB driver, WinUSB, for the scanner. [Zadig](https://zadig.akeo.ie) sets
@@ -52,6 +68,12 @@ another to have both as tabs. **View** > **Panels** brings back one that you clo
 they were.
 
 A button that is grey says why when you point at it.
+
+Looking for something? Press Ctrl+K, or the field in the title bar, and type a few words, such as "smooth", "hole" or "stl".
+Each line says where the button is and which key it has. Choose with the arrows and press Enter: the tab opens and the button is
+pressed. Commands that have no button are found there, too.
+
+**File** > **What is new…** tells what each version brought, and marks what came since you last looked.
 
 ## Scan
 
@@ -109,17 +131,39 @@ stay as they are.
 
 ## From the points to a mesh
 
-Choose **Processing**. Under **Points**:
+Choose **Processing**. The short way is **Finish**: it shows a list (refine, hide the table, delete small pieces, make the mesh,
+check it, and save a file if you tick that), does one after the other, and can be stopped. Before refining it keeps the scan as
+a copy. At the end it says what was done and how good the scan is.
+
+Or do it step by step. Under **Points**:
 
 1. **Refine** finds better places for all frames together and builds the model again. Do this first.
-2. **Hide Table** leaves out the table and all below it.
+2. **Hide Table** leaves out the table and all below it. A table is only what something stands on: with none in the scan, the
+   button says so, and you cut instead.
 3. **Cut** takes away what you do not want: draw a lasso, rectangle, circle or polygon around it. These cut through the whole
    depth, so turn the view before you press **Cut** or Enter, by dragging with the right button. Esc drops the outline,
    and **Keep Inside** cuts away all around it instead. For scraps
    close to the object take the **Brush**: paint over them and press Enter. It takes only what is near the surface you paint
    on, nothing behind it; `[` and `]` change its width. **Only What Is
    Seen** does the same for an outline: the surface in front goes, and what lies behind it stays. **Undo Cut** takes the last cut back.
-4. **Small Pieces** marks loose bits, and **Delete** in its panel removes them.
+4. **Small Pieces** marks loose bits, and **Delete** in its panel removes them. **Noise** does the same for single points that
+   stick out of the surface around them and were seen little; edges of the object stay. Press it after Refine, which moves the
+   points. **Undo Cut** brings back what either of them deleted.
+
+Under **Points** you also say how the scan stands, in the group **Position**. Do it before you save for CAD, where a scan that
+lies askew is hard to work with:
+
+- **Centre** brings the middle of what is left after cuts over the zero point and stands it at height 0.
+- **Axes** opens the card for which way is up and which is the front. Choose **Face** and what it becomes, such as the
+  bottom, and press that flat face on the scan. Or choose **Cylinder** and press a hole or a shaft, or **Edge** and press its
+  two ends: it then lies along X, Y or Z. Begin with the bottom. For the next one, press **Press it** first.
+- **Square It** turns the scan about Z until its sides lie along X and Y.
+- **Move and Turn** opens the same card, with numbers for moving and turning. **Press a place** there makes the place you press
+  the zero point.
+- **Reset Position** puts the scan back to how the program stood it.
+
+Measures, cuts, the mesh, a comparison and the files you save all follow. Each step can be taken back in the card, also after
+you open the scan again. Only a project for EXStar is saved as it was scanned.
 
 Under **Mesh**, choose the type of mesh and press **Make Mesh**:
 
@@ -149,15 +193,23 @@ Press **Save** and choose the kind of file:
 | Other programs for scans | **PLY**, or the points alone as PLY or ASC |
 | EXStar | **A project for EXStar**. The scanner must have been connected when the program started, and cuts are not taken along |
 
+**Pack for an Agent** makes a folder in `exports`, and the same as a ZIP, for an AI agent that does not have this program: the
+mesh with fewer triangles, the shapes and dimensions you measured, cross-sections, views from all sides, up to 16 of the colour
+photos, and a text that explains them. Choose the one for CAD and the text also says how to build the part again as a CAD model.
+The photos are cropped to the object, but what stood right behind it can still show: look at them before you pass the folder on,
+or leave them out.
+
 Files are in millimetres, except GLB, which is always in metres. In CAD the scan is a mesh, not a solid with faces: use it
 to draw over and to measure from.
 
 ## Check and measure
 
-**Inspection** has three tools. None of them changes the scan.
+**Inspection** has these tools. None of them changes the scan.
 
 - **Measure**: the distance between two points, or a cut across the model at the height you choose, which **Save DXF**
   saves as a drawing for CAD.
+- **Report Card**, beside Measure: what was covered and where gaps are, how fine the scan is, whether all frames found their
+  place, whether the mesh is closed, and the size. A press on a line goes to what helps.
 - **Features**: **Find All** looks for the flat faces, holes and round posts by itself, and leaves out what it is not sure of.
   Or choose **Plane**, **Cylinder**, **Sphere** or **Cone**, then press that place on the model, such as a
   cylinder for a hole or a shaft. The shape is fitted to all of that surface and comes into the list. Choose one or two in
@@ -183,11 +235,15 @@ stickers or by surfaces that both show. The menu of a scan (right click) lets yo
 a bit of its neighbour, or the same markers. Nothing in the scans changes: they are only shown together, and the eye in the list
 hides one.
 
-When three or more are in place, **Fit All Together** lays all of them on each other at once. So small errors do not add up from
+When two or more are in place, **Fit All Together** lays all of them on each other at once. So small errors do not add up from
 one scan to the next, such as on the way round something big. It says how well they fit and which one fits worst.
 **Undo Places** takes the last of these steps back.
 
-Meshes, measures and files are still of the one scan that is open. To make one model of two, use Add Scan.
+**Make One Scan** makes one new scan of all that are in place, and **Make Mesh** then one mesh of it. What was cut away in them
+stays away, and the scans themselves stay as they are.
+
+Meshes, measures and files are still of the one scan that is open. To make one model of them, use Make One Scan, or Add Scan for
+one that is in no project.
 
 **File** > **Save project as…** puts a whole project into one file (`.escan`): all frames, cuts, meshes and edits, and where
 each scan lies. A scan that is in no project is saved the same way. Open the file with **File** > **Open a project file…**, drop
@@ -212,6 +268,10 @@ column at the edge of the window. Choose which one: an agent on this computer, s
 API key of your own. An agent needs a small program installed first; [the page about agents](agents.md) has the one line for
 it. Then write what you want, such as "make a closed mesh and save it for printing".
 
+With nothing said yet, the panel suggests what to begin with, such as what is wrong with this scan. An answer can name a place as
+a link, and a press on it turns the view there. What it cut away or changed on the mesh has an **Undo** beside that step, and what it
+saved a **Show**, which opens the folder.
+
 How much it may do alone in this program is up to you. It begins with **Make edits**: you are asked before the lights go on,
 before a file is written and before anything is replaced. With **Ask first** you are asked before every change, and with
 **Do everything** only before scans or projects are deleted. Some agents also have tools of their own, which this does not
@@ -225,12 +285,17 @@ together with what the agent reads here, such as numbers and pictures of the sca
 | Drag with the left or right button | Turn the view |
 | Drag with the middle button, or with Shift | Move it |
 | Wheel | Zoom to where the pointer is |
-| Double click, or Home | Show everything |
+| Double click, or Home | Back to the first view |
+| End | Show everything from where you look now |
 | Space | Scan or pause |
 | Ctrl+Z, Ctrl+Y | Undo, redo. A cut cannot be redone |
 | Ctrl+O, Ctrl+S | Open a scan, save the model |
+| Ctrl+K | Find a button or a command by a few words |
+| Ctrl+Shift+S | Save the project, or the scan, as one file |
 | Ctrl+Shift+A | The assistant |
 | Esc | Put the tool away |
+
+These are the most useful ones. **Preferences** > **Mouse and keys** shows all of them, by where they work.
 
 A SpaceMouse works, too. **Preferences** has pages for it, for the themes, for what new scans begin with and for more.
 
@@ -292,6 +357,7 @@ Start `einstar-probe.exe` in the folder where your scans should go, or say where
 | `einstar-probe FILE.escan` | Opens a project that was saved as one file, in the window that is open already if there is one |
 | `einstar-probe --file-type off` | Windows no longer opens such files with this program; `on` brings it back |
 | `einstar-probe --live` | Opens a page in the browser instead, at http://127.0.0.1:8317. It scans, makes and repairs meshes, compares and saves, but has no projects and no features |
+| `einstar-probe --live --replay FOLDER` | Scans from a recording of another camera that makes depth, as if it were connected. What has to be in the folder stands at the top of [stream.rs](../crates/einstar-probe/src/stream.rs) |
 | `einstar-probe --call state.read` | Runs one command in the program that is already running, and prints the answer |
 | `einstar-probe --mcp` | Lets an AI agent use the program that is already running |
 | `einstar-probe --commands` | Lists all commands with their parameters |

@@ -11,7 +11,7 @@ use crate::upright;
 use crate::volume::Sight;
 
 /// Takes points from one frame into another: `r * x + t`, in millimetres.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
     pub r: Mat3,
     pub t: Vec3,

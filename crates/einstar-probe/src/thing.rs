@@ -12,6 +12,7 @@ use crate::refine::{spread, Progress, STOPPED};
 use crate::scan::{half_size, PICTURE, RANGE};
 use crate::track::{dot, Pose, Surface};
 use crate::upright;
+pub use crate::upright::FLOOR;
 
 /// More frames only take longer.
 const FRAMES: usize = 300;
@@ -19,8 +20,6 @@ const FRAMES: usize = 300;
 const VIEWS: usize = 100;
 /// Side of the little cubes the surface is gathered in, in mm.
 pub const FINE: f64 = 1.5;
-/// Up to this height, in mm, something may still be the table.
-pub const FLOOR: f64 = 2.5;
 /// Pieces no further apart than so many cubes belong together.
 const GAP: i32 = 2;
 
@@ -259,24 +258,11 @@ impl Thing {
 
 /// Takes the scan's space to where the table lies at height 0, if there is one.
 fn table(spots: &[(Spot, f64)], notes: &Notes) -> Option<Pose> {
-    let known = notes.level.filter(|l| l.1).map(|l| l.0);
-    let some: Vec<(Vec3, Vec3)> = spots.iter().map(|(s, _)| (s.facing, s.at)).collect();
-    known.into_iter().chain(upright::flats(&some, FINE)).find(|l| stands(spots, l))
-}
-
-/// Whether something stands on height 0 and not much is shortly below it. The flat top of an
-/// object can be taken for a table, too.
-fn stands(spots: &[(Spot, f64)], level: &Pose) -> bool {
-    /// Further down there can be a floor.
-    const NEAR: f64 = 100.0;
-    let (mut on, mut below, mut above) = (0, 0, 0);
-    for (s, _) in spots {
-        let z = level.apply(s.at)[2];
-        on += usize::from(z.abs() < FLOOR && dot(level.r[2], s.facing) > 0.9);
-        below += usize::from((-NEAR..-3.0 * FLOOR).contains(&z));
-        above += usize::from(z > 2.0 * FLOOR);
-    }
-    on * 8 > spots.len() && below * 2 < on && above * 20 > on
+    /// More only take longer.
+    const SAMPLES: usize = 30_000;
+    let some: Vec<(Vec3, Vec3)> = spots.iter().step_by((spots.len() / SAMPLES).max(1)).map(|(s, _)| (s.facing, s.at)).collect();
+    let known = notes.level.filter(|l| l.1 && upright::stands(&some, &l.0, true)).map(|l| l.0);
+    known.or_else(|| upright::flats(&some, FINE).into_iter().find(|l| upright::stands(&some, l, false)))
 }
 
 /// The piece the scanner was aimed at, and what lies within its bounds: those are parts of it

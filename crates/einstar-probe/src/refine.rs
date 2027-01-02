@@ -817,7 +817,7 @@ pub fn run(dir: &Path, spacing: Option<f64>, points: bool, asc: bool) -> Result<
     }
     let finish = Finish { points, ..Finish::from_json(&notes.finish) };
     let corners = scan.corners()?;
-    if let Some(better) = scan.upright(&corners).filter(|_| finish.cuts.is_empty()) {
+    if let Some(better) = scan.upright(&corners, finish.stays()) {
         (scan.level, scan.table) = better;
         notes.level = Some(better);
     }
@@ -825,11 +825,12 @@ pub fn run(dir: &Path, spacing: Option<f64>, points: bool, asc: bool) -> Result<
     // It may have had to be coarser.
     let spacing = scan.spacing();
     let mesh = finish.build(corners, spacing, &scan.level, scan.table);
+    let stands = finish.placing.now().after(&scan.level);
     let file = dir.join("model.ply");
-    std::fs::write(&file, mesh.ply(spacing, &scan.level)).map_err(|e| format!("{}: {e}", file.display()))?;
+    std::fs::write(&file, mesh.ply(spacing, &stands)).map_err(|e| format!("{}: {e}", file.display()))?;
     if asc {
         let file = dir.join("model.asc");
-        std::fs::write(&file, mesh.asc(spacing, &scan.level)).map_err(|e| format!("{}: {e}", file.display()))?;
+        std::fs::write(&file, mesh.asc(spacing, &stands)).map_err(|e| format!("{}: {e}", file.display()))?;
     }
     Ok(json!({
         "frames": recording.len(), "used": report.frames, "found_again": report.found,

@@ -119,13 +119,57 @@ pub fn gather(scans: &[(PathBuf, Lies)], into: &Path, progress: Progress) -> Res
     let notes = |recording: &Recording| {
         frames = recording.len();
         let poses = recording.poses(&Notes::default());
-        // The project's space stands as the first one did. Without such a one it is looked for.
+        // It stands as the first one does, and where a person has put that: its table is at height 0
+        // only as the program levelled it. Without such a one it is looked for.
+        let mut finish = Default::default();
         let level = match scans.iter().position(|(_, l)| l.how == "first") {
-            Some(k) => (middle.inverse(), parts[k].low.is_none() && parts[k].notes.level.is_some_and(|l| l.1)),
+            Some(k) => match parts[k].notes.level {
+                Some((level, table)) => {
+                    let placing = parts[k].finish.placing.clone();
+                    if !placing.none() {
+                        finish = Finish { placing, ..Finish::default() }.json();
+                    }
+                    (level.after(&parts[k].lies.inverse()).after(&middle.inverse()), table && parts[k].low.is_none())
+                }
+                // The project's space stands as that one did.
+                None => (middle.inverse(), false),
+            },
             None => (exstar::stand(recording, &poses)?.0, false),
         };
-        Ok(Notes { spacing: Some(spacing), wanted, further: wanted.is_some(), range, level: Some(level), markers: Some(markers), poses, ..Notes::default() })
+        Ok(Notes { finish, spacing: Some(spacing), wanted, further: wanted.is_some(), range, level: Some(level), markers: Some(markers), poses, ..Notes::default() })
     };
     let dir = frames::write(into, &format!("{} joined", frames::time_name()), all.len(), make, notes, &mut |share| progress("Writing the scan", share))?;
     Ok((dir, frames))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{both, placing};
+
+    #[test]
+    fn it_stands_where_the_first_one_was_put() {
+        let p = std::env::temp_dir().join(format!("einstar-whole-{}", std::process::id()));
+        let (dirs, (fit, _)) = both::tests::parts(&p, |p| p.iter().map(|v| v * v).sum::<f64>().sqrt() - 30.0, true);
+        let place = placing::turn(0, 90.0, [5.0; 3]).after(&placing::shift([0.0, 40.0, 300.0]));
+        let mut notes = Notes::load(&dirs[0]).unwrap();
+        let mut finish = Finish::from_json(&notes.finish);
+        finish.placing.put("Moved", place);
+        notes.finish = finish.json();
+        notes.save(&dirs[0]).unwrap();
+        let (base, old) = (notes.level.unwrap().0, Recording::open(&dirs[0]).unwrap().poses(&notes)[0].unwrap());
+        // It may have been moved before or after the others were laid on it.
+        for first in [notes.stands(), base] {
+            let lies = |pose: Pose, how: &str| Lies { pose, how: how.into(), to: None, overlap: 0.5, apart: 0.0, say: None };
+            let scans = [(dirs[0].clone(), lies(first, "first")), (dirs[1].clone(), lies(first.after(&fit), "shape"))];
+            let (dir, _) = gather(&scans, &p, &mut |_, _| true).unwrap();
+            let new = Notes::load(&dir).unwrap();
+            let at = Recording::open(&dir).unwrap().poses(&new)[0].unwrap();
+            let same = |a: Pose, b: Pose| { let (mm, degrees) = a.distance(&b); mm < 1e-3 && degrees < 1e-3 };
+            let (level, table) = new.level.unwrap();
+            assert!(table && same(level.after(&at), base.after(&old)), "its table is not at height 0");
+            assert!(same(new.stands().after(&at), place.after(&base).after(&old)));
+        }
+        std::fs::remove_dir_all(&p).unwrap();
+    }
 }

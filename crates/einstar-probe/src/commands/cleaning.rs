@@ -1,4 +1,5 @@
-//! The commands that clean the points: small pieces that lie apart are found, shown, and deleted.
+//! The commands that clean the points: small pieces that lie apart, and noise, are found, shown,
+//! and deleted.
 
 use std::sync::Arc;
 
@@ -9,7 +10,8 @@ use crate::stray::Stray;
 pub fn find_takes() -> Value {
     object(
         json!({
-            "mm": number(0.01, 1000.0, "Pieces smaller than this across; 5 unless given"),
+            "what": choice(&["pieces", "noise"], "pieces: those that lie apart, which is used unless given. noise: points that stick out of the surface around them and were seen little"),
+            "mm": number(0.01, 1000.0, "Pieces smaller than this across, 5 unless given; or noise that sticks out by more than this, half the scan's detail unless given"),
             "hide": typed("boolean", "Instead: no longer marks those found last"),
             "most": whole(0, 2000, "How many to list; 20 unless given"),
         }),
@@ -20,7 +22,7 @@ pub fn find_takes() -> Value {
 pub fn find_gives() -> Value {
     at_least(json!({
         "pieces": typed("integer", "How many"), "points": typed("integer", "How many points they have together"),
-        "list": list(at_least(json!({ "at": numbers(3, "Where, in the levelled space"), "mm": typed("number", "Across it"), "points": { "type": "integer" } })), 0, 2000, "Those with the most points first"),
+        "list": list(at_least(json!({ "at": numbers(3, "Where, as the scan is shown"), "mm": typed("number", "Across it"), "points": { "type": "integer" } })), 0, 2000, "Those with the most points first. Of noise each point, with how far it sticks out as mm, the furthest first"),
     }))
 }
 
@@ -45,8 +47,20 @@ pub fn find(env: &Env, p: &Value) -> Answer {
     if model.mesh().corners.is_empty() {
         return no(Kind::Conflict, EMPTY, EMPTY_HINT);
     }
-    let found = Stray::find(&model.mesh().corners, model.spacing, &model.level, p["mm"].as_f64().unwrap_or(5.0), model.version, basis);
-    let Some(found) = found else { return no(Kind::Bad, "Pieces under this size are a large part of the scan. Choose a smaller size", "mm") };
+    // Like all cuts, what is deleted is kept as if the scan had not been moved.
+    let (corners, mm) = (&model.mesh().corners, p["mm"].as_f64());
+    let mut found = if p["what"] == "noise" {
+        let Some(found) = Stray::noise(corners, model.spacing, &model.base, mm.unwrap_or(model.spacing / 2.0), model.version, basis) else {
+            return no(Kind::Bad, "Too much of the scan sticks out by this. Choose a larger limit", "mm");
+        };
+        found
+    } else {
+        let Some(found) = Stray::find(corners, model.spacing, &model.base, mm.unwrap_or(5.0), model.version, basis) else {
+            return no(Kind::Bad, "Pieces under this size are a large part of the scan. Choose a smaller size", "mm");
+        };
+        found
+    };
+    found.pieces.iter_mut().for_each(|p| p.at = model.place.apply(p.at));
     called_off(env)?;
     let answer = json!({ "pieces": found.pieces.len(), "points": found.points, "list": found.list(p["most"].as_u64().unwrap_or(20) as usize) });
     env.shared.update(|s| s.joining.stray = Some(Arc::new(found)));
@@ -60,12 +74,12 @@ pub fn delete_gives() -> Value {
 pub fn delete(s: &mut State, _: &Path, _: &Value) -> Answer {
     changeable(s)?;
     let j = &mut s.joining;
-    let Some(found) = j.stray.clone() else { return no(Kind::Conflict, "No small pieces have been looked for", "model.stray") };
+    let Some(found) = j.stray.clone() else { return no(Kind::Conflict, "Nothing has been looked for that could go", "model.stray") };
     if !j.stray_now() {
-        return no(Kind::Conflict, "The scan has changed since. Look for small pieces again", "model.stray");
+        return no(Kind::Conflict, "The scan has changed since. Look for them again", "model.stray");
     }
     if found.pieces.is_empty() {
-        return no(Kind::Conflict, "There are no pieces of this size to delete", "model.stray with a larger mm");
+        return no(Kind::Conflict, "Nothing was found to delete", "model.stray with another mm");
     }
     j.finish.cuts.push(Cut::Pieces(found.places()));
     j.stray = None;
@@ -76,7 +90,7 @@ pub fn delete(s: &mut State, _: &Path, _: &Value) -> Answer {
 pub mod tests {
     use super::*;
     use crate::commands::tests::Rig;
-    use crate::parts::Model;
+    use crate::parts::{next_version, Model};
 
     /// The plate, with a crumb of four points above it and a lone one.
     pub fn littered(version: u64) -> Model {
@@ -90,6 +104,57 @@ pub mod tests {
         let mut model = Model::of(mesh, 1.0);
         (model.version, model.frames) = (version, 1);
         model
+    }
+
+    #[test]
+    fn small_pieces_of_a_moved_scan_are_where_they_are_seen() {
+        let rig = Rig::new("stray-moved");
+        rig.shared.lock().joining.model = Some(Arc::new(littered(next_version())));
+        let list = |rig: &Rig| rig.run("model.stray", json!({}), false).unwrap()["list"].clone();
+        let before = list(&rig);
+        rig.run("scan.turn", json!({ "about": "z", "degrees": 90, "around": "zero" }), false).unwrap();
+        rig.run("scan.move", json!({ "x": 1000 }), false).unwrap();
+        assert!(rig.seen()["scan"]["stray"].is_null());
+        let after = list(&rig);
+        for k in 0..2 {
+            let at = |v: &Value, i: usize| v[k]["at"][i].as_f64().unwrap();
+            assert!((at(&after, 0) - (1000.0 - at(&before, 1))).abs() < 0.01 && (at(&after, 1) - at(&before, 0)).abs() < 0.01, "{before} {after}");
+        }
+        // What goes is the same as if it had not been moved.
+        rig.run("model.delete_stray", json!({}), false).unwrap();
+        let finish = rig.shared.lock().joining.finish.clone();
+        let model = littered(7);
+        assert_eq!(crate::finish::Finish { points: true, ..finish }.build(model.mesh().corners.clone(), 1.0, &model.base, false).corners.len(), 41 * 41);
+    }
+
+    #[test]
+    fn noise_of_a_moved_scan_is_where_it_is_seen() {
+        let little = |version| {
+            let all = littered(version);
+            let corners = all.mesh().corners.iter().map(|c| [c[0], c[1], c[2], if c[1] & 0xffff > 20 * 32 { c[3] & !0xff | 4 } else { c[3] }]).collect();
+            let mut model = Model::of(crate::mesh::Mesh { corners, triangles: Vec::new() }, 1.0);
+            (model.version, model.frames) = (version, 1);
+            model
+        };
+        let rig = Rig::new("noise-moved");
+        rig.shared.lock().joining.model = Some(Arc::new(little(next_version())));
+        let list = |rig: &Rig| rig.run("model.stray", json!({ "what": "noise" }), false).unwrap();
+        let before = list(&rig);
+        rig.run("scan.turn", json!({ "about": "x", "degrees": 180, "around": "zero" }), false).unwrap();
+        rig.run("scan.move", json!({ "x": 1000 }), false).unwrap();
+        let after = list(&rig);
+        let points = before["points"].as_u64().unwrap() as usize;
+        assert!(points > 0 && after["points"] == before["points"]);
+        let places = |v: &Value| { let mut all: Vec<[f64; 3]> = v["list"].as_array().unwrap().iter().map(|p| point(&p["at"]).unwrap()).collect(); all.sort_by(|a, b| a.partial_cmp(b).unwrap()); all };
+        let mut moved: Vec<[f64; 3]> = places(&before).iter().map(|p| [1000.0 + p[0], -p[1], -p[2]]).collect();
+        moved.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!(moved.iter().flatten().zip(places(&after).iter().flatten()).all(|(a, b)| (a - b).abs() < 0.01), "{before} {after}");
+        // What goes is the same as if it had not been moved.
+        rig.run("model.delete_stray", json!({}), false).unwrap();
+        let finish = rig.shared.lock().joining.finish.clone();
+        let model = little(7);
+        let left = crate::finish::Finish { points: true, ..finish }.build(model.mesh().corners.clone(), 1.0, &model.base, false);
+        assert_eq!(left.corners.len(), model.corners - points);
     }
 
     #[test]
@@ -121,5 +186,15 @@ pub mod tests {
         assert_eq!(left.corners.len(), 41 * 41);
         assert!(rig.seen()["scan"]["stray"].is_null());
         assert_eq!(rig.run("model.uncut", json!({}), false).unwrap()["cuts"], 0);
+
+        // The lone points are noise as well, as far as they were seen little.
+        let mut model = littered(7);
+        model = Model::of(crate::mesh::Mesh { corners: model.mesh().corners.iter().map(|c| [c[0], c[1], c[2], if c[1] & 0xffff > 20 * 32 { c[3] & !0xff | 4 } else { c[3] }]).collect(), triangles: Vec::new() }, 1.0);
+        (model.version, model.frames) = (7, 1);
+        rig.shared.lock().joining.model = Some(Arc::new(model));
+        let v = rig.run("model.stray", json!({ "what": "noise" }), false).unwrap();
+        let seen = rig.seen()["scan"]["stray"].clone();
+        assert!(v["points"].as_u64().is_some_and(|n| (1..=5).contains(&n)) && seen["what"] == "noise" && seen["mm"] == 0.5, "{v} {seen}");
+        assert_eq!(rig.run("model.delete_stray", json!({}), false).unwrap()["cuts"], 1);
     }
 }

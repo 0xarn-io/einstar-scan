@@ -1,8 +1,15 @@
 //! Makes the recording that the pictures of the program in `docs/pictures` are taken with: a
 //! made-up bracket on a table, as the scanner's three cameras would see it on a way round it. So no
 //! picture shows anybody's room or things. How: `docs/pictures/README.md`.
+//!
+//! And a small one of the same for who has no scanner, as a camera that makes depth would take it.
+//! `tools/release.ps1` packs it with the program.
 
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
 
 use crate::calibration::{matmul, mul, transpose, Calibration, Camera, Vec3};
 use crate::capture::{write_png, HEIGHT, WIDTH};
@@ -13,6 +20,12 @@ use crate::track::Pose;
 
 /// Pictures on the way round, a little more than a centimetre apart.
 const STEPS: usize = 150;
+/// The same of the small recording, and the time between them: slow enough to watch the scan grow.
+const FEW: usize = 120;
+const APART_MS: usize = 200;
+/// The camera of the small recording.
+const SIZE: [usize; 2] = [640, 512];
+const LENS: [f64; 4] = [600.0, 600.0, 319.5, 255.5];
 
 fn length(v: Vec3) -> f64 {
     v.iter().map(|v| v * v).sum::<f64>().sqrt()
@@ -65,9 +78,8 @@ fn cameras() -> Calibration {
     Calibration { ir_left: camera([-80.0, 0.0, 0.0], 11.0, 1200.0), ir_right: camera([80.0, 0.0, 0.0], -11.0, 1200.0), color: camera([0.0, -30.0, 0.0], 0.0, 1150.0) }
 }
 
-/// Where the scanner is at each step: round the bracket, in the middle from higher up.
-fn way(step: usize) -> Pose {
-    let share = step as f64 / (STEPS - 1) as f64;
+/// Where the scanner is at this share of its way: round the bracket, in the middle from higher up.
+fn way(share: f64) -> Pose {
     let (around, down) = ((share * 340.0).to_radians(), (34.0 + 22.0 * (share * std::f64::consts::PI).sin()).to_radians());
     let r = matmul(&rotation([0.0, around, 0.0]), &rotation([-down, 0.0, 0.0]));
     Pose { r, t: std::array::from_fn(|k| [0.0, -15.0, 0.0][k] - 340.0 * r[k][2]) }
@@ -92,6 +104,24 @@ fn dots(x: f64, y: f64) -> f64 {
     }).sum::<f64>().min(1.0)
 }
 
+/// How far it is from there to the first thing that way, in mm, if there is anything.
+fn reach(from: Vec3, way: Vec3) -> Option<f64> {
+    let mut far = 150.0;
+    for _ in 0..160 {
+        let d = scene(std::array::from_fn(|k| from[k] + far * way[k]));
+        far += d;
+        if d < 0.002 || far > 1500.0 {
+            break;
+        }
+    }
+    (far <= 1500.0).then_some(far)
+}
+
+/// Where the surface faces there.
+fn faces(p: Vec3) -> Vec3 {
+    std::array::from_fn(|k| { let mut q = p; q[k] += 0.05; let more = scene(q); q[k] -= 0.1; (more - scene(q)) / 0.1 })
+}
+
 /// What a camera sees from there, as the scanner sends it: the left infrared one upright, the other
 /// two upside down, and the colours as a mosaic.
 fn picture(all: &Calibration, which: usize, at: &Pose, seed: usize) -> Vec<u8> {
@@ -106,21 +136,10 @@ fn picture(all: &Calibration, which: usize, at: &Pose, seed: usize) -> Vec<u8> {
             let [x, y] = solve::ray(camera, [x, y]);
             let way = mul(&at.r, mul(&back, [x, y, 1.0]));
             let way = way.map(|v| v / length(way));
-            let on = |far: f64| -> Vec3 { std::array::from_fn(|k| from[k] + far * way[k]) };
-            let mut far = 150.0;
-            for _ in 0..160 {
-                let d = scene(on(far));
-                far += d;
-                if d < 0.002 || far > 1500.0 {
-                    break;
-                }
-            }
             let noise = 3.0 * (random((seed * 4 + which) as i64, row as i64, col as i64) - 0.5);
-            if far > 1500.0 {
-                return (14.0 + noise) as u8;
-            }
-            let p = on(far);
-            let faces: Vec3 = std::array::from_fn(|k| { let mut q = p; q[k] += 0.05; let more = scene(q); q[k] -= 0.1; (more - scene(q)) / 0.1 });
+            let Some(far) = reach(from, way) else { return (14.0 + noise) as u8 };
+            let p: Vec3 = std::array::from_fn(|k| from[k] + far * way[k]);
+            let faces = faces(p);
             let seen = at.inverse().apply(p);
             let light = -(0..3).map(|k| faces[k] * way[k]).sum::<f64>();
             let light = light.clamp(0.05, 1.0) * (340.0 / length(seen)).powi(2);
@@ -137,6 +156,34 @@ fn picture(all: &Calibration, which: usize, at: &Pose, seed: usize) -> Vec<u8> {
             (value + noise).clamp(0.0, 255.0) as u8
         }).collect::<Vec<u8>>()
     }).concat()
+}
+
+/// What a camera that makes depth would take from there: tenths of a millimetre, and colours.
+fn shot(at: &Pose, seed: usize) -> (Vec<u16>, Vec<u8>) {
+    let [fx, fy, cx, cy] = LENS;
+    let rows = spread(SIZE[1], |row| {
+        (0..SIZE[0]).map(|col| {
+            let way = mul(&at.r, [(col as f64 - cx) / fx, (row as f64 - cy) / fy, 1.0]);
+            let long = length(way);
+            let way = way.map(|v| v / long);
+            let Some(far) = reach(at.t, way) else { return (0, [0; 3]) };
+            let p: Vec3 = std::array::from_fn(|k| at.t[k] + far * way[k]);
+            let faces = faces(p);
+            let light = -(0..3).map(|k| faces[k] * way[k]).sum::<f64>();
+            // Near enough the spread of a good camera, 0.06 mm.
+            let noise = 0.104 * ((0..4).map(|k| random((seed * 4 + k) as i64, row as i64, col as i64)).sum::<f64>() - 2.0);
+            // A surface seen from the side gives no depth, nor does one far away.
+            let depth = if light < 0.2 || far > 900.0 { 0 } else { ((far / long + noise) * 10.0).round() as u16 };
+            let bright = 0.25 + 0.75 * (light.clamp(0.05, 1.0) * (340.0 / far).powi(2)).min(1.1);
+            let paint = if -p[1] > 0.1 { [0.16, 0.42, 0.72] } else { [0.72, 0.69, 0.63] };
+            (depth, paint.map(|v: f64| ((v * bright).min(1.0).powf(1.0 / 1.4) * 255.0) as u8))
+        }).collect::<Vec<_>>()
+    }).concat();
+    rows.into_iter().fold((Vec::new(), Vec::new()), |(mut depth, mut color), (z, rgb)| {
+        depth.push(z);
+        color.extend(rgb);
+        (depth, color)
+    })
 }
 
 /// In the form of the files that `--calibration` takes.
@@ -189,17 +236,7 @@ fn drawn() -> Vec<[Vec3; 3]> {
     out
 }
 
-/// Makes the recording in the folder that EINSTAR_DEMO names.
-#[test]
-#[ignore = "makes the recording for the pictures in docs/pictures"]
-fn a_recording_of_a_made_up_bracket() {
-    let dir = PathBuf::from(std::env::var("EINSTAR_DEMO").expect("EINSTAR_DEMO names a new folder"));
-    for name in ["recording", "calibration", "scans"] {
-        std::fs::create_dir_all(dir.join(name)).unwrap();
-    }
-    let all = cameras();
-    save_cameras(&all, &dir.join("calibration"));
-    assert_eq!(crate::calibration::load(&dir.join("calibration")).unwrap().ir_right.t, all.ir_right.t);
+fn save_drawn(file: &Path) {
     let mut stl = vec![0; 80];
     let faces = drawn();
     stl.extend((faces.len() as u32).to_le_bytes());
@@ -208,11 +245,57 @@ fn a_recording_of_a_made_up_bracket() {
         stl.extend(face.as_flattened().iter().flat_map(|v| (*v as f32).to_le_bytes()));
         stl.extend([0; 2]);
     }
-    std::fs::write(dir.join("bracket.stl"), stl).unwrap();
+    std::fs::write(file, stl).unwrap();
+}
+
+/// A new folder that EINSTAR_DEMO names, with these in it.
+fn folder(names: &[&str]) -> PathBuf {
+    let dir = PathBuf::from(std::env::var("EINSTAR_DEMO").expect("EINSTAR_DEMO names a new folder"));
+    for name in names {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    dir
+}
+
+/// Makes the small recording in the folder that EINSTAR_DEMO names, and the bracket as it was drawn.
+#[test]
+#[ignore = "makes the recording to try the program with"]
+fn a_recording_to_try_without_a_scanner() {
+    let dir = folder(&["recording/depth", "recording/color"]);
+    save_drawn(&dir.join("bracket.stl"));
+    let frames: Vec<Value> = (0..FEW).map(|n| {
+        let (depth, color) = shot(&way(n as f64 / (FEW - 1) as f64), n);
+        let names = [format!("depth/{n:04}.png"), format!("color/{n:04}.jpg")];
+        let [w, h] = SIZE;
+        let file = BufWriter::new(File::create(dir.join("recording").join(&names[0])).unwrap());
+        let mut png = png::Encoder::new(file, w as u32, h as u32);
+        (png.set_color(png::ColorType::Grayscale), png.set_depth(png::BitDepth::Sixteen), png.set_compression(png::Compression::High));
+        let bytes: Vec<u8> = depth.iter().flat_map(|v| v.to_be_bytes()).collect();
+        png.write_header().unwrap().write_image_data(&bytes).unwrap();
+        jpeg_encoder::Encoder::new_file(dir.join("recording").join(&names[1]), 88).unwrap().encode(&color, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+        json!({ "ms": n * APART_MS, "depth": names[0], "color": names[1] })
+    }).collect();
+    let list = json!({
+        "format": "depth and colour pictures", "version": 1, "device": "A made-up camera",
+        "depth": { "size": SIZE, "lens": LENS, "unit_mm": 0.1, "reach_mm": 800 },
+        "color": { "size": SIZE, "lens": LENS }, "frames": frames,
+    });
+    std::fs::write(dir.join("recording/stream.json"), list.to_string()).unwrap();
+}
+
+/// Makes the recording in the folder that EINSTAR_DEMO names.
+#[test]
+#[ignore = "makes the recording for the pictures in docs/pictures"]
+fn a_recording_of_a_made_up_bracket() {
+    let dir = folder(&["recording", "calibration", "scans"]);
+    let all = cameras();
+    save_cameras(&all, &dir.join("calibration"));
+    assert_eq!(crate::calibration::load(&dir.join("calibration")).unwrap().ir_right.t, all.ir_right.t);
+    save_drawn(&dir.join("bracket.stl"));
     let steps = std::env::var("EINSTAR_DEMO_STEPS").ok().and_then(|n| n.parse().ok()).unwrap_or(STEPS);
     for step in 0..steps {
         for (which, name) in ["ir0", "ir1", "color"].into_iter().enumerate() {
-            write_png(&dir.join(format!("recording/{step:03}_{name}.png")), WIDTH, HEIGHT, png::ColorType::Grayscale, &picture(&all, which, &way(step), step)).unwrap();
+            write_png(&dir.join(format!("recording/{step:03}_{name}.png")), WIDTH, HEIGHT, png::ColorType::Grayscale, &picture(&all, which, &way(step as f64 / (STEPS - 1) as f64), step)).unwrap();
         }
     }
 }

@@ -438,7 +438,7 @@ fn do_everything_never_goes_without_its_warning() {
     }
     s.take(&with(json!({ "permission": "all", "count": 1, "items": [HELLO()] })));
     assert!(s.shows(WARNED), "{}", s.all());
-    for what in ["bright and infrared lights", "overwrites", "exports", "replaces"] {
+    for what in ["bright and infrared lights", "overwrites", "exports", "replaces", "Asks only before deleting"] {
         assert!(WARNED.contains(what));
     }
     // Its own level goes before the general one.
@@ -450,7 +450,7 @@ fn do_everything_never_goes_without_its_warning() {
     s.press("Ask first");
     assert_eq!(s.sent(), one("agent_permission", json!({ "id": "claude", "value": "ask" })));
     let mut s = Stage::page(&base());
-    assert!(s.shows("Never asks") && s.shows(WARNING), "{}", s.all());
+    assert!(s.shows("Asks only before deleting scans and projects") && s.shows(WARNING), "{}", s.all());
     s.press("Same as above");
     assert!(s.shows(WARNED), "{}", s.all());
     s.press("Same as above");
@@ -540,6 +540,21 @@ fn a_place_in_an_answer_can_be_pressed() {
         s.at(at);
     }
     assert_eq!(s.chat.go, Some(Place { at: [1.0, 2.0, 3.5], width: 40.0, from: Some([90.0, -10.0]), scan: 7 }));
+}
+
+#[test]
+fn a_place_in_an_answer_goes_along_when_the_scan_is_moved() {
+    let mut s = Stage::new(&base());
+    let quarter = json!([0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 100, 0, 0, 1]);
+    let still = json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    s.chat.follow(&open(json!({ "start": 7, "frames": 9, "position": { "place": still } }), "processing"));
+    s.take(&talking("ready", json!([HELLO(), { "n": 1, "kind": "agent", "text": "[here](view:1,2,3.5,40,30,-10)" }])));
+    s.chat.follow(&open(json!({ "start": 7, "frames": 9, "position": { "place": quarter, "placed": true } }), "processing"));
+    let (_, whole) = s.texts.iter().find(|t| t.0.contains("here")).unwrap().clone();
+    s.at(whole.left_top() + vec2(3.0, 6.0));
+    let go = s.chat.go.unwrap();
+    assert!((go.at, go.width, go.scan) == ([98.0, 1.0, 3.5], 40.0, 7), "{go:?}");
+    assert!(go.from.is_some_and(|f| (f[0] - 120.0).abs() < 1e-9 && (f[1] + 10.0).abs() < 1e-9), "{go:?}");
 }
 
 #[test]

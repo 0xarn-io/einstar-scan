@@ -13,6 +13,7 @@ use solidcraft_theme::{composite, Tokens};
 use solidcraft_ui_kit::type_face::{semibold, RichTextExt as _};
 use solidcraft_ui_kit::{self as ui_kit, AssistantEntryState, AssistantTone, AssistantToolState, BackingTooltipExt as _, Button};
 
+use crate::camera::{self, M4};
 use crate::markdown::{self, Block, Span};
 use crate::status::{Status, Workspace};
 use crate::themes::readable;
@@ -38,12 +39,12 @@ const INSTRUCTIONS: usize = 8000;
 const ASKS: [(&str, &str, &str); 3] = [
     ("ask", "Ask first", "Asks before every change"),
     ("edits", "Make edits", "Changes settings freely, asks before lights, files and replacing"),
-    ("all", "Do everything", "Never asks"),
+    ("all", "Do everything", "Asks only before deleting scans and projects"),
 ];
 /// Stands under "Do everything" wherever that is chosen.
-const WARNING: &str = "The agent can switch the scanner's bright and infrared lights on, and overwrite, export and replace, without asking you. Use it only with an agent you trust.";
+const WARNING: &str = "The agent can switch the scanner's bright and infrared lights on, and overwrite, export and replace, without asking you. It asks only before it deletes a scan or a project. Use it only with an agent you trust.";
 /// The same once a conversation needs the room.
-const WARNED: &str = "Never asks: it switches the bright and infrared lights on, overwrites, exports and replaces by itself.";
+const WARNED: &str = "Asks only before deleting a scan or a project: it switches the bright and infrared lights on, overwrites, exports and replaces by itself.";
 
 /// What the person set about the card itself. Kept with the other preferences.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -146,6 +147,19 @@ impl Place {
     }
 }
 
+impl Place {
+    /// The same place of a scan that stood there when it was named and was moved since.
+    fn moved(self, then: Option<M4>, now: Option<M4>) -> Place {
+        match (then, now) {
+            (Some(then), Some(now)) if then != now => {
+                let by = camera::multiply(&now, &camera::undone(&then));
+                Place { at: camera::place(&by, self.at), from: self.from.map(|from| camera::looking_along(&by, from)), ..self }
+            }
+            _ => self,
+        }
+    }
+}
+
 /// What one could ask for next, and whether the picture of the view goes along.
 type Start = (&'static str, bool);
 
@@ -202,8 +216,9 @@ struct Item {
     undone: bool,
     /// Of a step: the file or folder it wrote.
     made: Option<PathBuf>,
-    /// The scan that was open when it was said.
+    /// The scan that was open when it was said, and where a person had put it.
     scan: u64,
+    stood: Option<M4>,
 }
 
 impl Item {
@@ -238,6 +253,7 @@ impl Item {
             undone: v["undone"] == true,
             made: v["made"].as_str().map(PathBuf::from),
             scan: 0,
+            stood: None,
         }
     }
 
@@ -387,9 +403,10 @@ pub struct Chat {
     pub view: Value,
     /// There is a model to take a picture of.
     pub model: bool,
-    /// What one could begin with, and the scan that is open.
+    /// What one could begin with, and the scan that is open, and where a person has put it.
     starts: &'static [Start],
     scan: u64,
+    stood: Option<M4>,
     /// The place in an answer that was pressed.
     pub go: Option<Place>,
     /// The file or folder that was asked to be shown.
@@ -518,7 +535,7 @@ impl Chat {
             }
             let mut item = Item::read(item);
             // What is written on belongs to the scan it was begun on.
-            item.scan = if self.items[n].text.is_empty() { self.scan } else { self.items[n].scan };
+            (item.scan, item.stood) = if self.items[n].text.is_empty() { (self.scan, self.stood) } else { (self.items[n].scan, self.items[n].stood) };
             self.jump |= item.open_question() && !self.items[n].open_question();
             // Another question in its place has to be read first.
             if self.items[n].text != item.text {
@@ -533,7 +550,7 @@ impl Chat {
 
     /// What is open now.
     pub fn follow(&mut self, s: &Status) {
-        (self.model, self.starts, self.scan) = (s.scan.model.is_some(), starts(s), s.scan.start);
+        (self.model, self.starts, self.scan, self.stood) = (s.scan.model.is_some(), starts(s), s.scan.start, s.scan.stands.place);
     }
 
     /// The one that is talked to, if it is there.
@@ -909,7 +926,7 @@ impl Chat {
                 Kind::Agent => {
                     let mut pressed = None;
                     ui.push_id(n, |ui| ui_kit::assistant_prose(ui, |ui| said(ui, &item.blocks, &mut pressed)));
-                    go = pressed.map(|p| Place { scan: item.scan, ..p }).or(go);
+                    go = pressed.map(|p| Place { scan: item.scan, ..p.moved(item.stood, self.stood) }).or(go);
                 }
                 Kind::Thought => {
                     let t = Tokens::get();

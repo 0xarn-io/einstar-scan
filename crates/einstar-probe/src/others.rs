@@ -327,12 +327,14 @@ pub fn look(dir: &Path, progress: crate::refine::Progress) -> Result<(Arc<Model>
         return Ok((model, Pose::default()));
     }
     if let Ok(Some(made)) = Made::load(dir, Vec::new()) {
-        return Ok((Editing::load(made, dir).0.model, Pose::default()));
+        // On the disk it stands as the program levelled it.
+        let (model, notes) = (Editing::load(made, dir).0.model, frames::Notes::load(dir)?);
+        let place = crate::placing::Placing::from_json(&notes.finish["placing"]).now();
+        return Ok((if place == model.place { model } else { Arc::new(model.standing(&place)) }, Pose::default()));
     }
-    // Those points were put upright already.
+    // Those points were put upright already, and where a person has put the scan.
     let model = both::look(dir, progress)?;
-    let level = frames::Notes::load(dir)?.level.map(|l| l.0).unwrap_or_default();
-    let own = level.inverse().after(&model.level);
+    let own = frames::Notes::load(dir)?.stands().inverse().after(&model.level);
     Ok((model, own))
 }
 
@@ -403,9 +405,16 @@ mod tests {
     fn points_of_a_scan_never_opened_lie_in_its_own_space() {
         let p = std::env::temp_dir().join(format!("einstar-own-{}", std::process::id()));
         let (dirs, _) = both::tests::parts(&p, |p| p.iter().map(|v| v * v).sum::<f64>().sqrt() - 30.0, true);
-        for dir in dirs {
-            let (model, own) = look(&dir, &mut |_, _| true).unwrap();
-            let spots = crate::thing::Thing::of(&frames::Recording::open(&dir).unwrap(), &frames::Notes::load(&dir).unwrap(), &mut |_, _| true).unwrap().spots;
+        for (dir, moved) in dirs.iter().flat_map(|d| [(d, false), (d, true)]) {
+            if moved {
+                let mut notes = frames::Notes::load(dir).unwrap();
+                let mut finish = crate::finish::Finish::from_json(&notes.finish);
+                finish.placing.put("Turned", crate::placing::turn(0, 90.0, [0.0; 3]).after(&crate::placing::shift([900.0, 0.0, 0.0])));
+                notes.finish = finish.json();
+                notes.save(dir).unwrap();
+            }
+            let (model, own) = look(dir, &mut |_, _| true).unwrap();
+            let spots = crate::thing::Thing::of(&frames::Recording::open(dir).unwrap(), &frames::Notes::load(dir).unwrap(), &mut |_, _| true).unwrap().spots;
             for c in model.mesh().corners.iter().step_by(97) {
                 let at = own.apply(crate::mesh::position(c, model.spacing));
                 let near = spots.iter().map(|s| (0..3).map(|k| (s.at[k] - at[k]).powi(2)).sum::<f64>().sqrt()).fold(f64::INFINITY, f64::min);

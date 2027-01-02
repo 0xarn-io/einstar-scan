@@ -48,6 +48,14 @@ struct Found {
 }
 
 impl Found {
+    /// The same after the mesh was put somewhere else.
+    fn moved(self: &Arc<Self>, from: &Pose, to: &Pose) -> Arc<Self> {
+        if from == to {
+            return self.clone();
+        }
+        Arc::new(Found { version: next_version(), list: Arc::new(crate::problems::moved(&self.list, from, to)), failed: self.failed.clone() })
+    }
+
     fn count(&self) -> Value {
         let count = What::ALL.map(|w| self.list.iter().filter(|p| p.what == w).count());
         json!({ "version": self.version, "holes": count[0], "bad": count[1], "loose": count[2] })
@@ -95,6 +103,11 @@ impl Editing {
     pub fn stop(&mut self) -> bool {
         self.stopped = self.asked;
         self.busy()
+    }
+
+    /// The mesh was put from one place to another.
+    pub fn moved(&mut self, from: &Pose, to: &Pose) {
+        self.found = self.found.as_ref().map(|f| f.moved(from, to));
     }
 
     fn same(&self, other: &Editing) -> bool {
@@ -233,7 +246,7 @@ pub(super) fn long_work(env: &Env, doing: &'static str, what: impl FnOnce(&mut W
     });
     // Others may have been before this one, and as well have made another mesh.
     let off = (env.off)();
-    let (made, name, kept) = {
+    let (made, name, kept, before) = {
         let s = env.shared.lock();
         editable(&s)?;
         if !s.joining.editing.same(&editing) {
@@ -243,7 +256,7 @@ pub(super) fn long_work(env: &Env, doing: &'static str, what: impl FnOnce(&mut W
             return Err(said(STOPPED.into()));
         }
         let about = &s.joining.editing.about;
-        (s.joining.made.clone(), name_of(&s.joining).cloned(), about.done + about.undone > 0)
+        (s.joining.made.clone(), name_of(&s.joining).cloned(), about.done + about.undone > 0, about.done)
     };
     let Some(made) = made else { return no(Kind::Conflict, NO_MESH, "model.mesh") };
     let held = &mut *held;
@@ -253,7 +266,9 @@ pub(super) fn long_work(env: &Env, doing: &'static str, what: impl FnOnce(&mut W
             // What is shown has the edits in it already when they got lost here half way.
             let plain = if kept {
                 let dir = dir.as_deref().ok_or("The mesh of this scan is not there")?;
-                crate::make::Made::load(dir, made.model.stickers.clone())?.map(Arc::new).ok_or("The mesh of this scan is not there")?
+                let back = made.model.place.inverse();
+                let stickers = made.model.stickers.iter().map(|s| crate::placing::sticker(*s, &back)).collect();
+                crate::make::Made::load(dir, stickers)?.map(Arc::new).ok_or("The mesh of this scan is not there")?
             } else {
                 made.clone()
             };
@@ -263,6 +278,7 @@ pub(super) fn long_work(env: &Env, doing: &'static str, what: impl FnOnce(&mut W
     });
     done.or_else(|e| no(Kind::Conflict, e, ""))?;
     let Some(work) = held.as_mut() else { return no(Kind::Conflict, NO_MESH, "model.mesh") };
+    work.stand(&made.model);
     let (begun, mut told_at) = (Instant::now(), None::<Instant>);
     let mut go = |share: f64| {
         if begun.elapsed() > LONG && told_at.is_none_or(|t| t.elapsed() > TELL) {
@@ -279,7 +295,7 @@ pub(super) fn long_work(env: &Env, doing: &'static str, what: impl FnOnce(&mut W
     });
     let mut told = about.json();
     told["triangles"] = json!(work.live);
-    let mut current = false;
+    let (mut current, now) = (false, about.done);
     env.shared.update(|s| {
         let j = &mut s.joining;
         current = j.editing.same(&editing);
@@ -287,8 +303,10 @@ pub(super) fn long_work(env: &Env, doing: &'static str, what: impl FnOnce(&mut W
             return;
         }
         if !Arc::ptr_eq(&made.model, work.model()) {
-            j.made = Some(Arc::new(made.with(work.model().clone())));
+            j.take_mesh(Arc::new(made.with(work.model().clone())));
         }
+        // It may have been moved meanwhile.
+        let found = found.map(|f| j.made.as_ref().map_or(f.clone(), |m| f.moved(&work.level, &m.model.level)));
         (j.editing.about, j.editing.chosen, j.editing.found, j.editing.trouble) = (about, Some(work.shown().clone()), found, None);
         j.editing.long = None;
         j.show_mesh |= answer.is_ok();
@@ -296,6 +314,9 @@ pub(super) fn long_work(env: &Env, doing: &'static str, what: impl FnOnce(&mut W
             c.shown = false;
         }
     });
+    if current {
+        note_added(Of::Mesh(editing.edits()), before, now);
+    }
     if let Value::Object(more) = answer? {
         told.as_object_mut().into_iter().for_each(|t| t.extend(more.clone()));
     }
@@ -903,6 +924,35 @@ pub mod tests {
     }
 
     #[test]
+    fn what_somebody_else_did_meanwhile_is_not_counted() {
+        let rig = rig("meanwhile");
+        let env = Env { shared: &rig.shared, scans: &rig.folder.join("scans"), off: &never };
+        let choose = |x: f64| rig.run("mesh.select", json!({ "by": "box", "low_mm": [x, 0, -100], "high_mm": [x + 15.0, 100, 100] }), false).unwrap()["chosen"].as_u64().unwrap();
+        assert!(choose(-45.0) > 0);
+        let begun = std::sync::Barrier::new(2);
+        let done = || rig.shared.lock().joining.editing.done();
+        std::thread::scope(|s| {
+            s.spawn(|| long_work(&env, "Testing", |w, _| {
+                begun.wait();
+                // Until the other one waits for this.
+                while rig.shared.lock().joining.editing.busy.load(Ordering::SeqCst) < 2 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                w.delete().unwrap();
+                Ok(json!({}))
+            }).unwrap());
+            begun.wait();
+            let (chosen, added) = noting(|| choose(-25.0));
+            assert!(chosen > 0 && added.is_empty());
+            assert_eq!(done(), 1, "the other one's");
+        });
+        let (_, added) = noting(|| rig.run("mesh.delete", json!({}), false).unwrap());
+        assert!(matches!(added[..], [(Of::Mesh(_), 1, 2)]));
+        let (_, added) = noting(|| rig.run("mesh.undo", json!({}), false).unwrap());
+        assert!(added.is_empty() && done() == 1);
+    }
+
+    #[test]
     fn a_long_edit_tells_how_far_it_is_and_can_be_stopped() {
         let rig = rig("stopping");
         assert_eq!(rig.run("scan.cancel", json!({}), false).unwrap()["cancelling"], false);
@@ -965,7 +1015,7 @@ pub mod tests {
 
     #[test]
     fn edits_that_cannot_be_read_are_not_lost_silently() {
-        let rig = rig("unread");
+        let rig = rig("unread edits");
         let dir = rig.folder.join("scans/one");
         // A folder in place of the file cannot be read as one.
         std::fs::create_dir(dir.join(crate::history::FILE)).unwrap();

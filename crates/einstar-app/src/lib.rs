@@ -13,6 +13,7 @@ mod follow;
 #[cfg(windows)]
 mod hid;
 mod hidden;
+mod keys;
 mod look;
 mod make;
 mod markdown;
@@ -25,6 +26,7 @@ mod packs;
 mod pages;
 mod panels;
 mod pictures;
+mod place;
 mod prefs;
 mod report;
 mod rework;
@@ -38,6 +40,7 @@ mod stickers;
 mod tabs;
 mod themes;
 mod tree;
+mod versions;
 mod view;
 mod window;
 
@@ -46,10 +49,11 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+pub use camera::looking_along;
 pub use egui::ColorImage;
 pub use packs::{is_one, ENDING};
 pub use pictures::Raw;
-pub use window::NAME;
+pub use window::{known, NAME};
 
 /// What the program tells the window.
 pub struct Next {
@@ -224,6 +228,14 @@ pub trait Host: Send + Sync {
     /// A project file the program was given since this was last asked, as by a double click on it.
     fn given(&self) -> Option<PathBuf> {
         None
+    }
+    /// All commands the program can run, each with its `id`, `label`, `doc` and `params`.
+    fn commands(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    /// The ids in a list like that which fit the words, the best first.
+    fn found(&self, _all: &[Value], _words: &str) -> Vec<String> {
+        Vec::new()
     }
     /// Ends the program and starts it again, to look for the scanner once more.
     fn again(&self);

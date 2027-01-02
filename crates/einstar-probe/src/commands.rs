@@ -5,6 +5,7 @@
 //! takes and gives, and `mark` what it can do to the scanner or to files. Nothing here may
 //! write the scanner's flash, calibration or firmware, or restart it.
 
+use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -26,7 +27,7 @@ use crate::picture::{self, Camera, Show};
 use crate::reference::{self, UNITS};
 use crate::track::Pose;
 use crate::tags::Sheet;
-use crate::{export, exstar, frames, markers, marks, project, same, section, server, solidcraft};
+use crate::{export, exstar, frames, markers, marks, placing, project, same, section, server, solidcraft};
 
 mod projects;
 pub use projects::lost;
@@ -34,6 +35,7 @@ pub use projects::lost;
 mod cleaning;
 #[cfg(test)]
 pub use cleaning::tests::littered;
+mod position;
 mod editing;
 mod files;
 pub use editing::{Editing, Edits};
@@ -292,7 +294,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "scanner.start",
-        label: "Start",
+        label: "Turn the lights on",
         doc: "Turns the scanner's lights and cameras on to look, without scanning. They go off by themselves when nobody watches.",
         mark: Mark::Lights,
         takes: nothing,
@@ -305,7 +307,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "scanner.stop",
-        label: "Stop",
+        label: "Turn the lights off",
         doc: "Turns the scanner's lights and cameras off. What was scanned stays.",
         mark: Mark::Changes,
         takes: nothing,
@@ -1238,9 +1240,99 @@ pub const COMMANDS: &[Command] = &[
         }),
     },
     Command {
+        id: "scan.position",
+        label: "Position",
+        doc: "Where the scan stands: the box around it, its middle, and how it was moved and turned from where the program put it. Unless it was moved, x and y lie on the table, z is up, and zero is where the scan began. This is the scan by itself, not how it lies to other scans of its project.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: position::read_gives,
+        run: Run::Slow(position::read),
+    },
+    Command {
+        id: "scan.centre",
+        label: "Centre",
+        doc: "Centers the scan: its middle comes over the zero point and it stands at height 0. Counts what is left of it after cuts, without the table. Like all moves it keeps the scan as it is, is quick, and can be undone.",
+        mark: Mark::Changes,
+        takes: position::centre_takes,
+        gives: position::gives,
+        run: Run::Slow(position::centred),
+    },
+    Command {
+        id: "scan.move",
+        label: "Move",
+        doc: "Moves the scan by so many mm along the axes, so that zero lies elsewhere on it. This is the scan by itself, not how it lies to other scans of its project. Ask for places again after any move: those of scan.advice, mesh.problems or compare.result from before are of where it was.",
+        mark: Mark::Changes,
+        takes: position::shift_takes,
+        gives: position::gives,
+        run: Run::Quick(position::shifted),
+    },
+    Command {
+        id: "scan.turn",
+        label: "Turn",
+        doc: "Turns (rotates) the scan about one axis by any angle, also in quarters. scan.centre puts it back on height 0 after that.",
+        mark: Mark::Changes,
+        takes: position::turn_takes,
+        gives: position::gives,
+        run: Run::Slow(position::turned),
+    },
+    Command {
+        id: "scan.square",
+        label: "Square it",
+        doc: "Turns the scan about z so that its sides lie along x and y, the longer ones along x. It stays upright.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: position::gives,
+        run: Run::Slow(position::squared),
+    },
+    Command {
+        id: "scan.axes",
+        label: "Axes",
+        doc: "Lays the axes by something on the scan: the flat face at a place becomes its bottom, top, front, back, left or right, or the cylinder there, or an edge from one place to another, lies along x, y or z. What is upright stays so for front, back, left, right, x and y, unless the face or cylinder itself points up or down. First the bottom, then the front or an axis.",
+        mark: Mark::Changes,
+        takes: position::axes_takes,
+        gives: position::axes_gives,
+        run: Run::Slow(position::axes),
+    },
+    Command {
+        id: "scan.zero",
+        label: "Zero point",
+        doc: "Puts the zero point (origin) on a place of the scan. The axes keep their directions.",
+        mark: Mark::Changes,
+        takes: position::zero_takes,
+        gives: position::gives,
+        run: Run::Quick(position::zeroed),
+    },
+    Command {
+        id: "scan.position_undo",
+        label: "Undo move",
+        doc: "Takes back the last move, turn, centring or zero point. Kept with the scan, so this works after opening it again too.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: position::gives,
+        run: Run::Quick(position::undone),
+    },
+    Command {
+        id: "scan.position_redo",
+        label: "Redo move",
+        doc: "Does again what scan.position_undo took back.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: position::gives,
+        run: Run::Quick(position::redone),
+    },
+    Command {
+        id: "scan.position_reset",
+        label: "Reset position",
+        doc: "Puts the scan back to where the program put it: levelled, with the table at height 0 if there is one. Can be undone.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: position::gives,
+        run: Run::Quick(position::reset),
+    },
+    Command {
         id: "model.stray",
-        label: "Small pieces",
-        doc: "Finds all pieces of the points smaller than a size that lie apart from the rest, lone points among them, and marks them in the window, to see what model.delete_stray would then take away. Never the piece with the most points. Look at the list: a small thing that was meant to be scanned can be one of them.",
+        label: "Small pieces and noise",
+        doc: "Finds all pieces of the points smaller than a size that lie apart from the rest, lone points among them, and marks them in the window, to see what model.delete_stray would then take away. Never the piece with the most points. Or finds the noise instead: points that stick out of the surface around them and were seen little. Look at the list: a small thing that was meant to be scanned can be one of them.",
         mark: Mark::Changes,
         takes: cleaning::find_takes,
         gives: cleaning::find_gives,
@@ -1248,8 +1340,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "model.delete_stray",
-        label: "Delete small pieces",
-        doc: "Deletes the small pieces found by model.stray from the points, and from what is made of them. It is one more cut: model.uncut takes it back.",
+        label: "Delete small pieces or noise",
+        doc: "Deletes the small pieces or the noise found by model.stray from the points, and from what is made of them. It is one more cut: model.uncut takes it back.",
         mark: Mark::Changes,
         takes: nothing,
         gives: cleaning::delete_gives,
@@ -1265,7 +1357,7 @@ pub const COMMANDS: &[Command] = &[
             at_least(json!({
                 "version": { "type": "integer" }, "ready": typed("boolean", "The model shows all that was scanned and chosen"),
                 "points": { "type": "integer" }, "triangles": { "type": "integer" }, "spacing_mm": { "type": "number" },
-                "low_mm": numbers(3, "Corner of the box around it; the table is at height 0"), "size_mm": numbers(3, "Along x, y and up"),
+                "low_mm": numbers(3, "Corner of the box around it; unless it was moved, the table is at height 0"), "size_mm": numbers(3, "Along x, y and up"),
                 "seen": {
                     "type": ["object", "null"], "description": "Null for a finished model of EXStar, which does not tell", "required": ["middle", "little_share"],
                     "properties": { "middle": typed("number", "How often half of the points were seen at least, counted as frames taken squarely from 300 mm"), "little_share": typed("number", "Share seen less than 3 times, which is rough") },
@@ -2038,7 +2130,9 @@ fn cut(s: &mut State, _: &Path, p: &Value) -> Answer {
             return no(Kind::Conflict, STALE, "It was put upright or is of another scan now; paint it again");
         }
         changeable(s)?;
-        let one = |v: &Value| Stroke::new(v["radius_mm"].as_f64()?, points(&v["line"]));
+        // Cuts stay where they are on the scan when it is moved.
+        let back = s.joining.finish.placing.now().inverse();
+        let one = |v: &Value| Stroke::new(v["radius_mm"].as_f64()?, points(&v["line"]).into_iter().map(|p| back.apply(p)).collect());
         let all = strokes.iter().map(|v| v["line"].as_array().map_or(0, Vec::len)).sum::<usize>();
         let Some(strokes) = strokes.iter().map(one).collect::<Option<Vec<_>>>().filter(|s| !s.is_empty() && all <= Cut::MOST_STROKED) else {
             return no(Kind::Bad, "These strokes have too many points, or none", "1000 points together at most");
@@ -2059,6 +2153,8 @@ fn cut(s: &mut State, _: &Path, p: &Value) -> Answer {
         return no(Kind::Conflict, STALE, "It was put upright or is of another scan now; draw the cut on a new picture");
     }
     changeable(s)?;
+    // Cuts stay where they are on the scan when it is moved.
+    let view = placing::view_before(&view, &s.joining.finish.placing.now());
     let Some(cut) = Cut::new(&view, &outline.concat()) else { return no(Kind::Bad, "This is not an outline. Draw around what is to go", "") };
     if p["only_seen"] == true {
         if p["keep"] == true {
@@ -2066,8 +2162,10 @@ fn cut(s: &mut State, _: &Path, p: &Value) -> Answer {
         }
         let Some(model) = s.joining.model.clone() else { return no(Kind::Conflict, "There is no model to look at yet", "") };
         let model = &*model;
-        let all = || model.parts.par_iter().flat_map_iter(move |part| part.corners.iter().map(move |c| model.level.apply(position(c, model.spacing))));
-        let Some(cut) = cut.seen(all, model.spacing, point::<4>(&p["open"])) else { return no(Kind::Bad, "There is nothing of the model in this outline", "") };
+        let all = || model.parts.par_iter().flat_map_iter(move |part| part.corners.iter().map(move |c| model.base.apply(position(c, model.spacing))));
+        // All as it was before the scan was moved, as the view.
+        let open = point::<4>(&p["open"]).map(|open| placing::side_before(open, &s.joining.finish.placing.now()));
+        let Some(cut) = cut.seen(all, model.spacing, open) else { return no(Kind::Bad, "There is nothing of the model in this outline", "") };
         s.joining.finish.cuts.push(cut);
         return Ok(json!({ "cuts": s.joining.finish.cuts.len() }));
     }
@@ -2949,6 +3047,44 @@ pub fn find(id: &str) -> Result<&'static Command, Refusal> {
     })
 }
 
+/// What a change that can be taken back was made to.
+#[derive(Clone, PartialEq)]
+pub enum Of {
+    /// The cuts of a scan, which each new start makes another one.
+    Cuts(u64),
+    Mesh(Edits),
+}
+
+thread_local! {
+    /// What the commands on this thread added, for `noting`.
+    static ADDED: RefCell<Vec<(Of, usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Tells how many changes there were before one was added, and after it. Called while nobody
+/// else can change anything, so that what others do meanwhile never counts.
+fn note_added(of: Of, before: usize, now: usize) {
+    if now > before {
+        ADDED.with_borrow_mut(|a| a.push((of, before, now)));
+    }
+}
+
+/// Which scan it is, and how many cuts it has.
+fn cuts(s: &State) -> (u64, usize) {
+    (s.joining.start, s.joining.finish.cuts.len())
+}
+
+fn note_cuts(before: (u64, usize), now: (u64, usize)) {
+    if before.0 == now.0 {
+        note_added(Of::Cuts(now.0), before.1, now.1);
+    }
+}
+
+/// Does something, and also tells what the commands in it added that can be taken back.
+pub fn noting<R>(work: impl FnOnce() -> R) -> (R, Vec<(Of, usize, usize)>) {
+    ADDED.take();
+    (work(), ADDED.take())
+}
+
 /// Runs one command. `sure` when a person pressed for it, or it was confirmed.
 pub fn run(env: &Env, id: &str, params: &Value, sure: bool) -> Answer {
     let command = find(id)?;
@@ -2958,7 +3094,11 @@ pub fn run(env: &Env, id: &str, params: &Value, sure: bool) -> Answer {
     match command.run {
         Run::Quick(work) => {
             let mut answer = Ok(Value::Null);
-            env.shared.update(|s| answer = work(s, env.scans, params));
+            env.shared.update(|s| {
+                let before = cuts(s);
+                answer = work(s, env.scans, params);
+                note_cuts(before, cuts(s));
+            });
             answer
         }
         Run::Slow(work) => work(env, params),
@@ -2987,12 +3127,14 @@ pub fn batch(env: &Env, steps: &[Value], sure: bool) -> Result<Vec<Value>, (usiz
     }
     let mut answer = Ok(Vec::new());
     env.shared.update(|s| {
+        let had = cuts(s);
         // Commands change nothing else. The threads that act on it see it only afterwards.
         let before = (s.wanted, s.color, s.brightness, s.message.clone(), s.joining.clone(), s.markers.clone(), s.place, s.usual);
         let done: Result<Vec<_>, _> = ready.iter().enumerate().map(|(i, (work, params))| work(s, env.scans, params).map_err(|e| (i, e))).collect();
         if done.is_err() {
             (s.wanted, s.color, s.brightness, s.message, s.joining, s.markers, s.place, s.usual) = before;
         }
+        note_cuts(had, cuts(s));
         answer = done;
     });
     answer
@@ -3101,6 +3243,16 @@ mod tests {
             ("model.check", json!({}), vec![json!({ "x": 1 })]),
             ("model.report", json!({}), vec![json!({ "x": 1 })]),
             ("model.measure", json!({ "points": [[100, 100, 10], [130, 140, 10]] }), vec![json!({ "points": [[0, 0, 0]] }), json!({ "points": [[0, 0], [1, 1]] })]),
+            ("scan.centre", json!({ "height": "middle" }), vec![json!({ "height": "up" })]),
+            ("scan.move", json!({ "x": 10, "z": -2.5 }), vec![json!({}), json!({ "x": "1" }), json!({ "x": 1e6 })]),
+            ("scan.turn", json!({ "about": "z", "degrees": 90 }), vec![json!({ "about": "z" }), json!({ "about": "up", "degrees": 90 })]),
+            ("scan.square", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.axes", json!({ "at": [0, 0, 0], "to": [0, 10, 0], "along": "x" }), vec![json!({}), json!({ "at": [0, 0, 0] }), json!({ "at": [0, 0, 0], "face": "side" })]),
+            ("scan.zero", json!({ "at": [1, 2, 3] }), vec![json!({}), json!({ "at": [1, 2] })]),
+            ("scan.position", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.position_undo", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.position_redo", json!({}), vec![json!({ "x": 1 })]),
+            ("scan.position_reset", json!({}), vec![json!({ "x": 1 })]),
             ("model.section", json!({ "axis": "z", "at_mm": 10, "outline": true }), vec![json!({ "axis": "z" }), json!({ "axis": "up", "at_mm": 1 }), json!({ "axis": "x", "at_mm": "1" })]),
             ("model.save_section", json!({ "axis": "x", "at_mm": 110 }), vec![json!({ "axis": "x" }), json!({ "axis": "x", "at_mm": 110, "path": "a.dxf" })]),
             ("shape.fit", json!({ "kind": "plane", "points": [[120, 120, 10]] }), vec![json!({}), json!({ "kind": "cube", "points": [[0, 0, 0]] }), json!({ "kind": "plane" }), json!({ "kind": "plane", "points": [[120, 120, 10]], "grow": false }), json!({ "kind": "plane", "points": [[120, 120, 10]], "name": " " })]),
@@ -3138,7 +3290,7 @@ mod tests {
             ("model.table", json!({ "hide": true }), vec![json!({}), json!({ "hide": 1 })]),
             ("model.holes", json!({ "fill": "small" }), vec![json!({}), json!({ "fill": "some" })]),
             ("model.cut", json!({ "outline": square, "view": vec![1.0; 16] }), vec![json!({}), json!({ "strokes": [] }), json!({ "outline": square, "view": vec![1.0; 16], "keep": true, "only_seen": true }), json!({ "strokes": [{ "radius_mm": 0, "line": [[0, 0, 0]] }] }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0, 0]] }], "outline": square }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0]] }] }), json!({ "outline": square }), json!({ "outline": [[0, 0], [1, 1]], "view": vec![1.0; 16] }), json!({ "outline": square, "view": [1] })]),
-            ("model.stray", json!({ "mm": 5 }), vec![json!({ "mm": 0 }), json!({ "hide": 1 })]),
+            ("model.stray", json!({ "what": "pieces", "mm": 5 }), vec![json!({ "what": "all" }), json!({ "mm": 0 }), json!({ "hide": 1 })]),
             ("model.delete_stray", json!({}), vec![json!({ "x": 1 })]),
             ("model.uncut", json!({ "all": true }), vec![json!({ "all": "x" })]),
             ("scanner.start", json!({}), vec![json!({ "x": 1 })]),
@@ -3396,7 +3548,7 @@ mod tests {
             if id == "model.stray" {
                 // Nobody here builds the model anew after the cuts before.
                 let mut s = rig.shared.lock();
-                let mut model = cleaning::tests::littered(7);
+                let mut model = cleaning::tests::littered(crate::parts::next_version());
                 (model.finish, model.markers) = (s.joining.finish.clone(), s.joining.markers.clone());
                 (model.frames, model.asked) = (s.joining.frames, s.joining.asked);
                 s.joining.model = Some(Arc::new(model));

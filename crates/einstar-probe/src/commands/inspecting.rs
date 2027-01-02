@@ -67,7 +67,8 @@ fn design(env: &Env) -> Option<Comparing> {
 fn look(kept: &mut Kept, ids: &[u64], c: &Comparing, model: &Model) -> Vec<(u64, String)> {
     let Some((r, place)) = c.laid() else { return Vec::new() };
     let file = c.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    kept.to_design(ids, r, place, &file, &model.level)
+    // Both as the program levelled it, wherever the scan was moved to since.
+    kept.to_design(ids, r, place, &file, &model.base)
 }
 
 fn title(p: &Value) -> Result<Option<String>, Refusal> {
@@ -532,6 +533,12 @@ mod tests {
         // A new one is checked by itself.
         let second = run("shape.fit", json!({ "kind": "plane", "points": [[135, 120, 10]] })).unwrap();
         assert_eq!(second["design"]["face"], "top");
+        // Also where the scan was moved to.
+        run("scan.turn", json!({ "about": "x", "degrees": 90 })).unwrap();
+        run("scan.move", json!({ "y": 250 })).unwrap();
+        let moved = run("shape.to_design", json!({})).unwrap();
+        assert!(moved["without"] == json!([]) && moved["shapes"][0]["design"] == *of, "{moved}");
+        run("scan.position_reset", json!({})).unwrap();
         // The size comes from there.
         let gap = run("dimension.add", json!({ "what": "distance", "of": [1, 2], "plus": 0.3 })).unwrap();
         assert!(gap["nominal"] == 0.0 && gap["limits"] == json!([-0.3, 0.3]) && gap["design"] == 0.0 && gap["verdict"] == "right", "{gap}");

@@ -141,11 +141,11 @@ pub fn report(env: &Env, _: &Value) -> Answer {
             other => break other,
         }
     };
-    let (name, made, told, table, frames, spacing) = {
+    let (name, made, told, (table, as_levelled), frames, spacing) = {
         let s = env.shared.lock();
         let j = &s.joining;
         let made = j.made.clone().filter(|_| j.mesh_current());
-        (name_of(j).cloned(), made, j.report, j.table && !j.finish.no_table, j.frames, j.spacing)
+        (name_of(j).cloned(), made, j.report, (j.table && !j.finish.no_table, j.finish.placing.none()), j.frames, j.spacing)
     };
     let mut lines = vec![covered(gaps.as_ref().map_err(|e| e.why.as_str()))];
     // That of the points, not of a mesh made of them.
@@ -176,8 +176,9 @@ pub fn report(env: &Env, _: &Value) -> Answer {
     });
     lines.push(closed(edges.as_deref()));
     // Nothing much is under a real table; otherwise a flat side of the object was taken for one.
+    // Once someone has moved the scan, height 0 tells nothing about that.
     let low = check["low_mm"][2].as_f64().unwrap_or(0.0);
-    let stands = low + check["size_mm"][2].as_f64().unwrap_or(0.0) >= -low;
+    let stands = !as_levelled || low + check["size_mm"][2].as_f64().unwrap_or(0.0) >= -low;
     lines.push(size(&check["size_mm"], table && stands));
     let told = |l: Line| {
         let mut v = json!({ "id": l.id, "mark": l.mark, "title": l.title, "say": l.say, "mend": l.mend });
@@ -227,6 +228,20 @@ mod tests {
         let open = closed(Some(&[(120.0, [1.0; 3]), (8.0, [2.0; 3])]));
         assert!(open.say.starts_with("2 open edges, the longest 120 mm") && open.at == Some([1.0; 3]));
         assert_eq!(of(size(&json!([1, 2, 3]), true)), ("look", Some("model.table")));
+    }
+
+    #[test]
+    fn a_moved_scan_still_has_its_table() {
+        let rig = Rig::new("report-moved");
+        rig.shared.lock().joining.table = true;
+        rig.run("scan.move", json!({ "z": -1000 }), false).unwrap();
+        {
+            let mut s = rig.shared.lock();
+            let version = s.joining.model.as_ref().unwrap().version;
+            s.joining.thin = Some(std::sync::Arc::new(Thin { version, ..Default::default() }));
+        }
+        let v = rig.run("model.report", json!({}), false).unwrap();
+        assert!(v["lines"].as_array().unwrap().iter().any(|l| l["id"] == "size" && l["mend"] == "model.table"), "{v}");
     }
 
     #[test]

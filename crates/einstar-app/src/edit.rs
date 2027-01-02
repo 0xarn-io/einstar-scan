@@ -56,7 +56,9 @@ pub struct Problems {
 pub struct Stray {
     /// Counts the searches.
     pub version: u64,
-    /// Those under this size, in mm.
+    /// Noise, and not pieces that lie apart.
+    pub noise: bool,
+    /// Pieces under this size, or noise that sticks out by more, in mm.
     pub under: f64,
     pub pieces: u64,
     pub points: u64,
@@ -65,12 +67,14 @@ pub struct Stray {
 impl Stray {
     pub fn read(v: &Value) -> Option<Self> {
         let number = |k: &str| v[k].as_u64().unwrap_or(0);
-        v.is_object().then(|| Stray { version: number("version"), under: v["mm"].as_f64().unwrap_or(0.0), pieces: number("pieces"), points: number("points") })
+        v.is_object().then(|| Stray { version: number("version"), noise: v["what"] == "noise", under: v["mm"].as_f64().unwrap_or(0.0), pieces: number("pieces"), points: number("points") })
     }
 
     fn said(&self) -> String {
         let some = |n: u64, one: &str, more: &str| if n == 1 { format!("1 {one}") } else { format!("{} {more}", count(n)) };
         match self.pieces {
+            0 if self.noise => "No noise found.".into(),
+            _ if self.noise => format!("Noise: {}.", some(self.points, "point", "points")),
             0 => "No small pieces lie apart.".into(),
             n => format!("{}, {}.", some(n, "small piece", "small pieces"), some(self.points, "point", "points")),
         }
@@ -86,14 +90,21 @@ impl Stray {
     }
 }
 
-/// How small the pieces of the points are that are looked for, what was found, and its deletion.
+/// How small the pieces of the points are that are looked for, or how far noise sticks out, what
+/// was found, and its deletion.
 pub fn clean(ui: &mut Ui, tools: &mut Tools, found: Option<&Stray>) {
-    let tip = "Pieces of the points that lie apart from the rest and are smaller than this";
-    let field = ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Small is under", |ui| ui_kit::number_field(ui, &mut tools.small, 0.1..=1000.0, 0.5, " mm")));
+    let noise = found.is_some_and(|f| f.noise);
+    let field = if noise {
+        let tip = "Points that stick out of the surface around them by more than this and were seen little";
+        ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Sticks out over", |ui| ui_kit::number_field(ui, &mut tools.noise, 0.05..=10.0, 0.05, " mm")))
+    } else {
+        let tip = "Pieces of the points that lie apart from the rest and are smaller than this";
+        ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Small is under", |ui| ui_kit::number_field(ui, &mut tools.small, 0.1..=1000.0, 0.5, " mm")))
+    };
     let Some(found) = found else { return };
     // They are looked for anew once another size was chosen.
-    if tools.small != tools.asked && !field.dragged() && !field.has_focus() {
-        tools.find_stray();
+    if (if noise { tools.noise } else { tools.small }) != tools.asked && !field.dragged() && !field.has_focus() {
+        if noise { tools.find_noise(found.under) } else { tools.find_stray() }
     }
     ui_kit::status_line(ui, &found.said(), StatusTone::Dim);
     match pair(ui, [("unstray", "Hide marks", true, Button::Normal, ""), ("delete stray", "Delete", found.pieces > 0, Button::Primary, "Deletes what is marked. Undo Cut brings it back")]) {
@@ -220,6 +231,8 @@ pub struct Tools {
     last: Option<V3>,
     /// Pieces smaller than this across are stray bits.
     small: f64,
+    /// Points that stick out further are noise; 0 until it was looked for.
+    noise: f64,
     /// The size small pieces of the points were looked for with last.
     asked: f64,
     /// Which way new surface goes.
@@ -280,7 +293,7 @@ impl Tools {
                 }
             }
         });
-        Tools { tool: Tool::Brush, radius: 5.0, through: false, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, asked: 0.0, follow: 0, most: 100.0, wide: 3.0, begun: None, rework: Default::default(), brush: 0, push: 0.5, went: Vec::new(), down: None, area: 0, bend: 8.0, colour: 10.0 }
+        Tools { tool: Tool::Brush, radius: 5.0, through: false, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, noise: 0.0, asked: 0.0, follow: 0, most: 100.0, wide: 3.0, begun: None, rework: Default::default(), brush: 0, push: 0.5, went: Vec::new(), down: None, area: 0, bend: 8.0, colour: 10.0 }
     }
 
     /// Marks small pieces of the points no longer.
@@ -291,6 +304,15 @@ impl Tools {
     pub fn find_stray(&mut self) {
         self.asked = self.small;
         self.ask("/stray", json!({ "mm": self.small }), 0);
+    }
+
+    /// `usual` is where the limit begins.
+    pub fn find_noise(&mut self, usual: f64) {
+        if self.noise == 0.0 {
+            self.noise = usual;
+        }
+        self.asked = self.noise;
+        self.ask("/stray", json!({ "what": "noise", "mm": self.noise }), 0);
     }
 
     fn ask(&self, path: &'static str, body: Value, stroke: u64) {
@@ -706,6 +728,8 @@ mod tests {
         let of = |pieces, points| Stray::read(&json!({ "version": 3, "mm": 5.0, "pieces": pieces, "points": points })).unwrap().said();
         assert_eq!((of(0, 0), of(1, 1)), ("No small pieces lie apart.".into(), "1 small piece, 1 point.".into()));
         assert_eq!(of(12, 9310), format!("12 small pieces, {} points.", count(9310)));
+        let noise = |points: u64| Stray::read(&json!({ "version": 3, "what": "noise", "mm": 0.5, "pieces": points.min(3), "points": points })).unwrap().said();
+        assert_eq!((noise(0), noise(1), noise(20)), ("No noise found.".into(), "Noise: 1 point.".into(), "Noise: 20 points.".into()));
         assert!(Stray::read(&json!(null)).is_none());
         assert_eq!(Stray::places(&json!([{ "at": [1, 2, 3], "mm": 1.5, "points": 9 }, { "at": [1] }])), [([1.0, 2.0, 3.0], 1.5)]);
     }

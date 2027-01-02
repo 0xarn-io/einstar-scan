@@ -173,7 +173,7 @@ pub struct Apart {
 pub struct Made {
     pub make: Make,
     pub model: Arc<Model>,
-    /// Where the frames were, in the levelled space, which is the same for every detail.
+    /// Where the frames were, as the program levelled them, which is the same for every detail.
     pub places: Vec<Option<Pose>>,
     /// What was left out of it.
     cuts: Vec<Cut>,
@@ -222,7 +222,7 @@ impl Made {
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         let (mesh, m) = (self.model.mesh(), &self.model);
         let head = json!({
-            "settings": self.make.json(), "spacing_mm": m.spacing, "level": pose_json(&m.level), "corners": mesh.corners.len(), "triangles": mesh.triangles.len(),
+            "settings": self.make.json(), "spacing_mm": m.spacing, "level": pose_json(&m.base), "corners": mesh.corners.len(), "triangles": mesh.triangles.len(),
             "places": self.places.iter().map(|p| p.as_ref().map(pose_json)).collect::<Vec<_>>(),
             "finish": Finish { cuts: self.cuts.clone(), no_table: self.no_table, ..Finish::default() }.json(),
             "apart_mm": [self.apart.half, self.apart.most, self.apart.worst], "seconds": self.seconds,

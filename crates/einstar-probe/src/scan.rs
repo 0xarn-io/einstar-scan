@@ -235,13 +235,14 @@ impl Scan {
     }
 
     /// A better `level` and `table`, by what the whole model shows, which the first picture
-    /// may not. None when they are fine.
-    pub fn upright(&self, corners: &[Corner]) -> Option<(Pose, bool)> {
-        if self.frames < STAND_AFTER {
+    /// may not. None when they are fine. Only `table` may change when it has to `stay`, as
+    /// something was drawn on the model as it stands.
+    pub fn upright(&self, corners: &[Corner], stay: bool) -> Option<(Pose, bool)> {
+        if self.frames == 0 {
             return None;
         }
         let above = self.above.map(|v| v / self.frames as f64);
-        upright::better(corners, self.spacing(), above, &self.first, &self.level, self.table)
+        upright::better(corners, self.spacing(), above, &self.first, (&self.level, self.table), stay || self.frames < STAND_AFTER)
     }
 
     /// There was no room for all of the model with the detail that was wanted.

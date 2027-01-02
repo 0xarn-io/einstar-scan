@@ -215,7 +215,8 @@ fn unseen(seen: [usize; 4]) -> Option<usize> {
 }
 
 pub fn find(cover: &Cover, model: &Model) -> Thin {
-    let level = model.level;
+    // Which side is the top or the table does not change when someone moves the scan.
+    let level = model.base;
     let little = Thin { version: model.version, instead: Some(LITTLE), ..Thin::default() };
     let Some(last) = cover.last else { return little };
     let ahead = ahead(mul(&level.r, [0, 1, 2].map(|k| last.r[k][2])), mul(&level.r, [0, 1, 2].map(|k| -last.r[k][1])));
@@ -294,7 +295,7 @@ fn cut_here(cuts: &[Cut], p: Vec3, spacing: f64) -> bool {
 /// whether there would be more, were they not the edges of cuts, and whether there are openings
 /// that were looked into often.
 fn gaps(cover: &Cover, mesh: &Mesh, model: &Model, ahead: Vec3) -> (Vec<Spot>, bool, bool) {
-    let (spacing, level, table) = (model.spacing, model.level, model.table);
+    let (spacing, level, table) = (model.spacing, model.base, model.table);
     let above = |p: Vec3| !table || p[2] > TABLE;
     let point = |i: u32| level.apply(position(&mesh.corners[i as usize], spacing));
     // The object is the piece the scanner was pointed at; the others are the room, or scraps.
@@ -367,7 +368,8 @@ fn gaps(cover: &Cover, mesh: &Mesh, model: &Model, ahead: Vec3) -> (Vec<Spot>, b
         cut |= !whole && along.contains(&true);
     }
     spots.sort_by(|a, b| b.0.total_cmp(&a.0));
-    (spots.into_iter().take(MOST).map(|s| s.1).collect(), cut, open)
+    let placed = |s: Spot| Spot { at: model.place.apply(s.at), facing: mul(&model.place.r, s.facing), ..s };
+    (spots.into_iter().take(MOST).map(|s| placed(s.1)).collect(), cut, open)
 }
 
 fn facing(c: &Cell) -> Vec3 {

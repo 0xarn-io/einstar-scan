@@ -1,0 +1,2 @@
+# Text has plain line ends everywhere: tests and packed files compare it as it is.
+* text=auto eol=lf

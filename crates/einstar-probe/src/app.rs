@@ -184,7 +184,7 @@ impl Host for Program {
 
     fn stray(&self) -> Value {
         // So many are marked.
-        const MOST: usize = 2000;
+        const MOST: usize = 10_000;
         self.shared.lock().joining.stray.as_ref().map_or(Value::Null, |f| f.list(MOST))
     }
 
@@ -207,6 +207,15 @@ impl Host for Program {
 
     fn ask(&self, command: &str, with: &Value) -> Result<Value, String> {
         self.run(command, with)
+    }
+
+    fn commands(&self) -> Vec<Value> {
+        commands::COMMANDS.iter().map(commands::Command::describe).collect()
+    }
+
+    fn found(&self, all: &[Value], words: &str) -> Vec<String> {
+        let found = crate::mcp::found(all, words, 40);
+        found["matches"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect()
     }
 
     fn calibration(&self) -> Value {
@@ -456,6 +465,19 @@ pub mod tests {
         let (window, program) = channel();
         *WAITING.lock().unwrap() = Some(window);
         program
+    }
+
+    #[test]
+    fn the_search_of_the_window_knows_the_commands() {
+        let shared = Arc::new(Shared::new());
+        let p = Program { chat: chat::Chat::new(shared.clone(), "no such folder".into()), shared, card: None, scans: "no such folder".into(), away: AtomicBool::new(false) };
+        let all = p.commands();
+        for (id, asks) in einstar_app::known() {
+            let of = all.iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("there is no {id}"));
+            for name in asks {
+                assert!(of["params"]["properties"][name].is_object(), "{id} has no {name}");
+            }
+        }
     }
 
     #[test]
