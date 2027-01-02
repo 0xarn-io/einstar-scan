@@ -79,6 +79,12 @@ pub fn name_of(scans: &Path, dir: &Path) -> String {
     }
 }
 
+/// The same for any scan, by where it is, as `scan.list` gives it.
+pub fn full_name(dir: &Path) -> String {
+    let scans = dir.parent().and_then(|p| if p.join(FILE).is_file() { p.parent() } else { Some(p) });
+    name_of(scans.unwrap_or(dir), dir)
+}
+
 /// The project in the name of a scan.
 pub fn of(name: &str) -> Option<String> {
     name.split_once('/').map(|(project, _)| project.to_string())
@@ -123,11 +129,13 @@ pub struct Lies {
     pub to: Option<String>,
     pub overlap: f64,
     pub apart: f64,
+    /// By what it was found and how well it fits, in plain words.
+    pub say: Option<String>,
 }
 
 impl Lies {
     pub fn json(&self) -> Value {
-        json!({ "how": self.how, "to": self.to, "overlap": self.overlap, "apart_mm": self.apart })
+        json!({ "how": self.how, "to": self.to, "overlap": self.overlap, "apart_mm": self.apart, "say": self.say })
     }
 }
 
@@ -139,7 +147,7 @@ pub fn places(dir: &Path) -> Vec<(String, Lies)> {
         let seen: Vec<(usize, Pose)> = p["seen"].as_array()?.iter().filter_map(|c| Some((c[0].as_u64()? as usize, frames::pose_from(&c[1])?))).collect();
         let pose = frames::pose_from(&p["pose"])?.after(&moved(&dir.join(folder), &seen).inverse());
         let number = |key: &str| p[key].as_f64().unwrap_or_default();
-        Some((folder.to_string(), Lies { pose, how: p["how"].as_str()?.into(), to: p["to"].as_str().map(String::from), overlap: number("overlap"), apart: number("apart_mm") }))
+        Some((folder.to_string(), Lies { pose, how: p["how"].as_str()?.into(), to: p["to"].as_str().map(String::from), overlap: number("overlap"), apart: number("apart_mm"), say: p["say"].as_str().map(String::from) }))
     };
     about["scans"].as_array().into_iter().flatten().filter_map(place).filter(|(folder, _)| dir.join(folder).is_dir()).collect()
 }
@@ -688,7 +696,7 @@ mod tests {
         let [a, _] = crate::both::tests::two(&p, "thing");
         let poses = Recording::open(&a).unwrap().poses(&Notes::load(&a).unwrap());
         let turn = |degrees: f64, t| { let (s, c) = degrees.to_radians().sin_cos(); Pose { r: [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], t } };
-        let lies = Lies { pose: turn(40.0, [100.0, 20.0, -5.0]), how: "tags".into(), to: Some("second".into()), overlap: 0.4, apart: 0.1 };
+        let lies = Lies { pose: turn(40.0, [100.0, 20.0, -5.0]), how: "tags".into(), to: Some("second".into()), overlap: 0.4, apart: 0.1, say: Some("It fits well".into()) };
         lay(&p, "first", Some(&lies)).unwrap();
         let now = || { let all = places(&p); assert_eq!(all.len(), 1); all[0].1.pose };
         let middle = poses[3].unwrap().t;

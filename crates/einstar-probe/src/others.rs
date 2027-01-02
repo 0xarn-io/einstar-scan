@@ -25,8 +25,12 @@ const MOST: u64 = 2 << 30;
 const SPARE: u64 = 2 << 30;
 /// So much they may always take, and no more while the program scans or works on a scan: that needs the card itself.
 const LIGHT: u64 = if cfg!(test) { 20_000 } else { 256 << 20 };
-/// With less than this free no further ones are loaded.
+/// With less than this free all of them together take no more than `FEW`, or what they have. A
+/// scan as it was left takes a few MB.
 const LITTLE: u64 = 1 << 30;
+const FEW: u64 = if cfg!(test) { 10_000 } else { 64 << 20 };
+/// With less than this free no further ones are loaded.
+const NONE_LEFT: u64 = 256 << 20;
 const NO_ROOM: &str = "There is too little free memory on the graphics card. Close other programs that use it, or hide another scan";
 
 pub struct Other {
@@ -156,6 +160,10 @@ fn load_all(shared: &Shared, card: Option<Card>, scans: PathBuf) {
                 }
                 let now = wanted(&s);
                 let left = s.others.left.take();
+                // Those that had no room are tried again when there is some.
+                if s.others.trouble.iter().any(|t| t.1 == NO_ROOM) && card.as_ref().and_then(free).is_none_or(|free| free >= LITTLE) {
+                    done = None;
+                }
                 // Scanning and heavy work go first.
                 if left.is_some() || (done.as_ref() != Some(&now) || !s.others.whole.is_empty()) && !works(&s) && s.joining.baking.is_none() {
                     break (now, left);
@@ -294,7 +302,10 @@ fn free(card: &Card) -> Option<u64> {
 /// How much all of them together may take when `loaded` of it is on the card already and so much
 /// is `free` beside that, and whether further ones may come.
 fn share(loaded: u64, free: Option<u64>) -> (u64, bool) {
-    free.map_or((MOST, true), |free| ((loaded + free).saturating_sub(SPARE).clamp(LIGHT, MOST), free >= LITTLE))
+    free.map_or((MOST, true), |free| {
+        let most = (loaded + free).saturating_sub(SPARE).clamp(LIGHT, MOST);
+        (if free < LITTLE { most.min(loaded.max(FEW)) } else { most }, free >= NONE_LEFT)
+    })
 }
 
 /// Thins out the largest until all have room.
@@ -394,7 +405,9 @@ mod tests {
         const GB: u64 = 1 << 30;
         assert_eq!(share(0, Some(3 * GB)), (GB, true));
         assert_eq!(share(GB, Some(3 * GB)), (2 * GB, true));
-        assert_eq!(share(GB, Some(GB / 2)), (LIGHT, false));
+        assert_eq!(share(GB, Some(GB / 2)), (LIGHT, true));
+        // A few small ones have room also where little is free.
+        assert_eq!((share(0, Some(GB / 2)), share(0, Some(GB / 8))), ((FEW, true), (FEW, false)));
         assert_eq!((share(0, Some(9 * GB)), share(0, None)), ((MOST, true), (MOST, true)));
     }
 

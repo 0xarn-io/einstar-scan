@@ -202,7 +202,13 @@ fn inside(env: &Env, p: &Value) -> Result<(PathBuf, PathBuf), Refusal> {
 pub fn place(env: &Env, p: &Value) -> Answer {
     let (project, dir) = inside(env, p)?;
     let others: Vec<PathBuf> = project::scans_in(&project).into_iter().map(|e| project.join(e.folder)).filter(|d| *d != dir).collect();
-    let told = super::told(p)?;
+    let told = match (p["way"].as_str(), super::told(p)?) {
+        (None, told) => told,
+        (Some("tags"), Place::Found) => Place::Tags,
+        (Some("stickers"), Place::Found) => Place::Stickers,
+        (Some(_), Place::Found) => Place::Shape,
+        _ => return no(Kind::Bad, "Give either a way to look for it, or a place or points", ""),
+    };
     let against = if let Some(to) = p["to"].as_str() {
         let Some(to) = frames::find(env.scans, to).filter(|d| others.contains(d)) else {
             return no(Kind::Missing, "There is no such other scan in this project", "project.list gives the names");
@@ -221,6 +227,7 @@ pub fn place(env: &Env, p: &Value) -> Answer {
     }
     let told = match (told, &against[..]) {
         (Place::Found, _) => None,
+        (way @ (Place::Tags | Place::Stickers | Place::Shape), _) => Some((way, Default::default())),
         (told, [to]) => {
             // As both stand now, which is what was told goes by.
             let stands = |d: &Path| frames::Notes::load(d).map(|n| n.level.map(|l| l.0).unwrap_or_default()).or_else(|e| no(Kind::Conflict, e, ""));

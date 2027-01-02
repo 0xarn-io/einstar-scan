@@ -10,6 +10,7 @@ use crate::camera::{add, along_axis, length, place, turn, Camera, Move, Sight, H
 use crate::pictures::Depth;
 use crate::scene::{both, Colours, Look, Model, Scene};
 use crate::status::Ask;
+use crate::sketch::{Outline, Shape, Sketch, Stage};
 use crate::spacemouse::Push;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,19 +50,17 @@ struct Grip {
     far: bool,
 }
 
-/// An outline drawn around what should go.
-pub struct Outline {
-    pub view: M4,
-    /// x and y one after the other, −1 to 1 across and up.
-    pub points: Vec<f64>,
-}
-
 pub struct View {
     pub camera: Camera,
     pub colours: Colours,
     pub tool: Option<Tool>,
-    /// What is being drawn, on the screen.
-    pub outline: Vec<Pos2>,
+    /// What is being drawn, and with which shape the next one is.
+    sketch: Option<Sketch>,
+    /// When its last corner was pressed.
+    pressed_at: f64,
+    pub shape: Shape,
+    /// The cut leaves what is inside of the outline, rather than what is outside.
+    pub inside: bool,
     /// The points measured between.
     pub ends: Vec<V3>,
     /// A place of the model that was pressed with `Match` in hand, until it is taken.
@@ -131,7 +130,10 @@ impl View {
             camera: Camera::new(),
             colours: Colours::Plain,
             tool: None,
-            outline: Vec::new(),
+            sketch: None,
+            pressed_at: f64::NEG_INFINITY,
+            shape: Shape::default(),
+            inside: false,
             ends: Vec::new(),
             pressed: None,
             painted: Vec::new(),
@@ -348,8 +350,7 @@ impl View {
 
     /// Goes as the cap of a 3D mouse is pushed: as far in a second as SolidCraft's view does.
     pub fn drive(&mut self, push: Option<Push>, scene: &Scene, now: f64) {
-        // A line that is being drawn belongs to the view it was begun in.
-        let Some(push) = push.filter(|_| !self.drawing()) else {
+        let Some(push) = push else {
             self.capped = None;
             return;
         };
@@ -368,9 +369,70 @@ impl View {
         self.push(push, about);
     }
 
-    /// A line round what is to go is being drawn.
+    /// The button is held to draw an outline.
     pub fn drawing(&self) -> bool {
-        !self.outline.is_empty()
+        self.stage() == Some(Stage::Held)
+    }
+
+    /// How far the outline is, if there is one.
+    pub fn stage(&self) -> Option<Stage> {
+        self.sketch.as_ref().map(|s| s.stage)
+    }
+
+    /// The outline on the screen, with the pointer as the next corner while some are to come.
+    pub fn outline(&self, pointer: Option<Pos2>) -> Option<(Vec<Pos2>, Stage)> {
+        let sketch = self.sketch.as_ref()?;
+        let mut line = sketch.line(|p| self.on_screen(p));
+        line.extend(pointer.filter(|_| sketch.stage == Stage::Open));
+        Some((line, sketch.stage))
+    }
+
+    pub fn drop_outline(&mut self) {
+        self.sketch = None;
+    }
+
+    /// What was drawn, to be used now.
+    pub fn take_outline(&mut self) -> Option<Outline> {
+        self.sketch.take()?.outline()
+    }
+
+    /// Nothing more is added. Cutting waits for a yes, so that one can look from other sides
+    /// first; choosing can be changed afterwards and does not.
+    fn close(&mut self) -> Option<Outline> {
+        if self.tool != Some(Tool::Cut) {
+            return self.take_outline();
+        }
+        self.sketch.take_if(|s| s.outline().is_none());
+        if let Some(s) = &mut self.sketch {
+            s.stage = Stage::Closed;
+        }
+        None
+    }
+
+    fn begin(&mut self, at: Pos2, touched: Option<V3>) {
+        let through = touched.or(self.extent().map(|e| e.0)).unwrap_or(self.camera.target);
+        self.sketch = Some(Sketch::new(self.shape, self.camera, self.aspect(), through, self.relative(at)));
+    }
+
+    /// A press that did not turn the view sets a corner, or closes the outline: on its first
+    /// corner, or the second of two presses at one place.
+    fn corner(&mut self, at: Pos2, now: f64, touched: Option<V3>) -> Option<Outline> {
+        // Not as egui counts: for it the second press is the third when the corner before was quick.
+        let twice = now - std::mem::replace(&mut self.pressed_at, now) < 0.4;
+        let Some((line, Stage::Open)) = self.outline(None) else {
+            self.begin(at, touched);
+            return None;
+        };
+        let near = |p: Option<&Pos2>| p.is_some_and(|p| p.distance(at) < 8.0);
+        if line.len() > 2 && (near(line.first()) || twice && near(line.last())) {
+            return self.close();
+        }
+        // The second press at one place is no corner of its own.
+        if !near(line.last()) {
+            let (at, camera, aspect) = (self.relative(at), self.camera, self.aspect());
+            self.sketch.as_mut()?.corner(&camera, aspect, at);
+        }
+        None
     }
 
     fn push(&mut self, push: Push, about: Option<V3>) {
@@ -414,7 +476,7 @@ impl View {
             self.hold(false);
         }
         self.tool = tool;
-        self.outline.clear();
+        self.sketch = None;
         (self.painting, self.over) = (None, None);
         if tool != Some(Tool::Measure) {
             self.ends.clear();
@@ -472,7 +534,7 @@ impl View {
             && a.level.iter().zip(&b.level).any(|(a, b)| (a - b).abs() > 1e-6)
         {
             self.ends.clear();
-            self.outline.clear();
+            self.sketch = None;
         }
         if self.tool == Some(Tool::Match) {
             self.drop_press();
@@ -546,11 +608,15 @@ impl View {
     /// What the pointer and the keys do to the view this time, unless something else lies under
     /// the pointer. Gives an outline once it is drawn.
     pub fn handle(&mut self, response: &Response, rect: Rect, scene: &Scene, covered: bool) -> Option<Outline> {
+        self.react(response, rect, &|v, at| v.pick(at, scene), covered)
+    }
+
+    fn react(&mut self, response: &Response, rect: Rect, pick: &dyn Fn(&Self, Pos2) -> Option<V3>, covered: bool) -> Option<Outline> {
         self.rect = rect;
         let ctx = &response.ctx;
         let now = ctx.input(|i| i.time);
         let mut done = None;
-        let (pointer, shift, command) = ctx.input(|i| (i.pointer.clone(), i.modifiers.shift, i.modifiers.command));
+        let (pointer, shift, command, alt) = ctx.input(|i| (i.pointer.clone(), i.modifiers.shift, i.modifiers.command, i.modifiers.alt));
         // Also where it was pressed when it has left the window since.
         let at = pointer.interact_pos().unwrap_or(rect.center());
         let over = response.contains_pointer() && !covered;
@@ -559,15 +625,24 @@ impl View {
         if pointer.delta() != egui::Vec2::ZERO {
             self.anchor = None;
         }
-        if over && self.grip.is_none() && self.outline.is_empty() && self.painting.is_none() && let Some(button) = buttons.into_iter().find(|b| pointer.button_pressed(*b)) {
+        if over && self.grip.is_none() && !self.drawing() && self.painting.is_none() && let Some(button) = buttons.into_iter().find(|b| pointer.button_pressed(*b)) {
             self.taken(now);
             let at = pointer.press_origin().unwrap_or(at);
-            self.away = command;
-            let plain = button == PointerButton::Primary && !shift;
+            // Turning the view between two corners does not change what the outline is for.
+            if self.stage() != Some(Stage::Open) {
+                self.away = command;
+            }
+            // With Alt the left button turns, whatever is in hand.
+            let plain = button == PointerButton::Primary && !shift && !alt;
+            let draws = matches!(self.tool, Some(Tool::Cut | Tool::Lasso));
+            if draws {
+                // Enter and Esc are for the outline, not for the button pressed before.
+                ctx.memory_mut(|m| if let Some(id) = m.focused() { m.surrender_focus(id) });
+            }
             // A place counts only for the model it was pressed on.
-            let touch = |v: &Self| v.pick(at, scene).filter(|_| v.tool != Some(Tool::Match) || !v.undrawn);
-            if matches!(self.tool, Some(Tool::Cut | Tool::Lasso)) && plain {
-                self.outline = vec![at];
+            let touch = |v: &Self| pick(v, at).filter(|_| v.tool != Some(Tool::Match) || !v.undrawn);
+            if draws && plain && self.shape != Shape::Polygon {
+                self.begin(at, pick(self, at));
             } else if self.tool == Some(Tool::Brush) && plain && let Some(first) = touch(self) {
                 // Beside the mesh there is nothing to paint on, and a drag turns the view.
                 (self.painting, self.begins) = (Some(at), true);
@@ -578,19 +653,20 @@ impl View {
                 self.grip = Some(Grip { button, from: at, last: at, touched, point, pan: button == PointerButton::Middle || shift, far: false });
             }
         }
-        if !self.outline.is_empty() {
-            if self.outline.last().is_some_and(|last| last.distance(at) > 0.5) {
-                self.outline.push(at);
+        if self.drawing() {
+            let (at, camera, aspect) = (self.relative(at), self.camera, self.aspect());
+            if let Some(s) = &mut self.sketch {
+                s.follow(&camera, aspect, at);
             }
             if !pointer.primary_down() {
-                done = self.finish_outline();
+                done = self.close();
             }
         }
         if let Some(from) = self.painting {
             // A fast pointer makes wide steps.
             let steps = (from.distance(at) / 8.0).ceil().min(12.0) as usize;
             for k in 1..=steps {
-                let point = self.pick(from + (at - from) * (k as f32 / steps as f32), scene);
+                let point = pick(self, from + (at - from) * (k as f32 / steps as f32));
                 self.painted.push(point);
             }
             self.painting = pointer.primary_down().then_some(at);
@@ -601,7 +677,7 @@ impl View {
             } else if let Some(last) = self.painted.last() {
                 self.over = *last;
             } else if pointer.delta() != egui::Vec2::ZERO {
-                self.over = self.pick(at, scene);
+                self.over = pick(self, at);
             }
         }
         if let Some(mut grip) = self.grip.take() {
@@ -629,6 +705,8 @@ impl View {
                     }
                     self.ends.push(point);
                 }
+            } else if matches!(self.tool, Some(Tool::Cut | Tool::Lasso)) && self.shape == Shape::Polygon && !grip.pan && !alt && grip.button == PointerButton::Primary && !grip.far {
+                done = self.corner(at, now, grip.touched);
             }
         }
         if over {
@@ -645,7 +723,7 @@ impl View {
             });
             if lines != 0.0 && self.grip.is_none() {
                 self.taken(now);
-                let anchor = self.anchor.or_else(|| self.pick(at, scene)).unwrap_or_else(|| self.camera.along(self.relative(at), self.camera.distance, self.aspect()));
+                let anchor = self.anchor.or_else(|| pick(self, at)).unwrap_or_else(|| self.camera.along(self.relative(at), self.camera.distance, self.aspect()));
                 self.anchor = Some(anchor);
                 self.camera.zoom(1.12f64.powf(-self.wheel * f64::from(lines).clamp(-5.0, 5.0)), anchor);
                 self.dirty = true;
@@ -654,14 +732,30 @@ impl View {
                 self.home(now);
             }
         }
-        self.keys(ctx, now);
-        done
+        done.or(self.keys(ctx, now))
     }
 
-    fn keys(&mut self, ctx: &egui::Context, now: f64) {
+    fn keys(&mut self, ctx: &egui::Context, now: f64) -> Option<Outline> {
         // A field being typed in keeps its keys.
         if ctx.egui_wants_keyboard_input() {
-            return;
+            return None;
+        }
+        // Taken, so that they do nothing else beside.
+        let taken = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        if let Some(stage) = self.stage() {
+            if taken(Key::Escape) {
+                self.sketch = None;
+            } else if stage != Stage::Held && taken(Key::Enter) {
+                if stage == Stage::Closed {
+                    return self.take_outline();
+                }
+                // With too few corners it waits for more.
+                if self.sketch.as_ref().is_some_and(|s| s.outline().is_some()) {
+                    return self.close();
+                }
+            } else if stage == Stage::Open && taken(Key::Backspace) {
+                self.sketch.take_if(|s| !s.step_back());
+            }
         }
         let pressed = |key| ctx.input(|i| i.key_pressed(key));
         if pressed(Key::Home) {
@@ -680,13 +774,7 @@ impl View {
         if pressed(Key::Escape) && self.tool.is_some_and(|t| t != Tool::Match && !t.chooses()) {
             self.pick_up(None);
         }
-    }
-
-    /// Few enough points for the program, in the picture's own measure.
-    fn finish_outline(&mut self) -> Option<Outline> {
-        let drawn = std::mem::take(&mut self.outline);
-        let points: Vec<_> = drawn.iter().step_by(drawn.len().div_ceil(300).max(1)).flat_map(|p| self.relative(*p)).collect();
-        (points.len() > 10).then(|| Outline { view: self.camera.view(self.aspect()), points })
+        None
     }
 
     /// Moves the camera along and draws if anything changed. Whether there is more to come.
@@ -766,15 +854,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_outline_is_thinned_and_a_press_is_none() {
-        let mut v = View::new();
-        v.rect = Rect::from_min_size(pos2(100.0, 50.0), egui::vec2(800.0, 400.0));
-        v.outline = (0..1000).map(|i| pos2(100.0 + i as f32 * 0.8, 50.0)).collect();
-        let outline = v.finish_outline().unwrap();
-        assert!(outline.points.len() / 2 <= 300 && v.outline.is_empty());
-        assert_eq!(outline.points[..2], [-1.0, 1.0]);
-        v.outline = vec![pos2(1.0, 1.0); 5];
-        assert!(v.finish_outline().is_none());
+    fn the_view_turns_with_an_outline_in_hand() {
+        use egui::{Event, Modifiers};
+        let (ctx, mut v) = (egui::Context::default(), View::new());
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 400.0));
+        let now = std::cell::Cell::new(0.0);
+        let frame = |v: &mut View, wait: f64, events: Vec<Event>| {
+            now.set(now.get() + wait);
+            let mut done = None;
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now.get()), events, ..Default::default() }, |ui| {
+                let response = ui.interact(screen, egui::Id::unique("space"), egui::Sense::click_and_drag());
+                done = v.react(&response, screen, &|_, _| None, false);
+            });
+            done
+        };
+        let button = |at: (f32, f32), button, pressed| Event::PointerButton { pos: at.into(), button, pressed, modifiers: Modifiers::NONE };
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let drag = |v: &mut View, which, from: (f32, f32), to: (f32, f32)| {
+            frame(v, 1.0, vec![Event::PointerMoved(from.into())]);
+            frame(v, 0.02, vec![button(from, which, true)]);
+            frame(v, 0.02, vec![Event::PointerMoved(to.into())]);
+            frame(v, 0.02, vec![button(to, which, false)])
+        };
+        v.pick_up(Some(Tool::Cut));
+        // Every other button moves the view, also before anything is drawn.
+        for (which, turns) in [(PointerButton::Secondary, true), (PointerButton::Middle, false)] {
+            let before = v.camera;
+            assert!(drag(&mut v, which, (300.0, 200.0), (360.0, 200.0)).is_none() && v.stage().is_none());
+            assert!((v.camera.yaw != before.yaw) == turns && v.camera != before, "{which:?}");
+        }
+        // A rectangle waits for a yes, and stays what it was while the view turns.
+        v.shape = Shape::Rectangle;
+        let before = v.camera;
+        assert!(drag(&mut v, PointerButton::Primary, (200.0, 100.0), (600.0, 300.0)).is_none());
+        assert!(v.camera == before && v.stage() == Some(Stage::Closed));
+        let line = v.outline(None).unwrap().0;
+        assert!(line.len() == 4 && line[2].distance(pos2(600.0, 300.0)) < 0.01);
+        drag(&mut v, PointerButton::Secondary, (300.0, 200.0), (400.0, 200.0));
+        assert!(v.camera != before && v.stage() == Some(Stage::Closed) && v.outline(None).unwrap().0[2].distance(line[2]) > 5.0);
+        let cut = frame(&mut v, 0.1, vec![key(Key::Enter)]).unwrap();
+        assert!(cut.view == before.view(v.aspect()) && v.stage().is_none() && v.tool == Some(Tool::Cut));
+        // Corners by presses; a drag with the same button turns between them.
+        v.shape = Shape::Polygon;
+        let left = PointerButton::Primary;
+        for at in [(200.0, 100.0), (500.0, 100.0)] {
+            drag(&mut v, left, at, at);
+        }
+        let before = v.camera;
+        drag(&mut v, left, (300.0, 200.0), (340.0, 200.0));
+        assert!(v.camera != before && v.outline(None).unwrap().0.len() == 2);
+        drag(&mut v, left, (450.0, 300.0), (450.0, 300.0));
+        assert!(v.outline(None).unwrap().0[2].distance(pos2(450.0, 300.0)) < 0.01);
+        for _ in 0..2 {
+            frame(&mut v, 0.05, vec![button((250.0, 310.0), left, true)]);
+            frame(&mut v, 0.05, vec![button((250.0, 310.0), left, false)]);
+        }
+        assert!(v.stage() == Some(Stage::Closed) && v.outline(None).unwrap().0.len() == 4);
+        // Esc drops the outline first, and then the tool.
+        frame(&mut v, 0.1, vec![key(Key::Escape)]);
+        assert!(v.stage().is_none() && v.tool == Some(Tool::Cut));
+        frame(&mut v, 0.1, vec![key(Key::Escape)]);
+        assert!(v.tool.is_none());
+        // What is chosen with it can be changed, so that does not wait.
+        v.pick_up(Some(Tool::Lasso));
+        v.shape = Shape::Circle;
+        assert!(drag(&mut v, left, (400.0, 200.0), (450.0, 200.0)).is_some());
     }
 
     #[test]

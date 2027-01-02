@@ -505,12 +505,13 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.place",
         label: "Put a scan in place",
-        doc: "Finds where a scan lies in its project, by tags, stickers or shape, so that it is shown there together with the others. Nothing in the scans changes. Without to it is tried against all that are in place already, or the open one. When it is not sure, scan.adding in state.read says why, and the window asks the person; or give to with place or points, which scan.fit helps to find. Then state.wait for ready.",
+        doc: "Finds where a scan lies in its project, by tags, stickers or shape, so that it is shown there together with the others. Nothing in the scans changes. Without to it is tried against all that are in place already, or the open one. Then state.wait for ready. When it is sure, message in state.read and place.say in project.list say by what it was found and how well it fits. When it is not, scan.adding in state.read says why and gives the ways it may lie, and the window asks the person; or give to with place or points, which scan.fit helps to find.",
         mark: Mark::Changes,
         takes: || {
             object(
                 json!({
                     "name": typed("string", "As scan.list gives it, in a project"), "to": typed("string", "Another scan of the same project"),
+                    "way": choice(&["tags", "stickers", "surfaces"], "Look for it only by the numbered tags, the plain stickers or the surfaces. Without it the surest of them counts"),
                     "place": numbers(16, "One of the ways scan.fit gives with to as its name and this scan as its other"),
                     "points": list(numbers(6, "x, y, z in the model of to as it stands, and x, y, z of the same place in this one"), 3, 20, "Places that are on both, instead of place"),
                 }),
@@ -733,7 +734,7 @@ pub const COMMANDS: &[Command] = &[
         label: "Save for EXStar",
         doc: "Saves the scan with all its frames as a new EXStar project, which EXStar can open and make its own model of. Never replaces anything. Cuts are not taken along. Switches the lights off. Then state.wait for ready; the message in the state names the file, or says what went wrong.",
         mark: Mark::Files,
-        takes: || object(json!({ "path": typed("string", "Full path of a new folder on a drive of this computer; the folder it goes into must exist, and must not be one of EXStar's"), "whole_project": typed("boolean", "Saves all scans of the open project that were put in place, as one EXStar project in which they lie together. The message names those that were left out") }), &["path"]),
+        takes: || object(json!({ "path": typed("string", "Full path of a new folder on a drive of this computer; the folder it goes into must exist, and must not hold an EXStar scan"), "whole_project": typed("boolean", "Saves all scans of the open project that were put in place, as one EXStar project in which they lie together. The message names those that were left out") }), &["path"]),
         gives: queued,
         run: Run::Quick(|s, _, p| {
             if s.desk.store.is_none() {
@@ -1465,7 +1466,7 @@ pub const COMMANDS: &[Command] = &[
         takes: || {
             object(
                 json!({
-                    "file": typed("string", "Full path on a drive of this computer, ending in stl, obj, ply or 3mf. STEP has to be saved as one of these first"),
+                    "file": typed("string", "Full path on a drive of this computer, ending in stl, obj, ply or 3mf. With SolidCraft installed also step, stp, or a design of it: sc, solidcraft. These are always in mm, whatever unit says"),
                     "unit": choice(&UNITS.map(|u| u.0), "What one unit in the file is. Left out it is mm, or what a 3MF says itself; it is never guessed"),
                     "within_mm": tolerance(),
                 }),
@@ -1753,7 +1754,7 @@ fn state_schema() -> Value {
             "job": { "type": ["object", "null"], "description": "Work on the saved scan, and the share done" },
             "saved": { "type": ["object", "null"], "description": "Name and size on disk" },
             "make": { "type": ["object", "null"], "description": "What the window offers for the next mesh: the settings of the last one, or the usual ones. Null where none can be made" },
-            "adding": { "type": ["object", "null"], "description": "Another scan is being added in the window, which asks the person how the two fit. Null otherwise" },
+            "adding": { "type": ["object", "null"], "description": "The window asks how two scans fit. putting: about a place in the project, otherwise about adding a scan to the open one. Null when nothing is asked" },
             "mesh": { "type": ["object", "null"], "description": "The mesh last made: whether it is current and shown, and how far the scanned points are from it" },
             "edit": { "type": ["object", "null"], "description": "What is chosen on the mesh, and how many edits of it hold and were taken back; long: an edit that takes a while, and the share done. Null while there is no current mesh" },
             "inspect": { "type": ["object", "null"], "description": "The shapes fitted to the scan and the dimensions between them, as shape.list gives them; current: false when the scan has changed since, until shape.list measures them again. Null while there are none" },
@@ -1807,7 +1808,7 @@ fn settled(s: &State) -> Result<(), Refusal> {
 /// What is done to the model would not show while another scan is drawn with it, and would
 /// come too late for the one that is made of both.
 fn alone(s: &State) -> Result<(), Refusal> {
-    if s.joining.pairing() { no(Kind::Conflict, "Another scan is being added to this one. Finish or stop that first", "scan.cancel leaves this scan as it is") } else { Ok(()) }
+    if s.joining.pairing() { no(Kind::Conflict, "Two scans are being fitted to each other. Finish or stop that first", "scan.cancel leaves this scan as it is") } else { Ok(()) }
 }
 
 /// Opens a workspace. The lights are on in the one for scanning only.
@@ -3034,7 +3035,7 @@ mod tests {
             ("scan.rename", json!({ "name": "Bike/two", "title": "Left side" }), vec![json!({ "name": "two" }), json!({ "name": "two", "title": "x".repeat(101) })]),
             ("scan.show", json!({ "name": "Bike/two", "show": false }), vec![json!({ "name": "Bike/two" }), json!({ "name": "Bike/two", "show": 1 })]),
             ("scan.unplace", json!({ "name": "Bike/two" }), vec![json!({}), json!({ "name": 1 })]),
-            ("scan.place", json!({ "name": "Bike/two" }), vec![json!({}), json!({ "name": 1 }), json!({ "name": "Bike/two", "place": [1] })]),
+            ("scan.place", json!({ "name": "Bike/two" }), vec![json!({}), json!({ "name": 1 }), json!({ "name": "Bike/two", "place": [1] }), json!({ "name": "Bike/two", "way": "shape" })]),
             ("project.list", json!({}), vec![json!({ "x": 1 })]),
             ("scan.delete", json!({ "name": "Bike/two", "bytes": 8 }), vec![json!({}), json!({ "name": "two" }), json!({ "name": "two", "bytes": 8, "x": 1 })]),
             ("project.open", json!({ "project": "Bike" }), vec![json!({}), json!({ "project": 1 })]),
@@ -3290,6 +3291,8 @@ mod tests {
         }
         assert!(opened(&rig).is_none() && rig.shared.lock().joining.baking.is_none());
         assert!(["one", "other"].iter().all(|n| std::fs::read_dir(scans.join(n)).unwrap().count() == 1), "the originals stay as they were");
+        let both = json!({ "name": "Bike/one", "to": "Bike/other", "way": "tags", "points": [[0, 0, 0, 0, 0, 0], [9, 0, 0, 9, 0, 0], [0, 9, 0, 0, 9, 0]] });
+        assert_eq!(run("scan.place", both).unwrap_err().kind, Kind::Bad, "either a way or places");
         for id in ["scan.place", "scan.unplace"] {
             assert_eq!(run(id, json!({ "name": "one" })).unwrap_err().kind, Kind::Conflict, "{id} for one in no project");
         }
@@ -3665,7 +3668,8 @@ mod tests {
         assert!(ask("exstar.show", &theirs).why.contains("no EXStar project"));
         assert!(ask("exstar.open", &rig.folder.join("scans/one/frames.bin")).why.contains("not an EXStar project"));
         assert_eq!(ask("exstar.save", &rig.folder.join("scans")).kind, Kind::Conflict);
-        assert!(ask("exstar.save", &theirs.join("new")).why.contains("keeps its own projects"));
+        // Beside EXStar's own projects is fine.
+        find("exstar.save").unwrap().accept(&rig.folder.join("scans"), &json!({ "path": theirs.join("new") }), false).unwrap();
         assert_eq!(ask("exstar.save", &rig.folder.join("no/new")).kind, Kind::Missing);
         let new = rig.folder.join("new");
         let store = rig.shared.lock().desk.store.take();

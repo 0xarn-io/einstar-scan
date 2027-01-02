@@ -25,7 +25,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.copy` | files | Copies a saved scan under a new name |
 | `scan.rename` | changes | Gives a scan a title for people; its name here stays |
 | `scan.show` | changes | Shows another scan of the project beside the open one, or hides it |
-| `scan.place` | changes | Finds where a scan lies in its project; `to`, and `place` or `points`, when it is not sure; then wait for ready |
+| `scan.place` | changes | Finds where a scan lies in its project; `way` looks only by `tags`, `stickers` or `surfaces`; `to`, and `place` or `points`, when it is not sure; then wait for ready |
 | `scan.unplace` | changes | Forgets that place |
 | `scan.import` | files | Copies a scan into the open project or another one; the original stays as it is |
 | `scan.delete` | overwrites | Puts a scan into the Recycle Bin; `bytes` as `scan.list` gives them |
@@ -94,7 +94,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.picture` | reads | The model from any side (tool `screenshot`) |
 | `model.export` | files | Saves PLY, STL, OBJ, ASC, GLB or 3MF; the mesh if there is a current one. STL and 3MF need one, or the model shown as a surface. `photos` puts the colour photos on GLB and OBJ. Needs a confirmation only to replace a file |
 | `model.to_solidcraft` | files | Saves the mesh (STL) or else the points (PLY) into `exports` and opens it in SolidCraft, the CAD program, as a new design on the person's screen; refused if it is not installed |
-| `compare.open` *b* | changes | Lays a model of how the thing should be (STL, OBJ, PLY, 3MF) on the scan and measures how far off the scan is; then wait for ready |
+| `compare.open` *b* | changes | Lays a model of how the thing should be (STL, OBJ, PLY, 3MF; STEP and SolidCraft designs if SolidCraft is installed) on the scan and measures how far off the scan is; then wait for ready |
 | `compare.place` *b* | changes | Says how it lies when that is not sure: a `way`, or three `points` or more that are on both; then wait for ready |
 | `compare.look` *b* | changes | What the window shows of it: distances, a way, the scan or the reference alone, or nothing |
 | `compare.result` | reads | The numbers, once it is sure; `within_mm` is the tolerance |
@@ -119,7 +119,7 @@ Good to know:
 - `scan.open`, `scan.refine` and `scan.back` only begin the work. Until it is done, more work of
   this kind and exports are refused, and while opening also settings. `scan.new` and `scan.cancel` stop it. Failures of the work itself show as `message` in the state.
 - `exstar.save` needs a scanner that was connected at the start, for its cameras. Its result is the `message`
-  in the state. It never replaces anything and never writes into a folder called EXStar.
+  in the state. It never replaces anything and never writes into a folder that holds an EXStar scan.
 - A model from `exstar.show` has no frames: cutting, holes, table and refining need `exstar.open`.
 - `scan.join` makes nothing when it is not sure how the two fit. Then `scan.fit` says why. If it gives several
   ways, show them to the person and pass the `place` of the right one. Do not take the first just because it is
@@ -128,7 +128,8 @@ Good to know:
   no numbers and `why` says what is wrong. If there are several `ways`, show them to the person (`compare.look` with
   `at: "way"`, or `screenshot` with `show: "distance"`) and pass the right one. Do not take the first just because
   it is first. Never try units until one fits: ask in which unit the file was saved.
-- While the person is adding a scan in the window, `adding` under `scan` in `state.read` is not null, and what would
+- `adding` under `scan` in the state is there while the window asks how two scans fit. With `putting: true` it is about a
+  place in the project, which your own `scan.place` may have begun; otherwise the person is adding a scan. What would
   change the open scan is refused. Let them finish. `scan.cancel` ends it, if they ask for that.
 - Opening a scan brings its own detail, range, cuts and holes. Change settings after it is ready.
 - `mesh.*` works on the mesh that `model.mesh` made, and shows it. Edits never change the scan. Making the mesh anew

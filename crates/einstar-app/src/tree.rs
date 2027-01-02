@@ -89,6 +89,9 @@ fn waits(status: &Status, working: bool) -> Option<&'static str> {
 /// How a scan was put in place, in a few words.
 fn place(v: &Value) -> Option<String> {
     let apart = v["apart_mm"].as_f64().unwrap_or(0.0);
+    if let Some(say) = v["say"].as_str() {
+        return Some(say.into());
+    }
     Some(match v["how"].as_str()? {
         "first" => "The others are put in place against it".into(),
         "exstar" => "In place as in EXStar".into(),
@@ -498,7 +501,12 @@ impl Tree {
                 let (title, here) = (scan.title(), open == Some(scan.name.as_str()));
                 let menu = || {
                     let label = if scan.copy_of.is_some() { "Remove from project\u{2026}" } else { "Delete scan\u{2026}" };
-                    let lies = if scan.place.is_some() { entry("unplace", "Take out of its place", "") } else { entry("place", "Put in place", "").on_if(rests && project.scans.len() > 1) };
+                    let lies = if scan.place.is_some() {
+                        entry("unplace", "Take out of its place", "")
+                    } else {
+                        let ways = vec![entry("place", "The surest way", ""), entry("place tags", "By numbered tags", ""), entry("place stickers", "By plain stickers", ""), entry("place surfaces", "By the surfaces", "")];
+                        Item::submenu("ways", "Put in place", "", ways).on_if(rests && project.scans.len() > 1)
+                    };
                     vec![entry("open", "Open", "").on_if(rests && !here), lies, Item::action("rename", "Rename", ""), Item::sep(), Item { danger: true, ..entry("delete", label, "delete") }]
                 };
                 let lies = match &scan.place {
@@ -570,6 +578,7 @@ impl Tree {
                 ("delete project", _) => self.asking = project.cloned().map(Ask::DeleteProject),
                 ("open", Some(s)) => self.run(ctx, vec![("scan.open", json!({ "name": s.name }))]),
                 ("place", Some(s)) => self.run(ctx, vec![("scan.place", json!({ "name": s.name }))]),
+                (way @ ("place tags" | "place stickers" | "place surfaces"), Some(s)) => self.run(ctx, vec![("scan.place", json!({ "name": s.name, "way": &way[6..] }))]),
                 ("unplace", Some(s)) => self.run(ctx, vec![("scan.unplace", json!({ "name": s.name }))]),
                 ("delete", Some(s)) => self.asking = Some(Ask::Delete(s.clone())),
                 _ => {}

@@ -115,6 +115,7 @@ mod board;
 mod bin;
 mod both;
 mod brush;
+mod cad;
 mod calibrate;
 mod calibration;
 mod chat;

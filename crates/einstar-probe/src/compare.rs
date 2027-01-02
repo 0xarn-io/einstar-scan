@@ -387,7 +387,7 @@ impl Comparing {
         if !progress("Reading the reference", 0.0) {
             return Err(STOPPED.into());
         }
-        let reference = reference::read(file, unit)?;
+        let reference = reference::read(file, unit, progress)?;
         if !progress("Finding how the reference lies", 0.0) {
             return Err(STOPPED.into());
         }

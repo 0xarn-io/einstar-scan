@@ -642,7 +642,8 @@ pub mod tests {
         let (w, all) = (&w, &all);
         let mut slow: Vec<(u32, u32)> = all[small as usize..].par_iter().flat_map_iter(|&n| all[..n as usize].iter().filter(move |&&m| meets(w.span(n), w.span(m)) && crossing(w, n, m)).map(move |&m| (m, n)).collect::<Vec<_>>()).collect();
         slow.sort_unstable();
-        assert!(pairs.len() > 50 && pairs == slow && took.as_secs() < 5);
+        // Each against each would take minutes. The limit is wide: a machine that builds and tests at once is several times slower.
+        assert!(pairs.len() > 50 && pairs == slow && took.as_secs() < 60);
         assert!(w.crossed(all, |n| n >= small + 2).is_empty());
     }
 

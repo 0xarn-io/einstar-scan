@@ -109,6 +109,8 @@ pub fn panel(ui: &mut Ui, adding: &Adding, places: &Places, shown: bool) -> Opti
         ui_kit::value_row(ui, "Overlap", &way.overlap.map_or("–".into(), |v| format!("{:.0} %", v * 100.0))).backing_on_hover_text("So much of the smaller scan lies on the other");
         ui_kit::value_row(ui, "Apart", &way.apart.map_or("–".into(), |v| format!("{v:.2} mm"))).backing_on_hover_text("How far the two are from each other where they lie on each other");
     }
+    // Without the project it is in.
+    let day = |name: &str| day(name.rsplit('/').next().unwrap_or(name));
     ui_kit::status_line(ui, &format!("Grey is {}, blue is {}.", if adding.putting { day(&adding.first) } else { "this scan".into() }, day(&adding.other)), StatusTone::Dim);
     ui.add_space(t.space_6);
     if button(ui, "right way", "This one is right", shown && !adding.ways.is_empty(), ui_kit::Button::Primary) {

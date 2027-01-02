@@ -1,13 +1,15 @@
 //! Reads a model of how something should be from a file of another program: STL, OBJ, PLY or
-//! 3MF. Only its surface counts.
+//! 3MF, and with SolidCraft installed also its designs and STEP. Only its surface counts.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
+use crate::cad;
 use crate::calibration::Vec3;
 use crate::finish::minus;
 use crate::planes::{cross, normalize};
+use crate::refine::Progress;
 use crate::thing::Spot;
 use crate::track::dot;
 
@@ -20,6 +22,9 @@ pub struct Reference {
     pub closed: bool,
     /// How long a unit of its file was taken to be, in mm.
     pub unit: f64,
+    /// What its faces were designed as. Empty for files that hold only triangles.
+    #[allow(dead_code)] // Until fitted shapes are checked against them.
+    pub faces: Vec<cad::Face>,
 }
 
 /// How long a unit is, in mm.
@@ -27,7 +32,7 @@ pub const UNITS: [(&str, f64); 4] = [("mm", 1.0), ("cm", 10.0), ("m", 1000.0), (
 
 /// A larger file, or what is packed in it, would take too much memory. An STL of this size has
 /// 10 million triangles.
-const LARGEST: u64 = 1 << 29;
+pub const LARGEST: u64 = 1 << 29;
 /// More points or triangles than this would, too, however small the file is.
 const MOST_POINTS: usize = 40_000_000;
 const MOST_TRIANGLES: usize = 20_000_000;
@@ -43,8 +48,9 @@ pub fn readable(file: &Path) -> Result<String, String> {
     let kind = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     match kind.as_str() {
         "stl" | "obj" | "ply" | "3mf" => {}
-        "step" | "stp" | "iges" | "igs" => return Err("STEP and IGES cannot be read. Save the part as STL or 3MF in your CAD program, with a deviation of 0.01 mm".into()),
-        _ => return Err("A reference has to be an STL, OBJ, PLY or 3MF file".into()),
+        k if cad::KINDS.contains(&k) => _ = cad::reader(k)?,
+        "iges" | "igs" => return Err("IGES cannot be read. Save the part as STL or 3MF in your CAD program, with a deviation of 0.01 mm".into()),
+        _ => return Err("A reference has to be an STL, OBJ, PLY or 3MF file, or with SolidCraft installed a STEP file or a design of it".into()),
     }
     let size = std::fs::metadata(file).map_err(|e| format!("The file cannot be opened: {e}"))?.len();
     if size > LARGEST {
@@ -54,9 +60,13 @@ pub fn readable(file: &Path) -> Result<String, String> {
 }
 
 /// Reads a file. `unit` is the length of its unit in mm; without it 3MF says it itself, and
-/// the others count as mm.
-pub fn read(file: &Path, unit: Option<f64>) -> Result<Reference, String> {
+/// the others count as mm. A design always does.
+pub fn read(file: &Path, unit: Option<f64>, progress: Progress) -> Result<Reference, String> {
     let kind = readable(file)?;
+    if cad::KINDS.contains(&kind.as_str()) {
+        let design = cad::read(file, &kind, progress)?;
+        return Ok(Reference { faces: design.faces, ..Reference::new(design.points, design.triangles, 1.0)? });
+    }
     let data = std::fs::read(file).map_err(|e| format!("The file cannot be read: {e}"))?;
     let (points, triangles, own) = match kind.as_str() {
         "stl" => stl(&data).map(|(p, t)| (p, t, 1.0)),
@@ -107,7 +117,7 @@ impl Reference {
         if out.is_empty() {
             return Err("There is no surface in the file, only points or nothing at all".into());
         }
-        let mut made = Reference { points: kept, triangles: out, closed: false, unit };
+        let mut made = Reference { points: kept, triangles: out, closed: false, unit, faces: Vec::new() };
         let mut edges: Vec<(u32, u32, bool)> = made.triangles.iter().flat_map(|&[a, b, c]| [(a, b), (b, c), (c, a)]).map(|(a, b)| (a.min(b), a.max(b), a < b)).collect();
         edges.sort_unstable();
         let lone: usize = edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).map(|same| same.len().abs_diff(2 * same.iter().filter(|e| e.2).count())).sum();
@@ -650,7 +660,7 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let file = std::env::temp_dir().join(format!("einstar-reference-{}-{}.{kind}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         std::fs::write(&file, data).unwrap();
-        let r = read(&file, unit);
+        let r = read(&file, unit, &mut |_, _| true);
         std::fs::remove_file(&file).unwrap();
         r
     }

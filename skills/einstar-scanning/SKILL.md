@@ -111,9 +111,21 @@ scan of both, without the table, and keeps the two. If the `message` says that i
 Scans of one thing or one job belong in a project: `project.new {"title": ...}` before the first scan; new scans made
 while it is open, and scans imported into it, go into it. `project.list` shows all. Scans are then named `project/scan`;
 take the names from `project.list` or `scan.list` and do not put them together yourself. `scan.rename` changes only the
-title people see. To see several scans of a project as one thing, `scan.place {"name": ...}` finds where one lies on the
-others, and `wait {"for": "ready"}`. It changes nothing in the scans. Neighbours need something in common: a part of the
-object, or stickers or tags that stay on it. If the `message` says that it was not sure, see `scan.fit`.
+title people see.
+
+To see several scans of a project as one thing, put them in place:
+1. `scan.place {"name": ...}`, then `wait {"for": "ready"}`. It looks for where the scan lies on those in place already and
+   changes nothing in the scans. They need something in common: a part of the object, or stickers or tags that stay on it.
+2. If `message` says by what it was found, it is done. Pass on how well it fits: a place can be sure and still fit only
+   roughly. `place.say` in `project.list` keeps the sentence.
+3. If `adding` under `scan` in the state is there with `putting: true`, it is not sure, and `why` says what is wrong. The
+   window shows the ways; ask the person to choose there. If nobody has it open, `scan.cancel`, then take the right `place` from
+   `scan.fit`, or three `points` or more that are on both, and give it with `to`. Do not take the first just because it is first.
+4. Any other `message` says why it did not work. After "no common tags" and the like, try without `way`. Give `way` only when
+   the person knows better, for example `"tags"` on an object that looks the same all round.
+
+`scan.unplace` takes a scan out of its place. Pictures, measures, meshes and files are still of the open scan alone: for one
+model of two scans use `scan.join`, which takes the place they already have.
 
 ## Finish a scan
 
@@ -157,7 +169,8 @@ object, or stickers or tags that stay on it. If the `message` says that it was n
 To tell how far a part is from how it should be, as a file from a CAD program or the scan of a good part.
 1. Clean up first, as above: what is not the part must be cut away. A mesh is not needed.
 2. `compare.open {"file": "C:/.../part.stl"}`, then `wait {"for": "ready"}`. STL does not say its unit; without
-   `unit` it counts as mm. STEP has to be saved as STL or 3MF first.
+   `unit` it counts as mm. STEP and SolidCraft designs need SolidCraft on that computer; without it, have them
+   saved as STL or 3MF.
 3. Read `compare` under `scan` in the state. If `sure` is false, `why` says what is missing: see
    `references/commands.md`. There are no numbers until it is settled.
 4. Look at it from two sides: `screenshot` with `show: "distance"`. Grey is right, red is outside the reference,

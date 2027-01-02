@@ -487,6 +487,9 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
             if sent["version"].is_u64() {
                 params["version"] = sent["version"].clone();
             }
+            if !sent["keep"].is_null() {
+                params["keep"] = sent["keep"].clone();
+            }
             ("model.cut", params)
         }
         // With what the command takes as JSON.
@@ -700,7 +703,8 @@ mod tests {
             ("/holes", "small", "", "204"),
             ("/cut", "", "{}", "400"),
             ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,\"x\",1]}}"), "400"),
-            ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,1,1]}}"), "204"),
+            ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,1,1],\"keep\":1}}"), "400"),
+            ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,1,1],\"keep\":false}}"), "204"),
             // Drawn on a model that has been turned since.
             ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,1,1],\"version\":4}}"), "409"),
             ("/open", "..%2Fsecret", "", "404"),

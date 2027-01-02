@@ -1,5 +1,21 @@
 # Changes
 
+## 0.6.6 (2 January 2027)
+
+- Cut has more shapes: lasso, rectangle, circle, and polygon by pressing its corners. They stand over the 3D view while
+  the tool is in hand, and the mesh's Draw Around has them too.
+- A cut waits until you press Enter or Cut, so you can look at it from other sides first. The outline stays on the model
+  while the view turns; Esc drops it. Keep Inside cuts away all that is outside of the outline.
+- The view turns while you cut: by dragging with the right button, with the left one between the corners of a polygon or
+  with Alt held, and with a 3D mouse.
+- The model to compare with can be a STEP file or a SolidCraft design, if SolidCraft is installed on this computer. It
+  works on a copy, and what takes long can be stopped.
+- Save for EXStar can save anywhere, also into EXStar's own folder, beside the projects there.
+- Put in Place looks for numbered tags, plain stickers or surfaces alone, if you choose so in the menu of a scan. It says
+  by what the place was found and how well it fits; the tip of the scan's row keeps that.
+- Small scans of a project are shown together also where little memory of the graphics card is free. If one cannot be
+  shown, the window says which and why, and tries again when there is room.
+
 ## 0.6.5 (2 January 2027)
 
 - A floating panel shows its whole title and what is in it, also when that is little, and grows with it. A panel let go

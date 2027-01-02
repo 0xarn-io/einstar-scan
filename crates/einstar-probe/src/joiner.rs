@@ -965,7 +965,7 @@ impl Joiner {
             project::enter(&dir, scan);
             project::entitle(scan, title)?;
             if fresh {
-                project::lay(&dir, &folder, Some(&project::Lies { pose: *pose, how: "exstar".into(), to: None, overlap: 0.0, apart: 0.0 }))?;
+                project::lay(&dir, &folder, Some(&project::Lies { pose: *pose, how: "exstar".into(), to: None, overlap: 0.0, apart: 0.0, say: None }))?;
             }
         }
         let mut said = match made.len() {
@@ -991,7 +991,7 @@ impl Joiner {
         let (mut best, mut unsure, mut trouble): (Option<(&PathBuf, both::Placed)>, Option<Box<both::Adding>>, _) = (None, None, None);
         for first in against {
             match both::place(first, scan, told, progress) {
-                Ok(both::Laid::Sure(p)) if best.as_ref().is_none_or(|(_, b)| b.overlap < p.overlap) => best = Some((first, p)),
+                Ok(both::Laid::Sure(p)) if best.as_ref().is_none_or(|(_, b)| b.rank < p.rank) => best = Some((first, p)),
                 Ok(both::Laid::Sure(_)) => {}
                 Ok(both::Laid::Unsure(adding)) => _ = unsure.get_or_insert(adding),
                 Err(e) if e == STOPPED => return Err(e),
@@ -1023,20 +1023,14 @@ impl Joiner {
                 // The others go by this one from now on.
                 None => {
                     let stands = Notes::load(first)?.level.map(|l| l.0).unwrap_or_default();
-                    project::lay(dir, &one, Some(&project::Lies { pose: stands, how: "first".into(), to: None, overlap: 1.0, apart: 0.0 }))?;
+                    project::lay(dir, &one, Some(&project::Lies { pose: stands, how: "first".into(), to: None, overlap: 1.0, apart: 0.0, say: None }))?;
                     stands
                 }
             };
-            project::lay(dir, &name, Some(&project::Lies { pose: base.after(&placed.pose), how: placed.how.into(), to: Some(one.clone()), overlap: placed.overlap, apart: placed.apart }))?;
+            project::lay(dir, &name, Some(&project::Lies { pose: base.after(&placed.pose), how: placed.how.into(), to: Some(one.clone()), overlap: placed.overlap, apart: placed.apart, say: Some(placed.say.clone()) }))?;
         }
         let called = |d: &Path, n: &str| project::title(d).unwrap_or_else(|| n.into());
-        let by = match placed.how {
-            "tags" => "by its tags",
-            "stickers" => "by its stickers",
-            "shape" => "by its shape",
-            _ => "as you said",
-        };
-        let said = format!("Put in place against \u{201c}{}\u{201d} {by}. Where they meet they lie {:.2} mm apart", called(first, &one), placed.apart);
+        let said = format!("{}. It lies against \u{201c}{}\u{201d}", placed.say, called(first, &one));
         shared.update(|s| {
             s.joining.adding = None;
             s.listed += 1;
@@ -1866,7 +1860,7 @@ mod tests {
         let [a, b] = both::tests::two(&p, "thing");
         let was = [before(&a), before(&b)];
         let said = rig.work(Task::Put(vec![a.clone()], b.clone(), None)).unwrap();
-        assert!(said.contains("first") && said.contains("by its shape"), "{said}");
+        assert!(said.contains("first") && said.contains("by the surfaces"), "{said}");
         let lies = |p: &Path| { let all = project::places(p); ["first", "second"].map(|n| all.iter().find(|l| l.0 == n).unwrap().1.clone()) };
         let [one, two] = lies(&p);
         assert!(one.how == "first" && two.how == "shape" && two.to.as_deref() == Some("first"));
@@ -1887,7 +1881,7 @@ mod tests {
         let (way, levels) = { let s = rig.shared.lock(); let asked = s.joining.adding.as_ref().unwrap(); assert!(asked.putting && asked.ways.len() > 1); (asked.ways[0].0, asked.levels) };
         assert!(project::places(&q).is_empty());
         let said = rig.work(Task::Put(vec![a], b, Some((both::Place::At(way), levels)))).unwrap();
-        assert!(said.contains("as you said") && rig.shared.lock().joining.adding.is_none() && lies(&q)[1].how == "chosen", "{said}");
+        assert!(said.contains("as you showed") && rig.shared.lock().joining.adding.is_none() && lies(&q)[1].how == "chosen", "{said}");
         std::fs::remove_dir_all(&scans).unwrap();
     }
 
@@ -1997,7 +1991,7 @@ mod tests {
         assert!(!advised(true) && !shared.lock().joining.checking);
         shared.lock().quit = false;
         let why = crate::commands::run(&crate::commands::Env { shared, scans: &scans, off: &crate::commands::never }, "scan.advice", &json!({}), true).unwrap_err().why;
-        assert!(why.contains("being added"), "{why}");
+        assert!(why.contains("being fitted"), "{why}");
         let asking = shared.lock().joining.adding.take();
         // Nor does anyone look before being asked.
         assert!(!advised(false));
@@ -2018,7 +2012,7 @@ mod tests {
         // What is not seen now cannot be changed.
         for (path, query) in [("/uncut", ""), ("/table", "remove"), ("/refine", "")] {
             let why = send(path, query, json!({})).unwrap_err();
-            assert!(why.contains("being added"), "{path}: {why}");
+            assert!(why.contains("being fitted"), "{path}: {why}");
         }
         // Nothing is said about places that do not match once it has been left.
         let wrong = json!({ "points": [[0, 0, 0, 0, 0, 0], [50, 0, 0, 0, 20, 0], [0, 50, 0, 30, 30, 0]] });
@@ -2045,7 +2039,7 @@ mod tests {
         shared.lock().joining.finish.no_table ^= true;
         let chosen = shared.lock().joining.finish.json();
         send("/add", "brick%20over", json!({})).unwrap();
-        assert!(send("/uncut", "", json!({})).unwrap_err().contains("being added"));
+        assert!(send("/uncut", "", json!({})).unwrap_err().contains("being fitted"));
         send("/add/stop", "", json!({})).unwrap();
         assert!(some(9).is_none() && adding().is_null() && Notes::load(&scans.join("brick")).unwrap().finish == chosen && shared.lock().joining.frames == 24);
         send("/add", "brick%20over", json!({})).unwrap();

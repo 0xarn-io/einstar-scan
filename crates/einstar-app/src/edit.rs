@@ -14,7 +14,8 @@ use solidcraft_ui_kit::{self as ui_kit, BackingTooltipExt as _, Button, Segments
 use crate::camera::{add, length, V3};
 use crate::scene::{checked, watched};
 use crate::status::count;
-use crate::view::{Outline, Tool};
+use crate::sketch::Outline;
+use crate::view::Tool;
 use crate::Host;
 
 const TOOLS: [(Tool, &str); 4] = [(Tool::Brush, "Brush"), (Tool::Lasso, "Outline"), (Tool::Area, "Area"), (Tool::Piece, "Piece")];

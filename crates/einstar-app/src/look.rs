@@ -105,6 +105,11 @@ const MASTERS: &[(&str, &str)] = &[
     ("cylinder", "<path d='M14 16L50 16L50 48C50 60 14 60 14 48Z' fill='A'/><path d='M14 16C14 4 50 4 50 16C50 28 14 28 14 16Z' fill='Y'/>"),
     ("sphere", "<circle cx='32' cy='32' r='25' fill='A'/><path d='M7 32C7 44 57 44 57 32' stroke='Y' stroke-width='5'/>"),
     ("cone", "<path d='M32 4L54 46C54 60 10 60 10 46Z' fill='A'/><path d='M10 46C10 36 54 36 54 46C54 58 10 58 10 46Z' fill='Y'/>"),
+    // The other shapes one cuts with, as light as the lasso.
+    ("rectangle", "<path d='M8 14L56 14L56 50L8 50Z' $/><path d='M2 8L14 8L14 20L2 20ZM50 44L62 44L62 56L50 56Z' fill='Y'/>"),
+    ("circle", "<circle cx='32' cy='32' r='24' $/><circle cx='32' cy='32' r='6' fill='Y'/>"),
+    ("polygon", "<path d='M12 48L18 14L52 22L46 52Z' $/><path d='M6 42L18 42L18 54L6 54ZM12 8L24 8L24 20L12 20ZM46 16L58 16L58 28L46 28ZM40 46L52 46L52 58L40 58Z' fill='Y'/>"),
+    ("inside", "<path d='M6 18L6 6L18 6M46 6L58 6L58 18M58 46L58 58L46 58M18 58L6 58L6 46' $/><circle cx='32' cy='32' r='14' fill='Y'/>"),
     ("lasso", "<path d='M10 26C10 6 54 6 54 26C54 44 30 48 20 40' $/><path d='M14 36L26 42L18 58Z' fill='Y'/>"),
     ("area", "<path d='M6 40L32 24L58 40L32 56Z' fill='Y'/><path d='M6 26L32 10L58 26L32 42Z' fill='A'/>"),
     ("piece", "<path d='M6 20L26 10L40 18L40 42L22 52L6 42Z' fill='A'/><path d='M46 42L56 37L62 42L62 54L52 59L46 54Z' fill='Y'/>"),

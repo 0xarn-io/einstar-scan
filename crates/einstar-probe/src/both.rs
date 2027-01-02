@@ -14,6 +14,7 @@ use crate::markers::Ticked;
 use crate::mesh::{folded, Mesh};
 use crate::parts::{next_version, Model, ASIDE};
 use crate::planes::{cross, normalize};
+use crate::project;
 use crate::refine::{between, together, Half, Progress, STOPPED};
 use crate::same;
 use crate::scan::RANGE;
@@ -121,7 +122,7 @@ impl Adding {
         let n = self.ways.len();
         let round = |v: f64| (v * 1000.0).round() / 1000.0;
         json!({
-            "first": self.first.file_name().map(|n| n.to_string_lossy()), "other": self.second.file_name().map(|n| n.to_string_lossy()), "putting": self.putting, "why": self.why,
+            "first": project::full_name(&self.first), "other": project::full_name(&self.second), "putting": self.putting, "why": self.why,
             "step": if self.look < n { "way" } else { "points" },
             "look": if self.look < n { json!(self.look) } else { json!(["this", "other"][self.look - n]) },
             "ways": self.ways.iter().map(|w| json!({ "overlap": round(w.1), "apart_mm": round(w.2) })).collect::<Vec<_>>(),

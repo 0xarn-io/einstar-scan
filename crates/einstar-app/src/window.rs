@@ -24,6 +24,7 @@ use crate::features::{self, Features};
 use crate::follow::{follow, loader, others, News};
 use crate::measure::Measure;
 use crate::pictures::{advice, Mark, Spot};
+use crate::sketch::{self, Outline, Stage};
 use crate::scene::{grid_step, Colours, Model, Scene};
 use crate::add::{self, Places, Press as Add};
 use crate::compare::{Compare, Press as Against};
@@ -493,6 +494,10 @@ impl Window {
             // What was asked for before this window was there does not count any more.
             if !first && status.ask.count > self.status.ask.count {
                 self.view.look(&status.ask, now);
+            }
+            // Once for each: the rows in the tree look as if they were shown.
+            if let Some((name, why)) = status.scan.left_out.iter().find(|t| !self.status.scan.left_out.contains(t)) {
+                self.notice = Some((format!("\u{201c}{}\u{201d} is not shown beside the open scan. {why}", self.tree.title(name)), now + 10.0, true));
             }
             self.take_desk(news.desk);
             if let Some(chat) = news.chat {
@@ -1059,7 +1064,7 @@ impl Window {
             "save cut" if self.measure.axis().is_none() => (false, "Cut across X, Y or Z first"),
             "save cut" => when(self.measure.ready() && !self.saving, "Saves the outline as a drawing in mm (DXF), for CAD programs"),
             "show compare" => (s.compares, "How far the scan is from a model of how it should be"),
-            "compare model" => when(self.compares(), "Lays a model of how the thing should be on the scan: STL, OBJ, PLY or 3MF"),
+            "compare model" => when(self.compares(), "Lays a model of how the thing should be on the scan: STL, OBJ, PLY, 3MF, and with SolidCraft also STEP"),
             "compare colours" | "compare report" if !s.comparing.as_ref().is_some_and(|c| c.current && c.found.is_some()) => (false, "Compare the scan with a model first"),
             "compare colours" => (true, "Shows on the scan how far it is from the model. Press again to hide it"),
             "compare report" => when(!self.saving && s.job.is_none(), "Saves the numbers with two views as a page (PDF)"),
@@ -1798,7 +1803,7 @@ impl Window {
         self.saving = true;
         let (chosen, out, ctx) = (self.compare.chosen.0.clone(), self.files.0.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let ask = rfd::FileDialog::new().set_title("Choose the model of how it should be").add_filter("Models", &["stl", "obj", "ply", "3mf"]);
+            let ask = rfd::FileDialog::new().set_title("Choose the model of how it should be").add_filter("Models", &["stl", "obj", "ply", "3mf", "step", "stp", "sc", "solidcraft"]);
             if let Some(path) = ask.pick_file() {
                 let _unused = chosen.send(path);
             }
@@ -2237,13 +2242,13 @@ impl Window {
         }
     }
 
-    /// How far to hold the scanner.
-    fn gauge(&self, ui: &Ui, room: Rect) {
+    /// How far to hold the scanner. Gives the height under it, where there is room again.
+    fn gauge(&self, ui: &Ui, room: Rect) -> f32 {
         let t = Tokens::get();
         let said = self.say(&t);
         let found = self.found.filter(|_| self.status.phase == "on");
         if found.is_none() && (said.is_none() || !self.status.scan.on && self.gaps().is_none()) {
-            return;
+            return room.top();
         }
         let width = room.width().clamp(120.0, 360.0);
         // In the middle of the view, but beside what stands in its corner when it gets narrow.
@@ -2265,7 +2270,7 @@ impl Window {
             p.galley(card.center_top() + vec2(0.0, 7.0), laid, color);
             below = card.bottom() + 8.0;
         }
-        let Some((_, middle)) = found else { return };
+        let Some((_, middle)) = found else { return below };
         // Programs without a list do not look for any.
         let seen = if self.markers.is_empty() || self.calibrating { String::new() } else { self.status.in_view() };
         if !seen.is_empty() {
@@ -2274,6 +2279,7 @@ impl Window {
             let card = Rect::from_center_size(pos2(rect.center().x, below + 13.0), vec2(laid.size().x + 24.0, 26.0));
             p.rect(card, t.radius_lg, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
             p.galley(card.center() - laid.size() / 2.0, laid, color);
+            below = card.bottom() + 8.0;
         }
         p.rect(rect, t.radius_lg, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
         let text = middle.map_or("Nothing in range".to_string(), |mm| format!("{mm} mm · {}", advice(mm)));
@@ -2288,6 +2294,7 @@ impl Window {
             let mark = Rect::from_center_size(pos2(x(mm as f32), track.center().y), vec2(5.0, 17.0));
             p.rect(mark, 2.5, Color32::WHITE, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
         }
+        below
     }
 
     /// What stands in the corner of the 3D view, and what is pressed on it.
@@ -2387,10 +2394,11 @@ impl Window {
             let font = FontId::proportional(t.font_label);
             let hint = match self.view.tool {
                 _ if self.calibrating && self.desk.guide.is_some() => "Drag to turn the drawing",
-                Some(Tool::Cut) => "Draw around what should go; it is cut right through. Right-drag turns, Esc ends",
+                Some(Tool::Cut | Tool::Lasso) if self.view.shape == sketch::Shape::Polygon => "Wheel to zoom, middle-drag to move, Backspace takes a corner back",
+                Some(Tool::Cut) => "Wheel to zoom, middle-drag to move, Esc ends",
                 Some(Tool::Brush) if self.tools.brush > 0 => "Paint over the surface, it changes when you let go. Right-drag turns, wheel zooms",
                 Some(Tool::Brush) => "Paint to choose, Ctrl takes away. Right-drag turns, wheel zooms",
-                Some(Tool::Lasso) => "Draw around what you want, Ctrl takes away. Right-drag turns",
+                Some(Tool::Lasso) => "Ctrl takes away from what is chosen. Wheel to zoom, middle-drag to move",
                 Some(Tool::Area | Tool::Piece) => "Press a place to choose, Ctrl takes away. Drag still turns",
                 Some(Tool::Bridge) => "Press two places at the edge of a hole. Drag still turns",
                 Some(Tool::Match) if self.status.scan.adding.is_none() => "Press the same places on the scan and on the model. Drag still turns",
@@ -2957,9 +2965,16 @@ impl Window {
                 gap(p, middle, edge.iter().filter_map(|a| self.view.on_screen(*a)).collect());
             }
         }
-        if self.view.outline.len() > 1 {
-            p.add(Shape::closed_line(self.view.outline.clone(), beside));
-            p.add(Shape::closed_line(self.view.outline.clone(), Stroke::new(2.0, blue)));
+        let pointer = p.ctx().input(|i| i.pointer.hover_pos()).filter(|at| p.clip_rect().contains(*at));
+        if let Some((line, stage)) = self.view.outline(pointer) {
+            for stroke in [beside, Stroke::new(2.0, blue)] {
+                p.add(if stage == Stage::Open { Shape::line(line.clone(), stroke) } else { Shape::closed_line(line.clone(), stroke) });
+            }
+            if self.view.shape == sketch::Shape::Polygon {
+                for at in &line[..line.len() - usize::from(stage == Stage::Open && pointer.is_some())] {
+                    p.circle(*at, 4.0, Color32::WHITE, Stroke::new(2.0, blue));
+                }
+            }
         }
         // A lone point can hardly be seen, so each small piece has a ring around it.
         if !self.status.scan.mesh.as_ref().is_some_and(|m| m.shown) {
@@ -3127,14 +3142,96 @@ impl Window {
         } else {
             self.tools.forget();
         }
-        if let Some(cut) = outline {
-            // Of the model that the outline was drawn on; there may be a newer one already.
-            let version = self.shown_version();
-            if self.view.tool == Some(Tool::Lasso) {
-                return self.tools.round(&cut, version, self.view.away);
+        if let Some(outline) = outline {
+            self.use_outline(&outline, now);
+        }
+    }
+
+    fn use_outline(&mut self, outline: &Outline, now: f64) {
+        // Of the model that the outline was drawn on; there may be a newer one already.
+        let version = self.shown_version();
+        if self.view.tool == Some(Tool::Lasso) {
+            return self.tools.round(outline, version, self.view.away);
+        }
+        let body = json!({ "view": outline.view, "outline": outline.points, "version": version, "keep": self.view.inside }).to_string();
+        self.send_with(now, "/cut", "", body.as_bytes());
+    }
+
+    /// Over the view while one draws outlines: with which shape, what becomes of it, and how to
+    /// go on. `top` is the middle of its upper edge.
+    fn shapes(&mut self, ui: &Ui, top: Pos2, room: f32, now: f64) {
+        let cuts = self.view.tool == Some(Tool::Cut);
+        if !cuts && self.view.tool != Some(Tool::Lasso) {
+            return;
+        }
+        let (t, metrics) = (Tokens::get(), ui_kit::NavigationMetrics::for_size(ui_kit::NavigationSize::Regular));
+        let (shape, stage, inside) = (self.view.shape, self.view.stage(), self.view.inside);
+        // Name, icon, what it says, its tip and whether it is chosen; an empty name leaves a gap.
+        let mut buttons: Vec<_> = sketch::SHAPES.iter().map(|s| (s.1, s.1, s.2, s.3, Some(s.0 == shape))).collect();
+        if cuts {
+            buttons.push(("", "", "", "", None));
+            buttons.push(("away", "cut", "Cut Inside Away", "What is inside of the outline goes, all the way through", Some(!inside)));
+            buttons.push(("keep", "inside", "Keep Inside", "All that is outside of the outline goes", Some(inside)));
+            if stage == Some(Stage::Closed) {
+                buttons.push(("", "", "", "", None));
+                buttons.push(("apply", "cut", "Cut", "Enter", None));
+                buttons.push(("drop", "close", "Drop", "Esc", None));
             }
-            let body = json!({ "view": cut.view, "outline": cut.points, "version": version }).to_string();
-            self.send_with(now, "/cut", "", body.as_bytes());
+        }
+        let font = ui_kit::type_face::medium(ui_kit::NAV_TEXT);
+        let wide = |label: &str, labels: bool| match label {
+            "" => ui_kit::NAV_SEPARATOR,
+            _ if labels => metrics.icon + ui_kit::NAV_LABEL_GAP + ui.painter().layout_no_wrap(label.into(), font.clone(), t.text).size().x + 2.0 * ui_kit::NAV_LABEL_PADDING,
+            _ => metrics.button,
+        };
+        let inset = ui_kit::NAV_BORDER + ui_kit::NAV_PADDING;
+        let total = |labels: bool| (buttons.iter().map(|b| wide(b.2, labels) + ui_kit::NAV_GAP).sum::<f32>() - ui_kit::NAV_GAP + 2.0 * inset).ceil();
+        // With less room only the marks are left, and what they mean is in the tips.
+        let labels = total(true) <= room;
+        let says = match (stage, shape) {
+            (Some(Stage::Closed), _) => "Turn the view to check it. Enter cuts, Esc drops it",
+            (_, sketch::Shape::Polygon) => "Press the corners. Enter or a double-click closes it. Dragging turns the view",
+            _ => "Drag to draw. Drag with the right button to turn the view",
+        };
+        let rect = Rect::from_min_size(pos2((top.x - total(labels) / 2.0).round(), top.y), vec2(total(labels), metrics.height()));
+        let mut pressed = None;
+        egui::Area::new(Id::unique("shapes")).order(egui::Order::Middle).movable(false).fixed_pos(rect.min).show(ui.ctx(), |ui| {
+            ui.allocate_rect(rect, Sense::click());
+            ui_kit::navigation_surface(ui, rect, ui_kit::NavigationSize::Regular, false);
+            let mut x = rect.left() + inset;
+            for (id, icon, label, tip, chosen) in &buttons {
+                let place = Rect::from_min_size(pos2(x, rect.top() + inset), vec2(wide(label, labels), metrics.button));
+                x = place.right() + ui_kit::NAV_GAP;
+                if id.is_empty() {
+                    ui_kit::navigation_separator(ui, place);
+                    continue;
+                }
+                let kind = if chosen.is_some() { ui_kit::NavigationKind::Toggle } else { ui_kit::NavigationKind::Action };
+                let button = ui_kit::NavigationButton { id, label, icon, selected: *chosen == Some(true), kind, labels, menu: false };
+                let tip = if labels { tip.to_string() } else { format!("{label}: {tip}") };
+                if ui_kit::navigation_button(ui, place, button).backing_on_hover_text(tip).clicked() {
+                    pressed = Some(*id);
+                }
+            }
+            let laid = ui.painter().layout_no_wrap(says.into(), FontId::proportional(t.font_label), t.text);
+            let under = Rect::from_center_size(rect.center_bottom() + vec2(0.0, 18.0), laid.size() + vec2(24.0, 8.0));
+            ui.painter().rect(under, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
+            ui.painter().galley(under.center() - laid.size() / 2.0, laid, t.text);
+        });
+        match pressed {
+            Some("away" | "keep") => self.view.inside = pressed == Some("keep"),
+            Some("apply") => {
+                if let Some(outline) = self.view.take_outline() {
+                    self.use_outline(&outline, now);
+                }
+            }
+            Some("drop") => self.view.drop_outline(),
+            Some(id) => {
+                // Half an outline of one shape is none of another.
+                self.view.drop_outline();
+                self.view.shape = sketch::SHAPES.iter().find(|s| s.1 == id).map_or(shape, |s| s.0);
+            }
+            None => {}
         }
     }
 
@@ -3540,7 +3637,11 @@ impl Window {
                 Corner::BottomLeft | Corner::BottomRight => free,
             };
             let under = Rect::from_min_max(pos2(free.left(), compass.y + half + SHELL_GAP), free.max);
-            self.gauge(ui, if beside.width() < 200.0 && beside != free { under } else { beside });
+            let room = if beside.width() < 200.0 && beside != free { under } else { beside };
+            let below = self.gauge(ui, room);
+            if self.big.is_none() && !self.desk.busy() && self.adding.is_none() && !self.losing {
+                self.shapes(ui, pos2(room.center().x, below), room.width(), now);
+            }
         }
         self.title_bar(ui, Rect::from_min_max(whole.min, pos2(whole.right(), top)));
         if self.first.open {

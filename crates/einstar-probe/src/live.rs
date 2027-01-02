@@ -165,7 +165,7 @@ pub struct Joining {
     pub show_mesh: bool,
     /// What is chosen on it and was done to it. Goes with it.
     pub editing: Editing,
-    /// Another scan is being added to this one, and someone has to say how they fit.
+    /// Another scan is being added to this one or put in place, and someone has to say how they fit.
     pub adding: Option<Adding>,
     /// That is what the work there is now is for.
     pub putting: bool,

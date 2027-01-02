@@ -157,7 +157,7 @@ impl Compare {
             if button(ui, "choose model", "Choose the Model…", ready, Button::Primary) {
                 press = Some(Press::Choose);
             }
-            dim(ui, "STL, OBJ, PLY or 3MF. A STEP file has to be saved as one of these first.");
+            dim(ui, "STL, OBJ, PLY or 3MF. STEP files and SolidCraft designs need SolidCraft on this computer; without it, save them as STL or 3MF.");
             return press;
         };
         ui_kit::value_row(ui, "Model", &c.file);

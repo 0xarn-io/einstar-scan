@@ -60,23 +60,14 @@ fn sound(p: &files::Pose) -> bool {
     turn && p.t.iter().all(|v| v.abs() < 1e5)
 }
 
-/// Where EXStar keeps its own projects nothing is written.
-fn away_from_exstar(folder: &Path) -> Result<(), String> {
-    // Also when a link leads there.
-    let real = folder.ancestors().find_map(|p| p.canonicalize().ok());
-    if [Some(folder), real.as_deref()].into_iter().flatten().flatten().any(|name| name.eq_ignore_ascii_case("EXStar")) {
-        return Err("EXStar keeps its own projects here. Choose another folder".into());
-    }
-    files::write::away_from_scans(folder)
-}
-
-/// Whether a new project can be written to this folder.
+/// Whether a new project can be written to this folder: anywhere, also beside EXStar's own
+/// ones, but nothing is replaced and nothing goes into a folder that holds a scan of EXStar.
 pub fn free(out: &Path) -> Result<(), String> {
     let full = std::path::absolute(out).map_err(|e| format!("{}: {e}", out.display()))?;
     if full.exists() {
         return Err("There is something with this name already. Choose a new folder".into());
     }
-    away_from_exstar(full.parent().ok_or("not a folder name")?)
+    files::write::away_from_scans(full.parent().ok_or("not a folder name")?)
 }
 
 /// What a grey level looks like after `capture::balance`, by colour.
@@ -170,7 +161,7 @@ fn extent(points: &mut [[f32; 3]]) -> Option<(Vec3, Vec3)> {
 /// cut away in EXStar stays out, unless the `whole` is wanted. `markers` are the kinds it is
 /// to look for. Also says what became of it.
 pub fn import(file: &Path, scans: &Path, whole: bool, markers: &Ticked, progress: Progress) -> Result<(PathBuf, Value), String> {
-    away_from_exstar(&std::path::absolute(scans).map_err(|e| format!("{}: {e}", scans.display()))?)?;
+    files::write::away_from_scans(scans)?;
     let parts = parts(file)?;
     if parts.iter().all(|p| p.frames.is_empty()) {
         return Err(NO_FRAMES.into());
@@ -189,7 +180,7 @@ const NOWHERE: &str = "the project does not say where its frames belong";
 /// nothing: unless all goes well, none stays. Those with nothing to show are left out, and the
 /// report says which and why.
 pub fn import_each(file: &Path, folder: &Path, whole: bool, markers: &Ticked, progress: Progress) -> Result<(Vec<(PathBuf, String, Pose)>, Value), String> {
-    away_from_exstar(&std::path::absolute(folder).map_err(|e| format!("{}: {e}", folder.display()))?)?;
+    files::write::away_from_scans(folder)?;
     let mut parts = parts(file)?;
     let all: usize = parts.iter().map(|p| p.frames.len()).sum();
     if all == 0 {
@@ -904,7 +895,6 @@ pub mod tests {
         std::fs::create_dir(&taken).unwrap();
         let mut save = |out: &Path, go_on: bool| export(&mut model, &dir, &scanner(), out, &mut |what, _| go_on || what != "Writing the EXStar project");
         assert!(save(&taken, true).is_err());
-        assert!(save(&folder.0.join("EXStar/new"), true).is_err() && !folder.0.join("EXStar").exists());
         let new = folder.0.join("new");
         assert_eq!(save(&new, false).unwrap_err(), STOPPED);
         assert!(!new.exists());
@@ -915,7 +905,6 @@ pub mod tests {
         let before = count();
         assert_eq!(import(&locate(&new).unwrap(), &folder.0, false, &Ticked::default(), &mut |_, _| false).unwrap_err(), STOPPED);
         assert_eq!(count(), before);
-        assert!(import(&locate(&new).unwrap(), &folder.0.join("EXStar/scans"), false, &Ticked::default(), &mut |_, _| true).is_err());
         assert!(import(&locate(&new).unwrap(), &new.join("scans"), false, &Ticked::default(), &mut |_, _| true).is_err());
         assert_eq!(count(), before);
         assert!(locate(&folder.0).is_err() && locate(&folder.0.join("nothing")).is_err());
@@ -923,7 +912,7 @@ pub mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_link_does_not_lead_into_exstar_s_folder() {
+    fn a_new_project_goes_beside_exstar_s_own_and_changes_none() {
         let Some(mut model) = start() else { return };
         let folder = Folder::new("exstar-link");
         let dir = scan(&folder.0, false);
@@ -932,15 +921,23 @@ pub mod tests {
         // A junction, which needs no special rights.
         let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&theirs).output().unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
-        for out in ["new", "mine/new", "not there yet/new"] {
-            let refused = free(&link.join(out)).unwrap_err();
-            assert!(refused.contains("EXStar keeps its own projects here"), "{refused}");
-            assert!(export(&mut model, &dir, &scanner(), &link.join(out), &mut |_, _| true).is_err());
+        // One that is there already, as if EXStar had made it.
+        export(&mut model, &dir, &scanner(), &theirs.join("first"), &mut |_, _| true).unwrap();
+        let all = |p: &Path| std::fs::read_dir(p).unwrap().map(|e| e.unwrap().path()).map(|f| (f.clone(), std::fs::read(f).unwrap())).collect::<Vec<_>>();
+        let before = all(&theirs.join("first"));
+        // New ones beside it, one of them through a link.
+        for (out, there) in [(theirs.join("second"), "second"), (link.join("mine/third"), "mine/third")] {
+            assert_eq!(free(&out), Ok(()));
+            assert!(export(&mut model, &dir, &scanner(), &out, &mut |_, _| true).unwrap().0.is_file() && theirs.join(there).is_dir());
         }
-        let project = export(&mut model, &dir, &scanner(), &folder.0.join("good"), &mut |_, _| true).unwrap().0;
-        assert!(import(&project, &link.join("scans"), false, &Ticked::default(), &mut |_, _| true).is_err());
-        let inside = |p: &Path| std::fs::read_dir(p).unwrap().count();
-        assert_eq!((inside(&theirs), inside(&theirs.join("mine"))), (1, 0));
+        // Not in its place, and not in it.
+        for (out, why) in [("first", "something with this name"), ("first/new", "An EXStar scan is in"), ("first/deep/new", "An EXStar scan is in")] {
+            for out in [theirs.join(out), link.join(out)] {
+                assert!(free(&out).unwrap_err().contains(why), "{}", out.display());
+                assert!(export(&mut model, &dir, &scanner(), &out, &mut |_, _| true).is_err());
+            }
+        }
+        assert!(before.len() > 2 && all(&theirs.join("first")) == before);
         // Only the link goes, not what it leads to.
         std::fs::remove_dir(&link).unwrap();
     }

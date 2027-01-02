@@ -80,6 +80,8 @@ pub struct Scan {
     pub others: u64,
     /// How many those are.
     pub beside: usize,
+    /// Those that cannot be shown, and why.
+    pub left_out: Vec<(String, String)>,
     /// Name and size on disk.
     pub saved: Option<(String, f64)>,
     pub job: Option<(String, f64)>,
@@ -232,6 +234,7 @@ impl Status {
                 project: text(&s["project"]),
                 others: count(&s["others"]["version"]),
                 beside: s["others"]["scans"].as_array().map_or(0, Vec::len),
+                left_out: s["others"]["trouble"].as_array().into_iter().flatten().filter_map(|t| Some((t["name"].as_str()?.into(), t["why"].as_str()?.into()))).collect(),
                 saved: text(&s["saved"]["name"]).map(|name| (name, number(&s["saved"]["bytes"]))),
                 job: text(&s["job"]["what"]).map(|what| (what, number(&s["job"]["share"]))),
                 refined: s["refined"].is_object().then(|| Refined {

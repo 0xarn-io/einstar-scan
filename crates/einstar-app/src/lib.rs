@@ -27,6 +27,7 @@ mod prefs;
 mod rework;
 mod scene;
 mod sign;
+mod sketch;
 mod spacemouse;
 mod status;
 mod start;
