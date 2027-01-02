@@ -11,11 +11,12 @@ use std::io::BufWriter;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use nusb::transfer::{Buffer, Bulk, BulkOrInterrupt, In};
+use nusb::transfer::{Buffer, Bulk, In};
 use nusb::{Endpoint, Interface};
 use serde_json::{json, Value};
 
 use crate::live;
+use crate::wire::Wire;
 use crate::{q, Decode, Link, Query, GROUP_CAMERA, GROUP_SYSTEM};
 
 pub const EP_STREAM_IN: u8 = 0x83;
@@ -51,18 +52,23 @@ pub struct Frame {
     timestamp: u64,
     /// When all of it was here. None for what was not taken just now.
     pub at: Option<Instant>,
+    /// Taken before the scanner had the last order that changes the infrared light: exposure, gain,
+    /// projector or floodlight. Never so over a cable, where a picture is here before the next order
+    /// goes out. Over a slow way it must say so, or its brightness is taken for the new one's. Other
+    /// orders do not count: the buttons are asked for all the time.
+    pub old: bool,
     pub data: Vec<u8>,
 }
 
 impl Frame {
     /// One that did not come from the scanner just now.
     pub fn new(camera: u8, id: u32, data: Vec<u8>) -> Self {
-        Frame { camera, id, timestamp: 0, at: None, data }
+        Frame { camera, id, timestamp: 0, at: None, old: false, data }
     }
 }
 
 #[derive(Default)]
-struct Assembler {
+pub struct Assembler {
     buf: Vec<u8>,
     timestamp: u64,
     broken: usize,
@@ -71,7 +77,7 @@ struct Assembler {
 
 impl Assembler {
     /// Feeds one USB transfer; returns a frame when its last transfer completes it.
-    fn push(&mut self, t: &[u8]) -> Option<Frame> {
+    pub fn push(&mut self, t: &[u8]) -> Option<Frame> {
         if t.len() <= HEADER {
             return None;
         }
@@ -104,7 +110,7 @@ impl Assembler {
             None => sent,
         };
         self.last_id = Some(id);
-        Some(Frame { camera, id, timestamp: self.timestamp, at: Some(Instant::now()), data })
+        Some(Frame { camera, id, timestamp: self.timestamp, at: Some(Instant::now()), old: false, data })
     }
 }
 
@@ -172,7 +178,7 @@ fn save(frame: &Frame, dir: &Path) -> Result<Value, String> {
     Ok(v)
 }
 
-fn get<T: BulkOrInterrupt>(link: &mut Link<T>, query: &Query, payload: &[u8]) -> Result<u32, String> {
+fn get<T: Wire>(link: &mut Link<T>, query: &Query, payload: &[u8]) -> Result<u32, String> {
     let reply = link.transact(query, payload).map_err(|e| format!("{}: {e}", query.name))?;
     let len = reply.get(8).copied().unwrap_or(0) as usize;
     match reply.get(9..9 + len) {
@@ -181,11 +187,11 @@ fn get<T: BulkOrInterrupt>(link: &mut Link<T>, query: &Query, payload: &[u8]) ->
     }
 }
 
-fn set<T: BulkOrInterrupt>(link: &mut Link<T>, query: &Query, payload: &[u8]) -> Result<(), String> {
+fn set<T: Wire>(link: &mut Link<T>, query: &Query, payload: &[u8]) -> Result<(), String> {
     link.transact(query, payload).map(|_| ()).map_err(|e| format!("{}: {e}", query.name))
 }
 
-fn set_camera<T: BulkOrInterrupt>(link: &mut Link<T>, cam: u8, exposure: u32, gain: u16) -> Result<(), String> {
+fn set_camera<T: Wire>(link: &mut Link<T>, cam: u8, exposure: u32, gain: u16) -> Result<(), String> {
     let mask = 1u8 << cam;
     let e = exposure.to_be_bytes();
     let g = gain.to_be_bytes();
@@ -205,19 +211,19 @@ pub enum Signal {
     Blue = 2,
 }
 
-pub fn set_signal<T: BulkOrInterrupt>(link: &mut Link<T>, signal: Signal) -> Result<(), String> {
+pub fn set_signal<T: Wire>(link: &mut Link<T>, signal: Signal) -> Result<(), String> {
     link.attempt(&SET_SIGNAL, &[signal as u8, 1], BRIEFLY).map(|_| ()).map_err(|e| format!("{}: {e}", SET_SIGNAL.name))
 }
 
 /// How each of the three buttons was pressed since the last call: 0 not at all, 1 once,
 /// 2 twice, 3 for long.
-pub fn buttons<T: BulkOrInterrupt>(link: &mut Link<T>) -> Result<[u8; 3], String> {
+pub fn buttons<T: Wire>(link: &mut Link<T>) -> Result<[u8; 3], String> {
     let reply = link.attempt(&GET_STATUS, &[], BRIEFLY).map_err(|e| format!("{}: {e}", GET_STATUS.name))?;
     reply.get(9..12).map(|b| [b[0], b[1], b[2]]).ok_or_else(|| "status: reply too short".into())
 }
 
 /// Switches the white light and the colour camera together. Works while streaming.
-pub fn set_color<T: BulkOrInterrupt>(link: &mut Link<T>, on: bool) -> Result<(), String> {
+pub fn set_color<T: Wire>(link: &mut Link<T>, on: bool) -> Result<(), String> {
     let level = if on { 300u16 } else { 0 }.to_be_bytes();
     set(link, &SET_STROBE, &[1, level[0], level[1]])?;
     // Images per cycle: colour in the high half of the byte, infrared in the low half.
@@ -227,7 +233,7 @@ pub fn set_color<T: BulkOrInterrupt>(link: &mut Link<T>, on: bool) -> Result<(),
 /// Adds the infrared floodlight to the projected dots, in which stickers and tags are easier to
 /// find, or takes it away. Works while streaming. The dots have hardly more than on and off: at 15
 /// percent they still give nine tenths of their light, and depth is as good.
-pub fn set_floodlight<T: BulkOrInterrupt>(link: &mut Link<T>, on: bool) -> Result<(), String> {
+pub fn set_floodlight<T: Wire>(link: &mut Link<T>, on: bool) -> Result<(), String> {
     let level = if on { 1000u16 } else { 0 }.to_be_bytes();
     // What gets darker goes first.
     if on {
@@ -245,11 +251,11 @@ const PERIOD: u32 = 90_000;
 const SLOW: u32 = 200_000;
 
 /// Takes fewer images, or as many as usual again. Works while streaming.
-pub fn set_slow<T: BulkOrInterrupt>(link: &mut Link<T>, slow: bool) -> Result<(), String> {
+pub fn set_slow<T: Wire>(link: &mut Link<T>, slow: bool) -> Result<(), String> {
     set(link, &SET_PERIOD, &if slow { SLOW } else { PERIOD }.to_be_bytes())
 }
 
-pub fn start<T: BulkOrInterrupt>(link: &mut Link<T>, ir_exposure: u32, color: bool) -> Result<(), String> {
+pub fn start<T: Wire>(link: &mut Link<T>, ir_exposure: u32, color: bool) -> Result<(), String> {
     set_camera(link, 0, ir_exposure, 105)?;
     set_camera(link, 1, ir_exposure, 105)?;
     set_camera(link, 2, 5000, 180)?;
@@ -263,7 +269,7 @@ pub fn start<T: BulkOrInterrupt>(link: &mut Link<T>, ir_exposure: u32, color: bo
 
 /// Lights for the calibration board: the infrared floodlight and the white one instead of the
 /// projected dots, with the values Shining3D's program uses for it.
-pub fn start_board<T: BulkOrInterrupt>(link: &mut Link<T>) -> Result<(), String> {
+pub fn start_board<T: Wire>(link: &mut Link<T>) -> Result<(), String> {
     set_camera(link, 0, BOARD_EXPOSURE, 400)?;
     set_camera(link, 1, BOARD_EXPOSURE, 400)?;
     set_camera(link, 2, 1000, 180)?;
@@ -499,6 +505,9 @@ impl AutoExposure {
 
     pub fn update(&mut self, f: &Frame) -> Option<u32> {
         self.seen = f.id;
+        if f.old {
+            self.settled_after = f.id + 2;
+        }
         if f.camera > 1 || f.id <= self.settled_after {
             return None;
         }
@@ -531,7 +540,7 @@ impl AutoExposure {
 }
 
 /// Attempts every step even if one fails, so a single error cannot leave the lights on.
-fn stop<T: BulkOrInterrupt>(link: &mut Link<T>, cameras: &[(u32, u32)], period: u32) -> Vec<String> {
+fn stop<T: Wire>(link: &mut Link<T>, cameras: &[(u32, u32)], period: u32) -> Vec<String> {
     let mut results = vec![
         set(link, &SET_TRIGGER, &[0]),
         set(link, &SET_LASER, &[0]),
@@ -610,7 +619,7 @@ fn collect(
 }
 
 /// Sets the exposure of both infrared cameras; returns what went wrong.
-pub fn set_ir_exposure<T: BulkOrInterrupt>(link: &mut Link<T>, exposure: u32) -> Vec<String> {
+pub fn set_ir_exposure<T: Wire>(link: &mut Link<T>, exposure: u32) -> Vec<String> {
     let e = exposure.to_be_bytes();
     [1, 2].iter().filter_map(|&mask| set(link, &SET_EXPOSURE, &[mask, e[0], e[1], e[2], e[3]]).err()).collect()
 }
@@ -623,7 +632,7 @@ pub struct Before {
 }
 
 impl Before {
-    pub fn read<T: BulkOrInterrupt>(link: &mut Link<T>) -> Result<Self, String> {
+    pub fn read<T: Wire>(link: &mut Link<T>) -> Result<Self, String> {
         if get(link, &GET_TRIGGER, &[])? != 0 {
             // An earlier run was cut short: its settings are still active, so use the
             // values this scanner has after power-up.
@@ -640,7 +649,7 @@ impl Before {
 
     /// Everything off and restored, tried up to three times. Returns the errors of the
     /// last try and whether the lights read back as off.
-    pub fn restore<T: BulkOrInterrupt>(&self, link: &mut Link<T>) -> (Vec<String>, bool) {
+    pub fn restore<T: Wire>(&self, link: &mut Link<T>) -> (Vec<String>, bool) {
         let mut errors = Vec::new();
         let mut lights_off = false;
         for _ in 0..3 {
@@ -656,7 +665,7 @@ impl Before {
     }
 }
 
-pub fn run<T: BulkOrInterrupt>(link: &mut Link<T>, iface: &Interface, dir: &Path, wanted: usize, ir_exposure: Option<u32>) -> Result<Value, String> {
+pub fn run<T: Wire>(link: &mut Link<T>, iface: &Interface, dir: &Path, wanted: usize, ir_exposure: Option<u32>) -> Result<Value, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let before = Before::read(link)?;
     let mut stream = iface.endpoint::<Bulk, In>(EP_STREAM_IN).map_err(|e| format!("endpoint 83: {e}"))?;
@@ -751,7 +760,7 @@ mod tests {
                 (14.0 + f64::from(exposure) * 0.04 * dot * white).min(255.0) as u8
             })
             .collect();
-        Frame { camera, id, timestamp: 0, at: None, data }
+        Frame { camera, id, timestamp: 0, at: None, old: false, data }
     }
 
     /// How useful the desk and the object of `scene` are on average.
@@ -778,6 +787,31 @@ mod tests {
             assert!(found.iter().all(|u| *u > 0.85), "from {start}: {:?}, {found:?}", auto.changes);
             assert!(auto.changes.len() < 6, "does not settle: {:?}", auto.changes);
         }
+    }
+
+    /// Pictures that were on their way for long must not be judged as if they had the new exposure.
+    #[test]
+    fn exposure_goes_the_same_way_when_pictures_come_late() {
+        let changes = |late: u32, told: bool| {
+            let mut auto = AutoExposure::going_by(200, false);
+            // The newest picture there was when the scanner got an order; it shows two pictures later.
+            let mut orders = vec![(0, 200)];
+            for newest in 1..=40u32 {
+                let Some(id) = newest.checked_sub(late).filter(|id| *id > 0) else { continue };
+                let exposure = orders.iter().rev().find(|(at, _)| *at == 0 || id > at + 2).unwrap().1;
+                let old = told && id <= orders.last().unwrap().0;
+                for camera in 0..2 {
+                    if let Some(next) = auto.update(&Frame { old, ..scene(camera, id, exposure, 4.0) }) {
+                        orders.push((newest, next));
+                    }
+                }
+            }
+            auto.changes
+        };
+        let cable = changes(0, true);
+        assert!(cable.len() > 1);
+        assert_eq!(changes(6, true), cable);
+        assert_ne!(changes(6, false), cable, "this test would not notice");
     }
 
     /// Where more light gives nothing, a moving hand should not blur the dots.
@@ -916,7 +950,7 @@ mod tests {
                 (14.5 + light + (0.7 + 0.034 * light).sqrt() * noise).clamp(0.0, 255.0) as u8
             })
             .collect();
-        Frame { camera, id, timestamp: 0, at: None, data }
+        Frame { camera, id, timestamp: 0, at: None, old: false, data }
     }
 
     /// Where it ends, from `start`.

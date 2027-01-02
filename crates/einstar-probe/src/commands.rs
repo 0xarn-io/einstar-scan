@@ -40,10 +40,10 @@ pub use cleaning::tests::littered;
 mod position;
 mod editing;
 mod files;
-pub use editing::{Editing, Edits};
+pub use editing::{keep_mesh, only_here, MESH_UNSAVED, Editing, Edits};
 
 mod inspecting;
-mod packing;
+pub mod packing;
 mod reporting;
 mod outside;
 mod reworking;
@@ -857,7 +857,7 @@ pub const COMMANDS: &[Command] = &[
         gives: || {
             at_least(json!({
                 "advice": typed("string", "What to do, for the person who scans; also that too little was scanned so far, or that no gaps were found"),
-                "version": typed("integer", "The model it is about"),
+                "version": typed("integer", "The model it is about"), "well_share": typed("number", "Of what the scanner pointed at, the share it saw well so often that more looks add little, 0 to 1"),
                 "spots": { "type": "array", "items": at_least(json!({
                     "at": numbers(3, "x, y, z in mm"), "facing": numbers(3, "Away from the surface, to where the scanner should be"), "radius_mm": typed("number", "About how far it reaches"), "large": typed("boolean", "It reaches over much of the object"),
                     "edge": typed("array", "Points on the surface all round it, x, y, z in mm"), "side": typed("string", "Of the object, as seen from where the scanner was last: near side, far side, left side, right side, top or underside"),
@@ -1246,6 +1246,15 @@ pub const COMMANDS: &[Command] = &[
         takes: reworking::repair_all_takes,
         gives: reworking::repair_all_gives,
         run: Run::Slow(reworking::repair_all),
+    },
+    Command {
+        id: "mesh.remove_loose",
+        label: "Remove loose bits",
+        doc: "Takes away all small pieces that float beside the largest one, as one edit. Says how many went and how many larger ones are left. To see them first: mesh.stray chooses them.",
+        mark: Mark::Changes,
+        takes: reworking::remove_loose_takes,
+        gives: reworking::remove_loose_gives,
+        run: Run::Slow(reworking::remove_loose),
     },
     Command {
         id: "mesh.pieces",
@@ -1806,7 +1815,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "model.pack",
         label: "Pack for an Agent",
-        doc: "Makes a folder that another agent, without this program, understands by itself, or a CAD agent for reverse engineering: README, mesh (3MF), measured shapes and sections as numbers, DXF, views, a few colour photos with the place of the camera, and what not to trust. With for: cad the README also says how to rebuild the part as a CAD model. It goes into exports beside the scans, under a new name, with the same as one zip file; the scan stays as it is. Tell the person that the photos can show what stood behind the object; photos: none leaves them out. Make a mesh first, and fit shapes to the main faces and bores: that makes it much better. Up to a minute; scan.cancel stops it.",
+        doc: "Makes a folder that another agent, without this program, understands by itself, or a CAD agent for reverse engineering: README, mesh (3MF), measured shapes and sections as numbers, DXF, views, a few colour photos with the place of the camera and what in each was scanned, and where no size can be taken as nothing was scanned. With for: cad the README also says how to rebuild the part as a CAD model. It goes into exports beside the scans, under a new name, with the same as one zip file; the scan stays as it is. Tell the person that the photos can show what stood behind the object; photos: none leaves them out. Make a mesh first, and fit shapes to the main faces and bores: that makes it much better. Up to a minute; scan.cancel stops it.",
         mark: Mark::Files,
         takes: packing::takes,
         gives: packing::gives,
@@ -2113,7 +2122,8 @@ fn state_schema() -> Value {
             "on": typed("boolean", "Frames are being joined"), "frames": typed("integer", "Joined so far"),
             "problem": { "type": ["string", "null"], "description": "Why the last frame was not joined" },
             "resting": typed("boolean", "The scanner lies still, so the scan waits by itself with less light, and goes on when the scanner is picked up"),
-            "hint": { "type": ["object", "null"], "description": "What the person who scans should know now, also told with sounds and the light on the scanner: its name is lost, near or far, and say has the words for it" },
+            "hint": { "type": ["object", "null"], "description": "What the person who scans should know now, also told with sounds and the light on the scanner: its name is lost, near, far or steep (a side is seen too flat to measure; degrees says how far from straight on), and say has the words for it" },
+            "object": { "type": ["object", "null"], "description": "About where the object is, as the scan is shown: at_mm is the middle of what the scanner was pointed at, and reach_mm how far it goes from there. Null while that is not known" },
             "checking": typed("boolean", "Someone asked to see where another pass would help; see scan.check"),
             "thin": { "type": ["object", "null"], "description": "Where another pass would help, as scan.advice gives it. Null when nobody asked to see it, and while it is still being looked for" },
             "job": { "type": ["object", "null"], "description": "Work on the saved scan, and the share done" },
@@ -2213,7 +2223,7 @@ fn changeable(s: &State) -> Result<(), Refusal> {
 /// An empty scan, without what was said about the size of the last one; see `Scan::room`.
 fn begin(s: &mut State) {
     s.begin();
-    s.message.take_if(|m| m.starts_with("This scan ") || m.starts_with("What is more than "));
+    s.message.take_if(|m| m.starts_with("This scan ") || m.starts_with("What is more than ") || m.starts_with(MESH_UNSAVED));
 }
 
 /// The open scan stays as it is as long as the disk does not take all of it.
@@ -2229,6 +2239,9 @@ fn leave(s: &State, p: &Value) -> Result<Option<String>, Refusal> {
     }
     if j.frames > 0 && j.saved.is_none() && p["discard_unsaved"] != true {
         return no(Kind::Conflict, "This scan could not be saved and would be lost. Save its model first", "model.export saves it; discard_unsaved: true leaves it all the same");
+    }
+    if only_here(j) && p["discard_unsaved"] != true {
+        return no(Kind::Conflict, "The disk does not take the mesh of this scan, so it would be lost. Save its model first", "It is saved by itself within seconds once the disk takes it. model.export saves it elsewhere; discard_unsaved: true leaves it all the same");
     }
     Ok(name_of(j).cloned())
 }
@@ -2246,6 +2259,10 @@ fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
     let opening = task.opens();
     if !opening {
         on_disk(j)?;
+    }
+    // One scan of both comes in its place.
+    if matches!(task, Task::Add(..)) && only_here(j) {
+        return no(Kind::Conflict, format!("{MESH_UNSAVED} of this scan, so it would be lost. Save its model, or try again once the disk takes it"), "It is saved by itself within seconds then");
     }
     if !opening && j.saved.is_none() && !matches!(task, Task::Put(..) | Task::Settle(_)) {
         return no(Kind::Conflict, "There is no saved scan to work on. Scan something or open a saved scan", "");
@@ -2940,6 +2957,8 @@ fn two(scans: &Path, p: &Value) -> Result<[PathBuf; 2], Refusal> {
 pub fn add(env: &Env, path: &str, query: &str, body: &[u8]) -> Result<(), Refusal> {
     const NONE: &str = "No other scan is being added now";
     let mut done = Ok(());
+    // One scan of both may come in the place of this one.
+    _ = keep_mesh(env.shared, env.scans);
     if path == "/add" {
         let (start, name, frames) = { let s = env.shared.lock(); (s.joining.start, name_of(&s.joining).cloned(), s.joining.frames) };
         let Some(name) = name else {
@@ -3558,6 +3577,7 @@ mod tests {
             ("mesh.push", json!({ "mm": 0.2 }), vec![json!({}), json!({ "mm": 1000 })]),
             ("mesh.scale", json!({ "percent": 102 }), vec![json!({}), json!({ "percent": 0 }), json!({ "xyz_percent": [100, 100] })]),
             ("mesh.repair_all", json!({ "holes_mm": 5 }), vec![json!({ "holes_mm": -1 })]),
+            ("mesh.remove_loose", json!({ "mm": 3 }), vec![json!({ "mm": 0 })]),
             ("mesh.pieces", json!({}), vec![json!({ "most": 0 })]),
             ("mesh.save_chosen", json!({ "format": "3mf" }), vec![json!({}), json!({ "format": "asc" }), json!({ "format": "stl", "photos": true })]),
             ("mesh.sharpen", json!({}), vec![json!({ "mm": 1 })]),
@@ -4055,6 +4075,37 @@ mod tests {
     }
 
     #[test]
+    fn photos_are_left_out_with_a_word_while_the_disk_lacks_some() {
+        let rig = Rig::new("lacking");
+        let dir = rig.folder.join("scans/one");
+        frames::failed(&dir, frames::FRAMES, Some("the disk is full".into()));
+        let glb = rig.run("model.export", json!({ "format": "glb" }), true).unwrap();
+        let why = glb["without_photos"].as_str().unwrap();
+        assert!(why.contains("not whole") && Path::new(glb["file"].as_str().unwrap()).is_file(), "{why}");
+        let model = rig.shared.lock().joining.model.clone().unwrap();
+        assert!(export::taken(&rig.shared, &dir, &model).err().is_some_and(|why| why.contains("not whole")));
+        // Nor is a place told by frames that may have moved since.
+        assert!(project::lay(&rig.folder.join("scans"), "one", Some(&project::Lies { pose: Pose::default(), how: "chosen".into(), to: None, overlap: 0.0, apart: 0.0, say: None })).is_err_and(|why| why.contains("not whole")));
+        let told = rig.run("model.pack", json!({}), false).unwrap();
+        assert!(told["photos"] == 0 && told["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("not whole")), "{told}");
+        frames::forget(&dir);
+    }
+
+    #[test]
+    fn a_mesh_the_disk_refused_is_not_left_unasked() {
+        let rig = Rig::new("only-here");
+        editing::tests::with_mesh(&rig);
+        // A folder where the new file should be.
+        std::fs::create_dir(rig.folder.join("scans/one/mesh.bin.new")).unwrap();
+        rig.shared.lock().joining.editing = Editing::of_new(false);
+        for (id, p) in [("scan.new", json!({})), ("project.new", json!({})), ("scan.open", json!({ "name": "one" }))] {
+            let e = rig.run(id, p, false).unwrap_err();
+            assert!(e.why.contains("does not take the mesh"), "{id}: {}", e.why);
+        }
+        rig.run("scan.new", json!({ "discard_unsaved": true }), true).unwrap();
+    }
+
+    #[test]
     fn a_model_without_photos_still_leaves_as_glb_and_3mf() {
         let rig = Rig::new("kinds");
         let glb = rig.run("model.export", json!({ "format": "glb" }), true).unwrap();
@@ -4113,6 +4164,9 @@ mod tests {
             ("tags.sheet", json!({ "path": sheet, "overwrite": true })),
             ("project.save_file", json!({ "path": rig.folder.join(format!("a.{}", crate::packed::ENDING)), "overwrite": true })),
             ("model.save_section", json!({ "axis": "x", "at_mm": 110, "path": drawing, "overwrite": true })),
+            ("mesh.save_chosen", json!({ "format": "ply", "path": file, "overwrite": true })),
+            ("compare.report", json!({ "path": sheet, "overwrite": true })),
+            ("outside.use", json!({ "on": true, "network": true })),
         ] {
             let before = rig.seen();
             assert!(find(id).unwrap().confirm().is_some(), "{id}");
@@ -4133,6 +4187,71 @@ mod tests {
             // file on this computer.
             assert!(!text.contains("calibration") || c.id.starts_with("calibration."), "{}", c.id);
         }
+    }
+
+    /// A value that fits, and with `full` all that can be given.
+    fn sample(schema: &Value, full: bool) -> Value {
+        if let Some(first) = schema["enum"].as_array().and_then(|all| all.iter().find(|v| !v.is_null())) {
+            return first.clone();
+        }
+        let kinds: Vec<&str> = schema["type"].as_str().into_iter().chain(schema["type"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
+        let bound = |k: &str| schema[k].as_f64();
+        let number = bound("minimum").unwrap_or(1.0f64.min(bound("maximum").unwrap_or(1.0)));
+        match kinds.iter().find(|k| **k != "null") {
+            Some(&"boolean") => json!(full),
+            Some(&"integer") => json!(number.ceil() as i64),
+            Some(&"number") => json!(number),
+            Some(&"array") => json!(vec![sample(&schema["items"], full); schema["minItems"].as_u64().unwrap_or(1).max(1) as usize]),
+            Some(&"object") => {
+                let needed = |name: &String| schema["required"].as_array().is_some_and(|r| r.iter().any(|n| n == name));
+                Value::Object(schema["properties"].as_object().into_iter().flatten().filter(|(name, _)| full || needed(name)).map(|(name, v)| (name.clone(), sample(v, full))).collect())
+            }
+            _ => json!("one"),
+        }
+    }
+
+    /// What a command says of when it has to be confirmed is what it does, for every command there
+    /// is: each is tried with what it needs, and with each of the things it can be given besides.
+    #[test]
+    fn every_command_says_when_it_has_to_be_confirmed() {
+        let rig = Rig::new("confirmed");
+        let scans = rig.folder.join("scans");
+        for c in COMMANDS {
+            let takes = (c.takes)();
+            let refused = |p: &Value| {
+                check(&takes, p, "").unwrap_or_else(|e| panic!("{}: {e}, with {p}", c.id));
+                let asked = |sure: bool| c.accept(&scans, p, sure).is_err_and(|e| e.kind == Kind::Unsure);
+                assert!(!asked(true), "{} is refused though it was confirmed, with {p}", c.id);
+                // Without the scan that is meant it can be refused for that.
+                asked(false) || c.unsure(p)
+            };
+            let (said, least) = (c.confirm().unwrap_or("never"), sample(&takes, false));
+            let always = refused(&least);
+            assert!(said != "never" || !always, "{} has to be confirmed and does not say so", c.id);
+            assert_eq!(said == "always", always && c.id != "calibration.use", "{}: {said}", c.id);
+            let mut found = always;
+            for (name, schema) in takes["properties"].as_object().into_iter().flatten().filter(|_| !always) {
+                let values = match schema["enum"].as_array() {
+                    Some(all) => all.clone(),
+                    None if schema["type"] == "boolean" => vec![json!(true), json!(false)],
+                    None => vec![sample(schema, false), sample(schema, true)],
+                };
+                for value in values {
+                    let mut p = least.clone();
+                    p[name] = value;
+                    if refused(&p) {
+                        assert!(said.split(' ').any(|w| w == name), "{} says \"{said}\", and is refused with {p}", c.id);
+                        found = true;
+                    }
+                }
+            }
+            // Some things only count together.
+            let all = refused(&sample(&takes, true));
+            assert!(said != "never" || !all, "{} has to be confirmed with everything it takes, and does not say so", c.id);
+            assert_eq!(said != "never", found || all, "{} says \"{said}\", and is never refused", c.id);
+        }
+        assert_eq!(find("calibration.use").unwrap().confirm(), Some("unless which is factory"));
+        assert!(!find("calibration.use").unwrap().unsure(&json!({ "which": "factory" })));
     }
 
     /// All that choosing a calibration does is to write a file beside the scans, and the one

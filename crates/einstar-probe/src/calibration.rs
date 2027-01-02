@@ -6,10 +6,11 @@
 use std::path::Path;
 use std::time::Duration;
 
-use nusb::transfer::{Buffer, Bulk, BulkOrInterrupt, In, Out};
+use nusb::transfer::{Buffer, Bulk, In, Out};
 use nusb::{Interface, MaybeFuture};
 use serde_json::{json, Value};
 
+use crate::wire::Wire;
 use crate::{Link, GROUP_CAMERA};
 
 const EP_BULK_OUT: u8 = 0x02;
@@ -22,7 +23,7 @@ const PAGE_SIZE: usize = 0x1000;
 pub const BLOB_SIZE: usize = 6568;
 
 /// Reads the calibration blob. Page read is the only flash command implemented.
-pub fn read_blob<T: BulkOrInterrupt>(link: &mut Link<T>, iface: &Interface) -> Result<Vec<u8>, String> {
+pub fn read_blob<T: Wire>(link: &mut Link<T>, iface: &Interface) -> Result<Vec<u8>, String> {
     let mut out = iface.endpoint::<Bulk, Out>(EP_BULK_OUT).map_err(|e| format!("endpoint 02: {e}"))?;
     let mut inp = iface.endpoint::<Bulk, In>(EP_BULK_IN).map_err(|e| format!("endpoint 82: {e}"))?;
     for _ in 0..30 {

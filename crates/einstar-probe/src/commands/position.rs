@@ -45,6 +45,15 @@ fn put(s: &mut State, what: &str, place: Pose) -> Answer {
     Ok(s.joining.finish.placing.told())
 }
 
+/// What a move is called among the steps.
+fn said(by: Vec3) -> String {
+    let some: Vec<_> = (0..3).filter(|k| by[*k] != 0.0).collect();
+    match some[..] {
+        [k] => format!("Moved {} mm along {}", round(by[k]), AXES[k]),
+        _ => format!("Moved by {} mm", by.map(|v| round(v).to_string()).join(", ")),
+    }
+}
+
 /// The table can be known and still be in the model.
 fn with_table(j: &Joining, m: &Model) -> bool {
     m.table && !j.finish.no_table
@@ -150,7 +159,7 @@ pub fn shifted(s: &mut State, _: &Path, p: &Value) -> Answer {
         return no(Kind::Bad, "This does not say how far to move it", "Give x, y or z in mm");
     }
     let place = shift(by).after(&s.joining.finish.placing.now());
-    put(s, "Moved", place)
+    put(s, &said(by), place)
 }
 
 pub fn turn_takes() -> Value {
@@ -159,6 +168,11 @@ pub fn turn_takes() -> Value {
             "about": named("About", choice(&AXES, "Axis to turn about; z is up")),
             "degrees": named("Degrees", number(-360.0, 360.0, "Counter-clockwise for someone who looks along the axis towards zero: 90 about z takes x to y")),
             "around": choice(&ABOUT, "middle of the scan, unless given, or the zero point"),
+            "at": numbers(3, "Instead of around: x, y, z in mm of the place to turn about, as the scan is shown"),
+            "version": typed("integer", "With at: of the model that place was chosen on, to be sure"),
+            "x": number(-STEP, STEP, "mm to move it along x after the turn, as one step with it"),
+            "y": number(-STEP, STEP, "The same along y"),
+            "z": number(-STEP, STEP, "The same upwards"),
         }),
         &["about", "degrees"],
     )
@@ -167,10 +181,28 @@ pub fn turn_takes() -> Value {
 pub fn turned(env: &Env, p: &Value) -> Answer {
     let (about, degrees) = (p["about"].as_str().unwrap_or_default(), p["degrees"].as_f64().unwrap_or(0.0));
     let axis = AXES.iter().position(|a| *a == about).unwrap_or(2);
-    let zero = p["around"] == "zero";
-    moved(env, &format!("Turned {degrees}° about {about}"), |[low, high], now, _| {
+    let (zero, by) = (p["around"] == "zero", ["x", "y", "z"].map(|k| p[k].as_f64().unwrap_or(0.0)));
+    let what = if by == [0.0; 3] { format!("Turned {degrees}° about {about}") } else { format!("Turned {degrees}° about {about} and moved") };
+    if !p["at"].is_null() {
+        if !p["around"].is_null() {
+            return no(Kind::Bad, "This gives two places to turn about", "Give either around or at");
+        }
+        let Some(at) = point::<3>(&p["at"]) else { return no(Kind::Bad, "This is not a place", "x, y, z in mm") };
+        let mut answer = None;
+        env.shared.update(|s| {
+            answer = Some(movable(s).and_then(|()| {
+                if p["version"].as_u64().is_some_and(|v| !s.joining.stands(v)) {
+                    return no(Kind::Conflict, STALE, "It was moved or is another scan now; choose the place again");
+                }
+                let place = shift(by).after(&turn(axis, degrees, at)).after(&s.joining.finish.placing.now());
+                put(s, &what, place)
+            }));
+        });
+        return answer.unwrap_or_else(|| no(Kind::Conflict, "The scan was moved or left meanwhile. Try again", ""));
+    }
+    moved(env, &what, |[low, high], now, _| {
         let around = if zero { [0.0; 3] } else { std::array::from_fn(|k| (low[k] + high[k]) / 2.0) };
-        turn(axis, degrees, around).after(now)
+        shift(by).after(&turn(axis, degrees, around)).after(now)
     })
 }
 
@@ -391,7 +423,7 @@ mod tests {
         }
 
         // Back step by step, on again, and back to where it was in one.
-        for (redo, undo) in [("Turned -30° about x", "Turned 90° about z"), ("Turned 90° about z", "Moved"), ("Moved", "Centred")] {
+        for (redo, undo) in [("Turned -30° about x", "Turned 90° about z"), ("Turned 90° about z", "Moved by 7, 0, 3.5 mm"), ("Moved by 7, 0, 3.5 mm", "Centred")] {
             let v = run("scan.position_undo", json!({})).unwrap();
             assert!(v["undo"] == undo && v["redo"] == redo, "{v}");
         }
@@ -419,6 +451,25 @@ mod tests {
         // A new scan stands where it was begun.
         rig.shared.update(|s| { s.joining.on = false; s.begin(); });
         assert!(rig.shared.lock().joining.finish.placing == Default::default() && run("scan.centre", json!({})).is_err());
+    }
+
+    /// As the handle in the window does it.
+    #[test]
+    fn a_scan_is_turned_about_a_place_and_moved_in_one_step() {
+        let rig = rig("position-at");
+        let run = |id: &str, p: Value| rig.run(id, p, false);
+        run("scan.move", json!({ "y": -40 })).unwrap();
+        let (before, version) = (corners(&model(&rig)), model(&rig).version);
+        let v = run("scan.turn", json!({ "about": "z", "degrees": 90, "at": [100, 60, 5], "version": version, "x": 1, "z": 2 })).unwrap();
+        assert_eq!(v["undo"], "Turned 90° about z and moved");
+        let to = |p: Vec3| [100.0 - (p[1] - 60.0) + 1.0, 60.0 + (p[0] - 100.0), p[2] + 2.0];
+        assert!(before.iter().zip(corners(&model(&rig))).all(|(p, q)| near(to(*p), q)));
+        // That place was pressed on the scan as it stood before.
+        assert_eq!(run("scan.turn", json!({ "about": "z", "degrees": 5, "at": [0, 0, 0], "version": version })).unwrap_err().why, STALE);
+        assert!(run("scan.turn", json!({ "about": "z", "degrees": 5, "at": [0, 0, 0], "around": "zero" })).is_err());
+        let v = run("scan.position_undo", json!({})).unwrap();
+        assert_eq!(v["undo"], "Moved -40 mm along y");
+        assert!(before.iter().zip(corners(&model(&rig))).all(|(p, q)| near(*p, q)));
     }
 
     #[test]

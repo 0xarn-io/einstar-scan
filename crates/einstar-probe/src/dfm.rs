@@ -37,7 +37,8 @@ const COVER: f64 = 4.0;
 const FOOT: (f64, f64) = (3.0, 0.05);
 /// So thick is what is put below a surface that has nothing there, in mm.
 const BASE: f64 = 2.0;
-/// A foot with more of the open edges than this is made flat.
+/// A foot with more of the open edges than this is made flat, and one that goes along as much as
+/// the thing is wide: its back can be open as well.
 const MUCH: f64 = 0.25;
 /// Surface further away than this is not there any more, in mm.
 const LOST: f64 = 0.5;
@@ -146,6 +147,54 @@ pub fn looks(points: &[Vec3], triangles: &[[u32; 3]], new: &[Vec3], step: f64, l
     }).collect()
 }
 
+/// How much of a mesh is open, in mm around, and the height of the flat face it gets to stand on,
+/// if any. `cut` tells of a corner whether a person cut away what was below it.
+pub fn foot_of(lifted: &[Vec3], triangles: &[[u32; 3]], foot: Foot, table: Option<f64>, cut: impl Fn(u32) -> bool, spacing: f64) -> (f64, Option<f64>) {
+    let high = |low: f64, t: &[u32; 3], up: bool| t.iter().map(|&c| lifted[c as usize][2]).fold(low, if up { f64::max } else { f64::min });
+    let low = triangles.par_iter().map(|t| high(f64::INFINITY, t, false)).reduce(|| f64::INFINITY, f64::min);
+    let top = triangles.par_iter().map(|t| high(f64::NEG_INFINITY, t, true)).reduce(|| f64::NEG_INFINITY, f64::max);
+    let near = low + FOOT.0.max(FOOT.1 * (top - low));
+    let side = |k: usize| {
+        let all = || triangles.par_iter().flatten_iter().map(|&c| lifted[c as usize][k]);
+        all().reduce(|| f64::NEG_INFINITY, f64::max) - all().reduce(|| f64::INFINITY, f64::min)
+    };
+    let wide = side(0).max(side(1));
+    let (mut open, mut below, mut off) = (0.0, 0.0, 0.0);
+    for (i, j) in open_sides(triangles) {
+        let (a, b) = (lifted[i as usize], lifted[j as usize]);
+        let long = length(minus(a, b));
+        open += long;
+        if a[2].max(b[2]) < near {
+            below += long;
+            if cut(i) {
+                off += long;
+            }
+        }
+    }
+    let flat = match foot {
+        Foot::Auto => below > 10.0 * spacing && (below > MUCH * open || below > wide),
+        Foot::Flat => true,
+        Foot::Open => false,
+    };
+    // Where the surface itself is the lowest, as in the middle of a cloth, it needs something
+    // below it.
+    let (up, near) = triangles.par_iter().map(|t| {
+        let p = t.map(|c| lifted[c as usize]);
+        if p.iter().any(|p| p[2] > low + 1.0) {
+            return (0.0, 0.0);
+        }
+        let n = cross(minus(p[1], p[0]), minus(p[2], p[0]));
+        (n[2] / 2.0, length(n) / 2.0)
+    }).reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+    // Taking the table away takes the lowest mm of the thing as well. What a person cut off
+    // there stays away.
+    (open, flat.then_some(match table {
+        Some(table) if (0.0..FOOT.0).contains(&(low - table)) && 2.0 * off <= below => table,
+        _ if up > 0.5 * near => low - BASE,
+        _ => low,
+    }))
+}
+
 fn round(v: f64, by: f64) -> f64 {
     (v * by).round() / by
 }
@@ -176,48 +225,10 @@ impl Work {
         let triangles: Vec<[u32; 3]> = slots.iter().map(|&n| w.triangles[n as usize]).collect();
         let area: f64 = triangles.par_iter().map(|t| own(&t.map(|c| lifted[c as usize]))).sum();
 
-        // What is open, and how much of that is at the foot.
-        let high = |low: f64, t: &[u32; 3], up: bool| t.iter().map(|&c| lifted[c as usize][2]).fold(low, if up { f64::max } else { f64::min });
-        let low = triangles.par_iter().map(|t| high(f64::INFINITY, t, false)).reduce(|| f64::INFINITY, f64::min);
-        let top = triangles.par_iter().map(|t| high(f64::NEG_INFINITY, t, true)).reduce(|| f64::NEG_INFINITY, f64::max);
-        let near = low + FOOT.0.max(FOOT.1 * (top - low));
-        let (mut open, mut below, mut cut) = (0.0, 0.0, 0.0);
         // Halfway down to the table, which cuts know at height 0.
         let base = w.model().base;
-        let under = |c: u32| { let p = base.apply(w.point(c)); [p[0], p[1], p[2] / 2.0] };
-        for (i, j) in open_sides(&triangles) {
-            let (a, b) = (lifted[i as usize], lifted[j as usize]);
-            let long = length(minus(a, b));
-            open += long;
-            if a[2].max(b[2]) < near {
-                below += long;
-                if want.cuts.iter().any(|c| c.hides(under(i))) {
-                    cut += long;
-                }
-            }
-        }
-        let flat = match want.foot {
-            Foot::Auto => below > MUCH * open && below > 10.0 * w.spacing,
-            Foot::Flat => true,
-            Foot::Open => false,
-        };
-        // Taking the table away takes the lowest mm of the thing as well. What a person cut off
-        // there stays away.
-        // Where the surface itself is the lowest, as in the middle of a cloth, it needs something
-        // below it.
-        let (up, near) = triangles.par_iter().map(|t| {
-            let p = t.map(|c| lifted[c as usize]);
-            if p.iter().any(|p| p[2] > low + 1.0) {
-                return (0.0, 0.0);
-            }
-            let n = cross(minus(p[1], p[0]), minus(p[2], p[0]));
-            (n[2] / 2.0, length(n) / 2.0)
-        }).reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
-        let foot = flat.then_some(match want.table {
-            Some(table) if (0.0..FOOT.0).contains(&(low - table)) && 2.0 * cut <= below => table,
-            _ if up > 0.5 * near => low - BASE,
-            _ => low,
-        });
+        let cut = |c: u32| { let p = base.apply(w.point(c)); want.cuts.iter().any(|c| c.hides([p[0], p[1], p[2] / 2.0])) };
+        let (open, foot) = foot_of(&lifted, &triangles, want.foot, want.table, cut, w.spacing);
 
         // Finer than the mesh there is nothing to see, and corners have their places in steps of
         // its spacing: the smallest triangles would be no larger than those, and the surface rough.
@@ -647,8 +658,8 @@ mod tests {
         ball(&mut mesh, [100.0; 3], 20.0, 40);
         let p = mesh.positions(0.5);
         mesh.triangles.retain(|t| t.iter().all(|&c| p[c as usize][2] > 86.0));
-        let (shape, _, _, told) = crate::tight::tight(crate::make::shape_of(mesh, 0.5), 0.5, &mut |_| Ok(())).unwrap();
-        assert_eq!(told, None);
+        let (shape, _, _, told) = crate::tight::tight(crate::make::shape_of(mesh, 0.5), 0.5, &crate::tight::Stand::default(), &mut |_| Ok(())).unwrap();
+        assert!(told.unwrap().ends_with("not scanned."));
         let mut w = work(crate::make::mesh_of(shape, 0.5), None);
         let done = w.make_printable(Want { covered: true, ..USUAL }, &mut |_| true).unwrap();
         let v = w.check_print(&Limits::of(&Value::Null), &mut |_| true).unwrap();

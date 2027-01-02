@@ -60,6 +60,12 @@
 //!                            unless given; numbers count up from 0 or from N
 //!   einstar-probe --check-depth DIR --calibration PATH
 //!                            how good the depth is, from captured pairs of anything flat
+//!   einstar-probe --missing-depth DIR --out FOLDER [--calibration PATH] [--of-scan SCAN]
+//!                            offline: where the infrared pairs in DIR give no depth, and why.
+//!                            Draws a picture of up to 12 of them, or of the one pair whose
+//!                            picture is given instead of DIR. Pairs that were kept during a
+//!                            scan need no calibration; with their SCAN it also tells how
+//!                            steeply the surface was seen that other frames have found there
 //!   einstar-probe --check-calibration DIR --calibration PATH
 //!                            offline: says from the infrared pairs in DIR how good the
 //!                            calibration is, and gives a better one if it can
@@ -115,9 +121,11 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use nusb::transfer::{Buffer, Bulk, BulkOrInterrupt, In, Interrupt, Out};
-use nusb::{DeviceInfo, Endpoint, Interface, MaybeFuture};
+use nusb::transfer::{Bulk, Interrupt};
+use nusb::{DeviceInfo, Interface, MaybeFuture};
 use serde_json::{json, Value};
+
+use wire::{Usb, Wire};
 
 mod alike;
 mod align;
@@ -156,6 +164,7 @@ mod exstar;
 mod fewer;
 mod filetype;
 mod fill;
+mod finer;
 mod finish;
 mod flat;
 mod frames;
@@ -177,9 +186,11 @@ mod mcp;
 mod mend;
 mod mend_all;
 mod mesh;
+mod missing;
 mod net;
 mod outside_device;
 mod packed;
+mod pairs;
 mod parts;
 mod photos;
 mod others;
@@ -214,6 +225,7 @@ mod sheet;
 mod solid;
 mod solidcraft;
 mod solve;
+mod steep;
 mod stickers;
 mod stray;
 mod stream;
@@ -227,6 +239,7 @@ mod track;
 mod upright;
 mod volume;
 mod whole;
+mod wire;
 
 /// The job of a headless run did not go well.
 static HEADLESS_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -346,19 +359,14 @@ fn describe(di: &DeviceInfo) -> Value {
     v
 }
 
-struct Link<T: BulkOrInterrupt> {
-    out: Endpoint<T, Out>,
-    inp: Endpoint<T, In>,
+struct Link<T: Wire> {
+    wire: T,
     next_id: u8,
 }
 
-impl<T: BulkOrInterrupt> Link<T> {
-    fn open(iface: &Interface) -> Result<Self, String> {
-        Ok(Link {
-            out: iface.endpoint::<T, Out>(EP_COMMAND_OUT).map_err(|e| format!("endpoint 01: {e}"))?,
-            inp: iface.endpoint::<T, In>(EP_COMMAND_IN).map_err(|e| format!("endpoint 81: {e}"))?,
-            next_id: 0,
-        })
+impl<T: Wire> Link<T> {
+    fn over(wire: T) -> Self {
+        Link { wire, next_id: 0 }
     }
 
     fn take_id(&mut self) -> u8 {
@@ -368,15 +376,11 @@ impl<T: BulkOrInterrupt> Link<T> {
     }
 
     fn send(&mut self, data: Vec<u8>, timeout: Duration) -> Result<(), String> {
-        let done = self.out.transfer_blocking(data.into(), timeout);
-        done.status.map_err(|e| format!("send: {e}"))
+        self.wire.send(data, timeout)
     }
 
     fn receive(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
-        // 1024 is a multiple of every packet size this endpoint can have.
-        let done = self.inp.transfer_blocking(Buffer::new(1024), timeout);
-        done.status.map_err(|e| format!("receive: {e}"))?;
-        Ok(done.buffer.into_vec())
+        self.wire.receive(timeout)
     }
 
     /// Discards stale replies, then exchanges the 0xFF handshake.
@@ -386,7 +390,7 @@ impl<T: BulkOrInterrupt> Link<T> {
                 break;
             }
         }
-        let _ = self.inp.clear_halt().wait();
+        self.wire.clear_in();
         let mut hello = vec![0u8; 100];
         hello[0] = 0xFF;
         self.send(hello, TIMEOUT)?;
@@ -440,8 +444,8 @@ impl<T: BulkOrInterrupt> Link<T> {
             }
         });
         if result.is_err() {
-            let _ = self.out.clear_halt().wait();
-            let _ = self.inp.clear_halt().wait();
+            self.wire.clear_out();
+            self.wire.clear_in();
         }
         result
     }
@@ -543,9 +547,9 @@ fn open_session(di: &DeviceInfo, opts: &Options) -> Value {
         }
     };
     // The notes say interrupt endpoints; fall back to bulk if this unit differs.
-    let result = match Link::<Interrupt>::open(&iface) {
-        Ok(mut link) => Ok(link.session(&iface, opts)),
-        Err(_) => Link::<Bulk>::open(&iface).map(|mut link| link.session(&iface, opts)),
+    let result = match Usb::<Interrupt>::open(&iface) {
+        Ok(wire) => Ok(Link::over(wire).session(&iface, opts)),
+        Err(_) => Usb::<Bulk>::open(&iface).map(|wire| Link::over(wire).session(&iface, opts)),
     };
     result.unwrap_or_else(|e| json!({ "error": e }))
 }
@@ -646,6 +650,8 @@ struct Options {
     first_tag: Option<usize>,
     check_calibration: Option<PathBuf>,
     check_depth: Option<PathBuf>,
+    missing_depth: Option<PathBuf>,
+    of_scan: Option<PathBuf>,
     spacing: Option<f64>,
     points: bool,
     asc: bool,
@@ -701,6 +707,8 @@ fn parse_args() -> Result<Options, String> {
         first_tag: None,
         check_calibration: None,
         check_depth: None,
+        missing_depth: None,
+        of_scan: None,
         spacing: None,
         points: false,
         asc: false,
@@ -772,6 +780,8 @@ fn parse_args() -> Result<Options, String> {
             "--tag-size" => o.tag_size = Some(args.next().and_then(|n| n.parse().ok()).ok_or("--tag-size needs millimetres, such as 20")?),
             "--first-tag" => o.first_tag = Some(args.next().and_then(|n| n.parse().ok()).ok_or("--first-tag needs a number from 0")?),
             "--check-depth" => o.check_depth = Some(args.next().ok_or("--check-depth needs a directory")?.into()),
+            "--missing-depth" => o.missing_depth = Some(args.next().ok_or("--missing-depth needs a directory, or one picture in it")?.into()),
+            "--of-scan" => o.of_scan = Some(args.next().ok_or("--of-scan needs the folder of a scan")?.into()),
             "--check-calibration" => o.check_calibration = Some(args.next().ok_or("--check-calibration needs a directory")?.into()),
             "--replay" => o.replay = Some(args.next().ok_or("--replay needs a directory")?.into()),
             "--file-type" => {
@@ -827,7 +837,7 @@ fn parse_args() -> Result<Options, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         o.scans = exe.with_file_name("scans");
     }
-    let extra = !with.is_empty() || confirm || out.is_some() && o.to_exstar.is_none() && o.export.is_none() && o.compare.is_none();
+    let extra = !with.is_empty() || confirm || out.is_some() && o.to_exstar.is_none() && o.export.is_none() && o.compare.is_none() && o.missing_depth.is_none();
     match &mut o.job {
         Some(client::Job::Call { with: w, confirm: c, out: f, .. }) => (*w, *c, *f) = (with, confirm, out),
         _ if extra => return Err("--with, --confirm and --out go with --call".into()),
@@ -873,19 +883,22 @@ fn parse_args() -> Result<Options, String> {
     if o.to_exstar.is_some() && (o.out.is_none() || o.calibration.is_none()) {
         return Err("--to-exstar needs --calibration and --out".into());
     }
+    if o.missing_depth.is_some() && o.out.is_none() || o.of_scan.is_some() && o.missing_depth.is_none() {
+        return Err("--missing-depth needs --out, and --of-scan goes with both".into());
+    }
     let offline = o.depth.is_some() || o.join.is_some() || o.check_calibration.is_some() || o.check_depth.is_some();
     if offline && o.calibration.is_none() {
         return Err("--depth, --join, --check-depth and --check-calibration need --calibration".into());
     }
-    if o.calibration.is_some() && !offline && !o.live && !o.headless && o.to_exstar.is_none() {
-        return Err("--calibration goes with --depth, --join, --check-depth, --check-calibration, --to-exstar or --live".into());
+    if o.calibration.is_some() && !offline && !o.live && !o.headless && o.to_exstar.is_none() && o.missing_depth.is_none() {
+        return Err("--calibration goes with --depth, --join, --check-depth, --missing-depth, --check-calibration, --to-exstar or --live".into());
     }
     Ok(o)
 }
 
 fn main() {
     let mut opts = parse_args().unwrap_or_else(|e| {
-        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM] [--blind FROM-TO] [--places JSON --drift MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --compare SCAN REFERENCE [--unit mm|cm|m|inch] [--within MM] [--out FILE.pdf]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --both SCAN OTHER [--scans DIR]\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --check-depth DIR --calibration PATH\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe [--app] FILE.escan [--scans DIR]\n       einstar-probe --file-type on|off [--scans DIR]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
+        eprintln!("{e}\nusage: einstar-probe [--all] [--query] [--capture DIR [--frames N] [--ir-exposure US]] [--dump-calibration FILE] [--json]\n       einstar-probe --depth DIR --calibration PATH [--raw-calibration]\n       einstar-probe --join DIR --calibration PATH [--spacing MM] [--points] [--asc]\n       einstar-probe --refine SCAN [--spacing MM] [--points] [--asc]\n       einstar-probe --track SCAN [--spacing MM] [--blind FROM-TO] [--places JSON --drift MM]\n       einstar-probe --exstar PROJECT [--whole] [--scans DIR]\n       einstar-probe --to-exstar SCAN --calibration PATH --out FOLDER\n       einstar-probe --export SCAN --out FILE [--photos]\n       einstar-probe --compare SCAN REFERENCE [--unit mm|cm|m|inch] [--within MM] [--out FILE.pdf]\n       einstar-probe --match SCAN OTHER\n       einstar-probe --both SCAN OTHER [--scans DIR]\n       einstar-probe --check-calibration DIR --calibration PATH\n       einstar-probe --check-depth DIR --calibration PATH\n       einstar-probe --missing-depth DIR --out FOLDER [--calibration PATH] [--of-scan SCAN]\n       einstar-probe --tag-sheet FILE [--tag-size MM] [--first-tag N]\n       einstar-probe [--app] FILE.escan [--scans DIR]\n       einstar-probe --file-type on|off [--scans DIR]\n       einstar-probe --live|--app [--calibration PATH] [--scans DIR] [--port N] [--replay DIR]\n       einstar-probe --call COMMAND [--with NAME=VALUE]... [--confirm] [--out FILE.png] | --shell | --mcp  [--port N | --headless [--scans DIR]]\n       einstar-probe --commands | --version");
         std::process::exit(2);
     });
     if opts.version {
@@ -975,6 +988,9 @@ fn work(opts: &Options) {
     }
     if let Some(dir) = &opts.check_depth {
         return finish(opts.calibration.as_deref().ok_or("--check-depth needs --calibration".to_string()).and_then(calibration::load).and_then(|c| depth_check::run(&c, dir)));
+    }
+    if let (Some(dir), Some(out)) = (&opts.missing_depth, &opts.out) {
+        return finish(opts.calibration.as_deref().map(calibration::load).transpose().and_then(|c| missing::run(dir, c.as_ref(), opts.of_scan.as_deref(), out)));
     }
     if let Some(dir) = &opts.check_calibration {
         return finish(opts.calibration.as_deref().ok_or("--check-calibration needs --calibration".to_string()).and_then(calibration::load).and_then(|c| calibrate::run(&c, dir)));

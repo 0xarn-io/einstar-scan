@@ -70,6 +70,8 @@ pub(super) fn clear(env: &Env, project: Option<String>, goes: bool) -> Result<u6
 
 /// Waits until the thread that owns the scan has written down what was cut last, also in one that was just left.
 pub(super) fn kept(env: &Env) -> Result<(), Refusal> {
+    // Who cannot do without it asks for it.
+    _ = super::keep_mesh(env.shared, env.scans);
     let begun = Instant::now();
     let mut s = env.shared.lock();
     while s.joining.left.is_some() || s.joining.saved.is_some() && s.joining.kept != s.joining.finish {
@@ -91,6 +93,8 @@ fn reopen(env: &Env, dir: PathBuf, start: u64) {
 
 /// Opens a scan, if it is still as it has to be for that.
 pub(super) fn open(env: &Env, dir: PathBuf, still: impl Fn(&Joining) -> bool) -> Result<(), Refusal> {
+    // One that the disk takes now is not left behind.
+    _ = super::keep_mesh(env.shared, env.scans);
     let project = project::of(&project::name_of(env.scans, &dir));
     let mut done = Ok(());
     env.shared.update(|s| {

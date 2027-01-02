@@ -139,7 +139,7 @@ impl Settled {
         let mut say = match (self.better, self.after < 0.3) {
             (true, true) => format!("{who} fit together well: {:.2} mm apart where they meet, {:.2} before.", self.after, self.before),
             (true, false) => format!("{who} fit together only roughly: {:.2} mm apart where they meet, {:.2} before.", self.after, self.before),
-            (false, _) => format!("{who} already lay as well as they can, {:.2} mm apart where they meet. Nothing was moved.", self.after),
+            (false, _) => format!("No better place was found for the scans, so nothing was moved: {:.2} mm apart where they meet.", self.after),
         };
         if let Some(i) = self.worst() {
             say += &format!(" {} fits worst, {:.2} mm apart.", names[i], self.scans[i].apart);
@@ -425,7 +425,7 @@ mod tests {
         };
         let both = || [vec![1], vec![0]];
         assert_eq!([mark(true, 0.1, both()), mark(false, 0.1, both())], [Mark::Good; 2]);
-        // It can lie as well as it can and still be wrong.
+        // Where no better place is found it can still be the wrong one.
         assert_eq!([mark(true, 0.49, both()), mark(false, 0.49, both()), mark(false, 0.1, [vec![], vec![]])], [Mark::Look; 3]);
     }
 

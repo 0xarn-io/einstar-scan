@@ -21,6 +21,10 @@ struct All {
     cut: vec4f,         // the half left out to look inside: along xyz farther than w
     box_middle: vec4f,  // a box along its own sides; w: cosine of how it is turned
     box_half: vec4f,    // half of its size, 0 without one; w: sine
+    eye: vec4f,         // where the camera is; w: 1 to show what is not scanned well enough
+    few: vec4f,         // seen less than this is little, from this on well; what lies lower is the table
+    object: vec4f,      // about where the object is; w: how far it reaches, 0 when that is not known
+    aim: vec4f,         // the same for what the scanner is pointed at now
 }
 @group(0) @binding(0) var<uniform> scene: All;
 
@@ -53,6 +57,7 @@ struct Corner {
     @location(0) normal: vec3f,
     @location(1) color: vec3f,
     @location(2) world: vec3f,
+    @location(3) weight: f32,
 }
 // What lies outside of the box would be cut away.
 fn outside(p: vec3f) -> bool {
@@ -74,6 +79,21 @@ fn rating(seen: f32) -> vec3f {
     if (t < 1) { return mix(vec3f(0.91, 0.32, 0.29), fair, t); }
     return mix(fair, vec3f(0.31, 0.69, 0.43), t - 1);
 }
+fn within(p: vec3f, ball: vec4f) -> f32 { return select(0.0, 1 - smoothstep(ball.w, ball.w * 1.25, distance(p, ball.xyz)), ball.w > 0); }
+// What another pass would help, as colours over the model's own: orange where it was seen too
+// little, and striped red on the inside of the surface. One sees that only through an opening where
+// nothing was measured. Right at the outline the normals waver, so that is left out. The table is
+// never told to have been seen too little, and nothing is told of the room around the object.
+fn lacking(in: Corner, color: vec3f) -> vec3f {
+    if (scene.eye.w == 0) { return color; }
+    let turned_away = -dot(normalize(in.normal), normalize(scene.eye.xyz - in.world));
+    let stripe = fract((in.at.x + in.at.y) / 16) < 0.5;
+    let inside = select(vec3f(0.62, 0.04, 0.1), vec3f(0.93, 0.13, 0.2), stripe);
+    let little = select(0.9 * (1 - smoothstep(scene.few.x, scene.few.y, in.weight)), 0.0, in.world.z < scene.few.z);
+    var near = 1.0;
+    if (scene.object.w > 0) { near = max(within(in.world, scene.object), within(in.world, scene.aim)); }
+    return mix(mix(color, vec3f(0.98, 0.5, 0.08), little * near), inside, smoothstep(0.1, 0.25, turned_away) * near);
+}
 fn unpacked(corner: vec4u) -> Corner {
     let low = vec3u(corner.x & 0xffff, corner.x >> 16, corner.y & 0xffff);
     let high = vec3u(corner.w >> 8, corner.w >> 16, corner.w >> 24) & vec3u(0xff);
@@ -83,8 +103,9 @@ fn unpacked(corner: vec4u) -> Corner {
     if (n.z < 0) { n = vec3f((1 - abs(n.yx)) * select(vec2f(1), vec2f(-1), n.xy < vec2f(0)), n.z); }
     var out: Corner;
     out.normal = turned(scene.level, n);
+    out.weight = f32(corner.w & 0xff) / 4;
     let mode = i32(scene.back.w);
-    if (mode == 4) { out.color = rating(f32(corner.w & 0xff) / 4); }
+    if (mode == 4) { out.color = rating(out.weight); }
     else if (mode == 5) { out.color = vec3f(vec3u(corner.z, corner.z >> 8, corner.z >> 16) & vec3u(0xff)) / 255; }
     else if (mode == 1) { out.color = lifted(vec3f(vec3u(corner.z, corner.z >> 8, corner.z >> 16) & vec3u(0xff)) / 255); }
     else { out.color = PLAIN; }
@@ -105,7 +126,8 @@ fn unpacked(corner: vec4u) -> Corner {
 @fragment fn mesh_color(in: Corner) -> @location(0) vec4f {
     if (left_out(in.world)) { discard; }
     if (i32(scene.back.w) == 5) { return vec4f(in.color * min(0.6 + 0.45 * abs(dot(normalize(in.normal), scene.back.xyz)), 1.0), 1); }
-    return lit(select(seen(in), mix(seen(in), vec3f(0.86, 0.2, 0.18), 0.75), outside(in.world)), normalize(in.normal));
+    let color = lacking(in, seen(in));
+    return lit(select(color, mix(color, vec3f(0.86, 0.2, 0.18), 0.75), outside(in.world)), normalize(in.normal));
 }
 
 // What is chosen: the same surface in another colour, a little nearer to the eye than what it

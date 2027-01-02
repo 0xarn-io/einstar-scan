@@ -5,7 +5,7 @@
 pub type Row = (&'static str, &'static [&'static str], &'static str);
 
 /// Where they work, and which there are.
-pub const ALL: [(&str, &str, &[Row]); 7] = [
+pub const ALL: [(&str, &str, &[Row]); 8] = [
     (
         "mouse",
         "3D view",
@@ -48,6 +48,15 @@ pub const ALL: [(&str, &str, &[Row]); 7] = [
             ("", &["Enter"], "Cut along the outline that was drawn"),
             ("", &["Backspace"], "Take back the last corner of a polygon"),
             ("", &["Esc"], "Drop the outline"),
+        ],
+    ),
+    (
+        "position",
+        "Processing, Move and Turn",
+        &[
+            ("", &["Left drag"], "On an arrow or a ring: move or turn the scan"),
+            ("", &["Ctrl", "Left drag"], "To whole mm and to 15°"),
+            ("", &["Esc"], "Put it back where it was"),
         ],
     ),
     (

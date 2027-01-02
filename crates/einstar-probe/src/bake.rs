@@ -117,7 +117,7 @@ fn sample(rgb: &[f32], w: usize, h: usize, u: f32, v: f32) -> [f32; 3] {
 }
 
 /// Calls `paint` for the pixels whose middle lies in a triangle, with the shares of its corners.
-fn fill(t: [[f32; 2]; 3], (w, h): (usize, usize), mut paint: impl FnMut(usize, [f32; 3])) {
+pub fn fill(t: [[f32; 2]; 3], (w, h): (usize, usize), mut paint: impl FnMut(usize, [f32; 3])) {
     let [a, b, c] = t;
     let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
     if area.abs() < 1e-9 {

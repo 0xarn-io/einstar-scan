@@ -19,7 +19,7 @@ pub struct Place {
 /// In the order of `Workspace`.
 pub const PLACES: [Place; 3] = [
     Place { id: "scanning", name: "Scanning", icon: "scan", about: "Capture the object with the scanner", tabs: &[("scan", "Scan"), ("setup", "Setup"), ("view", "View")], ramp: AccentRamp::Main },
-    Place { id: "processing", name: "Processing", icon: "mesh", about: "From the points to a finished mesh", tabs: &[("points", "Points"), ("mesh", "Mesh"), ("edit", "Edit"), ("dfm", "DFM"), ("view", "View")], ramp: AccentRamp::Surface },
+    Place { id: "processing", name: "Processing", icon: "mesh", about: "From the points to a finished mesh", tabs: &[("points", "Points"), ("mesh", "Mesh"), ("dfm", "DFM"), ("view", "View")], ramp: AccentRamp::Surface },
     Place { id: "inspection", name: "Inspection", icon: "measure", about: "Look at the result, measure it and compare it with a model", tabs: &[("measure", "Measure"), ("features", "Features"), ("compare", "Compare"), ("view", "View")], ramp: AccentRamp::Render },
 ];
 
@@ -40,14 +40,14 @@ impl Tabs {
     }
 
     /// The tabs follow what is done: that for the mesh is open while the mesh is shown.
-    /// That for editing stays while one edits: the mesh may come up only after it, and after some presses more than once.
+    /// It stays while one edits: the mesh may come up only after it, and after some presses more than once.
     pub fn follow(&mut self, was: &Status, now: &Status, editing: bool) {
         let here = Workspace::Processing;
         let entered = now.workspace == here && was.workspace != here;
         if entered || was.finished() != now.finished() && self.now(here) != "view" {
             match now.finished() {
-                // These two bring the mesh up themselves.
-                true if !entered && ["edit", "dfm"].contains(&self.now(here)) => {}
+                // This one brings the mesh up itself.
+                true if !entered && self.now(here) == "dfm" => {}
                 true => self.open(here, "mesh"),
                 // One may have come to make it.
                 false if entered => {}
@@ -66,7 +66,7 @@ impl Tabs {
             self.open(Workspace::Scanning, "scan");
         }
         if editing && !entered && now.scan.adding.is_none() {
-            self.open(here, "edit");
+            self.open(here, "mesh");
         }
     }
 }
@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn what_works_on_the_mesh_stays_open_when_it_comes_up() {
         let (points, mesh) = (state("processing", false, json!({})), state("processing", true, json!({})));
-        for tab in ["edit", "dfm"] {
+        for tab in ["mesh", "dfm"] {
             let mut tabs = Tabs::default();
             tabs.open(Workspace::Processing, tab);
             tabs.follow(&points, &mesh, false);
@@ -118,14 +118,14 @@ mod tests {
     }
 
     #[test]
-    fn the_tab_for_editing_stays_while_one_edits() {
-        // Points, then Edit, pressed before the first answer came: the points come up, and then the mesh.
+    fn the_tab_for_the_mesh_stays_while_one_edits() {
+        // Points, then a tool for the mesh, pressed before the first answer came: the points come up, and then the mesh.
         let (points, mesh) = (state("processing", false, json!({})), state("processing", true, json!({})));
         let mut tabs = Tabs::default();
-        tabs.open(Workspace::Processing, "edit");
+        tabs.open(Workspace::Processing, "mesh");
         for (was, now) in [(&mesh, &points), (&points, &mesh)] {
             tabs.follow(was, now, true);
-            assert_eq!(tabs.now(Workspace::Processing), "edit");
+            assert_eq!(tabs.now(Workspace::Processing), "mesh");
         }
     }
 

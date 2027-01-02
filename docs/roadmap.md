@@ -1,6 +1,6 @@
 # What comes next
 
-What is being worked on or planned, as it stands with version 0.6.15. It is a list, not a promise: things can change, come in
+What is being worked on or planned, as it stands with version 0.6.18. It is a list, not a promise: things can change, come in
 another order or be dropped, and there are no dates. What is done is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Being worked on

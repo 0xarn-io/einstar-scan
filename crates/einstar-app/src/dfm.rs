@@ -97,7 +97,7 @@ fn told(done: &Value) -> Vec<String> {
     if !done.is_object() {
         return Vec::new();
     }
-    let mut all = vec![format!("{:.0} % of the surface was not scanned and is made up.", number("made_up_share") * 100.0)];
+    let mut all = vec![format!("{:.0} % of the surface is filled in, not scanned.", number("made_up_share") * 100.0)];
     if let Some(moved) = done["moved_mm"][1].as_f64() {
         all.push(format!("What was scanned moved by {moved:.2} mm at most, but for the last 5 %."));
     }
@@ -370,7 +370,7 @@ mod tests {
         assert!(text == "It may be too thin. Thin. It is marked on the mesh." && press.is_none(), "{text}");
         let done = json!({ "made_up_share": 0.214, "moved_mm": [0.004, 0.021], "lost_share": 0.0, "others": 1, "hollows": 3 });
         let print = Print::read(&json!({ "check": check, "done": done })).unwrap();
-        assert_eq!(print.done, ["21 % of the surface was not scanned and is made up.", "What was scanned moved by 0.02 mm at most, but for the last 5 %.", "1 loose part was left out.", "3 hollows inside were filled."]);
+        assert_eq!(print.done, ["21 % of the surface is filled in, not scanned.", "What was scanned moved by 0.02 mm at most, but for the last 5 %.", "1 loose part was left out.", "3 hollows inside were filled."]);
     }
 
     #[test]

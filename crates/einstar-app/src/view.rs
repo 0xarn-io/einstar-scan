@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use egui::{Key, PointerButton, Pos2, Rect, Response};
 
-use crate::camera::{add, along_axis, length, place, turn, Camera, Move, Sight, HOME, HOME_LIVE, M4, UPRIGHT, V3, TOP};
+use crate::camera::{add, along_axis, length, place, turn, unit, Camera, Move, Sight, HOME, HOME_LIVE, M4, UPRIGHT, V3, TOP};
 use crate::crop::{self, Crop};
 use crate::pictures::Depth;
 use crate::scene::{both, Colours, Look, Model, Scene, WHOLE};
@@ -61,6 +61,10 @@ pub struct Slice {
     pub at: f64,
     pub side: f64,
 }
+
+/// What is this close to where the scanner is pointed, in mm, is taken for the object, too: a part of
+/// something big that it has only just come to.
+const AIM: f64 = 150.0;
 
 pub struct View {
     pub camera: Camera,
@@ -136,6 +140,10 @@ pub struct View {
     pub table: bool,
     /// How long it takes to go to a view that was chosen, in seconds.
     pub glide: f64,
+    /// What was not scanned well enough is to be marked on the model.
+    pub lacking: bool,
+    /// About where the object is, and how far it reaches from there.
+    pub object: Option<(V3, f64)>,
     /// Without perspective.
     pub flat: bool,
     /// Half of the model is left out, to look inside.
@@ -196,6 +204,8 @@ impl View {
             grid: true,
             table: false,
             glide: 0.35,
+            lacking: false,
+            object: None,
             flat: false,
             slice: None,
             crop: None,
@@ -634,7 +644,7 @@ impl View {
     }
 
     /// The user moves the camera from now on.
-    fn taken(&mut self, now: f64) {
+    pub fn taken(&mut self, now: f64) {
         self.hold(false);
         self.auto = false;
         if let Some(m) = self.moving.take() {
@@ -746,6 +756,17 @@ impl View {
         let (camera, size) = (self.drawn.as_ref()?, scene.picture()?.1);
         let at = [f64::from((p.x - self.rect.left()) / self.rect.width()) * f64::from(size[0]), f64::from((p.y - self.rect.top()) / self.rect.height()) * f64::from(size[1])];
         scene.pick(at, camera)
+    }
+
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// What lies under a point of the screen: from where on, and which way, as long as 1.
+    pub fn ray(&self, p: Pos2) -> (V3, V3) {
+        let (at, away) = (self.relative(p), self.camera.away());
+        let [near, far] = [0.5, 1.0].map(|k| self.camera.along(at, away * k, self.aspect()));
+        (near, unit(add(far, near, -1.0)))
     }
 
     /// Where a point of the space is on the screen.
@@ -942,6 +963,12 @@ impl View {
         None
     }
 
+    /// What was not scanned well enough is marked now. Not where colours tell something else, nor
+    /// while one looks inside and sees the inside of everything.
+    pub fn marks_lacking(&self) -> bool {
+        self.lacking && self.joining && self.model.is_some() && self.slice.is_none() && !self.even && !self.walls && !self.tinted && matches!(self.colours, Colours::Plain | Colours::Camera)
+    }
+
     /// Moves the camera along and draws if anything changed. Whether there is more to come.
     pub fn draw(&mut self, scene: &mut Scene, size: [u32; 2], now: f64, lights: bool, scan: (bool, [f64; 2])) -> bool {
         let mut more = false;
@@ -984,6 +1011,9 @@ impl View {
             let marking = self.joining && self.model.is_some();
             scene.alone = self.tinted || !self.joining;
             scene.cut = self.open().unwrap_or(WHOLE);
+            scene.lacking = self.marks_lacking();
+            let aim = self.place.as_ref().zip(self.middle).filter(|_| scan.0).map(|(at, m)| (place(at, m), AIM));
+            scene.about = [self.object, aim].map(|ball| ball.map_or([0.0; 4], |([x, y, z], reach)| [x, y, z, reach]));
             scene.crop = self.crop.as_ref().filter(|_| self.boxing).map_or(crop::NOTHING, Crop::numbers);
             let live = if self.joining { self.place.filter(|_| self.following) } else { Some(UPRIGHT) };
             scene.draw(&Look {

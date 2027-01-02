@@ -18,6 +18,9 @@ use crate::track::{dot, Pose};
 const PLACES: usize = 4000;
 /// A photo has to add this share of what the best one shows.
 const WORTH: f64 = 0.02;
+/// A place that was filled in counts as this share of a scanned one. Not nothing: a photo is all
+/// there is to know of it.
+const FILLED: f64 = 0.25;
 /// Around the object in a cropped photo, as a share of its larger side, and in pixels.
 const MARGIN: (f64, f64) = (0.08, 8.0);
 /// Smaller ones show nothing that could be made out.
@@ -52,9 +55,10 @@ fn seen(to_camera: &Pose, eye: Vec3, lens: &Camera, sharp: f64, (at, way): &(Vec
 
 /// Up to `most` photos that show the most of the model between them, best first. With `cropped`
 /// only what is around the model in each. `poses` are the places of the frames in its space,
-/// before it was `scaled`.
+/// before it was `scaled`. `made_up` tells of each triangle whether it was filled in, and is
+/// empty when that is not known; what was scanned is shown first.
 #[allow(clippy::too_many_arguments)]
-pub fn choose(recording: &Recording, poses: &[Option<Pose>], m: &Model, scaled: Option<&Scaled>, most: usize, cropped: bool, progress: Progress) -> Result<Vec<Taken>, String> {
+pub fn choose(recording: &Recording, poses: &[Option<Pose>], m: &Model, scaled: Option<&Scaled>, made_up: &[bool], most: usize, cropped: bool, progress: Progress) -> Result<Vec<Taken>, String> {
     let all = bake::apart(recording, poses, &mut *progress)?;
     let corners = &m.mesh().corners;
     let surface: Vec<(Vec3, Vec3)> = corners.iter().step_by(corners.len() / PLACES + 1).map(|c| (position(c, m.spacing), direction(c).map(f64::from))).collect();
@@ -63,13 +67,16 @@ pub fn choose(recording: &Recording, poses: &[Option<Pose>], m: &Model, scaled: 
         Some(s) => s.undone(&surface.iter().map(|p| p.0).collect::<Vec<_>>()).into_iter().zip(surface).map(|(at, p)| (at, s.faced(p.1))).collect(),
         None => surface,
     };
+    let mut scanned = vec![made_up.is_empty(); corners.len()];
+    m.mesh().triangles.iter().zip(made_up).filter(|t| !t.1).flat_map(|t| t.0).for_each(|i| scanned[*i as usize] = true);
+    let counts: Vec<f64> = scanned.iter().step_by(corners.len() / PLACES + 1).map(|s| if *s { 1.0 } else { FILLED }).collect();
     let first = recording.read(all[0].1)?.camera;
     let (lens, to_color) = (half_size(&first), Pose { r: first.r, t: first.t });
     let sharpest = all.iter().map(|g| f64::from(g.2)).fold(1e-6, f64::max);
     let worth: Vec<Vec<f64>> = all.par_iter().map(|(pose, _, sharp)| {
         let to_camera = to_color.after(&pose.inverse());
         let eye = to_camera.inverse().t;
-        surface.iter().map(|p| seen(&to_camera, eye, &lens, (f64::from(*sharp) / sharpest).sqrt(), p)).collect()
+        surface.iter().zip(&counts).map(|(p, count)| count * seen(&to_camera, eye, &lens, (f64::from(*sharp) / sharpest).sqrt(), p)).collect()
     }).collect();
     // The next one is always that which shows most places better than those there are.
     let (mut best, mut chosen, mut top) = (vec![0.0f64; surface.len()], Vec::new(), 0.0);
@@ -95,6 +102,33 @@ pub fn choose(recording: &Recording, poses: &[Option<Pose>], m: &Model, scaled: 
         out.extend(straight(&rgb, &half_size(&frame.camera), &from, m, scaled, &surface, cropped));
     }
     Ok(out)
+}
+
+/// What the mesh has at each pixel of a photo: 0 nothing, 1 what was scanned, 2 what was filled
+/// in. `corners` are in the levelled space, as the photo's camera is.
+pub fn measured(p: &Taken, corners: &[Vec3], triangles: &[[u32; 3]], made_up: &[bool]) -> Vec<u8> {
+    let [right, down, ahead]: [Vec3; 3] = std::array::from_fn(|k| p.from.r.map(|row| row[k]));
+    let at: Vec<([f32; 2], f32)> = corners.par_iter().map(|c| {
+        let q: Vec3 = std::array::from_fn(|k| c[k] - p.from.t[k]);
+        let far = dot(q, ahead);
+        ([(p.f * dot(q, right) / far + p.c[0]) as f32, (p.f * dot(q, down) / far + p.c[1]) as f32], far as f32)
+    }).collect();
+    let mut shown = vec![0u8; p.size[0] * p.size[1]];
+    // One by the distance, as that is what runs straight across a picture.
+    let mut nearest = vec![0f32; shown.len()];
+    for (t, made_up) in triangles.iter().zip(made_up) {
+        let t = t.map(|i| at[i as usize]);
+        if t.iter().any(|c| c.1 < 1.0) {
+            continue;
+        }
+        bake::fill(t.map(|c| c.0), (p.size[0], p.size[1]), |i, part| {
+            let near = (0..3).map(|k| part[k] / t[k].1).sum::<f32>();
+            if near > nearest[i] {
+                (nearest[i], shown[i]) = (near, 1 + u8::from(*made_up));
+            }
+        });
+    }
+    shown
 }
 
 /// The scanner's pictures are dark. The same for all three colours, so that they stay what they are.
@@ -211,19 +245,31 @@ mod tests {
         recorder.settle();
         let recording = Recording::open(&recorder.dir).unwrap();
         let poses = recording.poses(&crate::frames::Notes::default());
-        let few = choose(&recording, &poses, &m, None, 6, true, &mut |_, _| true).unwrap();
-        let whole = choose(&recording, &poses, &m, None, 6, false, &mut |_, _| true).unwrap();
+        let few = choose(&recording, &poses, &m, None, &[], 6, true, &mut |_, _| true).unwrap();
+        let whole = choose(&recording, &poses, &m, None, &[], 6, false, &mut |_, _| true).unwrap();
         // The same ball made larger, and one that was stretched as well.
         let after = |by: [f64; 3]| {
             let made = crate::make::Made::test(Model::finished(crate::finish::tests::ball(|_| false), 0.5, level, next_version()));
             let mut w = crate::edit::Work::new(&made, None).unwrap();
             w.scaled(by, &mut |_| true).unwrap();
             let s = w.about().scaled.unwrap();
-            (s, choose(&recording, &poses, &w.model().clone(), Some(&s), 6, true, &mut |_, _| true).unwrap())
+            (s, choose(&recording, &poses, &w.model().clone(), Some(&s), &[], 6, true, &mut |_, _| true).unwrap())
         };
         let others = [after([1.25; 3]), after([1.25, 0.8, 1.0])];
         assert!(others[0].0.times().is_some_and(|t| (t - 1.25).abs() < 1e-3) && others[1].0.times().is_none());
-        assert_eq!(choose(&recording, &poses, &m, None, 6, true, &mut |_, _| false).err().as_deref(), Some(crate::refine::STOPPED));
+        assert_eq!(choose(&recording, &poses, &m, None, &[], 6, true, &mut |_, _| false).err().as_deref(), Some(crate::refine::STOPPED));
+        // When one half was filled in, the first photo is of the other, whichever that is.
+        let corners: Vec<Vec3> = points.iter().map(|p| level.apply(*p)).collect();
+        for half in [1.0, -1.0] {
+            let made_up: Vec<bool> = m.mesh().triangles.iter().map(|t| half * t.iter().map(|i| points[*i as usize][0] - middle[0]).sum::<f64>() < 0.0).collect();
+            let best = choose(&recording, &poses, &m, None, &made_up, 1, true, &mut |_, _| true).unwrap().remove(0);
+            assert!(half * (best.from.t[0] - level.apply(middle)[0]) > 100.0, "{half}: {:?}", best.from.t);
+            // The back shows nowhere, though it is as large.
+            let shown = measured(&best, &corners, &m.mesh().triangles, &made_up);
+            let count = |what: u8| shown.iter().filter(|s| **s == what).count();
+            assert!(count(1) > 4 * count(2) && count(0) > 0 && shown[0] == 0, "{} {} {}", count(0), count(1), count(2));
+            assert_eq!(shown[best.size[1] / 2 * best.size[0] + best.size[0] / 2], 1);
+        }
         drop(recorder);
         std::fs::remove_dir_all(&scans).ok();
         assert!(few.len() >= 4 && few.len() <= 6 && few.len() == whole.len(), "{}", few.len());

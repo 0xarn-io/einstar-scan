@@ -140,6 +140,8 @@ const MASTERS: &[(&str, &str)] = &[
     ("front", "<path d='M8 20L32 32L32 59L8 46Z' fill='Y'/><path d='M56 20L32 32L32 59L56 46Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='A'/>"),
     ("side", "<path d='M8 20L32 32L32 59L8 46Z' fill='B'/><path d='M56 20L32 32L32 59L56 46Z' fill='Y'/><path d='M32 6L56 20L32 32L8 20Z' fill='A'/>"),
     ("plain", "<path d='M8 20L32 32L32 59L8 46Z' fill='B'/><path d='M56 20L32 32L32 59L56 46Z' fill='C'/><path d='M32 6L56 20L32 32L8 20Z' fill='A'/>"),
+    // One side of a thing is there, of the other only the outline.
+    ("missing", "<path d='M6 20L32 8L32 58L6 46Z' fill='A'/><path d='M38 10L46 14M52 17L58 20L58 27M58 35L58 42M58 47L50 51M43 54L36 57' stroke='Y' stroke-width='5'/>"),
     ("grid", "<path d='M8 8L56 8L56 56L8 56ZM24 8L24 56M40 8L40 56M8 24L56 24M8 40L56 40' stroke='L' stroke-width='4'/>"),
     ("backdrop", "<circle cx='32' cy='32' r='24' %/><path d='M32 8A24 24 0 0 1 32 56Z' fill='L'/>"),
     // From the scanner to what it sees.
@@ -161,6 +163,11 @@ const MASTERS: &[(&str, &str)] = &[
     ("thicken", "<path d='M6 26C20 12 44 12 58 26L58 44C44 30 20 30 6 44Z' fill='A'/><path d='M6 26C20 12 44 12 58 26' stroke='Y' stroke-width='6'/>"),
     ("hollow", "<path d='M8 8L56 8L56 56L8 56Z' fill='A'/><path d='M20 20L44 20L44 44L20 44Z' fill='O'/><path d='M20 20L44 20L44 44L20 44Z' stroke='Y' stroke-width='4'/>"),
     ("turn_over", "<path d='M6 36L58 36L50 56L14 56Z' fill='A'/><path d='M14 28C18 8 46 8 50 24' %/><path d='M42 20L60 20L51 34Z' fill='L'/>"),
+    // A surface that an arrow moves; a small body and a large one; bits that go; a body and its parts.
+    ("push", "<path d='M6 46C20 34 44 34 58 46L58 58L6 58Z' fill='A'/><path d='M32 38L32 18' stroke='Y' stroke-width='7'/><path d='M20 20L32 4L44 20Z' fill='Y'/>"),
+    ("scale", "<path d='M6 6L58 6L58 58L6 58Z' $/><path d='M6 34L30 34L30 58L6 58Z' fill='Y'/>"),
+    ("loose", "<path d='M4 30L22 20L40 30L40 50L22 60L4 50Z' fill='A'/><path d='M44 6L60 22M60 6L44 22' stroke='Y' stroke-width='6'/><circle cx='28' cy='8' r='4' fill='L'/><circle cx='54' cy='38' r='4' fill='L'/>"),
+    ("pieces", "<path d='M6 8L28 8L28 30L6 30Z' fill='A'/><path d='M36 14L58 14L58 30L36 30Z' fill='B'/><path d='M6 38L36 38L36 58L6 58Z' fill='Y'/><path d='M44 42L56 42L56 54L44 54Z' fill='A'/>"),
     // Parts that are pushed onto each other.
     ("settle", "<path d='M20 20L44 20L44 44L20 44Z' fill='A'/><path d='M32 20L44 20L44 44L32 44Z' fill='B'/><path d='M0 22L0 42L14 32ZM64 22L64 42L50 32ZM22 0L42 0L32 14ZM22 64L42 64L32 50Z' fill='Y'/>"),
     ("zoom", "<circle cx='27' cy='27' r='17' %/><path d='M40 40L57 57' stroke='L' stroke-width='7'/>"),

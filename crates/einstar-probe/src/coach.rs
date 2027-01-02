@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::depth::Live;
+use crate::steep::Steep;
 
 /// What there is to tell.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -15,6 +16,8 @@ pub enum Hint {
     Lost,
     Near,
     Far,
+    /// A side in view is seen too flat to measure.
+    Steep(Steep),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,6 +36,7 @@ impl Hint {
             Hint::Lost => ("lost", "Lost: go back to a part you already scanned"),
             Hint::Near => ("near", "Too close: move back a little"),
             Hint::Far => ("far", "Too far away: move closer"),
+            Hint::Steep(s) => return json!({ "name": "steep", "say": s.say(), "degrees": s.degrees }),
         };
         json!({ "name": name, "say": say })
     }
@@ -87,6 +91,8 @@ pub struct Coach {
     away: Option<f64>,
     /// It was lost, or lay still, and has not found its place since.
     lost: bool,
+    /// A side that is seen too flat.
+    steep: Option<Steep>,
 }
 
 impl Coach {
@@ -137,8 +143,16 @@ impl Coach {
         *self = Coach::default();
     }
 
+    /// Whether a side is seen too flat now. Returns what to tell.
+    pub fn side(&mut self, steep: Option<Steep>) -> Option<Cue> {
+        let new = self.steep.is_none() && self.hint.is_none();
+        self.steep = steep;
+        steep.filter(|_| new).map(|s| Cue::Hint(Hint::Steep(s)))
+    }
+
+    /// What holds now. What keeps frames from being joined goes first.
     pub fn hint(&self) -> Option<Hint> {
-        self.hint
+        self.hint.or(self.steep.map(Hint::Steep))
     }
 }
 
@@ -164,6 +178,7 @@ mod sound {
             Cue::Stopped => &[(392.0, 0.11), (294.0, 0.11), (196.0, 0.2)],
             Cue::Hint(Hint::Near) => &[(988.0, 0.06), (0.0, 0.05), (988.0, 0.06), (0.0, 0.05), (988.0, 0.06)],
             Cue::Hint(Hint::Far) => &[(247.0, 0.12), (0.0, 0.07), (247.0, 0.12)],
+            Cue::Hint(Hint::Steep(_)) => &[(659.0, 0.07), (0.0, 0.05), (659.0, 0.07), (494.0, 0.16)],
         }
     }
 
@@ -290,7 +305,7 @@ mod tests {
     /// Short, quiet, and no two alike. With `SOUNDS` set to a folder it writes them there.
     #[test]
     fn sounds_are_short_quiet_and_distinct() {
-        let all = [Cue::Hint(Hint::Lost), Cue::Found, Cue::Hint(Hint::Near), Cue::Hint(Hint::Far), Cue::Stopped];
+        let all = [Cue::Hint(Hint::Lost), Cue::Found, Cue::Hint(Hint::Near), Cue::Hint(Hint::Far), Cue::Hint(Hint::Steep(Steep { degrees: 70, lower: true, aside: false })), Cue::Stopped];
         let files = all.map(sound::wav);
         for (cue, file) in all.iter().zip(&files) {
             let samples: Vec<i32> = file[44..].chunks(2).map(|b| i32::from(i16::from_le_bytes([b[0], b[1]]))).collect();

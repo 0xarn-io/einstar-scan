@@ -62,6 +62,7 @@ pub fn state_json(s: &State) -> Value {
             "frames": j.frames,
             "problem": j.problem,
             "resting": j.resting(),
+            "object": j.object.zip(j.model.as_ref()).map(|((at, reach), m)| json!({ "at_mm": m.level.apply(at).map(round), "reach_mm": round(reach) })),
             "hint": j.hint.map(Hint::json),
             "checking": j.checking,
             "thin": j.thin.as_ref().filter(|_| j.checking).map(|t| thin_json(j, t)),
@@ -86,6 +87,8 @@ pub fn state_json(s: &State) -> Value {
             "others": s.others.json(),
             // Null when all of it is on the disk.
             "unwritten": j.unwritten,
+            // The mesh is nowhere but here, as the disk did not take it.
+            "mesh_unsaved": commands::only_here(j),
             "saved": j.saved.as_ref().map(|(name, bytes)| json!({ "name": name, "bytes": bytes })),
             "job": j.job.as_ref().or(j.baking.as_ref().map(|b| &b.1)).map(|job| json!({ "what": job.what, "share": round(job.share) })),
             "refined": j.report.map(|r| json!({
@@ -451,7 +454,8 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
     }
     // The page asked already about a scan that was never saved. What is only waiting for the disk is not
     // given up with one press.
-    let leaves = if shared.lock().joining.unwritten.is_none() { json!({ "discard_unsaved": true }) } else { json!({}) };
+    let waits = { let s = shared.lock(); s.joining.unwritten.is_some() || commands::only_here(&s.joining) };
+    let leaves = if !waits { json!({ "discard_unsaved": true }) } else { json!({}) };
     let also = |mut params: Value| {
         params.as_object_mut().zip(leaves.as_object().cloned()).into_iter().for_each(|(p, more)| p.extend(more));
         params

@@ -141,6 +141,8 @@ enum News {
     List(Option<List>),
     /// Something was done, or why not.
     Done(Result<(), String>),
+    /// The same, with what was asked for and is not done.
+    Ran(Result<(), String>, Vec<(&'static str, Value)>),
 }
 
 /// What the window does about a press here.
@@ -148,6 +150,8 @@ enum News {
 pub struct Out {
     /// Why something was not done.
     pub failed: Option<String>,
+    /// What that was, when it can be asked for again.
+    pub steps: Vec<(&'static str, Value)>,
     /// One of the window's own commands.
     pub act: Option<&'static str>,
     /// The points or the mesh of the open scan were pressed.
@@ -311,15 +315,24 @@ impl Tree {
         }
     }
 
+    pub fn works(&self) -> bool {
+        self.working
+    }
+
     /// Does these one after the other, beside the drawing: copying takes a while.
-    fn run(&mut self, ctx: &Context, steps: Vec<(&'static str, Value)>) {
+    pub fn run(&mut self, ctx: &Context, steps: Vec<(&'static str, Value)>) {
         if std::mem::replace(&mut self.working, true) {
             return;
         }
         let (host, news, ctx) = (self.host.clone(), self.news.0.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let done = steps.into_iter().try_for_each(|(id, params)| host.command(id, &params).map(|_| ()));
-            _ = news.send(News::Done(done));
+            let mut done = Ok(());
+            let at = steps.iter().position(|(id, params)| {
+                done = host.command(id, params).map(|_| ());
+                done.is_err()
+            });
+            // What is done already is not done again with the rest.
+            _ = news.send(News::Ran(done, at.map_or(Vec::new(), |n| steps[n..].to_vec())));
             ctx.request_repaint();
         });
     }
@@ -405,7 +418,7 @@ impl Tree {
     /// Takes in what has changed, and asks what is to be asked. For every picture, also while the
     /// panel is closed.
     pub fn follow(&mut self, ctx: &Context, status: &Status) -> Out {
-        let mut failed = None;
+        let (mut failed, mut steps) = (None, Vec::new());
         while let Ok(news) = self.news.1.try_recv() {
             match news {
                 News::List(list) => {
@@ -418,6 +431,10 @@ impl Tree {
                 News::Done(done) => {
                     self.working = false;
                     failed = done.err();
+                }
+                News::Ran(done, asked) => {
+                    self.working = false;
+                    (failed, steps) = (done.err(), asked);
                 }
             }
         }
@@ -436,7 +453,7 @@ impl Tree {
                 ctx.request_repaint();
             });
         }
-        let mut out = Out { failed, ..Out::default() };
+        let mut out = Out { failed, steps, ..Out::default() };
         match self.going.as_ref().map(|g| g.there(status)) {
             Some(Some(true)) if !self.working => out.show = self.going.take().map(|g| g.to),
             Some(None) => self.going = None,

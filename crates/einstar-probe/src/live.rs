@@ -13,8 +13,8 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use nusb::transfer::{Bulk, BulkOrInterrupt, In};
-use nusb::{Endpoint, Interface};
+use nusb::transfer::{Bulk, In};
+use nusb::Interface;
 use serde_json::{json, Value};
 
 use crate::calibrate;
@@ -40,6 +40,7 @@ use crate::stray::Stray;
 use crate::thin::{self, Thin};
 use crate::said::Said;
 use crate::track::Pose;
+use crate::wire::{Images, Wire};
 use crate::{depth, outside_device, scan, server, Link};
 
 /// Without a request for images for this long, the lights go off.
@@ -103,6 +104,8 @@ pub struct Joining {
     pub unavailable: Option<String>,
     pub on: bool,
     pub frames: usize,
+    /// About where the object is, in the space of the grid; see `Cover::object`.
+    pub object: Option<([f64; 3], f64)>,
     /// Pauses by itself when there are this many.
     pub until: Option<usize>,
     /// Why the last frame was not added.
@@ -253,7 +256,7 @@ impl Joining {
             self.left = Some((self.start, self.finish.clone(), self.markers.clone()));
         }
         self.start += 1;
-        (self.still, self.hint) = (false, None);
+        (self.still, self.hint, self.object) = (false, None, None);
         self.put_away();
         self.frames = 0;
         (self.problem, self.unwritten) = (None, None);
@@ -608,6 +611,7 @@ impl Shared {
                 unavailable: None,
                 on: false,
                 frames: 0,
+                object: None,
                 until: None,
                 problem: None,
                 still: false,
@@ -744,7 +748,7 @@ fn publish(shared: &Shared, frame: &Frame) {
     shared.show(frame.camera as usize, frame.id, half, data, Value::Null);
 }
 
-fn expose<T: BulkOrInterrupt>(link: &mut Link<T>, shared: &Shared, exposure: u32) {
+fn expose<T: Wire>(link: &mut Link<T>, shared: &Shared, exposure: u32) {
     let errors = capture::set_ir_exposure(link, exposure);
     shared.update(|s| {
         s.exposure = exposure;
@@ -771,7 +775,7 @@ struct Handle {
 }
 
 impl Handle {
-    fn tend<T: BulkOrInterrupt>(&mut self, link: &mut Link<T>, running: bool, shared: &Shared) {
+    fn tend<T: Wire>(&mut self, link: &mut Link<T>, running: bool, shared: &Shared) {
         if self.read.is_some_and(|t| t.elapsed() < BUTTONS_EVERY) || self.again.is_some_and(|t| Instant::now() < t) {
             return;
         }
@@ -791,7 +795,7 @@ impl Handle {
         self.show(link, signal);
     }
 
-    fn show<T: BulkOrInterrupt>(&mut self, link: &mut Link<T>, signal: Signal) {
+    fn show<T: Wire>(&mut self, link: &mut Link<T>, signal: Signal) {
         if self.shown != Some(signal) {
             match capture::set_signal(link, signal) {
                 Ok(()) => self.shown = Some(signal),
@@ -812,7 +816,7 @@ const FLOODLIGHT: &str = "EINSTAR_FLOODLIGHT";
 
 /// Runs the scanner until Stop, a closed page, or a fault. Returns why it ended, if it
 /// was not Stop.
-fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In>, handle: &mut Handle, shared: &Shared) -> Option<Said> {
+fn stream<T: Wire>(link: &mut Link<T>, images: &mut dyn Images, handle: &mut Handle, shared: &Shared) -> Option<Said> {
     let mut auto = AutoExposure::new(2000);
     auto.want(wish(shared.lock().brightness));
     let mut color = shared.lock().color;
@@ -840,7 +844,7 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
     let (mut floodlight, mut lit, mut images_came) = (!board && std::env::var(FLOODLIGHT).is_ok_and(|v| v == "1"), false, false);
     // Whether the white light may be on: also when switching it off failed.
     let mut white = color;
-    capture::pump(images, |frame| {
+    let gone = images.pump(&mut |frame| {
         if let Some(frame) = frame {
             last_frame = Instant::now();
             images_came = true;
@@ -932,7 +936,7 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
         }
         last_frame.elapsed() < STREAM_TIMEOUT
     });
-    reason
+    gone.map(Said::bad).or(reason)
 }
 
 /// Ctrl+C, or closing the console window, first lets the lights be turned off.
@@ -1022,22 +1026,27 @@ pub trait Source {
     fn idle(&mut self, _: &Shared) {}
 }
 
-pub struct Scanner<'a, T: BulkOrInterrupt> {
+pub struct Scanner<'a, T: Wire> {
     link: &'a mut Link<T>,
-    images: Endpoint<Bulk, In>,
+    images: Box<dyn Images + 'a>,
     before: Before,
     handle: Handle,
 }
 
-impl<'a, T: BulkOrInterrupt> Scanner<'a, T> {
+impl<'a, T: Wire> Scanner<'a, T> {
     pub fn new(link: &'a mut Link<T>, iface: &Interface) -> Result<Self, String> {
         let images = iface.endpoint::<Bulk, In>(capture::EP_STREAM_IN).map_err(|e| format!("endpoint 83: {e}"))?;
+        Self::over(link, Box::new(images))
+    }
+
+    /// With pictures that come another way than through a USB cable.
+    pub fn over(link: &'a mut Link<T>, images: Box<dyn Images + 'a>) -> Result<Self, String> {
         let before = Before::read(link)?;
         Ok(Scanner { link, images, before, handle: Handle::default() })
     }
 }
 
-impl<T: BulkOrInterrupt> Source for Scanner<'_, T> {
+impl<T: Wire> Source for Scanner<'_, T> {
     fn held(&self) -> bool {
         true
     }
@@ -1047,7 +1056,7 @@ impl<T: BulkOrInterrupt> Source for Scanner<'_, T> {
     }
 
     fn play(&mut self, shared: &Shared) -> Option<Said> {
-        stream(self.link, &mut self.images, &mut self.handle, shared)
+        stream(self.link, &mut *self.images, &mut self.handle, shared)
     }
 
     fn rest(&mut self) -> (Vec<String>, bool) {

@@ -58,7 +58,7 @@ of its own:
 | Workspace | For | Tabs |
 |---|---|---|
 | **Scanning** | the scanner, and the points as they come in | Scan, Setup, View |
-| **Processing** | from the points to a finished mesh | Points, Mesh, Edit, DFM, View |
+| **Processing** | from the points to a finished mesh | Points, Mesh, DFM, View |
 | **Inspection** | measuring and comparing, which changes nothing in the scan | Measure, Features, Compare, View |
 
 Processing and Inspection switch the scanner's lights off.
@@ -73,6 +73,9 @@ of the group below them, such as **Clean Up**: the menu there has all of them.
 Looking for something? Press Ctrl+K, or the field in the title bar, and type a few words, such as "smooth", "hole" or "stl".
 Each line says where the button is and which key it has. Choose with the arrows and press Enter: the tab opens and the button is
 pressed. Commands that have no button are found there, too.
+
+Messages come up at the bottom right. A red dot means that something did not work, a yellow one that it is worth a look, and a
+plain one is news.
 
 **File** > **What is new…** tells what each version brought, and marks what came since you last looked.
 
@@ -112,6 +115,7 @@ You do not have to look at the screen. The program tells you how it goes:
 | Found again | two rising tones | green | go on |
 | Too near | three high tones | red and green in turn | move back a little |
 | Too far | two low tones | red and green in turn | move closer |
+| A side seen too flat to measure | two high tones and a lower one | green | go lower, or round to that side, as the line on the screen says |
 | The lights are on, but it does not scan | | blue | press Scan |
 
 Put the scanner down and the scan waits until you pick it up. After five minutes of lying still the lights go off.
@@ -151,10 +155,10 @@ Or do it step by step. Under **Points**:
    close to the object take the **Brush**: paint over them and press Enter. It takes only what is near the surface you paint
    on, nothing behind it; `[` and `]` change its width. **Only What Is
    Seen** does the same for an outline: the surface in front goes, and what lies behind it stays. **Undo Cut** takes the last cut back.
-4. **Keep Box** is for a scan with much of the room round the object. A box lies round what was seen best, and what is red goes.
-   Look at the object before you press **Cut outside**: the box can begin too small and take a part of it. Drag the round
-   handles on its sides, or turn the box by **Turned**. **Cut Below** does the same with a height alone. **Undo Cut** brings it
-   back.
+4. **Keep Box** is for a scan with much of the room round the object. What is red goes. The first
+   box is rather too large, and with **Hide Table** pressed before, it lies close to the object. Drag the round handles on its
+   sides, or turn it by **Turned**, and press **Cut outside**. **Cut Below** does the same with a height alone. You can use
+   another tool in between: press the button again, and the box is as you left it. **Undo Cut** brings back what was cut.
 5. **Small Pieces** marks loose bits, and **Delete** in its panel removes them. **Noise** does the same for single points that
    stick out of the surface around them and were seen little; edges of the object stay. Press it after Refine, which moves the
    points. **Undo Cut** brings back what either of them deleted.
@@ -166,9 +170,11 @@ lies askew is hard to work with:
 - **Axes** opens the card for which way is up and which is the front. Choose **Face** and what it becomes, such as the
   bottom, and press that flat face on the scan. Or choose **Cylinder** and press a hole or a shaft, or **Edge** and press its
   two ends: it then lies along X, Y or Z. Begin with the bottom. For the next one, press **Press it** first.
+  **Press a place** in the same card makes the place you press the zero point.
 - **Square It** turns the scan about Z until its sides lie along X and Y.
-- **Move and Turn** opens the same card, with numbers for moving and turning. **Press a place** there makes the place you press
-  the zero point.
+- **Move and Turn** shows a handle in the middle of the scan. Drag an arrow to move the scan along X, Y or Z, and a ring to
+  turn it about that axis. The numbers in the card follow; or type them, see the scan stand there, and press **Apply**. Hold
+  Ctrl while you drag for whole millimetres and steps of 15°. Esc puts the scan back where it was.
 - **Reset Position** puts the scan back to how the program stood it.
 
 Measures, cuts, the mesh, a comparison and the files you save all follow. Each step can be taken back in the card, also after
@@ -180,18 +186,36 @@ Under **Mesh**, choose the type of mesh and press **Make Mesh**:
 |---|---|---|
 | **Open** | stay as they were scanned | seeing exactly what was scanned |
 | **Open, cleaned** | small ones are filled, loose bits are gone, ragged edges are tidied | going on in CAD, parts that are open by nature |
-| **Watertight** | every one is filled; one closed surface | 3D printing |
+| **Watertight** | every one is filled; one closed surface | a closed model. For a 3D printer go on to [DFM](#ready-to-print) |
 
-What is filled is a guess, not a scan. Where it matters, scan that place again.
+What is filled is a guess, not a scan. Where it matters, scan that place again. Watertight goes smoothly across
+what is missing when the object was scanned from all sides. Where one side was hardly scanned, or the object is very large, it puts
+flat covers on the holes instead, and a message says so.
 
-Under **Edit** you can work on the mesh. **Find Problems** marks holes, bad spots and loose bits, and a press on a mark
-repairs it. **Repair All** does it in one step for bad spots, tiny holes and small loose bits, and marks what is left. Or choose
-a part yourself with **Paint**, **Draw Around**, **Area** or **Loose Piece** and delete it, erase and
-fill it, smooth, flatten or sharpen it. With nothing chosen, most tools under **Surface** work on the whole mesh; Flatten and
-Sharpen Edge need a choice. **Undo** and **Redo** go through all steps.
+**Make Again** makes the mesh anew from the points, such as after another cut. What you changed on the old mesh goes with it.
 
-Did you scan several things at once? **Split into pieces**, in the card at the side, lists the loose pieces of the mesh with
-their size. Press one to choose it, then **Save chosen…** makes a file of it, and **Keep only this** takes away the rest.
+The tools beside Make Mesh work on the mesh that is there. Press one, and the card at the left becomes the card of that tool: what
+to do, its settings, and a button that does it, mostly **Apply**. The card then says what was done, and **Undo** in it takes it
+back. Esc, or a press on the tab **Mesh**, brings back the settings for Make Mesh.
+
+| Group | Tools |
+|---|---|
+| **Clean Up** | **Remove Loose Bits** takes away the small bits that float beside the object. **Pieces** lists what does not hang together |
+| **Choose** | **Paint**, **Draw Around**, **Area** and **Loose Piece** choose a part of the mesh. Hold Ctrl to take away from what is chosen |
+| **Chosen Part** | **Delete** leaves a hole. **Erase and Fill** lets the surface around go on there, for a bump or a sticker |
+| **Repair** | **Repair All** mends bad spots, tiny holes and small loose bits. **Find Problems** marks them, and a press on a mark repairs it. **Bridge** lays a strip across a long hole |
+| **Surface** | **Smooth**, **Flatten**, **Remove Spikes**, **Sharpen Edge**, and **Fewer**, **More** or **Even Triangles** |
+| **Shape** | **Thicken** gives an open surface a wall, **Hollow** leaves only a wall of a closed mesh. **Push** moves the surface out or in, **Scale** changes the size, and **Turn Over** turns an inside-out surface round |
+
+- Tools that are not in sight are in the menu under the name of their group.
+- The card says whether a tool works on the chosen part or on the whole mesh. Flatten and Sharpen Edge need a chosen part.
+- Paint takes what you see, and Draw Around all that is inside the outline, also behind. **Right through** in the card changes that.
+- Smooth, Flatten and Push can also be painted on: tick **Paint it on**.
+- To cut away what stood around the object, use **Keep Box**, **Cut** or **Small Pieces** under **Points** before you make the mesh.
+- **Undo** and **Redo** go through all steps.
+
+Did you scan several things at once? Press one in the list of **Pieces**, or on the model. **Save Chosen…** makes a file of it, and
+**Keep Only This** takes away the rest.
 
 ## Ready to print
 
@@ -206,7 +230,7 @@ The tab **DFM** in Processing (design for manufacturing) gets the mesh ready for
    the scanned one and goes smoothly across what was not scanned. **Lower side** says what becomes of it below: flat where it stood
    on the table, always flat, or round.
 3. Read **What a print needs** in the card: closed, one piece, walls thick enough, something flat to stand on. Places that are
-   too thin are marked on the mesh. **What was made** says how much of it is made up.
+   too thin are marked on the mesh. **What was made** says how much of it is filled in, not scanned.
 4. Press **Show Walls** to see how thick it is everywhere: from dark red to orange where it is thinner than the thinnest wall, then
    yellow, and grey where it is thick enough. A second press brings the colours of before back. It needs a closed mesh, so it is
    grey until Make Printable or Check has found one.
@@ -223,20 +247,24 @@ at the mesh as it is and changes nothing.
 
 ## Save for a printer or for CAD
 
-Press **Save** and choose the kind of file:
+Press the word **Save** in the toolbar and choose under **Save mesh as**, **Save points as** or **Send to**. The picture above the
+word saves at once, as Ctrl+S does, in the kind that has Ctrl+S beside it in these menus.
+**Preferences** > **Files** says which kind that is, and **File** has the same menus.
 
 | For | Choose |
 |---|---|
 | 3D printing | **3MF** (with colours) or **STL**, best from the tab [DFM](#ready-to-print) |
-| CAD | **STL** or **OBJ**. Or **Open in SolidCraft**, if you have it, which saves the mesh (the points, if there is no mesh) and opens it there |
+| CAD | **STL** or **OBJ**. Or **Send to** > **SolidCraft**, if you have it, which saves the mesh (the points, if there is no mesh) and opens it there |
 | Pictures and the web | **GLB with photos** |
-| Blender and the like | **GLB** or **OBJ with photos** |
+| Blender and the like | **GLB with photos** or **OBJ with photos** |
 | Other programs for scans | **PLY**, or the points alone as PLY or ASC |
-| EXStar | **Save a project for EXStar**. The scanner must have been connected when the program started, and cuts are not taken along |
+| EXStar | **Send to** > **EXStar, as a project**. The scanner must have been connected when the program started, and cuts are not taken along |
 
 **Pack for an Agent** makes a folder in `exports`, and the same as a ZIP, for an AI agent that does not have this program: the
 mesh with fewer triangles, the shapes and dimensions you measured, cross-sections, views from all sides, up to 16 of the colour
 photos, and a text that explains them. If you measured no shapes, it finds the flat faces, holes and round posts by itself. Choose the one for CAD and the text also says how to build the part again as a CAD model.
+It first asks what the part is for and which sizes have to fit something else. The agent reads that before all else, so a line such
+as "holds a 22 mm tube, the four holes take M6 screws" helps it. You can leave it empty.
 The photos are cropped to the object, but what stood right behind it can still show: look at them before you pass the folder on,
 or leave them out.
 
@@ -249,8 +277,8 @@ to draw over and to measure from.
 
 - **Measure**: the distance between two points, or a cut across the model at the height you choose, which **Save DXF**
   saves as a drawing for CAD.
-- **Report Card**, beside Measure: what was covered and where gaps are, how fine the scan is, whether all frames found their
-  place, whether the mesh is closed, and the size. A press on a line goes to what helps.
+- **Report Card**, beside Measure: what was covered and where gaps are, how fine the scan is, whether all frames are
+  joined, whether the mesh is closed and how much of it is filled in, and the size. A dash stands for a plain fact. A press on a line goes to what helps.
 - **Features**: **Find All** looks for the flat faces, holes and round posts by itself, and leaves out what it is not sure of.
   Large faces that are bent a little count as well, and each says how flat it is, such as "flat to 0.88 mm".
   Or choose **Plane**, **Cylinder**, **Sphere** or **Cone**, then press that place on the model, such as a
@@ -284,6 +312,9 @@ stickers or by surfaces that both show. The menu of a scan (right click) lets yo
 a bit of its neighbour, or the same markers. Nothing in the scans changes: they are only shown together, and the eye in the list
 hides one.
 
+Was the object moved among its tags or stickers between two scans? Then it asks which way to take, and shows each: the object
+lies on itself, which is right for one object, or the tags lie on each other, which is right for the parts of something bigger.
+
 When two or more are in place, **Fit All Together** lays all of them on each other at once. So small errors do not add up from
 one scan to the next, and a ring of scans round something big closes. It says how well they fit and which one fits worst.
 **Undo Places** takes the last of these steps back.
@@ -295,9 +326,9 @@ Meshes, measures and files are still of the one scan that is open. To make one m
 one that is in no project.
 
 **File** > **Save project as…** puts a whole project into one file (`.escan`): all frames, cuts, meshes and edits, and where
-each scan lies. A scan that is in no project is saved the same way. Open the file with **File** > **Open a project file…**, drop
-it on the window, or double-click it. It is unpacked into `scans`, and work goes on there; the file stays as it is until you
-save again.
+each scan lies. For a scan that is in no project it is called **Save scan as a file…**. Open the file with **File** > **Open** >
+**Project file…**, drop it on the window, or double-click it. It is unpacked into `scans`, and work goes on there; the file stays
+as it is until you save again.
 
 - Such a file is about as large as the scans in it. It is an ordinary ZIP, and [the page on the format](format.md) says
   what is in it.
@@ -344,7 +375,8 @@ together with what the agent reads here, such as numbers and pictures of the sca
 
 These are the most useful ones. **Preferences** > **Mouse and keys** shows all of them, by where they work.
 
-A SpaceMouse works, too. **Preferences** has pages for it, for the themes, for what new scans begin with and for more.
+A SpaceMouse works, too. **Preferences** has pages for it, for the themes, for what new scans begin with, for
+[a phone or tracker on the scanner](addon.md) and for more.
 
 ## When something does not work
 
@@ -358,7 +390,8 @@ A SpaceMouse works, too. **Preferences** has pages for it, for the themes, for w
   coarser detail from the start.
 - **The disk is full.** Scanning pauses and the window says so. Nothing is lost: make space and leave the program open. What was
   refused is written by itself within seconds, and you go on in the same place. Until then no project file or copy can be made of
-  that scan.
+  that scan. Beside the message, **Free Up Space** opens the page of Windows that shows what fills the disk, and **Save Model**
+  saves the model somewhere else.
 - **It is something else.** [Tell us](../../../issues) which version you have and what you did. `program.log` in the folder
   of your scans says when the program started and ended; look through a file before you post it.
 
@@ -414,6 +447,7 @@ Start `einstar-probe.exe` in the folder where your scans should go, or say where
 | `einstar-probe --file-type off` | Windows no longer opens such files with this program; `on` brings it back |
 | `einstar-probe --live` | Opens a page in the browser instead, at http://127.0.0.1:8317. It scans, makes and repairs meshes, compares and saves, but has no projects and no features |
 | `einstar-probe --live --replay FOLDER` | Scans from a recording of another camera that makes depth, as if it were connected. What has to be in the folder stands at the top of [stream.rs](../crates/einstar-probe/src/stream.rs) |
+| `einstar-probe --missing-depth FOLDER --out NEW` | Shows where infrared pictures give no depth, and why. See below |
 | `einstar-probe --call state.read` | Runs one command in the program that is already running, and prints the answer |
 | `einstar-probe --mcp` | Lets an AI agent use the program that is already running |
 | `einstar-probe --commands` | Lists all commands with their parameters |
@@ -422,6 +456,19 @@ Start `einstar-probe.exe` in the folder where your scans should go, or say where
 The page is also there while the window is open. It can be reached from this computer only. A wrong
 option prints all there are; they are explained at the top of
 [main.rs](../crates/einstar-probe/src/main.rs).
+
+### When a scan has no depth somewhere
+
+Set `EINSTAR_KEEP_INFRARED` to a folder before the program starts. From then on every scan also keeps its two infrared
+pictures of each frame there, in a folder that is called like the scan. They take about 1.2 to 1.7 MB for each frame, which is
+about 1 GB for a minute of scanning, and are not deleted with the scan. Without it nothing is kept.
+
+`einstar-probe --missing-depth FOLDER --out NEW --of-scan SCAN` then draws some of them into the folder `NEW`, with the
+pixels without depth in the colour of what is behind it: hidden from one camera, seen too steeply, too dark and so on. Give
+one picture instead of the folder to look at that one. It also prints the shares; `--of-scan` adds how steeply the surface
+was seen, as the other frames of the scan know it, and can be left out.
+
+`EINSTAR_DEPTH_LEAN=1` finds more depth on sides that are looked down on steeply. It is being tried, and off otherwise.
 
 ## Tests
 

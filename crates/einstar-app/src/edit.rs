@@ -1,4 +1,4 @@
-//! Working on the mesh that was made: the card with its tools, what they send to the program,
+//! Working on the mesh that was made: what was set for its tools, what they send to the program,
 //! and what is chosen, drawn over the model.
 
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use egui::{vec2, Rect, Sense, Ui};
 use serde_json::{json, Value};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_kit::{self as ui_kit, BackingTooltipExt as _, Button, Segments, StatusTone};
+use solidcraft_ui_kit::{self as ui_kit, BackingTooltipExt as _, Button, StatusTone};
 
 use crate::camera::{add, length, V3};
 use crate::scene::{checked, watched};
@@ -18,7 +18,6 @@ use crate::sketch::Outline;
 use crate::view::Tool;
 use crate::Host;
 
-const TOOLS: [(Tool, &str); 4] = [(Tool::Brush, "Brush"), (Tool::Lasso, "Outline"), (Tool::Area, "Area"), (Tool::Piece, "Piece")];
 /// How the program begins when it says that an edit was stopped.
 pub const STOPPED: &str = "Stopped";
 /// So many points of a stroke go to the program at once at most.
@@ -177,7 +176,7 @@ impl Flaw {
             (_, "crossing") => ("Surface that runs through itself".into(), "repair it"),
             _ => ("More than two triangles at one edge".into(), "repair it"),
         };
-        if self.failed { format!("{what}. Repairing it did not work; choose the place and press Erase and fill") } else { format!("{what}. Press to {press}") }
+        if self.failed { format!("{what}. Repairing it did not work; choose the place and press Erase and Fill") } else { format!("{what}. Press to {press}") }
     }
 }
 
@@ -229,56 +228,59 @@ impl Ask {
     }
 }
 
-/// What was set on the card, and the way to the program. An edit can take a second, which the
+/// What was set on the cards, and the way to the program. An edit can take a second, which the
 /// window must not wait for.
 pub struct Tools {
-    pub tool: Tool,
+    /// Which tool is in hand, as in `cards`. It stays when the card is closed.
+    pub card: &'static str,
     pub radius: f64,
-    through: bool,
+    /// Whether Paint chooses what is behind, too.
+    pub through: bool,
     /// The same for an outline, which takes all that is inside unless told otherwise: whoever draws
     /// round something means all of it, also its back.
-    through_outline: bool,
-    degrees: f64,
+    pub through_outline: bool,
+    pub degrees: f64,
     out: Sender<Ask>,
     /// Why something did not work.
     pub refused: Receiver<String>,
     strokes: u64,
     last: Option<V3>,
     /// Pieces smaller than this across are stray bits.
-    small: f64,
+    pub small: f64,
     /// Points that stick out further are noise; 0 until it was looked for.
     noise: f64,
     /// The size small pieces of the points were looked for with last.
     asked: f64,
     /// Which way new surface goes.
-    follow: usize,
+    pub follow: usize,
     /// Holes up to this long around are filled with all others.
-    most: f64,
+    pub most: f64,
     /// How wide a bridge is, and where it begins.
-    wide: f64,
+    pub wide: f64,
     pub begun: Option<V3>,
     pub rework: crate::rework::Rework,
     pub split: crate::split::Split,
-    /// What the brush does, as in `BRUSH`, and how far it pushes.
-    pub brush: usize,
-    push: f64,
+    /// Whether Smooth, Flatten and Push are painted on.
+    painted: [bool; 3],
+    /// What the button of a card was pressed for last.
+    pub applied: Option<crate::cards::Applied>,
     /// Where it went in this stroke, when it does more than choose.
     went: Vec<Vec<V3>>,
     /// What the brush did when it was put down, until it is lifted.
     down: Option<usize>,
     /// What an area ends at, as in `AREA`, and the numbers for the last two.
-    area: usize,
-    bend: f64,
-    colour: f64,
+    pub area: usize,
+    pub bend: f64,
+    pub colour: f64,
 }
 
-/// What the brush does: the program's name and ours.
-const BRUSH: [(&str, &str); 4] = [("choose", "Choose"), ("smooth", "Smooth"), ("flatten", "Flatten"), ("push", "Push")];
+/// What the brush does besides choosing, which is 0: the program's name and the card's.
+const BRUSH: [&str; 4] = ["", "smooth", "flatten", "push"];
 /// How far an area goes.
-const AREA: [(&str, &str); 3] = [("flat", "Flat"), ("smooth", "To an edge"), ("color", "One colour")];
+pub const AREA: [(&str, &str); 3] = [("flat", "Flat"), ("smooth", "To an edge"), ("color", "One colour")];
 
 /// How new surface goes: the program's name and ours.
-const FOLLOW: [(&str, &str); 3] = [("curve", "Curve"), ("slope", "Slope"), ("flat", "Flat")];
+pub const FOLLOW: [(&str, &str); 3] = [("curve", "Curve"), ("slope", "Slope"), ("flat", "Flat")];
 
 impl Tools {
     pub fn new(host: Arc<dyn Host>, ctx: egui::Context) -> Self {
@@ -310,7 +312,46 @@ impl Tools {
                 }
             }
         });
-        Tools { tool: Tool::Brush, radius: 5.0, through: false, through_outline: true, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, noise: 0.0, asked: 0.0, follow: 0, most: 100.0, wide: 3.0, begun: None, rework: Default::default(), split, brush: 0, push: 0.5, went: Vec::new(), down: None, area: 0, bend: 8.0, colour: 10.0 }
+        Tools { card: crate::cards::CARDS[0].id, radius: 5.0, through: false, through_outline: true, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, noise: 0.0, asked: 0.0, follow: 0, most: 100.0, wide: 3.0, begun: None, rework: Default::default(), split, painted: [false; 3], applied: None, went: Vec::new(), down: None, area: 0, bend: 8.0, colour: 10.0 }
+    }
+
+    pub fn card(&self) -> &'static crate::cards::Card {
+        crate::cards::of(self.card).unwrap_or(&crate::cards::CARDS[0])
+    }
+
+    /// Name and icon of the tool in hand, for the title.
+    pub fn face(&self) -> [&'static str; 2] {
+        [self.card().name, self.card().icon]
+    }
+
+    /// Takes another tool in hand.
+    pub fn hold(&mut self, id: &str) {
+        if let Some(card) = crate::cards::of(id) {
+            (self.card, self.begun) = (card.id, None);
+        }
+    }
+
+    /// Whether the tool in hand is painted on, for those that can be.
+    pub fn brushes(&mut self) -> Option<&mut bool> {
+        BRUSH.iter().position(|b| *b == self.card).map(|k| &mut self.painted[k - 1])
+    }
+
+    /// What the brush does now, as in `BRUSH`; 0 also when there is none.
+    pub fn does(&self) -> usize {
+        BRUSH.iter().position(|b| *b == self.card).filter(|k| self.painted[k - 1]).unwrap_or(0)
+    }
+
+    /// What the pointer does in the 3D view with the tool in hand.
+    pub fn in_hand(&self) -> Option<Tool> {
+        Some(match self.card {
+            "with brush" => Tool::Brush,
+            "with lasso" => Tool::Lasso,
+            "with area" => Tool::Area,
+            "with piece" | "pieces" => Tool::Piece,
+            "bridge" => Tool::Bridge,
+            _ if self.does() > 0 => Tool::Brush,
+            _ => return None,
+        })
     }
 
     /// Marks small pieces of the points no longer.
@@ -341,7 +382,6 @@ impl Tools {
             Press::Change(to) => self.ask("/edit/change", json!({ "to": to }), 0),
             Press::Delete => self.ask("/edit/delete", json!({}), 0),
             Press::Erase => self.ask("/edit/erase", json!({ "follow": self.way() }), 0),
-            Press::Stray => self.ask("/edit/stray", json!({ "mm": self.small }), 0),
             Press::Find(marks) => self.ask("/edit/problems", json!({ "marks": marks, "most": 0 }), 0),
             Press::Repair => self.ask("/edit/repair", json!({ "what": "all", "most_mm": self.most, "follow": self.way() }), 0),
             Press::Undo => self.ask("/edit/undo", json!({}), 0),
@@ -367,7 +407,7 @@ impl Tools {
         if begins {
             (self.strokes, self.last) = (self.strokes + 1, None);
             self.went.clear();
-            self.down = Some(self.brush);
+            self.down = Some(self.does());
         }
         let how = if away { "remove" } else { "add" };
         for line in lines(self.last, went, self.radius) {
@@ -397,9 +437,9 @@ impl Tools {
             lines = went.iter().map(|l| thinned(l, step)).collect();
         }
         lines.truncate(1000);
-        let mut body = json!({ "does": BRUSH[does.min(3)].0, "lines": lines, "radius_mm": self.radius });
+        let mut body = json!({ "does": BRUSH[does.min(3)], "lines": lines, "radius_mm": self.radius });
         if does == 3 {
-            body["mm"] = json!(if away { -self.push } else { self.push });
+            body["mm"] = json!(if away { -self.rework.push } else { self.rework.push });
         }
         self.ask("/edit/brush", body, 0);
     }
@@ -424,8 +464,8 @@ impl Tools {
             }
             return;
         }
-        let mut body = json!({ "by": if self.tool == Tool::Piece { "piece" } else { AREA[self.area.min(2)].0 }, "how": if away { "remove" } else { "add" }, "points": [at] });
-        if self.tool == Tool::Area {
+        let mut body = json!({ "by": if tool == Tool::Piece { "piece" } else { AREA[self.area.min(2)].0 }, "how": if away { "remove" } else { "add" }, "points": [at] });
+        if tool == Tool::Area {
             match self.area {
                 0 => body["degrees"] = json!(self.degrees),
                 1 => body["degrees"] = json!(self.bend),
@@ -474,7 +514,6 @@ pub enum Press {
     Change(&'static str),
     Delete,
     Erase,
-    Stray,
     /// Looks for problems and marks them, or no longer.
     Find(bool),
     Repair,
@@ -484,6 +523,13 @@ pub enum Press {
     Rework(crate::rework::Ask),
     /// Saves what is chosen as a file of its own, which the window asks the place of.
     SavePart,
+}
+
+impl Press {
+    /// Whether it is the work of a tool, which the card then tells about.
+    pub fn works(&self) -> bool {
+        matches!(self, Press::Repair) || matches!(self, Press::Rework((path, _)) if *path != "/edit/select" && *path != "/edit/keep")
+    }
 }
 
 /// Two buttons beside each other: id, label, whether it can be pressed, its kind and its tip.
@@ -504,149 +550,12 @@ pub fn pair(ui: &mut Ui, both: [(&str, &str, bool, Button, &str); 2]) -> Option<
     pressed
 }
 
-fn area(mm2: f64) -> String {
+pub fn area(mm2: f64) -> String {
     if mm2 < 1000.0 { format!("{mm2:.0} mm²") } else { format!("{:.1} cm²", mm2 / 100.0) }
 }
 
-/// Shows the card. `tool` is the one in hand.
-pub fn panel(ui: &mut Ui, tools: &mut Tools, edit: &Edit, tool: &mut Option<Tool>) -> Option<Press> {
-    let t = Tokens::get();
-    let mut press = None;
-    ui_kit::section_heading(ui, "Choose with");
-    let mut at = TOOLS.iter().position(|x| Some(x.0) == *tool).unwrap_or(usize::MAX);
-    if ui_kit::segmented(ui, &mut at, &TOOLS.map(|x| x.1), Segments::default()) && let Some(x) = TOOLS.get(at) {
-        (tools.tool, *tool) = (x.0, Some(x.0));
-    }
-    ui_kit::status_line(ui, match tools.tool {
-        Tool::Brush if tools.brush == 3 => "Paint over the mesh. It moves out when you let go, or in while you hold Ctrl.",
-        Tool::Brush if tools.brush > 0 => "Paint over the mesh. It changes when you let go.",
-        Tool::Brush => "Paint over the mesh. Hold Ctrl to take away from what is chosen.",
-        Tool::Lasso => "Draw around what you want. Hold Ctrl to take it away from what is chosen.",
-        Tool::Area if tools.area == 1 => "Press a place to choose all up to where the surface turns sharply. Hold Ctrl to take it away.",
-        Tool::Area if tools.area == 2 => "Press a place to choose what has its colour. Hold Ctrl to take it away.",
-        Tool::Area => "Press a flat place to choose all of it. Hold Ctrl to take it away.",
-        _ => "Press a loose piece to choose all of it. Hold Ctrl to take it away.",
-    }, StatusTone::Dim);
-    match tools.tool {
-        Tool::Brush => {
-            ui_kit::row(ui, "It does", |ui| ui_kit::segmented(ui, &mut tools.brush, &BRUSH.map(|b| b.1), Segments::default()));
-            if tools.brush == 3 {
-                let tip = "How far the surface moves in the middle of the brush. Its edge stays";
-                ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Push by", |ui| ui_kit::number_field(ui, &mut tools.push, 0.05..=50.0, 0.1, " mm")));
-            }
-            let tip = "How far the brush reaches around the pointer. The keys [ and ] change it too";
-            ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Radius", |ui| ui_kit::number_field(ui, &mut tools.radius, 0.2..=200.0, 0.5, " mm")));
-        }
-        Tool::Area => {
-            ui_kit::row(ui, "What is", |ui| ui_kit::segmented(ui, &mut tools.area, &AREA.map(|a| a.1), Segments::default()));
-            let (tip, of, most, unit) = match tools.area {
-                0 => ("How much the surface may turn away from the place you press", &mut tools.degrees, 90.0, "°"),
-                1 => ("It ends where the surface turns by more than this from one triangle to the next", &mut tools.bend, 90.0, "°"),
-                _ => ("How much the colour may differ from the place you press", &mut tools.colour, 100.0, " %"),
-            };
-            ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Up to", |ui| ui_kit::number_field(ui, of, 1.0..=most, 1.0, unit)));
-        }
-        _ => {}
-    }
-    if tools.tool == Tool::Lasso || tools.tool == Tool::Brush && tools.brush == 0 {
-        let through = if tools.tool == Tool::Lasso { &mut tools.through_outline } else { &mut tools.through };
-        ui_kit::checkbox(ui, "Right through", through).backing_on_hover_text("Also what is behind. Otherwise only what you see");
-    }
-    ui.add_space(t.space_6);
-    ui_kit::section_heading(ui, "Chosen");
-    let some = edit.chosen > 0;
-    ui_kit::status_line(ui, &if some { format!("{} triangles, {}", count(edit.chosen), area(edit.area)) } else { "Nothing yet".into() }, StatusTone::Dim);
-    let rows: [[(&str, &str, bool, &str); 2]; 4] = [
-        [("grow", "More", some, "One row of triangles more all around"), ("shrink", "Less", some, "One row of triangles less all around")],
-        [("piece", "Whole piece", some, "All of each piece that something is chosen of"), ("invert", "The others", true, "All that is not chosen now, in place of what is")],
-        [("clear", "None", some, "Nothing is chosen any more"), ("delete", "Delete", some, "Takes what is chosen out of the mesh, which leaves a hole (Del)")],
-        [("stray", "Small pieces", true, "Chooses all loose pieces smaller than this, to look at before you delete them"), ("erase", "Erase and fill", some, "Takes what is chosen away and lets the surface around it go on there: for a bump, a sticker or a scar")],
-    ];
-    // Close together, as they are one set.
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = t.space_6;
-        for row in rows {
-            let strong = |id: &str| if id == "erase" { Button::Primary } else { Button::Normal };
-            if let Some(k) = pair(ui, row.map(|(id, label, on, tip)| (id, label, on, strong(id), tip))) {
-                press = Some(match row[k].0 {
-                    "delete" => Press::Delete,
-                    "erase" => Press::Erase,
-                    "stray" => Press::Stray,
-                    to => Press::Change(to),
-                });
-            }
-        }
-    });
-    ui_kit::row(ui, "Small is under", |ui| ui_kit::number_field(ui, &mut tools.small, 0.1..=1000.0, 0.5, " mm"));
-    ui.add_space(t.space_6);
-    if let Some(ask) = tools.rework.panel(ui, edit) {
-        press = Some(Press::Rework(ask));
-    }
-    ui.add_space(t.space_6);
-    press = match tools.split.panel(ui, edit) {
-        Some(crate::split::Press::Choose(at)) => Some(Press::Rework(("/edit/select", json!({ "by": "piece", "points": [at] })))),
-        Some(crate::split::Press::Save) => Some(Press::SavePart),
-        Some(crate::split::Press::Keep) => Some(Press::Rework(("/edit/keep", json!({})))),
-        None => press,
-    };
-    ui.add_space(t.space_6);
-    let repair = ui.cursor().top();
-    ui_kit::section_heading(ui, "Repair");
-    let tip = "Where a hole is closed: on with the curve of the surface around it, on with its slope, or straight across";
-    ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Fill along", |ui| ui_kit::segmented(ui, &mut tools.follow, &FOLLOW.map(|f| f.1), Segments::default())));
-    if let Some(found) = &edit.problems {
-        ui_kit::status_line(ui, &found.said(), StatusTone::Dim);
-        if found.count != [0; 3] {
-            let tip = "Longer holes stay open, as they may be where the scan ends. Press the mark of one to fill it all the same";
-            ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Holes up to", |ui| ui_kit::number_field(ui, &mut tools.most, 1.0..=10_000.0, 5.0, " mm")));
-        }
-        match pair(ui, [("unfind", "Hide marks", true, Button::Normal, ""), ("repair", "Repair marked", found.count != [0; 3], Button::Primary, "Fills the holes, makes bad spots anew and takes loose bits away, as one step")]) {
-            Some(0) => press = Some(Press::Find(false)),
-            Some(_) => press = Some(Press::Repair),
-            None => {}
-        }
-    }
-    let bridging = *tool == Some(Tool::Bridge);
-    let find = ("find", "Find problems", edit.problems.is_none(), Button::Normal, "Marks every hole, bad spot and loose bit on the mesh");
-    let bridge = ("bridge", if bridging { "No bridge" } else { "Bridge" }, true, Button::Normal, "Lays a strip across a long hole, which leaves two smaller ones");
-    match pair(ui, [find, bridge]) {
-        Some(0) => press = Some(Press::Find(true)),
-        Some(_) => (*tool, tools.begun) = (Some(if bridging { tools.tool } else { Tool::Bridge }), None),
-        None => {}
-    }
-    if bridging {
-        ui_kit::status_line(ui, if tools.begun.is_some() { "Now press the edge on the other side of the hole." } else { "Press the mesh at the edge of a hole." }, StatusTone::Dim);
-        ui_kit::row(ui, "Width", |ui| ui_kit::number_field(ui, &mut tools.wide, 0.2..=200.0, 0.5, " mm"));
-    }
-    // Both begin in the ribbon, too. What is said of them stands far down, so it is brought into sight.
-    let (now, key) = ([edit.problems.is_some(), bridging], ui.scope_id().with("repair"));
-    let before = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(key, now), now));
-    if (0..2).any(|k| now[k] && !before[k]) {
-        ui.scroll_to_rect(ui.min_rect().with_min_y(repair), None);
-    }
-    ui.add_space(t.space_6);
-    ui_kit::section_heading(ui, "Edits");
-    let said = |name: &Option<String>, what: &str, keys: &str| name.as_ref().map_or(format!("Nothing to {what} ({keys})"), |n| format!("{n} ({keys})"));
-    let (back, again) = (said(&edit.undo, "take back", "Ctrl+Z"), said(&edit.redo, "do again", "Ctrl+Y"));
-    match pair(ui, [("mesh undo", "Undo", edit.done > 0, Button::Normal, &back), ("mesh redo", "Redo", edit.undone > 0, Button::Normal, &again)]) {
-        Some(0) => press = Some(Press::Undo),
-        Some(_) => press = Some(Press::Redo),
-        None => {}
-    }
-    let kept = match edit.done {
-        0 => "The mesh is as it was made.".into(),
-        1 => "1 edit, kept with the scan.".into(),
-        n => format!("{n} edits, kept with the scan."),
-    };
-    ui_kit::status_line(ui, if edit.busy { "Working…" } else { &kept }, StatusTone::Dim);
-    if let Some((_, note)) = edit.note.as_ref().filter(|_| !edit.busy) {
-        ui_kit::status_line(ui, note, StatusTone::Dim);
-    }
-    press
-}
-
 impl Problems {
-    fn said(&self) -> String {
+    pub fn said(&self) -> String {
         let names = [["hole", "holes"], ["bad spot", "bad spots"], ["loose bit", "loose bits"]];
         let all: Vec<String> = self.count.iter().zip(names).filter(|c| *c.0 > 0).map(|(n, name)| format!("{} {}", count(*n), name[usize::from(*n != 1)])).collect();
         match &all[..] {

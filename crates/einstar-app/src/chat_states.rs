@@ -657,3 +657,64 @@ fn a_table_is_not_cut_in_a_narrow_panel() {
         }
     }
 }
+
+#[test]
+fn the_agent_writes_what_a_part_is_for_its_pack() {
+    let user = |n: u64, queued: bool| json!({ "n": n, "kind": "user", "text": "Describe this part for the pack.", "picture": true, "queued": queued, "for": "pack" });
+    let answer = json!({ "n": 1, "kind": "agent", "text": "It holds a phone: [the pins](view:1,2,3) fit it." });
+    let mut s = Stage::new(&talking("ready", json!([])));
+    s.chat.packs = true;
+    s.chat.model = true;
+    assert!(s.chat.help() == Help::Ready("Claude Code".into(), false));
+    let mut sent = Vec::new();
+    let mut tell = |what: &str, with: Value| { sent.push((what.to_string(), with)); true };
+    s.chat.describe("glue bar", &mut tell);
+    assert!(s.chat.help() == Help::Works);
+    assert!(sent[0].0 == "say" && sent[0].1["for"] == "pack" && sent[0].1["picture"] == true && sent[0].1["text"].as_str().unwrap().ends_with("glue bar"), "{sent:?}");
+    // It waits, is being answered, and is done.
+    for (state, items) in [("ready", json!([user(0, true)])), ("busy", json!([user(0, false)])), ("busy", json!([user(0, false), answer]))] {
+        s.chat.take(&talking(state, items));
+        assert!(s.chat.described.is_none() && s.chat.help() == Help::Works);
+    }
+    let mut done = talking("ready", json!([user(0, false), answer]));
+    done["packs"] = json!(true);
+    s.take(&done);
+    assert_eq!(s.chat.described.take(), Some(Ok("It holds a phone: the pins fit it.".into())));
+    // After some back and forth in the panel the newest answer can go there, too.
+    done["items"] = json!([user(0, false), answer, { "n": 2, "kind": "user", "text": "It is a charger" }, { "n": 3, "kind": "agent", "text": "It charges a phone." }]);
+    done["count"] = json!(4);
+    s.take(&done);
+    s.press("Use It for the Pack");
+    assert_eq!(s.chat.to_pack.take().as_deref(), Some("It charges a phone."));
+    // One that was stopped is not offered, but the one before it still is.
+    done["items"] = json!([{ "n": 4, "kind": "user", "text": "Describe it again", "for": "pack" }, { "n": 5, "kind": "agent", "text": "It ch" }, { "n": 6, "kind": "note", "text": "Stopped." }]);
+    done["count"] = json!(7);
+    s.take(&done);
+    s.press("Use It for the Pack");
+    assert_eq!(s.chat.to_pack.as_deref(), Some("It charges a phone."));
+}
+
+#[test]
+fn why_no_agent_can_describe_a_part_is_said() {
+    let help = |v: Value| Stage::new(&with(v)).chat.help();
+    let no = |h: Help, says: &str| assert!(matches!(&h, Help::No(why) if why.contains(says)), "{h:?}");
+    no(help(json!({ "agent": null, "default": null })), "Choose an agent in the Assistant panel first");
+    // The program proposes one, but the person did not choose it.
+    no(help(json!({ "default": null })), "Choose an agent");
+    no(help(json!({ "state": "busy" })), "busy");
+    no(help(json!({ "state": "auth", "why": "Not signed in" })), "not ready");
+    // One that was used before is started by it.
+    assert!(help(json!({})) == Help::Ready("Claude Code".into(), false));
+    // It says so when nothing comes, and hears nothing after Stop.
+    let asks = json!([{ "n": 0, "kind": "user", "text": "Describe", "for": "pack" }, { "n": 1, "kind": "note", "text": "Overloaded.", "error": true }]);
+    let mut s = Stage::new(&talking("ready", json!([])));
+    s.chat.describe("", &mut |_, _| true);
+    s.chat.take(&talking("ready", asks.clone()));
+    assert_eq!(s.chat.described.take(), Some(Err("Overloaded.".into())));
+    let mut s = Stage::new(&talking("ready", json!([])));
+    s.chat.describe("", &mut |_, _| true);
+    let mut stopped = false;
+    s.chat.leave_description(&mut |what, _| { stopped = what == "stop"; true });
+    s.chat.take(&talking("ready", asks));
+    assert!(stopped && s.chat.described.is_none());
+}

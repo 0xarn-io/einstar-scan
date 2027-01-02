@@ -43,6 +43,8 @@ pub struct Thin {
     pub instead: Option<&'static str>,
     /// A side that was not seen at all.
     pub unseen: Option<&'static str>,
+    /// The share of what the scanner pointed at that it saw well so often that more looks add little.
+    pub well: f64,
 }
 
 const MOST: usize = 20;
@@ -52,9 +54,9 @@ const MOST: usize = 20;
 const BEGUN: f64 = 0.6;
 const LITTLE: &str = "Not enough was scanned yet to look for gaps. Go over the object once more";
 const POOR: &str = "No gaps found, but much of it was scanned too little. Go over it once more";
-const WELL: &str = "No gaps found";
+pub const WELL: &str = "No gaps found";
 /// Someone who sees holes in the model has to know why none of them is marked.
-const OPEN: &str = "No gaps left to scan. What is still open belongs to the object, or is too dark or shiny";
+const OPEN: &str = "No gaps left to scan. What is still open was looked into often, and nothing was seen there";
 const BELOW: &str = "No gaps found. The underside was not scanned";
 /// Whatever was seen well from there, a scan has not begun before the scanner was moved this far,
 /// in mm.
@@ -114,7 +116,7 @@ impl Thin {
     pub fn json(&self) -> Value {
         let round = |v: Vec3| v.map(|v| (v * 100.0).round() / 100.0);
         json!({
-            "version": self.version, "advice": self.advice(),
+            "version": self.version, "advice": self.advice(), "well_share": (self.well * 1000.0).round() / 1000.0,
             "spots": self.spots.iter().map(|s| json!({ "at": round(s.at), "facing": round(s.facing), "radius_mm": s.radius.round(), "large": s.large, "edge": s.edge.iter().map(|p| round(*p)).collect::<Vec<_>>(), "side": s.side })).collect::<Vec<_>>(),
         })
     }
@@ -239,6 +241,7 @@ pub fn find(cover: &Cover, model: &Model) -> Thin {
     if aimed.len() < PATCH || share(|c| c.looks >= ENOUGH) < BEGUN {
         return little;
     }
+    let little = Thin { well: share(|c| c.well >= ENOUGH), ..little };
     // Where hardly anything was seen well, that is what to go over again.
     let good = if good.len() < PATCH { aimed.iter().map(|(p, _)| *p).collect() } else { good };
     let [low, high] = [0.03, 0.97].map(|part| {
@@ -260,7 +263,7 @@ pub fn find(cover: &Cover, model: &Model) -> Thin {
     let mesh = Finish { points: false, holes: Holes::Keep, no_table: true, ..model.finish.clone() }.build(model.mesh().corners.clone(), model.spacing, &level, model.table);
     let (spots, cut, open) = gaps(cover, &mesh, model, ahead);
     if spots.is_empty() && unseen.is_none() {
-        if share(|c| c.well >= ENOUGH) < BEGUN {
+        if little.well < BEGUN {
             return Thin { instead: Some(POOR), ..little };
         }
         if cover.moved < MOVED {
@@ -273,7 +276,7 @@ pub fn find(cover: &Cover, model: &Model) -> Thin {
             return Thin { instead: more, ..little };
         }
     }
-    Thin { version: model.version, spots, instead: None, unseen: unseen.map(|k| ROUND[k]) }
+    Thin { spots, instead: None, unseen: unseen.map(|k| ROUND[k]), ..little }
 }
 
 /// The cell of `Cover` a place is in.
@@ -368,7 +371,7 @@ fn gaps(cover: &Cover, mesh: &Mesh, model: &Model, ahead: Vec3) -> (Vec<Spot>, b
         cut |= !whole && along.contains(&true);
     }
     spots.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let placed = |s: Spot| Spot { at: model.place.apply(s.at), facing: mul(&model.place.r, s.facing), ..s };
+    let placed = |s: Spot| Spot { at: model.place.apply(s.at), facing: mul(&model.place.r, s.facing), edge: s.edge.iter().map(|p| model.place.apply(*p)).collect(), ..s };
     (spots.into_iter().take(MOST).map(|s| placed(s.1)).collect(), cut, open)
 }
 
@@ -426,6 +429,11 @@ pub mod tests {
 
     pub fn example() -> Thin {
         Thin { version: 1, spots: vec![Spot { at: [1.0, 2.0, 30.0], facing: [0.0, 0.0, 1.0], radius: 20.0, edge: vec![[21.0, 2.0, 30.0], [1.0, 22.0, 30.0], [-19.0, 2.0, 30.0]], large: false, side: "top" }], ..Thin::default() }
+    }
+
+    /// The gaps of a model at which nobody looked again.
+    pub fn of(model: &Model) -> Thin {
+        Thin { version: model.version, spots: gaps(&Cover::default(), model.mesh(), model, [0.0, 1.0, 0.0]).0, ..Thin::default() }
     }
 
     /// A wall that stands up, with a slit from the top down to the floor in it or not.
@@ -560,6 +568,13 @@ pub mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert!((found[0].at[0] - 800.0).abs() < 2.0 && found[0].facing[2] < -0.99, "{found:?}");
         assert!(found[0].edge.len() > 20 && found[0].edge.iter().all(|p| (p[0] - 800.0).abs() < 13.0 && (p[2] - 300.0).abs() < 0.1));
+        // Moved and turned by a person, all that is told of it goes along.
+        let place = crate::placing::shift([-500.0, 70.0, 20.0]).after(&crate::placing::turn(2, 90.0, [0.0; 3]));
+        model.place = place;
+        let (gone, _, _) = look(&cover, &model);
+        model.place = Pose::default();
+        let same = |a: Vec3, b: Vec3| length(minus(a, place.apply(b))) < 1e-9;
+        assert!(same(gone[0].at, found[0].at) && gone[0].edge.len() == found[0].edge.len() && gone[0].edge.iter().zip(&found[0].edge).all(|(a, b)| same(*a, *b)));
         // Before anyone looked, both holes of the wall are gaps.
         assert!(matches!(look(&Cover::default(), &model), (found, false, false) if found.len() == 2));
         // Cut out as a square along x and y, the second hole is none. A cut elsewhere changes nothing.

@@ -41,6 +41,8 @@ pub struct Editing {
     /// The mesh could not be saved with the scan. What is there belongs to the one before, so
     /// its edits stay as they are and those of this mesh are not kept.
     unsaved: bool,
+    /// The number of that mesh when it could be saved after all, with what was done to it until then.
+    kept: Option<u64>,
     /// What one should know about the last edit, and a number that tells it from others.
     note: Option<(u64, String)>,
     /// Why the edits there are could not be read.
@@ -69,6 +71,39 @@ impl Found {
         let count = What::ALL.map(|w| self.list.iter().filter(|p| p.what == w).count());
         json!({ "version": self.version, "holes": count[0], "bad": count[1], "loose": count[2] })
     }
+}
+
+/// How it is said that the disk refused a mesh.
+pub const MESH_UNSAVED: &str = "The disk does not take the mesh";
+
+/// Whether the mesh of the open scan is nowhere but here, as the disk did not take it.
+pub fn only_here(j: &Joining) -> bool {
+    j.saved.is_some() && j.made.as_ref().is_some_and(|made| j.editing.lost(made))
+}
+
+/// Saves a mesh that could not be saved with its scan when it was made, as it is now. Here its edits
+/// can still be undone after that; when the scan is opened again they cannot.
+pub fn keep_mesh(shared: &Shared, scans: &Path) -> Result<(), String> {
+    let _one = crate::make::saving();
+    let (made, dir) = {
+        let s = shared.lock();
+        let j = &s.joining;
+        if !only_here(j) {
+            return Ok(());
+        }
+        (j.made.clone(), name_of(j).and_then(|n| frames::find(scans, n)))
+    };
+    let (Some(made), Some(dir)) = (made, dir) else { return Err("The folder of the scan cannot be found".into()) };
+    aside(|| made.save(&dir))?;
+    // They were of the mesh there was.
+    crate::history::History::remove(&dir);
+    shared.update(|s| {
+        s.joining.editing.kept = Some(made.model.version);
+        if s.message.as_ref().is_some_and(|m| m.starts_with(MESH_UNSAVED)) {
+            s.message = Some(crate::said::Said::good("The mesh is saved with the scan now"));
+        }
+    });
+    Ok(())
 }
 
 impl Editing {
@@ -106,8 +141,8 @@ impl Editing {
     }
 
     /// Whether the mesh is here only, as it could not be saved with the scan.
-    pub fn unsaved(&self) -> bool {
-        self.unsaved
+    pub fn lost(&self, made: &crate::make::Made) -> bool {
+        self.unsaved && self.kept != Some(made.model.version)
     }
 
     /// Whether an edit waits or is being done.
@@ -1051,6 +1086,11 @@ pub mod tests {
         rig.shared.lock().joining.first = first_ones;
         rig.run("mesh.select", json!({ "by": "box", "low_mm": [-100, -100, -100], "high_mm": [-20, 100, 100] }), false).unwrap();
         let left = rig.run("mesh.delete", json!({}), false).unwrap()["triangles"].clone();
+        // Also once the scan has changed the window has to know how many edits go with the old mesh.
+        let fits = std::mem::replace(&mut rig.shared.lock().joining.fits, false);
+        let told = crate::server::state_json(&rig.shared.lock())["scan"].clone();
+        assert_eq!((&told["mesh"]["current"], &told["edits"], &told["edit"]), (&json!(false), &json!(2), &Value::Null));
+        rig.shared.lock().joining.fits = fits;
         // Made anew only when somebody says that the edits may go.
         let e = rig.run("model.mesh", json!({}), true).unwrap_err();
         assert!(e.kind == Kind::Conflict && e.why.contains("2 edits") && e.hint.contains("lose_edits"));
@@ -1109,6 +1149,33 @@ pub mod tests {
         // The one before opens as it was left.
         let (made, editing) = Editing::load(Made::load(&dir, Vec::new()).unwrap().unwrap(), &dir);
         assert!(left == made.model.triangles && editing.done() == 1);
+    }
+
+    #[test]
+    fn a_mesh_the_disk_refused_is_saved_later_with_its_edits() {
+        let rig = rig("later");
+        let (scans, dir) = (rig.folder.join("scans"), rig.folder.join("scans/one"));
+        let cut = |from: i32| {
+            rig.run("mesh.select", json!({ "by": "box", "low_mm": [from, -100, -100], "high_mm": [from + 10, 100, 100] }), false).unwrap();
+            rig.run("mesh.delete", json!({}), false).unwrap()["triangles"].clone()
+        };
+        let here = || only_here(&rig.shared.lock().joining);
+        let there = || Editing::load(Made::load(&dir, Vec::new()).unwrap().unwrap(), &dir);
+        cut(-10);
+        assert!(!here() && keep_mesh(&rig.shared, &scans).is_ok() && there().1.done() == 1, "nothing to do");
+        show(&rig, Made::test(Model::finished(sheet(120), 0.5, Pose { t: [-50.0, 10.0, 5.0], ..Pose::default() }, next_version())), Editing::of_new(false));
+        // A folder where the new file should be.
+        std::fs::create_dir(dir.join("mesh.bin.new")).unwrap();
+        let refused = rig.run("project.save_file", json!({}), false).unwrap_err();
+        assert!(here() && refused.why.contains("save the project again") && there().1.done() == 1, "{}", refused.why);
+        std::fs::remove_dir(dir.join("mesh.bin.new")).unwrap();
+        let left = cut(-10);
+        rig.run("project.save_file", json!({}), false).unwrap();
+        let (made, editing) = there();
+        assert!(!here() && made.model.triangles == left && editing.done() == 0);
+        // It can still be undone here, and then that is what is to be saved.
+        assert_eq!(rig.run("mesh.undo", json!({}), false).unwrap()["triangles"], 119 * 119 * 2);
+        assert!(here() && keep_mesh(&rig.shared, &scans).is_ok() && !here() && there().0.model.triangles == 119 * 119 * 2);
     }
 
     #[test]

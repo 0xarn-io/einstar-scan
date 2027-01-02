@@ -128,6 +128,8 @@ impl About {
 pub const KEEP: &str = "Keep only this";
 /// What the edit is called that repairs all of the mesh.
 pub const REPAIR_ALL: &str = "Repair all";
+/// The same for the one that takes the loose bits away.
+pub const REMOVE_LOOSE: &str = "Remove loose bits";
 /// What the edit is called that makes the mesh larger or smaller.
 pub const SCALE: &str = "Scale";
 
@@ -500,7 +502,7 @@ impl Work {
             let back: Vec<u32> = if only_moved { chosen } else if count + 1 == now && one.name == KEEP {
                 // That was chosen which stayed.
                 self.slots().filter(|n| one.gone.binary_search(n).is_err()).collect()
-            } else if count + 1 == now && one.name == REPAIR_ALL {
+            } else if count + 1 == now && (one.name == REPAIR_ALL || one.name == REMOVE_LOOSE) {
                 // Crumbs all over the mesh, which nobody wants chosen.
                 Vec::new()
             } else if mended {

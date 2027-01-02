@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "einstar-app"
-version = "0.6.17"
+version = "0.6.18"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1101,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "einstar-probe"
-version = "0.6.17"
+version = "0.6.18"
 dependencies = [
  "anthropic",
  "ash",

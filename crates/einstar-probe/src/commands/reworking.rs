@@ -9,7 +9,7 @@ use crate::rework::Reworked;
 
 /// The command behind a short way of the page and the window, without its "/edit/".
 pub fn id(short: &str) -> Option<&'static str> {
-    ["mesh.smooth", "mesh.fewer", "mesh.more", "mesh.flatten", "mesh.spikes", "mesh.even", "mesh.thicken", "mesh.hollow", "mesh.turn_over", "mesh.brush", "mesh.push", "mesh.sharpen", "mesh.scale", "mesh.keep", "mesh.repair_all"].into_iter().find(|id| id.strip_prefix("mesh.") == Some(short))
+    ["mesh.smooth", "mesh.fewer", "mesh.more", "mesh.flatten", "mesh.spikes", "mesh.even", "mesh.thicken", "mesh.hollow", "mesh.turn_over", "mesh.brush", "mesh.push", "mesh.sharpen", "mesh.scale", "mesh.keep", "mesh.repair_all", "mesh.remove_loose"].into_iter().find(|id| id.strip_prefix("mesh.") == Some(short))
 }
 
 pub fn reworked() -> Value {
@@ -324,6 +324,38 @@ pub fn repair_all(env: &Env, p: &Value) -> Answer {
     })
 }
 
+pub fn remove_loose_takes() -> Value {
+    object(json!({ "mm": named("Small is under", number(0.01, 1e4, "Pieces smaller than this across go, never the largest; 5 unless given")) }), &[])
+}
+
+pub fn remove_loose_gives() -> Value {
+    let mut all = gives();
+    all["properties"]["pieces"] = typed("integer", "How many were taken away. With none the mesh stays as it is, and there is nothing to undo");
+    all["properties"]["left"] = typed("integer", "Loose pieces there are still beside the largest; mesh.pieces lists them");
+    all["properties"]["note"] = typed("string", "The same in words, as the window says it");
+    all
+}
+
+pub fn remove_loose(env: &Env, p: &Value) -> Answer {
+    let mm = p["mm"].as_f64().unwrap_or(5.0);
+    long_work(env, "Removing loose bits", move |w, _| {
+        let (slots, pieces) = w.stray(0, mm);
+        let some = |n: usize, one: &str, more: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {more}") };
+        let mut note = match pieces {
+            0 => format!("No loose bit is smaller than {mm} mm."),
+            n => format!("{} taken away, {}.", some(n, "loose bit", "loose bits"), some(slots.len(), "triangle", "triangles")),
+        };
+        if pieces > 0 {
+            w.edit(crate::history::Change { name: crate::edit::REMOVE_LOOSE.into(), gone: slots, ..Default::default() }).map_err(said)?;
+        }
+        let left = w.loose_pieces().len().saturating_sub(1);
+        if left > 0 {
+            note += &format!(" {} left: see Pieces.", some(left, "larger one is", "larger ones are"));
+        }
+        Ok(json!({ "pieces": pieces, "left": left, "note": note }))
+    })
+}
+
 pub fn pieces_takes() -> Value {
     object(json!({ "most": json!({ "type": "integer", "minimum": 1, "maximum": 1000, "description": "List this many at most; 50 unless given" }) }), &[])
 }
@@ -435,6 +467,23 @@ mod tests {
         let v = run("mesh.keep", json!({})).unwrap();
         assert!(v["triangles"] == small["triangles"] && v["undo"] == "Keep only this", "{v}");
         assert_eq!(run("mesh.pieces", json!({})).unwrap()["pieces"], 1);
+    }
+
+    #[test]
+    fn loose_bits_go_in_one_step() {
+        let rig = Rig::new("loosebits");
+        with_mesh(&rig);
+        let run = |id: &str, p: Value| rig.run(id, p, false).unwrap();
+        run("mesh.select", json!({ "by": "box", "low_mm": [-1, -1000, -1000], "high_mm": [2, 1000, 1000] }));
+        let parted = run("mesh.delete", json!({}))["triangles"].clone();
+        let v = run("mesh.remove_loose", json!({}));
+        assert!(v["pieces"] == 0 && v["left"] == 1 && v["undo"] == "Delete" && v["note"] == "No loose bit is smaller than 5 mm. 1 larger one is left: see Pieces.", "{v}");
+        let v = run("mesh.remove_loose", json!({ "mm": 5000 }));
+        assert!(v["pieces"] == 1 && v["left"] == 0 && v["undo"] == "Remove loose bits" && v["note"].as_str().unwrap().starts_with("1 loose bit taken away, "), "{v}");
+        assert!(v["triangles"].as_u64() < parted.as_u64());
+        // What came back is not chosen: the next tool would work on bits nobody sees.
+        let v = run("mesh.undo", json!({}));
+        assert!(v["triangles"] == parted && v["chosen"] == 0, "{v}");
     }
 
     #[test]

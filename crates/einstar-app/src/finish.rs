@@ -235,7 +235,7 @@ impl Work {
                 let all: Vec<String> = [some("holes", "hole", "holes"), some("bad", "bad spot", "bad spots"), some("loose", "loose bit", "loose bits")].into_iter().flatten().collect();
                 match all.is_empty() {
                     true => good("No holes and no bad spots".into()),
-                    false => Ok(End { mark: Mark::Look, say: format!("{} left. To look at it and measure it, that does no harm. To print it, press Make Printable in the tab DFM. The tab Edit shows where they are", all.join(", ")), cut: None }),
+                    false => Ok(End { mark: Mark::Look, say: format!("{} left. To look at it and measure it, that does no harm. To print it, press Make Printable in the tab DFM. Find Problems in the tab Mesh shows where they are", all.join(", ")), cut: None }),
                 }
             }
             Step::Save => {
@@ -399,7 +399,7 @@ impl Finish {
                 self.ticks[k] = on;
             }
             ui.indent(name, |ui| {
-                let careful = step == Step::Mesh && (status.scan.unread.is_some() || status.scan.edit.as_ref().is_some_and(|e| e.done > 0));
+                let careful = step == Step::Mesh && Self::edited(status);
                 themes::status_line(ui, &about(step, status), if careful { StatusTone::Warning } else { StatusTone::Dim });
                 if step == Step::Mesh && on && let Some(mut kind) = make::kind(make).or(Some(3)) {
                     if ui_kit::segmented(ui, &mut kind, &["Open", "Cleaned", "Watertight"], Segments::default()) && kind < 3 {
@@ -571,7 +571,7 @@ pub mod tests {
         assert_eq!(f.chosen(&fresh), [Step::Refine, Step::Table, Step::Pieces, Step::Mesh, Step::Check]);
         // Edits are not thrown away without being asked to.
         let mut v = state("three", true);
-        v["scan"]["edit"] = json!({ "version": 1, "done": 2 });
+        v["scan"]["edits"] = json!(2);
         let edited = Status::read(&v);
         f.follow(&edited);
         assert_eq!(f.chosen(&edited), [Step::Check]);

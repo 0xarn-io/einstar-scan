@@ -38,6 +38,8 @@ pub struct Values {
     behind: [u8; 3],
     grid: bool,
     parallel: bool,
+    /// While scanning, what was not scanned well enough is marked.
+    lacking: bool,
     wheel_back: bool,
     reopen: bool,
     /// Windows opens project files with this program.
@@ -69,6 +71,7 @@ impl Default for Values {
             behind: [96, 108, 124],
             grid: true,
             parallel: false,
+            lacking: true,
             wheel_back: false,
             reopen: false,
             open_files: true,
@@ -111,7 +114,7 @@ impl Values {
     fn write(&self, born: &Values) -> Map<String, Value> {
         let look = serde_json::to_value(&self.look).unwrap_or_default();
         let all = |v: &Values, look: Value| {
-            json!({ "look": look, "theme_options": v.options, "themes": v.imported, "view": v.view, "behind": v.behind, "grid": v.grid, "parallel": v.parallel, "wheel_back": v.wheel_back, "reopen": v.reopen, "open_files": v.open_files, "save_as": v.save_as, "detail_mm": v.detail, "range_mm": v.range,
+            json!({ "look": look, "theme_options": v.options, "themes": v.imported, "view": v.view, "behind": v.behind, "grid": v.grid, "parallel": v.parallel, "missing": v.lacking, "wheel_back": v.wheel_back, "reopen": v.reopen, "open_files": v.open_files, "save_as": v.save_as, "detail_mm": v.detail, "range_mm": v.range,
                 "points": v.points, "sounds": v.sounds, "color": v.color, "brightness": v.brightness, "mesh": v.mesh, "navigator": v.navigator.write(), "assistant": v.chat.write(), "mouse3d": v.mouse3d.write() })
         };
         let usual = all(born, serde_json::to_value(&born.look).unwrap_or_default());
@@ -137,6 +140,7 @@ impl Values {
         let flag = |key: &str, now: &mut bool| *now = v[key].as_bool().unwrap_or(*now);
         flag("grid", &mut self.grid);
         flag("parallel", &mut self.parallel);
+        flag("missing", &mut self.lacking);
         flag("wheel_back", &mut self.wheel_back);
         flag("reopen", &mut self.reopen);
         flag("open_files", &mut self.open_files);
@@ -425,7 +429,7 @@ const PAGES: &[Page<Prefs>] = &[
     }),
     page("scan", "einstar.scanning", Some("einstar.scan"), "prefs:page:Scanning", scanning, |p| {
         let b = p.born.clone();
-        (p.now.detail, p.now.range, p.now.points, p.now.sounds) = (b.detail, b.range, b.points, b.sounds);
+        (p.now.detail, p.now.range, p.now.points, p.now.sounds, p.now.lacking) = (b.detail, b.range, b.points, b.sounds, b.lacking);
     }),
     page("target", "einstar.markers", None, "prefs:page:Markers", markers, |p| p.now.markers = p.facts.markers.iter().filter(|k| k.usual).map(|k| k.id.clone()).collect()),
     page("mesh", "einstar.mesh", None, "prefs:page:Mesh", mesh, |p| p.now.mesh = p.born.mesh.clone()),
@@ -489,6 +493,7 @@ fn scanning(ui: &mut Ui, p: &mut Prefs) {
                     }
                 });
             });
+            ui_kit::checkbox(ui, "Mark what is missing, while scanning", &mut p.now.lacking);
         });
         if p.now.sounds.is_some() {
             ui_kit::settings_section(ui, "sounds", "Sounds", |ui| {
@@ -886,6 +891,14 @@ impl Prefs {
 
     pub fn parallel(&self) -> bool {
         self.now.parallel
+    }
+
+    pub fn lacking(&self) -> bool {
+        self.now.lacking
+    }
+
+    pub fn flip_lacking(&mut self) {
+        self.now.lacking = !self.now.lacking;
     }
 
     pub fn flip_parallel(&mut self) {

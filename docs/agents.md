@@ -45,6 +45,8 @@ without asking you. It asks only before it deletes a scan or a project, or lets 
 - **Its own tools.** Claude Code and Claude with an API key get none here: no files, no shell, no web, no other connections of yours. Other
   agents keep theirs, which follow their own settings and not the table above; they could also reach the
   scanner without asking here. The panel says so for each.
+- **Describing a part.** Ask the Assistant, in the question before a pack, sends a picture of the scan as you see it, its
+  sizes and what you wrote. The agent answers in words alone: for that message every command is declined.
 - **What goes where.** The conversation, the pictures it takes and the names of your scans go to the agent you
   chose, under your own account or key, and nowhere else. An agent may keep conversations itself, as it does elsewhere.
 

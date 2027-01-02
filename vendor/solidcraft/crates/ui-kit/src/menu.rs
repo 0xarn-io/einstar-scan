@@ -686,38 +686,35 @@ impl<'a> MenuItem<'a> {
         let t = Tokens::get();
         let enabled = self.enabled && ui.is_enabled();
         let hot = enabled && (self.highlighted || (!self.suppress_pointer_hot && (response.hovered() || response.has_focus())));
-        let ink = if self.danger {
-            t.form_error
+        let (ink, dim) = if self.danger {
+            (t.form_error, t.form_error)
         } else if hot {
-            t.form_primary
+            (lit_ink(&t), lit_ink(&t))
         } else {
-            t.form_ink
-        };
-        let dim = if self.danger {
-            t.form_error
-        } else if hot {
-            t.form_primary
-        } else {
-            t.form_dim
+            (t.form_ink, t.form_dim)
         };
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
         let mut painter = painter;
         if !enabled {
             painter.multiply_opacity(0.4);
         }
+        let mut ground = t.dialog_body;
         if hot {
-            painter.rect_filled(r, t.control_radius, t.accent_soft);
+            paint_lit(&painter, r, &t);
+            ground = lit_fill(&t);
         }
+        // The mark of a chosen row, also where the form's primary colour is that of the menu.
+        let mark = crate::ink_on(&t, ground, t.form_primary, MARK_MIN_CONTRAST);
         let indent = t.space_16 * self.indent.min(16) as f32;
         let icon = Rect::from_center_size(pos2(r.left() + indent + t.control_height / 2.0, r.center().y), vec2(t.space_16, t.space_16));
         if let Some(on) = self.checked.filter(|_| self.icon.is_blank()) {
             if self.radio {
                 painter.circle_stroke(icon.center(), t.space_4, Stroke::new(1.0, dim));
                 if on {
-                    painter.circle_filled(icon.center(), t.space_2, t.form_primary);
+                    painter.circle_filled(icon.center(), t.space_2, mark);
                 }
             } else if on {
-                super::checks::paint_check_glyph(&painter, icon, false, t.form_primary);
+                super::checks::paint_check_glyph(&painter, icon, false, mark);
             }
         } else if let Some(color) = self.swatch {
             painter.rect(icon, t.radius_sm, color, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
@@ -745,9 +742,9 @@ impl<'a> MenuItem<'a> {
             if self.checked == Some(true) {
                 let check = Rect::from_center_size(pos2(right - t.space_8, r.center().y), icon.size());
                 if self.radio {
-                    painter.circle_filled(check.center(), t.space_3, t.form_primary);
+                    painter.circle_filled(check.center(), t.space_3, mark);
                 } else {
-                    super::checks::paint_check_glyph(&painter, check, false, t.form_primary);
+                    super::checks::paint_check_glyph(&painter, check, false, mark);
                 }
             }
             right -= check_width;
@@ -877,6 +874,29 @@ fn scroll_rows_reveal<R>(ui: &mut Ui, id: egui::Id, room: f32, estimate: f32, re
     out.inner
 }
 
+/// Below this contrast with its row the mark of a chosen one is lost, as in the 1-bit pair.
+const MARK_MIN_CONTRAST: f64 = 1.5;
+
+/// What a lit row looks like once its fill lies on the menu.
+fn lit_fill(t: &Tokens) -> egui::Color32 {
+    solidcraft_theme::composite(t.accent_soft, t.dialog_body)
+}
+
+/// The ink on a lit row: the theme's own for it where that reads.
+fn lit_ink(t: &Tokens) -> egui::Color32 {
+    crate::ink_on(t, lit_fill(t), t.selected_ink, 4.5)
+}
+
+/// The fill of a lit row, and a rim around it where that fill is the menu's own colour (the 1-bit pair, Solarized Dark,
+/// SolidCraft 95).
+fn paint_lit(painter: &egui::Painter, r: Rect, t: &Tokens) {
+    painter.rect_filled(r, t.control_radius, t.accent_soft);
+    let (fill, menu) = (lit_fill(t).to_array(), t.dialog_body.to_array());
+    if fill.iter().zip(menu).all(|(a, b)| a.abs_diff(b) < 4) {
+        painter.rect_stroke(r, t.control_radius, Stroke::new(1.0, lit_ink(t)), egui::StrokeKind::Inside);
+    }
+}
+
 /// One of [`scroll_rows`]' full-width bars: a chevron pointing `up` or down, inert and dimmed
 /// when the rows cannot scroll that way.
 fn scroll_bar(ui: &mut Ui, id: egui::Id, up: bool, active: bool, height: f32) -> Response {
@@ -888,9 +908,9 @@ fn scroll_bar(ui: &mut Ui, id: egui::Id, up: bool, active: bool, height: f32) ->
     }
     let hot = active && response.hovered();
     if hot {
-        ui.painter().rect_filled(r, t.control_radius, t.accent_soft);
+        paint_lit(ui.painter(), r, &t);
     }
-    let ink = if hot { t.form_primary } else { t.form_dim };
+    let ink = if hot { lit_ink(&t) } else { t.form_dim };
     let ink = if active { ink } else { ink.gamma_multiply(0.4) };
     let c = r.center();
     let (w, h) = (t.space_8, if up { -t.space_4 } else { t.space_4 });

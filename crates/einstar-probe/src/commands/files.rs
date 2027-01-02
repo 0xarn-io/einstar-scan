@@ -28,16 +28,18 @@ pub fn save_gives() -> Value {
 }
 
 /// What is on the screen but not on the disk, and so cannot be in the file with what is in `dir`.
-fn misses(env: &Env, dir: &Path) -> Option<&'static str> {
+fn misses(env: &Env, dir: &Path) -> Option<String> {
+    let refused = super::editing::keep_mesh(env.shared, env.scans).err();
     let s = env.shared.lock();
     let j = &s.joining;
     let open = j.project.as_ref().and_then(|n| project::find(env.scans, n));
     if j.frames > 0 && j.saved.is_none() && open.as_deref() == Some(dir) {
-        return Some("The project was not saved: the frames of the open scan are not on the disk, as they could not be saved there");
+        return Some("The project was not saved, as the disk did not take the frames of the open scan. Save the model of this scan instead".into());
     }
     let scan = name_of(j).and_then(|n| frames::find(env.scans, n));
     let within = |scan: PathBuf| scan == dir || open.as_deref() == Some(dir);
-    (j.made.is_some() && j.editing.unsaved() && scan.is_some_and(within)).then_some("The project was not saved: the mesh of the open scan is not on the disk, as it could not be saved there. Make it again first")
+    let why = refused.map_or(String::new(), |why| format!(" ({why})"));
+    (super::editing::only_here(j) && scan.is_some_and(within)).then(|| format!("The project was not saved, as the disk does not take the mesh of the open scan{why}. If the disk is full, free some space. Then save the project again"))
 }
 
 /// The folder of what is to be saved.

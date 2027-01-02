@@ -15,7 +15,12 @@ const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
 /// Numbers in the shader's `All`.
-const NUMBERS: usize = 4 * 16 + 15 * 4;
+const NUMBERS: usize = 4 * 16 + 19 * 4;
+/// Seen less than the first a place was seen too little, from the second on well: as many frames as
+/// if each had been taken squarely from 300 mm. Seen at 65 degrees, six frames count as one.
+const FEW: [f64; 2] = [3.0, 6.0];
+/// What lies less than this above the grid is the table, in mm.
+const TABLE: f64 = 4.0;
 /// How far around the pointer a point is looked for, in pixels.
 const AROUND: u32 = 4;
 /// So many bytes are copied to the card at once, so that drawing gets its turn.
@@ -289,6 +294,13 @@ pub struct Scene {
     pub cut: [f64; 4],
     /// The box outside of which all is red, as `Crop::numbers` gives it.
     pub crop: [[f64; 4]; 2],
+    /// Shows what was not scanned well enough.
+    pub lacking: bool,
+    /// Only about these, the object and what the scanner is pointed at: a middle and how far from
+    /// there. The last of the object is 0 for everywhere.
+    pub about: [[f64; 4]; 2],
+    /// From where the model stands to where it is drawn, while it is dragged.
+    pub carried: Option<M4>,
     /// How it was last seen.
     camera: Option<Camera>,
     pub hidden: Hidden,
@@ -411,8 +423,11 @@ impl Scene {
             others: Vec::new(),
             layout: all_layout,
             alone: false,
+            carried: None,
             cut: WHOLE,
             crop: crate::crop::NOTHING,
+            lacking: false,
+            about: [[0.0; 4]; 2],
             live_layout,
             shade_layout,
             finish_layout,
@@ -514,12 +529,17 @@ impl Scene {
         self.others.iter().filter_map(|(m, lay, ..)| moved(m.bounds?, &multiply(&self.stands(m, lay), &undone(&m.level)))).reduce(both)
     }
 
+    /// From the own space of the model to where it is drawn.
+    fn level(&self, m: &Model) -> M4 {
+        self.carried.map_or(m.level, |by| multiply(&by, &m.level))
+    }
+
     /// From the own space of one of those to where it is drawn.
     fn stands(&self, m: &Model, lay: &Lay) -> M4 {
         match lay {
             Lay::Alone => m.level,
             Lay::In(place) => *place,
-            Lay::On(place) => self.model.as_ref().map_or(m.level, |a| multiply(&a.level, place)),
+            Lay::On(place) => self.model.as_ref().map_or(m.level, |a| multiply(&self.level(a), place)),
         }
     }
 
@@ -532,7 +552,7 @@ impl Scene {
         if self.targets.as_ref().is_none_or(|t| t.size != look.size) {
             self.resize(look.size);
         }
-        self.queue.write_buffer(&self.numbers, 0, bytemuck::cast_slice(&self.describe(look, self.model.as_ref().map(|m| (&**m, m.level)))));
+        self.queue.write_buffer(&self.numbers, 0, bytemuck::cast_slice(&self.describe(look, self.model.as_ref().map(|m| (&**m, self.level(m))))));
         for (model, lay, numbers, _) in &self.others {
             self.queue.write_buffer(numbers, 0, bytemuck::cast_slice(&self.describe(look, Some((model, self.stands(model, lay))))));
         }
@@ -557,7 +577,7 @@ impl Scene {
                 ..Default::default()
             });
             let others = self.others.iter().filter(|_| !self.alone).map(|(m, lay, _, bound)| (m, self.stands(m, lay), bound));
-            for (m, level, bound) in self.model.iter().map(|m| (m, m.level, &self.bound)).chain(others) {
+            for (m, level, bound) in self.model.iter().map(|m| (m, self.level(m), &self.bound)).chain(others) {
                 pass.set_bind_group(0, bound, &[]);
                 let aspect = f64::from(look.size[0]) / f64::from(look.size[1].max(1));
                 let k = m.spacing;
@@ -633,14 +653,18 @@ impl Scene {
         let alone = std::mem::replace(&mut self.alone, true);
         let cut = std::mem::replace(&mut self.cut, WHOLE);
         let crop = std::mem::replace(&mut self.crop, crate::crop::NOTHING);
+        let lacking = std::mem::replace(&mut self.lacking, false);
         let taken = self.aside(look);
-        (self.alone, self.cut, self.crop) = (alone, cut, crop);
+        (self.alone, self.cut, self.crop, self.lacking) = (alone, cut, crop, lacking);
         taken
     }
 
     fn aside(&mut self, look: &Look) -> Option<egui::ColorImage> {
         let shown = (self.targets.take(), self.camera.take());
+        // As it stands, not as it is being dragged.
+        let carried = self.carried.take();
         self.draw(look);
+        self.carried = carried;
         let (aside, _) = (self.targets.take(), self.camera.take());
         (self.targets, self.camera) = shown;
         let [wide, high] = look.size;
@@ -689,7 +713,8 @@ impl Scene {
         let line = self.paper[if lost { 4 } else { 3 }].map(f64::from);
         let reach = if c.held.is_some() { c.distance } else { 60.0 };
         let [fine, coarse] = [1, 2].map(|k| self.paper[k].map(f64::from));
-        let vectors: [[f64; 4]; 15] = [
+        let eye = c.eye();
+        let vectors: [[f64; 4]; 19] = [
             [back[0], back[1], back[2], f64::from(mode as i32)],
             [c.target[0], c.target[1], c.target[2], c.distance * 2.5],
             [g.f, g.cx, g.cy, grid_step(c.distance)],
@@ -705,6 +730,10 @@ impl Scene {
             self.cut,
             self.crop[0],
             self.crop[1],
+            [eye[0], eye[1], eye[2], f64::from(u8::from(self.lacking))],
+            [FEW[0], FEW[1], look.floor + TABLE, 0.0],
+            self.about[0],
+            self.about[1],
         ];
         [c.view(aspect), level, *place, to_color].iter().flatten().chain(vectors.iter().flatten()).map(|&v| v as f32).collect()
     }
@@ -1132,6 +1161,37 @@ mod tests {
             times.sort_unstable();
             println!("a picture of 2880 x 1800: usually {:.1?}, 1 in 100 {:.1?}", times[50], times[99]);
         }
+    }
+
+    /// Only the sheet, with what was not scanned well enough.
+    #[test]
+    fn what_is_missing_is_marked() {
+        let (device, queue) = card();
+        let mut scene = Scene::new(&device, &queue);
+        // Lies well above the grid, and each of its corners was seen `times` times.
+        let mut shown = |times: u32, pitch: f64, lacking: bool, about: [[f64; 4]; 2]| {
+            let mut flat = sheet(true, 1, 32, 32, |_, _| 32 * 50);
+            flat.patches.iter_mut().flat_map(|p| &mut p.corners).for_each(|c| c[3] = c[3] & !0xff | times * 4);
+            scene.model = Some(Arc::new(Shelf::default().take(&device, &queue, &flat).unwrap()));
+            (scene.lacking, scene.about) = (lacking, about);
+            let camera = Camera::framed((0.0, pitch), [16.0, 16.0, 50.0], 10.0, 1.0);
+            let picture = scene.aside(&Look { camera: &camera, colours: Colours::Plain, size: [64, 64], live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 }).unwrap();
+            // Over the stripes.
+            let all = picture.pixels.iter().fold([0; 3], |sum, c| [sum[0] + u32::from(c.r()), sum[1] + u32::from(c.g()), sum[2] + u32::from(c.b())]);
+            all.map(|v| v as f64 / picture.pixels.len() as f64)
+        };
+        let (above, below, all) = (1.2, -1.2, [[0.0; 4]; 2]);
+        let plain = shown(1, above, false, all);
+        let differs = |a: [f64; 3]| (0..3).any(|k| (a[k] - plain[k]).abs() > 8.0);
+        assert!(!differs(shown(40, above, true, all)), "seen well, it is as it was");
+        let little = shown(1, above, true, all);
+        assert!(little[0] > little[1] * 1.2 && little[1] > little[2] * 1.5, "orange {little:?}");
+        let inside = shown(40, below, true, all);
+        assert!(inside[0] > 2.5 * inside[1] && inside[0] > 2.5 * inside[2], "red {inside:?}");
+        // The room is not marked, but for what the scanner is pointed at.
+        let far = [900.0, 0.0, 50.0, 100.0];
+        assert!(!differs(shown(1, above, true, [far, [0.0; 4]])));
+        assert!(differs(shown(1, above, true, [far, [16.0, 16.0, 50.0, 100.0]])));
     }
 
     #[test]

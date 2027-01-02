@@ -87,7 +87,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `mesh.bridge` | changes | Lays a strip across a long hole, `from` one place on its rim `to` another |
 | `mesh.cut_flat` | changes | Cuts along a plane through `at`, keeps the side `keep` points to, and closes the cut flat |
 | `mesh.mirror` | changes | Puts the side `keep` points to on the other side of the plane as well, mirrored and joined |
-| `mesh.make_printable` | changes | Makes one closed body of the mesh for 3D printing, on a flat foot when the scan is open below; tells what was made up, moved or lost |
+| `mesh.make_printable` | changes | Makes one closed body of the mesh for 3D printing, on a flat foot when the scan is open below; tells what was filled in, moved or lost |
 | `mesh.check_print` | reads | Tells whether the mesh can be printed: closed, one piece, nothing through itself, walls at least `wall_mm` (0.8), a flat foot; `for` filament, resin or powder adds `gap_mm`, overhangs, and `opening_mm` for a hollow; with size, volume and thin places |
 | `mesh.show_walls` | changes | Colours the mesh by how thick its walls are, for a `screenshot`: dark red to orange under `wall_mm`, yellow, then grey; `on: false` ends it. The mesh stays as it is |
 | `mesh.smooth` | changes | Evens out ripples up to `mm` wide (3) on the chosen part, or on all of the mesh when nothing is chosen; `keep_edges: false` rounds sharp edges too |
@@ -103,13 +103,14 @@ those marked with *b*; when one step is refused, none of it is done.
 | `mesh.hollow` | changes | Leaves a wall of `mm` of a closed mesh. There is no opening in it: a print in resin or powder needs one |
 | `mesh.turn_over` | changes | Lets the surface face the other way |
 | `mesh.repair_all` | changes | Finds and mends in one edit: bad spots, holes up to `holes_mm` (10) around, loose bits under `loose_mm` (5); says what is left |
+| `mesh.remove_loose` | changes | Takes away all pieces smaller across than `mm` (5) beside the largest; `pieces` went, `left` are larger |
 | `mesh.pieces` | reads | The loose pieces, largest first: `size_mm`, `area_mm2`, and `at` for `mesh.select` by `piece` |
 | `mesh.save_chosen` | files | What is chosen as a file of its own: `format` 3mf, stl, ply, obj or glb, `path` |
 | `mesh.keep` | changes | Keeps only what is chosen |
 | `mesh.scale` | changes | The whole mesh larger or smaller: `percent`, `xyz_percent`, or `to_mm` for its length `along` x, y, z or the longest. The points keep their size |
 | `mesh.undo`, `mesh.redo` | changes | Takes back or does again one edit of the mesh, `steps` of them or `all`; kept with the scan |
 | `model.check` | reads | Size, surface, volume if closed, how well seen, open edges |
-| `model.report` | reads | The report card the person sees: a few `lines`, each with a `mark` (good, look, bad, unknown), what to `say`, the command that can `mend` it (null when only the person can, by scanning more), and `at` when it is about one place |
+| `model.report` | reads | The report card the person sees: a few `lines`, each with a `mark` (good, fact, look, bad, unknown), what to `say`, the command that can `mend` it (null when only the person can, by scanning more), and `at` when it is about one place |
 | `model.measure` | reads | Distance between two points |
 | `model.section` | reads | Size, length and area of the outline where a flat plane cuts the model |
 | `model.save_section` | files | Saves that outline as a DXF drawing for CAD. Needs a confirmation only to replace a file |

@@ -21,6 +21,8 @@ pub const ENOUGH: u16 = 15;
 /// From between these distances, in mm, and this squarely, one looks into a gap.
 const INTO: [f64; 2] = [180.0, 600.0];
 const STRAIGHT: f64 = 0.6;
+/// What the scanner pointed at less often than this share of the most is the room around the object.
+const OBJECT: u32 = 4;
 /// What was seen less often than this may be noise, and hides nothing behind it.
 const SOLID: u16 = 3;
 
@@ -125,6 +127,20 @@ impl Cover {
         }
     }
 
+    /// About where the object is, as a middle and how far it reaches from there: what the scanner
+    /// was pointed at. Generous, as it only tells the object from the room.
+    pub fn object(&self) -> Option<(Vec3, f64)> {
+        let most = self.cells.values().map(|c| c.aimed).max().filter(|most| *most >= SOLID).map(u32::from)?;
+        let places: Vec<Vec3> = self.cells().filter(|(_, c)| u32::from(c.aimed) * OBJECT >= most).map(|(p, _)| p).collect();
+        let at = |mut all: Vec<f64>, part: f64| {
+            let n = ((all.len() - 1) as f64 * part) as usize;
+            *all.select_nth_unstable_by(n, f64::total_cmp).1
+        };
+        let middle: Vec3 = std::array::from_fn(|k| at(places.iter().map(|p| p[k]).collect(), 0.5));
+        let reach = at(places.iter().map(|p| length(minus(*p, middle))).collect(), 0.9);
+        Some((middle, reach + 2.0 * CELL))
+    }
+
     /// How many frames looked straight at most of these places with nothing in between, counted
     /// up to `most`. `facing` is where the scanner has to be for that. What the frames saw there
     /// does not matter: nothing, in a gap.
@@ -157,6 +173,11 @@ impl Cover {
             let part = (24.0 + 6.0 * i as f64) / far;
             self.cells.get(&number(std::array::from_fn(|k| place[k] + way[k] * part))).is_some_and(|c| c.looks >= SOLID)
         })
+    }
+
+    /// What is known about the cell this place is in.
+    pub fn at(&self, place: &Vec3) -> Option<&Cell> {
+        self.cells.get(&number(*place))
     }
 
     /// The middle of every cell, and what is known about it.
@@ -204,6 +225,19 @@ mod tests {
         // The table was seen from 320 mm, facing up, which is where y gets less.
         let (_, cell) = cover.cells().filter(|(p, c)| p[1].abs() < CELL && c.looks > 10).max_by_key(|c| c.1.looks).unwrap();
         assert!((150.0..420.0).contains(&cell.away) && cell.facing[1] < 0.0, "{} {:?}", cell.away, cell.facing);
+    }
+
+    #[test]
+    fn the_object_is_where_the_scanner_was_pointed() {
+        let mut cover = Cover::default();
+        assert!(cover.object().is_none());
+        let flat = |z: u16| Surface::new(&vec![z * 10; Live::SIZE.0 * Live::SIZE.1], Live::SIZE, LENS, [0.0, 1000.0], cores());
+        (0..20).for_each(|_| cover.add(&flat(300), &Pose::default()));
+        // Now and then it looked past it, at a wall far behind.
+        let wall = flat(900);
+        (0..4).for_each(|_| cover.add(&wall, &Pose { t: [0.0, 0.0, 300.0], ..Pose::default() }));
+        let (middle, reach) = cover.object().unwrap();
+        assert!((middle[2] - 300.0).abs() < 2.0 * CELL && length(minus(middle, [0.0, 0.0, 300.0])) + reach < 300.0, "{middle:?} {reach}");
     }
 
     #[test]

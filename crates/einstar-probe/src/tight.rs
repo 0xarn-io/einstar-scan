@@ -1,83 +1,158 @@
 //! The watertight type of a mesh: a new closed surface that lies on the scanned one and goes
 //! smoothly across what was not scanned, without running through itself.
 
+use std::collections::{HashMap, HashSet};
+
 use rayon::prelude::*;
 
 use crate::calibration::Vec3;
 use crate::closed::{closed, without_loose, LOOSE};
-use crate::dfm::{looks, usual_step};
+use crate::dfm::{foot_of, looks, usual_step, Foot};
 use crate::fewer::Shape;
-use crate::finish::{length, minus};
+use crate::finer::finer;
+use crate::finish::{length, minus, Cut};
 use crate::make::Tree;
 use crate::planes::cross;
 use crate::refine::STOPPED;
+use crate::slim::crossed;
 use crate::solid::solid;
+use crate::track::Pose;
 use crate::volume::{GRID, PARTS};
 
-/// The new surface holds the scanned one when no more than this share of it is further away than
-/// half a step. A sheet seen from one side has no inside, for one.
+/// When more than this share of the scanned surface is not on the new one, that is told.
 const LOST: f64 = 0.01;
-/// Where the new surface could only be coarser than so many times the distance between points, it
-/// would lose detail, as on something large.
-const COARSE: f64 = 2.0;
 /// So many places are looked at for that.
 const PLACES: usize = 200_000;
+/// Something large is made coarser first, and then gets the detail back where it was scanned. So
+/// often edges are divided for that, until they are so many times as long as the distance between
+/// points.
+const DIVIDED: usize = 4;
+const LONG: f64 = 2.0;
+/// So often a spot is smoothed that runs through itself.
+const SMOOTHED: usize = 6;
+/// Parts that are thin can be lost when the first steps are wider than so many times that.
+const COARSE: f64 = 2.0;
+
+/// How the thing stands.
+#[derive(Default)]
+pub struct Stand {
+    /// From where its points are to the levelled space.
+    pub level: Pose,
+    /// The height of the table, when that was taken away.
+    pub table: Option<f64>,
+    pub cuts: Vec<Cut>,
+}
 
 /// A watertight mesh of this one. Small loose pieces are left out; also returns how many of those
-/// were more than crumbs, the share of the surface all of them had, and what someone should know,
-/// as when it had to be closed with flat covers instead. `go` can stop it.
-pub fn tight(mut shape: Shape, spacing: f64, go: &mut (dyn FnMut(f64) -> Result<(), String> + Send)) -> Result<(Shape, usize, f64, Option<String>), String> {
+/// were more than crumbs, the share of the surface all of them had, and what someone should know
+/// about it. `go` can stop it.
+pub fn tight(mut shape: Shape, spacing: f64, stand: &Stand, go: &mut (dyn FnMut(f64) -> Result<(), String> + Send)) -> Result<(Shape, usize, f64, Option<String>), String> {
     go(0.0)?;
     let before = shape.clone();
     let (pieces, share) = without_loose(&mut shape);
-    let (points, triangles) = (&shape.points, &shape.triangles);
-    let area: f64 = triangles.par_iter().map(|t| { let p = t.map(|c| points[c as usize]); length(cross(minus(p[1], p[0]), minus(p[2], p[0]))) / 2.0 }).sum();
-    let step = usual_step(area, spacing);
-    let large = step > COARSE * spacing;
-    let new = if large { None } else { new(&shape, spacing, step, &mut |share| go(0.9 * share).is_ok())? };
-    let told = told(new.is_some(), step, spacing);
-    match new {
-        Some(new) => Ok((new, pieces, share, told)),
-        None => closed(before, &mut |share| go(0.9 + 0.1 * share)).map(|(shape, pieces, share)| (shape, pieces, share, told)),
+    if let Some((new, told)) = new(&shape, spacing, stand, &mut |share| go(0.9 * share).is_ok())? {
+        return Ok((new, pieces, share, told));
+    }
+    // There is no inside, or no room around it.
+    let (shape, pieces, share) = closed(before, &mut |share| go(0.9 + 0.1 * share))?;
+    Ok((shape, pieces, share, Some("The holes were closed with flat covers, which may run through the surface: smooth ones did not work out here.".into())))
+}
+
+/// Puts corners at whole steps, as they are kept. Where the surface would run through itself by
+/// that, which is rare, it is smoothed first.
+fn settled(points: &mut [Vec3], triangles: &[[u32; 3]], step: f64) {
+    for tried in 0..=SMOOTHED {
+        points.par_iter_mut().for_each(|p| *p = p.map(|v| (v / step).round() * step));
+        let bad: HashSet<u32> = if tried == SMOOTHED { HashSet::new() } else { crossed(points, triangles, step).into_iter().flat_map(|n| triangles[n as usize]).collect() };
+        if bad.is_empty() {
+            return;
+        }
+        let mut around: HashMap<u32, (Vec3, f64)> = HashMap::new();
+        for t in triangles.iter().filter(|t| t.iter().any(|c| bad.contains(c))) {
+            let middle: Vec3 = std::array::from_fn(|k| t.iter().map(|c| points[*c as usize][k]).sum::<f64>() / 3.0);
+            for c in t.iter().filter(|c| bad.contains(c)) {
+                let sum = around.entry(*c).or_default();
+                *sum = (std::array::from_fn(|k| sum.0[k] + middle[k]), sum.1 + 1.0);
+            }
+        }
+        around.into_iter().for_each(|(c, (sum, n))| points[c as usize] = sum.map(|v| v / n));
     }
 }
 
-/// What someone should know about the way it was closed.
-fn told(smooth: bool, step: f64, spacing: f64) -> Option<String> {
-    let flat = "The holes were closed with flat covers, which may run through the surface.";
-    match smooth {
-        false if step > COARSE * spacing => Some(format!("{flat} Smooth covers would cost detail on something this large: the points of the mesh would be {step:.1} mm apart instead of {spacing}.")),
-        false => Some(format!("{flat} That is done where a smooth cover does not work out, as when one side was hardly scanned.")),
-        true if step > 1.01 * usual_step(0.0, spacing) => Some(format!("This is large, so the points of the mesh are about {step:.1} mm apart instead of {spacing}. Small detail may be lost.")),
-        true => None,
-    }
+/// How much of a surface with these looks is made up.
+fn guessed(shape: &Shape) -> f64 {
+    let (new, all) = shape.triangles.par_iter().map(|t| {
+        let a = area(t.map(|c| shape.points[c as usize]));
+        (if t.iter().all(|c| shape.looks[*c as usize][3] == 0.0) { a } else { 0.0 }, a)
+    }).reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+    new / all.max(1e-12)
 }
 
-/// None when it would not hold what was scanned.
-fn new(shape: &Shape, spacing: f64, step: f64, go: &mut dyn FnMut(f64) -> bool) -> Result<Option<Shape>, String> {
-    let (points, triangles) = (&shape.points, &shape.triangles);
+/// What someone should know about it: how much is made up, how much of the scan is not on it, and
+/// how coarse it was made first.
+fn told(guessed: f64, lost: f64, step: f64, spacing: f64) -> Option<String> {
+    let percent = |share: f64| (share * 100.0).round();
+    let mut all = Vec::new();
+    if guessed > 0.5 {
+        all.push(format!("{} % of its surface is filled in, not scanned. Scan the other side as well.", percent(guessed)));
+    } else if guessed >= 0.01 {
+        all.push(format!("{} % of its surface is filled in, not scanned.", percent(guessed)));
+    }
+    if lost > LOST {
+        all.push(format!("{} % of what was scanned did not fit a closed body and was left out.", percent(lost).max(1.0)));
+    }
+    if step > COARSE * spacing {
+        all.push(format!("This is large: parts thinner than about {step:.1} mm may be missing."));
+    }
+    (!all.is_empty()).then(|| all.join(" "))
+}
+
+fn area([a, b, c]: [Vec3; 3]) -> f64 {
+    length(cross(minus(b, a), minus(c, a))) / 2.0
+}
+
+/// The new surface, and what to know about it. None when nothing is inside of it or it has no
+/// room.
+fn new(shape: &Shape, spacing: f64, stand: &Stand, go: &mut dyn FnMut(f64) -> bool) -> Result<Option<(Shape, Option<String>)>, String> {
+    let (lifted, triangles): (Vec<Vec3>, _) = (shape.points.par_iter().map(|p| stand.level.apply(*p)).collect(), &shape.triangles);
+    let points = &lifted;
     let at = |t: &[u32; 3]| t.map(|c| points[c as usize]);
-    let made = match solid(points, triangles, step, None, Some(LOOSE), &mut |share| go(0.8 * share)) {
+    let step = usual_step(triangles.par_iter().map(|t| area(at(t))).sum(), spacing);
+    // Halfway down to the table, which cuts know at height 0.
+    let cut = |c: u32| { let p = points[c as usize]; stand.cuts.iter().any(|c| c.hides([p[0], p[1], p[2] / 2.0])) };
+    let (_, foot) = foot_of(points, triangles, Foot::Auto, stand.table, cut, spacing);
+    let mut made = match solid(points, triangles, step, foot, Some(LOOSE), &mut |share| go(0.7 * share)) {
         Ok(made) => made.ok_or(STOPPED)?,
         // It encloses nothing.
         Err(_) => return Ok(None),
     };
+    let scan = Tree::new(points, triangles);
+    for n in 0..DIVIDED {
+        if step <= 1.01 * usual_step(0.0, spacing) || !finer(&mut made.points, &mut made.triangles, &scan, triangles, points, LONG * spacing, step / 2.0, &mut |share| go(0.7 + 0.15 * (n as f64 + share) / DIVIDED as f64)).ok_or(STOPPED)? {
+            break;
+        }
+    }
+    let back = stand.level.inverse();
     let most = ((GRID * PARTS - 1) as f64) * spacing / PARTS as f64;
-    if made.points.iter().flatten().any(|v| !(0.0..=most).contains(v)) {
+    if made.points.iter().flat_map(|p| back.apply(*p)).any(|v| !(0.0..=most).contains(&v)) {
         return Ok(None);
+    }
+    if !go(0.85) {
+        return Err(STOPPED.into());
     }
     let tree = Tree::new(&made.points, &made.triangles);
     let some: Vec<&[u32; 3]> = triangles.iter().step_by(triangles.len() / PLACES + 1).collect();
     let middle = |t: &[u32; 3]| -> Vec3 { let p = at(t); std::array::from_fn(|k| (p[0][k] + p[1][k] + p[2][k]) / 3.0) };
-    let lost = some.par_iter().filter(|t| tree.distance(middle(t), step) > step / 2.0).count();
-    if lost as f64 > LOST * some.len() as f64 {
-        return Ok(None);
-    }
+    let lost = some.par_iter().filter(|t| tree.distance(middle(t), step) > step / 2.0).count() as f64 / some.len().max(1) as f64;
     if !go(0.9) {
         return Err(STOPPED.into());
     }
     let looks = looks(points, triangles, &made.points, step, |c| shape.looks[c as usize]).into_iter().map(|l| l.0).collect();
-    Ok(Some(Shape { points: made.points, looks, triangles: made.triangles }))
+    made.points.par_iter_mut().for_each(|p| *p = back.apply(*p));
+    settled(&mut made.points, &made.triangles, spacing / PARTS as f64);
+    let shape = Shape { points: made.points, looks, triangles: made.triangles };
+    let told = told(guessed(&shape), lost, step, spacing);
+    Ok(Some((shape, told)))
 }
 
 #[cfg(test)]
@@ -110,8 +185,8 @@ mod tests {
         mesh.triangles[first..].iter_mut().for_each(|t| t.swap(1, 2));
         ball(&mut mesh, [110.0, 60.0, 60.0], 10.0, 30);
         ball(&mut mesh, [110.0, 90.0, 60.0], 1.5, 10);
-        let (shape, _, share, told) = tight(of(mesh), 0.5, &mut |_| Ok(())).unwrap();
-        assert_eq!(told, None);
+        let (shape, _, share, told) = tight(of(mesh), 0.5, &Stand::default(), &mut |_| Ok(())).unwrap();
+        assert!(told.unwrap().ends_with("not scanned."));
         assert!(crate::fewer::flaws(&shape.triangles) == 0 && share > 0.001 && share < 0.01, "{share}");
         let found = volumes(&shape);
         let whole = |r: f64| r.powi(3) * std::f64::consts::PI * 4.0 / 3.0;
@@ -123,42 +198,101 @@ mod tests {
         assert!(shape.points.iter().zip(&shape.looks).any(|(p, l)| length(minus(*p, [60.0, 60.0, 75.0])) < 3.0 && l[3] == 0.0));
     }
 
+    /// The longest edge.
+    fn longest(shape: &Shape) -> f64 {
+        shape.triangles.iter().flat_map(|t| (0..3).map(|k| length(minus(shape.points[t[k] as usize], shape.points[t[(k + 1) % 3] as usize])))).fold(0.0, f64::max)
+    }
+
+    /// Closed, smooth, and not through itself anywhere.
+    fn sound(shape: &Shape, most: f64) {
+        assert_eq!(crate::fewer::flaws(&shape.triangles), 0);
+        assert!(crossed(&shape.points, &shape.triangles, 0.5 / 32.0).is_empty());
+        assert!(longest(shape) < most, "{}", longest(shape));
+    }
+
     #[test]
-    fn a_sheet_keeps_its_surface() {
-        let side = 40u32;
-        let corners: Vec<Vec3> = (0..side * side).map(|i| [20.0 + f64::from(i % side), 20.0 + f64::from(i / side), 30.0 + f64::from(i % 3) * 0.1]).collect();
+    fn half_a_cylinder_comes_out_round() {
+        // Its front with a little more than half of its lid, as a bottle on a table that was
+        // scanned from one side.
+        let (radius, high, side) = (20.0, 100u32, 70u32);
+        let mut points: Vec<Vec3> = Vec::new();
+        for z in 0..=high {
+            for i in 0..=side {
+                let a = f64::from(i) / f64::from(side) * std::f64::consts::PI;
+                points.push([60.0 + radius * a.cos(), 60.0 + radius * a.sin(), 10.0 + f64::from(z)]);
+            }
+        }
+        let row = side + 1;
+        let mut triangles: Vec<[u32; 3]> = (0..high).flat_map(|z| (0..side).map(move |i| z * row + i)).flat_map(|c| [[c, c + 1, c + row + 1], [c, c + row + 1, c + row]]).collect();
+        let top = points.len() as u32;
+        points.push([60.0, 60.0, 10.0 + f64::from(high)]);
+        triangles.extend((0..side).map(|i| [top, high * row + i, high * row + i + 1]));
+        let sheet = Shape { looks: vec![[128.0, 128.0, 128.0, 40.0]; points.len()], points, triangles };
+        let (shape, _, _, told) = tight(sheet, 0.5, &Stand::default(), &mut |_| Ok(())).unwrap();
+        sound(&shape, 2.0);
+        // Halfway up its back is as far from the middle as its front.
+        let deep: Vec<f64> = shape.points.iter().filter(|p| (p[2] - 50.0).abs() < 10.0 && (p[0] - 60.0).abs() < 2.0 && p[1] < 60.0).map(|p| 60.0 - p[1]).collect();
+        println!("the back is {:?} to {:?} deep; {told:?}", deep.iter().copied().fold(f64::INFINITY, f64::min), deep.iter().copied().fold(0.0, f64::max));
+        assert!(!deep.is_empty() && deep.iter().all(|d| (15.0..26.0).contains(d)));
+        // It stands flat where the scan ends, and what is told is right.
+        assert!(shape.points.iter().filter(|p| (p[2] - 10.0).abs() < 0.01).count() > 500 && shape.points.iter().all(|p| p[2] > 9.9));
+        let new = guessed(&shape);
+        assert!((0.4..0.62).contains(&new) && told.unwrap().contains(&format!("{} % of its surface is filled in", (new * 100.0).round())), "{new}");
+    }
+
+    #[test]
+    fn a_sheet_seen_from_one_side_gets_a_smooth_back() {
+        // It stands upright, as a picture on a wall.
+        let side = 60u32;
+        let corners: Vec<Vec3> = (0..side * side).map(|i| [30.0 + f64::from(i % side), 50.0 + f64::from(i % 3) * 0.1, 30.0 + f64::from(i / side)]).collect();
         let triangles: Vec<[u32; 3]> = (0..side * side).filter(|i| i % side + 1 < side && i / side + 1 < side).flat_map(|i| [[i, i + 1, i + side], [i + 1, i + side + 1, i + side]]).collect();
-        let count = triangles.len();
-        let sheet = Shape { looks: vec![[128.0; 4]; corners.len()], points: corners, triangles };
-        let (shape, _, _, told) = tight(sheet, 0.5, &mut |_| Ok(())).unwrap();
-        assert!(told.unwrap().ends_with("hardly scanned.") && shape.triangles.len() > count && crate::fewer::flaws(&shape.triangles) == 0);
+        let sheet = Shape { looks: vec![[128.0; 4]; corners.len()], points: corners.clone(), triangles };
+        let (shape, _, _, told) = tight(sheet, 0.5, &Stand::default(), &mut |_| Ok(())).unwrap();
+        sound(&shape, 2.0);
+        assert!(told.as_ref().unwrap().ends_with("Scan the other side as well.") && !told.as_ref().unwrap().contains("left out"), "{told:?}");
+        // All of the sheet is still there, and its back is not far behind it.
+        let tree = Tree::new(&shape.points, &shape.triangles);
+        assert!(corners.iter().all(|c| tree.distance(*c, 2.0) < 0.75));
+        let deep = shape.points.iter().map(|p| (p[1] - 50.0).abs()).fold(0.0, f64::max);
+        println!("the sheet is {deep:.1} mm deep; {told:?}");
+        assert!(deep > 3.0 && deep < 40.0, "{deep}");
     }
 
     #[test]
     fn something_large_keeps_its_detail() {
-        // Its surface has 0.2 square metres, and no top.
+        // Ripples 3 mm wide and 0.3 mm deep on a ball with more than a tenth of a square metre, without
+        // its top.
         let mut mesh = Mesh::default();
-        ball(&mut mesh, [200.0; 3], 130.0, 60);
-        let p = mesh.positions(0.5);
-        mesh.triangles.retain(|t| t.iter().all(|&c| p[c as usize][2] < 310.0));
-        let all: std::collections::HashSet<[i64; 3]> = p.iter().filter(|p| p[2] < 300.0).map(|p| p.map(|v| (v * 64.0).round() as i64)).collect();
-        let (shape, _, _, told) = tight(of(mesh), 0.5, &mut |_| Ok(())).unwrap();
-        assert!(told.as_ref().unwrap().contains("something this large"), "{told:?}");
-        // Every corner is where it was.
-        let now: std::collections::HashSet<[i64; 3]> = shape.points.iter().map(|p| p.map(|v| (v * 64.0).round() as i64)).collect();
-        assert!(crate::fewer::flaws(&shape.triangles) == 0 && all.is_subset(&now));
+        ball(&mut mesh, [150.0; 3], 100.0, 165);
+        let mut shape = of(mesh);
+        shape.triangles.retain(|t| t.iter().all(|&c| shape.points[c as usize][2] < 240.0));
+        let ripple = |p: Vec3| 0.15 * (p[0] * std::f64::consts::TAU / 3.0).sin();
+        shape.points.iter_mut().for_each(|p| { let way = minus(*p, [150.0; 3]); let l = length(way); let far = ripple(*p); *p = std::array::from_fn(|k| p[k] + way[k] / l * far); });
+        let old = shape.points.clone();
+        let from = std::time::Instant::now();
+        let (shape, _, _, told) = tight(shape, 0.3, &Stand::default(), &mut |_| Ok(())).unwrap();
+        let tree = Tree::new(&shape.points, &shape.triangles);
+        let mut off: Vec<f64> = old.par_iter().filter(|p| (p[2] - 150.0).abs() < 50.0).map(|p| tree.distance(*p, 2.0)).collect();
+        off.par_sort_unstable_by(f64::total_cmp);
+        let at = |share: f64| off[(off.len() as f64 * share) as usize];
+        println!("{} triangles in {:.1} s, half within {:.3} mm, 95 % within {:.3}; {told:?}", shape.triangles.len(), from.elapsed().as_secs_f64(), at(0.5), at(0.95));
+        assert_eq!(crate::fewer::flaws(&shape.triangles), 0);
+        assert!(crossed(&shape.points, &shape.triangles, 0.3 / 32.0).is_empty());
+        assert!(at(0.95) < 0.1, "{}", at(0.95));
     }
 
     #[test]
-    fn a_coarser_mesh_is_told() {
-        assert_eq!(super::told(true, 0.75, 0.5), None);
-        assert!(super::told(true, 0.9, 0.5).unwrap().contains("0.9 mm apart instead of 0.5"));
+    fn what_there_is_to_know_is_told() {
+        assert_eq!(told(0.0, 0.0, 0.75, 0.5), None);
+        assert_eq!(told(0.3, 0.0, 0.75, 0.5).unwrap(), "30 % of its surface is filled in, not scanned.");
+        assert!(told(0.62, 0.03, 1.4, 0.5).unwrap().contains("62 %") && told(0.0, 0.03, 0.75, 0.5).unwrap().starts_with("3 %"));
+        assert!(told(0.0, 0.0, 1.4, 0.5).unwrap().contains("thinner than about 1.4 mm"));
     }
 
     #[test]
     fn it_can_be_stopped() {
         let mut mesh = Mesh::default();
         ball(&mut mesh, [60.0; 3], 20.0, 40);
-        assert_eq!(tight(of(mesh), 0.5, &mut |share| if share < 0.3 { Ok(()) } else { Err(STOPPED.into()) }).err().unwrap(), STOPPED);
+        assert_eq!(tight(of(mesh), 0.5, &Stand::default(), &mut |share| if share < 0.3 { Ok(()) } else { Err(STOPPED.into()) }).err().unwrap(), STOPPED);
     }
 }

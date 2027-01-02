@@ -5,10 +5,10 @@
 use std::io::Write;
 
 use super::*;
-use crate::closed::untangled;
+use crate::closed::{self, untangled};
 use crate::edit::Scaled;
 use crate::export::Baking;
-use crate::fewer::{self, Fewer};
+use crate::fewer::{self, Fewer, Shape};
 use crate::make::{apart, shape_of};
 use crate::parts::far_aside;
 use crate::planes::cross;
@@ -32,6 +32,8 @@ const POINTS: usize = 40_000;
 const LEVELS: usize = 8;
 /// A face that is further from flat than this, in mm, is bent. Flat ones come out at up to 0.3.
 const BENT: f64 = 0.5;
+/// A piece with less surface than this, of that of the largest, is a crumb.
+const WORTH: f64 = 0.02;
 /// Outlines of a section that are told with numbers, and corners of one.
 const OUTLINES: usize = 30;
 const CORNERS: usize = 300;
@@ -39,7 +41,9 @@ const CORNERS: usize = 300;
 const STOPPED: &str = "This was stopped, and nothing was saved";
 const MOVED: &str = "The scan was moved or changed while this was being made, and nothing was saved. Try again";
 const STRETCHED: &str = "The mesh was stretched after it was scanned, by different amounts in different directions. Everything in this pack is of the stretched one, \
-    not of the real thing. Shapes and dimensions that were measured on the scan are left out. Round things may no longer be round.";
+    not of the real thing. Shapes and dimensions that were measured on the scan are left out.";
+/// The points of what was not scanned.
+const FILLED: &str = "filled.ply";
 const README: &str = include_str!("pack.md");
 const FOR_CAD: &str = include_str!("pack-cad.md");
 /// Many agents look for a file of this name first.
@@ -50,7 +54,7 @@ const SKILL: &str = include_str!("pack-skill.md");
 const SKILLS: [&str; 2] = [".claude", ".agents"];
 /// Photos at most.
 const PHOTOS: usize = 16;
-const PRIVACY: &str = "The photos show the object and what stood right behind it. Look through them before you pass the folder on.";
+const PRIVACY: &str = "The photos show the object, and can show what stood right behind it. Look through them before you pass the folder on.";
 const PRIVACY_WHOLE: &str = "The photos show all that was around the object. Look through them before you pass the folder on.";
 
 pub fn takes() -> Value {
@@ -66,7 +70,7 @@ pub fn gives() -> Value {
     at_least(json!({
         "folder": { "type": "string" }, "file": { "type": ["string", "null"], "description": "The same as one zip file" }, "files": typed("array", "All that are in it. README.md says what each is"),
         "triangles": typed("integer", "Of the mesh in the pack; 0 when it has only points"), "shapes": typed("integer", "Planes, cylinders, spheres and cones with their sizes"),
-        "sections": { "type": "integer" }, "photos": { "type": "integer" }, "gaps": typed("integer", "Places that were hardly scanned"), "notes": typed("array", "What whoever builds from it has to know; the same is in the pack"),
+        "sections": { "type": "integer" }, "photos": { "type": "integer" }, "gaps": typed("integer", "Gaps in the surface that the scanner hardly looked into"), "notes": typed("array", "What whoever builds from it has to know; the same is in the pack"),
         "ready": typed("boolean", "The model shows all that was scanned and chosen"),
     }))
 }
@@ -312,6 +316,48 @@ fn open_sides(corners: &[Vec3], triangles: &[[u32; 3]], own: [Vec3; 2], by: f64)
     open
 }
 
+fn gaps_of(n: usize) -> String {
+    if n == 1 { "1 gap in the surface that the scanner hardly looked into".into() } else { format!("{n} gaps in the surface that the scanner hardly looked into") }
+}
+
+/// The sides on which much of the surface was filled in: what the rest alone leaves open.
+pub(super) fn filled_sides(m: &Model, filled: &[bool], by: f64) -> Vec<(&'static str, Vec3, f64)> {
+    let corners: Vec<Vec3> = m.mesh().corners.par_iter().map(|c| m.level.apply(position(c, m.spacing))).collect();
+    let own = corners.iter().map(|p| turned(*p, -by)).fold([[f64::MAX; 3], [f64::MIN; 3]], |[l, h], p| [std::array::from_fn(|k| l[k].min(p[k])), std::array::from_fn(|k| h[k].max(p[k]))]);
+    let seen: Vec<[u32; 3]> = m.mesh().triangles.iter().zip(filled).filter(|t| !t.1).map(|t| *t.0).collect();
+    open_sides(&corners, &seen, own, by)
+}
+
+/// The boxes of what is connected in a mesh, the largest first, and how many crumbs there are.
+fn pieces(shape: &Shape, level: &Pose) -> (Vec<[Vec3; 2]>, usize) {
+    let piece = closed::pieces(shape);
+    let area = closed::sums(shape, &piece, |[a, b, c]| finish::length(cross(finish::minus(b, a), finish::minus(c, a))));
+    let largest = area.values().copied().fold(0.0, f64::max);
+    let count = area.len();
+    let mut all: Vec<(f64, u32)> = area.into_iter().filter(|a| a.1 >= WORTH * largest).map(|(n, a)| (a, n)).collect();
+    all.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut boxes = vec![[[f64::MAX; 3], [f64::MIN; 3]]; all.len()];
+    let number: std::collections::HashMap<u32, usize> = all.iter().enumerate().map(|(i, p)| (p.1, i)).collect();
+    for i in shape.triangles.iter().flatten() {
+        if let Some(n) = number.get(&piece[*i as usize]) {
+            let p = level.apply(shape.points[*i as usize]);
+            let [low, high] = &mut boxes[*n];
+            (0..3).for_each(|k| (low[k], high[k]) = (low[k].min(p[k]), high[k].max(p[k])));
+        }
+    }
+    let crumbs = count - boxes.len();
+    (boxes, crumbs)
+}
+
+/// The names of the sides on which a mesh is open, as a pack tells them. `shapes` are those the
+/// person has laid: without any the pack looks for some, which takes too long here.
+pub fn open_names(m: &Model, shapes: &[Value]) -> Vec<&'static str> {
+    let by = turn(&known(shapes));
+    let corners: Vec<Vec3> = m.mesh().corners.par_iter().map(|c| m.level.apply(position(c, m.spacing))).collect();
+    let own = corners.iter().map(|p| turned(*p, -by)).fold([[f64::MAX; 3], [f64::MIN; 3]], |[l, h], p| [std::array::from_fn(|k| f64::min(l[k], p[k])), std::array::from_fn(|k| f64::max(h[k], p[k]))]);
+    open_sides(&corners, &m.mesh().triangles, own, by).iter().map(|o| o.0).collect()
+}
+
 /// Where the surface is flat and square to the part's own axes: widths, heights and steps, also of
 /// faces on which nobody has laid a shape.
 fn levels(corners: &[Vec3], triangles: &[[u32; 3]], own: [Vec3; 2], by: f64) -> Vec<Value> {
@@ -363,7 +409,7 @@ fn bent(shapes: &[Value]) -> Option<String> {
         let off = s["flatness_mm"].as_f64().filter(|mm| *mm > BENT)?;
         Some(format!("{} ({off:.1} mm)", s["name"].as_str().unwrap_or("one without a name")))
     }).collect();
-    (!all.is_empty()).then(|| format!("These faces are listed as planes but are not flat; in brackets is how far from it: {}. Do not build them as exact planes without a look, and take no exact distance from them.", all.join(", ")))
+    (!all.is_empty()).then(|| format!("These planes are not flat; in brackets is how far from it: {}. Take no exact distance from them.", all.join(", ")))
 }
 
 /// How high the table lies that was found under the scan, where a person may have put that since.
@@ -577,24 +623,26 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
     let by = turn(&known(&shapes));
 
     let mut mesh = json!({ "file": "points.ply", "points": corners.len(), "triangles": 0 });
-    let (mut sections, mut holes, mut open, mut faces) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut sections, mut holes, mut open, mut faces, mut parts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut made_up, mut made_up_sides, mut crumbs, mut told, mut unscanned) = (0.0, Vec::new(), 0, false, Vec::new());
     let own = corners.par_iter().map(|p| turned(*p, -by)).fold(|| [[f64::MAX; 3], [f64::MIN; 3]], |[l, h], p| [std::array::from_fn(|k| l[k].min(p[k])), std::array::from_fn(|k| h[k].max(p[k]))])
         .reduce(|| [[f64::MAX; 3], [f64::MIN; 3]], |a, b| [std::array::from_fn(|k| a[0][k].min(b[0][k])), std::array::from_fn(|k| a[1][k].max(b[1][k]))]);
     if triangles.is_empty() {
         put("points.ply".into(), &m.mesh().ply(m.spacing, &m.level))?;
-        notes.push("There is no mesh in this pack, only points, so there are no cross-sections either. Make a mesh of the scan first for a better pack.".into());
+        notes.push("There is no mesh in this pack, only points, and so no cross-sections. Take sizes from shapes and from the points.".into());
     } else {
         let lay = |share: f64| go("Making do with fewer triangles", 0.05 + 0.6 * share).map_err(|_| STOPPED.to_string());
         let step = m.spacing / PARTS as f64;
         let failed = |e: String| why(&e, "");
         let whole = untangled(shape_of(Mesh { corners: m.mesh().corners.clone(), triangles: triangles.clone() }, m.spacing), 0.0);
+        (parts, crumbs) = pieces(&whole, &m.level);
         let mut small = fewer::fewer(whole, Fewer::Within(*within), step, &mut |s| lay(0.8 * s)).map_err(failed)?;
         if small.triangles.len() > MOST {
             small = fewer::fewer(small, Fewer::Count(MOST), step, &mut |s| lay(0.8 + 0.2 * s)).map_err(failed)?;
         }
         let off = apart(&m.mesh().positions(m.spacing), &small.points, &small.triangles);
         if off.most > *within {
-            notes.push(format!("The mesh was made small enough to work with: 95 % of it is within {:.2} mm of the scan's own mesh, not within {within} mm.", off.most));
+            notes.push(format!("95 % of mesh.3mf is within {:.2} mm of the scan's own mesh, not within {within} mm.", off.most));
         }
         put("mesh.3mf".into(), &export::threemf_as_it_lies(&small.points, &small.triangles, &m.level).map_err(failed)?)?;
         mesh = json!({
@@ -604,10 +652,29 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
 
         go("Cutting cross-sections", 0.66)?;
         open = open_sides(&corners, triangles, own, by);
+        let filled = reporting::filled_in(m, *points, scaled.as_ref());
+        told = filled.is_some();
+        let filled = filled.unwrap_or_else(|| vec![false; triangles.len()]);
+        made_up = reporting::share(m, &filled);
+        made_up_sides = filled_sides(m, &filled, by);
+        made_up_sides.retain(|s| open.iter().all(|o| o.0 != s.0));
         faces = levels(&corners, triangles, own, by);
-        // Spread evenly, where the mesh has hardly any corners on flat faces.
-        let some = Mesh { corners: m.mesh().corners.iter().step_by(corners.len().div_ceil(POINTS).max(1)).copied().collect(), triangles: Vec::new() };
-        put("points.ply".into(), &some.ply(m.spacing, &m.level))?;
+        // Spread evenly, where the mesh has hardly any corners on flat faces. What was filled in is apart,
+        // so that nobody checks a part against it.
+        let of = |made_up: bool| {
+            let mut here = vec![false; corners.len()];
+            triangles.iter().zip(&filled).filter(|t| *t.1 == made_up).flat_map(|t| t.0).for_each(|i| here[*i as usize] = true);
+            // Around what was filled in, a triangle can have a corner of each.
+            let all: Vec<_> = m.mesh().corners.iter().zip(here).filter(|c| c.1 && (made_up || !told || c.0[3] & 0xff != 0)).map(|c| *c.0).collect();
+            Mesh { corners: all.iter().step_by(all.len().div_ceil(POINTS).max(1)).copied().collect(), triangles: Vec::new() }.ply(m.spacing, &m.level)
+        };
+        put("points.ply".into(), &of(false))?;
+        if made_up > 0.0 {
+            put(FILLED.into(), &of(true))?;
+        }
+        if told {
+            unscanned = filled;
+        }
         for (n, plane) in planes(&known(&shapes), own, by).iter().enumerate() {
             go("Cutting cross-sections", 0.66 + 0.15 * (n as f64 / 40.0).min(1.0))?;
             let lines = plane.cut(&corners, triangles);
@@ -629,12 +696,19 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
     // Without the commands that help: whoever gets the pack does not have them.
     let mut report: Vec<Value> = report.as_ref().ok().and_then(|v| v["lines"].as_array()).into_iter().flatten()
         .map(|l| {
-            if l["id"] == "covered" && l["mark"] == "good" && !open.is_empty() {
-                return json!({ "id": l["id"], "title": l["title"], "mark": "look", "say": "No gaps within the surface, but whole sides are open, see open_sides", "at": null });
+            if l["id"] == "covered" && (l["mark"] == "good" || l["mark"] == "fact") && !open.is_empty() {
+                let sides: Vec<&str> = open.iter().map(|o| o.0).collect();
+                return json!({ "id": l["id"], "title": l["title"], "mark": null, "say": format!("No gaps found within the surface. It is open {}, see open_sides", reporting::listed(&sides)), "at": null });
             }
-            json!({ "id": l["id"], "title": l["title"], "mark": l["mark"], "say": l["say"].as_str().map(|s| s.replace('×', "x")), "at": l["at"] })
+            if l["id"] == "mesh" && made_up > 0.0 && holes.is_empty() {
+                // The sides are those of the part, as everywhere in the pack.
+                let sides: Vec<&str> = made_up_sides.iter().map(|o| o.0).collect();
+                return json!({ "id": l["id"], "title": l["title"], "mark": l["mark"], "say": format!("Closed. {}", reporting::how_much(made_up, &sides)), "at": null });
+            }
+            json!({ "id": l["id"], "title": l["title"], "mark": l["mark"], "say": l["fact"].as_str().map(|s| s.replace('×', "x")), "at": l["at"] })
         }).collect();
-    notes.extend(report.iter().filter(|l| l["mark"] == "bad").map(|l| format!("{}: {}.", l["title"].as_str().unwrap_or_default(), l["say"].as_str().unwrap_or_default())));
+    // The gaps have a note of their own, with their places.
+    notes.extend(report.iter().filter(|l| l["mark"] == "bad" && l["id"] != "covered").map(|l| format!("{}: {}.", l["title"].as_str().unwrap_or_default(), l["say"].as_str().unwrap_or_default())));
     let (mut spots, unlooked): (Vec<Value>, _) = match gaps {
         Ok(v) => (v["spots"].as_array().cloned().unwrap_or_default().into_iter().map(|s| json!({ "at": s["at"], "facing": s["facing"], "radius_mm": s["radius_mm"], "edge": s["edge"] })).collect(), None),
         Err(e) => (Vec::new(), Some(e.why.clone())),
@@ -644,7 +718,14 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
         // That of the open edges was taken from the mesh itself.
         report.iter_mut().filter(|l| l["id"] != "closed").for_each(|l| resized(l, &moved, 1.0));
     }
-    report.iter_mut().for_each(|l| { l.as_object_mut().map(|l| l.remove("id")); });
+    // Near and far are as seen from where the scanner was last, which nobody knows here.
+    if !spots.is_empty() {
+        report.iter_mut().filter(|l| l["id"] == "covered").for_each(|l| (l["say"], l["at"]) = (json!(format!("{}, see not_scanned", gaps_of(spots.len()))), Value::Null));
+    }
+    // That of the points can be a little off the box of the mesh, which is here anyway.
+    report.retain(|l| l["id"] != "size");
+    // Facts only: whoever gets the pack judges by what they need it for.
+    report.iter_mut().filter_map(Value::as_object_mut).for_each(|l| ["id", "mark"].iter().for_each(|k| _ = l.remove(*k)));
 
     let coloured = m.mesh().corners.par_iter().any(|c| c[2] & 0xff_ffff != 0);
     let side = |name: &str| SIDES.iter().find(|s| s.0 == name).map_or([0.0; 2], |s| s.1);
@@ -669,7 +750,7 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
     if *photos != "none" {
         let found = match dir {
             None => Err("This model has none of its own".to_string()),
-            Some(dir) => export::taken(env.shared, dir, m).and_then(|(recording, poses)| crate::photos::choose(&recording, &poses, m, scaled.as_ref(), PHOTOS, *photos != "whole", &mut |what, share| baking.goes_on(what, 0.92 + 0.07 * share))),
+            Some(dir) => export::taken(env.shared, dir, m).and_then(|(recording, poses)| crate::photos::choose(&recording, &poses, m, scaled.as_ref(), &unscanned, PHOTOS, *photos != "whole", &mut |what, share| baking.goes_on(what, 0.92 + 0.07 * share))),
         };
         go("Saving photos", 0.99)?;
         match found {
@@ -679,40 +760,50 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
                 let mut data = Vec::new();
                 jpeg_encoder::Encoder::new(&mut data, 88).encode(&p.rgb, p.size[0] as u16, p.size[1] as u16, jpeg_encoder::ColorType::Rgb).or_else(|e| no(Kind::Conflict, "A photo could not be saved", e.to_string()))?;
                 put(file.clone(), &data)?;
+                // What of it was scanned, as the photo shows the other places just as well.
+                let shown = if told { crate::photos::measured(p, &corners, triangles, &unscanned) } else { Vec::new() };
+                let [scanned, made_up] = [1, 2].map(|what| shown.iter().filter(|s| **s == what).count());
+                let mask = (made_up > 0).then(|| format!("photos/{:02} measured.png", n + 1));
+                if let Some(mask) = &mask {
+                    let rgb: Vec<u8> = shown.iter().flat_map(|s| [[0, 0, 0], [70, 180, 110], [210, 70, 60]][usize::from(*s)]).collect();
+                    put(mask.clone(), &picture::png(p.size, png::ColorType::Rgb, &rgb).or_else(|e| no(Kind::Conflict, "A picture could not be saved", e))?)?;
+                }
                 let axis = |k: usize| p.from.r.map(|row| six(row[k]));
                 taken.push(json!({
                     "file": file, "size": p.size, "f": round(p.f), "c": p.c.map(round), "camera_at": p.from.t.map(round),
                     "right": axis(0), "down": axis(1), "ahead": axis(2), "shows": p.shows.map(|s| s.map(round)),
+                    "measured": (scanned + made_up > 0).then(|| (scanned as f64 / (scanned + made_up) as f64 * 100.0).round() / 100.0), "mask": mask,
                 }));
             },
         }
         if !taken.is_empty() {
-            let text = json!({ "how": "A place p in mm shows in a photo at x = f * dot(q, right) / dot(q, ahead) + c[0] and y = f * dot(q, down) / dot(q, ahead) + c[1], with q = p - camera_at. Pixels count from the top left. shows is the place on the model in the middle of the photo.", "photos": taken });
+            let text = json!({ "how": "A place p in mm shows in a photo at x = f * dot(q, right) / dot(q, ahead) + c[0] and y = f * dot(q, down) / dot(q, ahead) + c[1], with q = p - camera_at. Pixels count from the top left. shows is the place on the model in the middle of the photo. measured is the share that was scanned of what shows of the mesh in the photo; the rest was filled in, and null is not known. mask is a picture as large as the photo: green was scanned, red was filled in, black is not in the mesh.", "photos": taken });
             put("photos/photos.json".into(), compact(&serde_json::to_string_pretty(&text).unwrap_or_default()).as_bytes())?;
         }
     }
 
     let height = height(*table, &m.place);
     if let Some(h) = height.filter(|h| *hidden && low[2] - h > 0.3) {
-        notes.push(format!("It stood on height {0}. The mesh begins {1:.1} mm above that, as the table was cut away with a little of the part. Count heights from {0}.", round(h), low[2] - h));
+        notes.push(format!("The table was at height {0} and was taken away. The mesh begins {1:.1} mm above that. Count heights from {0}.", round(h), low[2] - h));
     }
     if *table && !hidden {
         notes.push(match height {
-            Some(h) => format!("The table it stood on is still in the model. Leave out what is at height {}.", round(h)),
-            None => "The table it stood on is still in the model, and the scan was turned since, so that it does not lie level. Leave it out.".into(),
+            Some(h) => format!("The table was found at height {} and is not hidden. Surface at that height can be the table: leave that out.", round(h)),
+            None => "A table was found and is not hidden, and the scan was turned since, so that it does not lie level. Large flat surface can be the table: leave that out.".into(),
         });
     } else if !table {
-        notes.push("No table was found under it, so height 0 and the direction of z may have nothing to do with how the part stands.".into());
+        notes.push("No table was found under it, so z and height 0 are not those of a table. See in the photos or views which way is up.".into());
     }
     if shapes.is_empty() {
-        notes.push("No planes or cylinders were measured on the scan. Take sizes from the cross-sections, and expect them to be less exact.".into());
+        notes.push("No planes or cylinders were measured on the scan. Take sizes from the cross-sections.".into());
     }
+    let named = |sides: &[(&'static str, Vec3, f64)]| -> Vec<String> { sides.iter().map(|(name, _, area)| format!("{name} (about {:.1} cm2)", area / 100.0)).collect() };
     if !open.is_empty() {
-        let list: Vec<String> = open.iter().map(|(name, _, area)| format!("{name} (about {:.1} cm2)", area / 100.0)).collect();
-        notes.push(format!("The surface is open {}. Nothing was scanned there, or it was cut away, maybe because something else touched it. The part can go on there, so its size that way is not known from the scan: see what the photos show, and say what you assumed.", list.join(" and ")));
-        if open.iter().any(|o| o.0 == "underneath") && !taken.is_empty() && taken.iter().all(|p| p["ahead"][2].as_f64().is_some_and(|z| z < 0.1)) {
-            notes.push("No photo shows it from below.".into());
-        }
+        let list = named(&open);
+        notes.push(format!("The surface is open {}: nothing was scanned there, or it was cut away. The box ends there and the part can go on: do not take its size that way from this pack.", reporting::listed(&list.iter().map(String::as_str).collect::<Vec<_>>())));
+    }
+    if open.iter().chain(&made_up_sides).any(|o| o.0 == "underneath") && !taken.is_empty() && taken.iter().all(|p| p["ahead"][2].as_f64().is_some_and(|z| z < 0.1)) {
+        notes.push("No photo in this pack is from below.".into());
     }
     notes.extend(bent(&shapes));
     match times {
@@ -720,21 +811,33 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
         None if scaled.is_some() => notes.push(STRETCHED.into()),
         None => {}
     }
-    let filled = made.as_ref().is_some_and(|v| v["type"].as_str().map_or(v["holes"] != "keep", |kind| kind != "open"));
-    if filled {
-        notes.push("Holes in the mesh were filled when it was made. What is filled was never scanned.".into());
+    if made_up > 0.0 {
+        let sides = named(&made_up_sides);
+        notes.push(format!("{}. The points of it are in filled.ply: do not take sizes from there.", reporting::how_much(made_up, &sides.iter().map(String::as_str).collect::<Vec<_>>())));
+    } else if !told && !triangles.is_empty() {
+        notes.push("It is not known how much of the surface was scanned and how much was filled in.".into());
+    }
+    if let Some([low, high]) = parts.first() {
+        let size = (0..3).map(|k| format!("{:.1}", high[k] - low[k])).collect::<Vec<_>>().join(" x ");
+        let bits = if crumbs == 0 { String::new() } else { format!(", and {crumbs} with less than {} % of the surface of the largest", WORTH * 100.0) };
+        notes.push(match parts.len() {
+            1 if crumbs == 0 => "The mesh is one connected piece.".into(),
+            n => format!("The mesh has {n} separate {}{bits}. The largest is {size} mm. The boxes are in features.json under pieces.", if n == 1 { "piece" } else { "pieces" }),
+        });
     }
     if let Some(why) = &unlooked {
         notes.push(format!("Gaps were not looked for: {why}."));
     } else if !spots.is_empty() {
-        notes.push(format!("{} places were hardly scanned. They are in features.json under not_scanned.", spots.len()));
+        notes.push(format!("{}. Their edges are in features.json under not_scanned: do not take sizes across them.", gaps_of(spots.len())));
     }
 
     let features = json!({
         "format": 1, "name": title, "scan": facts, "unit": "mm", "axes": "z is up, x to the right and y away from whoever looks from the front. The same in every file here.",
         "box": { "low": low.map(round), "high": high.map(round), "size": std::array::from_fn::<f64, 3, _>(|k| round(high[k] - low[k])) },
-        "table": { "found": table, "height": height.map(round), "in_the_mesh": *table && !hidden },
+        "table": { "found": table, "height": height.map(round), "hidden": *table && *hidden },
         "mesh": mesh,
+        "pieces": parts.iter().map(|[low, high]| json!({ "low": low.map(round), "high": high.map(round) })).collect::<Vec<_>>(),
+        "filled_in": { "share": told.then(|| (made_up * 1000.0).round() / 1000.0), "file": (made_up > 0.0).then_some(FILLED), "sides": made_up_sides.iter().map(|(name, way, area)| json!({ "side": name, "facing": way.map(six), "about_mm2": round(*area) })).collect::<Vec<_>>() },
         "shapes_by": if shapes.is_empty() { Value::Null } else if by_person { json!("measured by whoever scanned it") } else { json!("found by the program, looked at by nobody") },
         "shapes": shapes, "own": {
             "turned_deg": round(by.to_degrees()), "x_dir": turned([1.0, 0.0, 0.0], by).map(six), "y_dir": turned([0.0, 1.0, 0.0], by).map(six),
@@ -748,19 +851,22 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
     });
     let text = serde_json::to_string_pretty(&features).unwrap_or_default();
     put("features.json".into(), compact(&text).as_bytes())?;
-    let list = if notes.is_empty() { "- Nothing special.\n".to_string() } else { notes.iter().map(|n| format!("- {n}\n")).collect() };
+    let list = if notes.is_empty() { "- Nothing beyond what stands below.\n".to_string() } else { notes.iter().map(|n| format!("- {n}\n")).collect() };
     let words: String = about.trim().chars().take(4000).collect();
     let said = if words.is_empty() { String::new() } else { format!("## What the person says about it\n\n{}\n\n", words.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n")) };
     let size: Vec<String> = (0..3).map(|k| format!("{:.1}", own[1][k] - own[0][k])).collect();
     let pictures = match (taken.is_empty(), *photos) {
         (true, _) => "- There are no photos in this pack.".into(),
-        (_, which) => format!("- `photos/`: {} colour photos, the most telling first{}. They show what the scan does not: what it is, print and labels,\n  \
-            shiny and dark places, and parts that were never scanned. They are brightened: their colours are no measurement.\n  \
-            `photos.json` tells where the camera stood, and how to find a place of the model in a photo and the other way round.",
-            taken.len(), if which == "whole" { "" } else { ", cropped to what is around the object" }),
+        (_, which) => format!("- `photos/`: {} colour photos, the most telling first{}. They show what it is, print and labels.\n  \
+            They are brightened: do not measure colours in them.\n  \
+            `photos.json` tells where the camera stood, and how to find a place of the model in a photo and the other way round.{}",
+            taken.len(), if which == "whole" { "" } else { ", cropped to what is around the object" },
+            if taken.iter().all(|p| p["mask"].is_null()) { "" } else { "\n  \
+                A photo also shows places that were not scanned. `measured` in `photos.json` is the share that was, and `01 measured.png`\n  \
+                lies on `01.jpg`: green was scanned, red was filled in, black is not in the mesh. Take no sizes where it is red." }),
     };
     let readme = README.replace("{cad}", if *cad { FOR_CAD } else { "" }).replace("{size}", &size.join(" x ")).replace("{mesh}", mesh["file"].as_str().unwrap_or_default())
-        .replace("{photos}", &pictures).replace("{notes}", &list).replace("{scan}", title).replace("{about}", &said);
+        .replace("{filled}", if made_up > 0.0 { "- `filled.ply`: points of the surface that was filled in, not scanned. Take no sizes from there.\n" } else { "" }).replace("{photos}", &pictures).replace("{notes}", &list).replace("{scan}", title).replace("{about}", &said);
     put("README.md".into(), readme.as_bytes())?;
     put("AGENTS.md".into(), AGENTS.as_bytes())?;
     for of in SKILLS {
@@ -772,8 +878,8 @@ fn written(env: &Env, baking: &Baking, scanned: &Scanned) -> Result<(PathBuf, Va
         notes.push((if *photos == "whole" { PRIVACY_WHOLE } else { PRIVACY }).into());
     }
     files.sort();
-    let told = json!({ "files": files, "triangles": mesh["triangles"], "shapes": features["shapes"].as_array().map_or(0, Vec::len), "sections": sections.len(), "photos": taken.len(), "gaps": spots.len(), "notes": notes });
-    Ok((folder.named(&format!("{title} for {}", if *cad { "CAD" } else { "an agent" }))?, told))
+    let answer = json!({ "files": files, "triangles": mesh["triangles"], "shapes": features["shapes"].as_array().map_or(0, Vec::len), "sections": sections.len(), "photos": taken.len(), "gaps": spots.len(), "notes": notes });
+    Ok((folder.named(&format!("{title} for {}", if *cad { "CAD" } else { "an agent" }))?, answer))
 }
 
 /// The outline of each place that was hardly seen, as far as it faces whoever looks.
@@ -943,6 +1049,64 @@ mod tests {
         s.joining.thin = Some(Arc::new(crate::thin::Thin { version, ..Default::default() }));
     }
 
+    /// A plate with a gap in it that a person moved far away and turned.
+    #[test]
+    fn every_place_in_a_pack_lies_on_the_model() {
+        let rig = Rig::new("pack places");
+        let plate = crate::picture::tests::plate();
+        let gap = |i: usize| (10..24).contains(&(i / 2 % 40)) && (10..24).contains(&(i / 80));
+        let mesh = Mesh { corners: plate.mesh().corners.clone(), triangles: plate.mesh().triangles.iter().enumerate().filter(|t| !gap(t.0)).map(|t| *t.1).collect() };
+        let mut model = Model::of(mesh, 1.0);
+        (model.version, model.frames) = (8, 1);
+        rig.shared.lock().joining.model = Some(Arc::new(model));
+        rig.run("scan.move", json!({ "x": 300, "y": -500, "z": 40 }), false).unwrap();
+        rig.run("scan.turn", json!({ "about": "z", "degrees": 30 }), false).unwrap();
+        let model = rig.shared.lock().joining.model.clone().unwrap();
+        rig.shared.lock().joining.thin = Some(Arc::new(crate::thin::tests::of(&model)));
+        let told = rig.run("model.pack", json!({ "photos": "none" }), false).unwrap();
+        let features: Value = serde_json::from_slice(&std::fs::read(Path::new(told["folder"].as_str().unwrap()).join("features.json")).unwrap()).unwrap();
+        assert!(told["gaps"] == 1 && features["not_scanned"][0]["edge"].as_array().unwrap().len() > 20 && !features["shapes"].as_array().unwrap().is_empty() && features["pieces"].as_array().unwrap().len() == 1, "{told}");
+
+        // All that is three numbers is a place, unless it is known to be something else.
+        const OTHER: [&str; 10] = ["facing", "along", "axis", "right", "up", "x_dir", "y_dir", "size", "size_mm", "own"];
+        fn places(name: &str, v: &Value, out: &mut Vec<(String, Vec3)>) {
+            if let Some(p) = point::<3>(v) {
+                out.push((name.into(), p));
+            } else if let Value::Array(all) = v {
+                all.iter().for_each(|v| places(name, v, out));
+            } else if let Value::Object(all) = v {
+                all.iter().filter(|(key, _)| !OTHER.contains(&key.as_str()) && *key != "sections").for_each(|(key, v)| places(key, v, out));
+            }
+        }
+        let mut all = Vec::new();
+        places("", &features, &mut all);
+        for s in features["sections"].as_array().unwrap() {
+            let [origin, x, y] = ["origin", "x_dir", "y_dir"].map(|k| point::<3>(&s[k]).unwrap());
+            for p in s["outlines"].as_array().unwrap().iter().flat_map(|o| o["points"].as_array().unwrap()).map(|p| point::<2>(p).unwrap()) {
+                all.push(("section".into(), std::array::from_fn(|k| origin[k] + p[0] * x[k] + p[1] * y[k])));
+            }
+        }
+        let [low, high] = ["low", "high"].map(|k| point::<3>(&features["box"][k]).unwrap());
+        for name in ["edge", "at", "centre", "section", "low"] {
+            assert!(all.iter().any(|p| p.0 == name), "no {name}");
+        }
+        for (name, p) in all {
+            assert!((0..3).all(|k| p[k] > low[k] - 2.0 && p[k] < high[k] + 2.0), "{name} at {p:?} is off the model, which goes from {low:?} to {high:?}");
+        }
+    }
+
+    #[test]
+    fn pieces_are_told_and_crumbs_are_counted() {
+        let mut shape = Shape { points: Vec::new(), looks: Vec::new(), triangles: Vec::new() };
+        for (x, size) in [(0.0, 10.0), (50.0, 20.0), (90.0, 0.5)] {
+            let first = shape.points.len() as u32;
+            shape.points.extend([[x, 0.0, 0.0], [x + size, 0.0, 0.0], [x, size, 0.0]]);
+            shape.looks.extend([[1.0; 4]; 3]);
+            shape.triangles.push([first, first + 1, first + 2]);
+        }
+        assert_eq!(pieces(&shape, &crate::placing::shift([0.0, 0.0, 5.0])), (vec![[[50.0, 0.0, 5.0], [70.0, 20.0, 5.0]], [[0.0, 0.0, 5.0], [10.0, 10.0, 5.0]]], 1));
+    }
+
     #[test]
     fn flat_faces_are_found_along_the_own_axes() {
         // A step of two heights, turned by 20 degrees, and a slope that is no face of it.
@@ -1002,7 +1166,7 @@ mod tests {
         // They are only in the pack, and not laid on the scan.
         assert!(rig.run("shape.list", json!({}), false).unwrap()["shapes"].as_array().unwrap().is_empty());
         let report = features["report"].as_array().unwrap();
-        assert!(report.iter().any(|l| l["title"].is_string() && l["mark"] == "good") && report.iter().all(|l| l.get("mend").is_none()), "{report:?}");
+        assert!(report.iter().any(|l| l["title"] == "Fine" && l["say"].as_str().unwrap().contains("at least 3 times")) && report.iter().all(|l| l.get("mend").is_none() && l.get("mark").is_none()), "{report:?}");
     }
 
     #[test]
@@ -1019,7 +1183,7 @@ mod tests {
         // How high the face lies over the foot of the mesh, as a share of the mesh.
         let high = |v: &Value| (v["shapes"][0]["at"][2].as_f64().unwrap() - v["box"]["low"][2].as_f64().unwrap()) / v["box"]["size"][2].as_f64().unwrap();
         let (first, text) = packed();
-        assert!(!text.contains("as large as what was scanned") && first["report"].as_array().unwrap().iter().all(|l| l.get("id").is_none()));
+        assert!(!text.contains("as large as what was scanned") && first["report"].as_array().unwrap().iter().all(|l| l.get("id").is_none() && l.get("mark").is_none()));
         rig.run("mesh.scale", json!({ "percent": 80 }), false).unwrap();
         let (smaller, text) = packed();
         assert!(text.contains("made 0.8000 times as large as what was scanned") && smaller["shapes_by"] == first["shapes_by"] && smaller["shapes"][0]["name"] == "Top");
@@ -1069,7 +1233,7 @@ mod tests {
             assert!((low - features["box"]["low"][k].as_f64().unwrap()).abs() < 0.3, "{k}: {low} {}", features["box"]);
         }
         let readme = std::fs::read_to_string(folder.join("README.md")).unwrap();
-        assert!(readme.contains("mesh.3mf") && readme.contains("insert_mesh") && readme.contains("> It holds a pen.\n> The {hole} has to fit.\n") && ["{scan}", "{size}", "{mesh}", "{notes}", "{cad}", "{photos}", "{about}"].iter().all(|w| !readme.contains(w)) && !readme.contains(&*rig.folder.to_string_lossy()));
+        assert!(readme.contains("mesh.3mf") && readme.contains("insert_mesh") && readme.contains("> It holds a pen.\n> The {hole} has to fit.\n") && ["{scan}", "{size}", "{mesh}", "{notes}", "{cad}", "{photos}", "{filled}", "{about}"].iter().all(|w| !readme.contains(w)) && !readme.contains(&*rig.folder.to_string_lossy()));
         // The scan's own mesh is as it was, and the next pack gets another name.
         assert!(Arc::ptr_eq(&before, &rig.shared.filed("3mf").unwrap()) && rig.seen()["scan"]["mesh"] == seen["scan"]["mesh"]);
         assert!(rig.run("model.pack", json!({ "for": "cad", "photos": "none" }), false).unwrap()["folder"].as_str().unwrap().ends_with("(2)"));

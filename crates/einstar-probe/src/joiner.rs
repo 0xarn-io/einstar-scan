@@ -29,6 +29,7 @@ use crate::make::{self, Made, Make};
 use crate::markers::Ticked;
 use crate::marks;
 use crate::outside_device;
+use crate::pairs::{self, Keeper, Pair};
 use crate::parts::{aside, next_version, Parts};
 use crate::placing;
 use crate::project;
@@ -196,6 +197,9 @@ struct Joiner {
     build: SyncSender<Work>,
     ticket: Arc<AtomicU64>,
     recorder: Option<Recorder>,
+    /// Keeps the infrared pictures, where that is wanted, and those of the frame that is added now.
+    pairs: Keeper,
+    pair: Option<Pair>,
     /// Belongs to the scan on disk.
     notes: Notes,
     /// This scan could not be saved, so do not try with every frame.
@@ -217,6 +221,8 @@ struct Joiner {
     seen: Option<Vec<(Sticker, bool)>>,
     /// What was last said about the room there is.
     told: Option<String>,
+    /// When to try again to save a mesh that the disk refused.
+    mesh_due: Instant,
 }
 
 /// Saves the scans of the project this one is in that were put in place, as one project of EXStar.
@@ -241,10 +247,11 @@ fn export_all(scan: &mut Scan, dir: &Path, calib: &crate::calibration::Calibrati
 
 /// What to say when two scans became one.
 fn joined(told: &Value) -> Said {
-    let apart = told["apart_after_mm"].as_f64().unwrap_or_default();
-    let said = format!("Made one scan of both. Where they meet they lie {apart:.2} mm apart. The two you had are still there");
-    // As after Fit All Together: from 0.3 mm on it is worth a look.
-    if apart < 0.3 { Said::good(said) } else { Said::look(said) }
+    let apart = told["apart_after_mm"].as_f64();
+    let meet = apart.map_or(String::new(), |mm| format!(" Where they meet they lie {mm:.2} mm apart."));
+    // The same measure as for a whole project.
+    let mark = if apart.is_some_and(|mm| mm < 0.3) { Said::good } else { Said::look };
+    mark(format!("Made one scan of both.{meet} The two you had are still there"))
 }
 
 /// Makes one scan of all in a project that are in place, and tells what it is.
@@ -288,6 +295,8 @@ impl Joiner {
             build,
             ticket: Arc::default(),
             recorder: None,
+            pairs: Keeper::new(),
+            pair: None,
             notes: Notes::default(),
             unsaved: false,
             behind: None,
@@ -299,6 +308,7 @@ impl Joiner {
             back_to: None,
             asked: 0,
             seen: None,
+            mesh_due: Instant::now(),
         }
     }
 
@@ -393,7 +403,7 @@ impl Joiner {
             shared.outside.hopes(step.led, scan.follows());
         }
         let place = joined.then(|| put.after(&scan.level).after(&step.pose));
-        let (mut frames, table, run, short) = (scan.frames, scan.table, scan.run, scan.short());
+        let (mut frames, table, run, short, steep) = (scan.frames, scan.table, scan.run, scan.short(), scan.sides.hint());
         // An infrared picture is not saved, so what it showed is.
         let stickers = if picture.is_none() { scan.seen.clone() } else { Vec::new() };
         let seen = (!markers.none() && (picture.is_some() || !colors)).then(|| scan.seen.iter().map(|s| (*s, scan.board.knows(joined.then_some(&step.pose), s))).collect());
@@ -425,6 +435,9 @@ impl Joiner {
                 if sounds {
                     coach::play(coach::Cue::Stopped);
                 }
+            } else if let (Some(pair), Some(recorder)) = (self.pair.take(), &self.recorder) {
+                let of = pairs::Of { id, run, pose: joined.then_some(step.pose) };
+                self.pairs.keep(&project::name_of(&self.scans, &recorder.dir), pair, of);
             }
         }
         let before = self.notes.spacing.filter(|before| *before != now);
@@ -441,12 +454,16 @@ impl Joiner {
         }
         let saved = self.saved();
         // Before the first frame there is no place to lose.
-        if let Some(cue) = self.coach.look(joined || frames == 0, coach::distance(depth, range), rest::now()).filter(|_| sounds && !self.unsaved) {
+        let cue = self.coach.look(joined || frames == 0, coach::distance(depth, range), rest::now());
+        if let Some(cue) = self.coach.side(steep).or(cue).filter(|_| sounds && !self.unsaved) {
             coach::play(cue);
         }
         let hint = self.coach.hint();
+        // It moves little from one frame to the next.
+        let object = self.scan.as_ref().filter(|_| joined && frames % 8 == 0).map(|s| s.cover.object());
         shared.update(|s| {
             if s.joining.start == start {
+                s.joining.object = object.unwrap_or(s.joining.object);
                 s.joining.hint = hint.filter(|_| s.joining.on);
                 s.joining.spacing = now;
                 s.joining.frames = frames;
@@ -568,6 +585,13 @@ impl Joiner {
         if call {
             coach::play(coach::Cue::Stopped);
         }
+    }
+
+    /// Tries again to save a mesh that the disk refused.
+    fn keep_mesh(&mut self, shared: &Shared) {
+        _ = crate::commands::keep_mesh(shared, &self.scans);
+        // A large one takes a while to write.
+        self.mesh_due = Instant::now() + MESH_AGAIN;
     }
 
     /// Lets go of the files of the scan. `farewell` says it when not all of it is on the disk.
@@ -903,6 +927,8 @@ impl Joiner {
             }
             notes.forget_from(recording.len());
             self.finish = Finish::from_json(&notes.finish);
+            // Not while the mesh and its edits are being replaced.
+            let one = make::saving();
             // The scan opens without the mesh, too; it can be made again.
             let mut without = Editing::default();
             let mesh = Made::open(dir, scan.known()).unwrap_or_else(|e| {
@@ -912,6 +938,7 @@ impl Joiner {
             });
             let fits = mesh.as_ref().is_some_and(|m| m.fits(&make::places(&recording, &notes, &scan.level)));
             let (mesh, editing) = mesh.map(|m| Editing::load(m, dir)).unzip();
+            drop(one);
             let (inspect, unread) = Kept::load(dir).map_or_else(|e| (Kept::default(), Some(e)), |kept| (kept, None));
             self.notes = notes;
             self.recorder = Some(recorder);
@@ -949,13 +976,15 @@ impl Joiner {
             let (recording, scan) = (Recording::open(&recorder.dir)?, self.scan.as_mut().expect("used above"));
             let finish = shared.lock().joining.finish.clone();
             let made = Arc::new(make::make(&self.card.clone()?, scan, &recording, &self.notes, &finish, how, &mut progress)?);
+            // Until the program knows of it.
+            let _one = make::saving();
             let saved = made.save(&recorder.dir);
             let editing = Editing::of_new(saved.is_ok());
             if saved.is_ok() {
                 // They were of the mesh there was.
                 History::remove(&recorder.dir);
             }
-            let told = saved.err().map(|e| Said::bad(format!("The mesh could not be saved with the scan: {e}"))).or(made.told.clone().map(Said::look));
+            let told = saved.err().map(|e| Said::bad(format!("{} ({e}). It is saved by itself once the disk takes it. Do not close the program before that", crate::commands::MESH_UNSAVED))).or(made.told.clone().map(Said::look));
             shared.update(|s| {
                 if s.joining.start == start {
                     // Someone may have begun to look through the scanner or to calibrate meanwhile.
@@ -1165,7 +1194,10 @@ impl Joiner {
         let mut said = match made.len() {
             1 => "One scan was brought in".to_string(),
             n if fresh => format!("{n} scans were brought in. They lie together as in EXStar"),
-            n => format!("{n} scans were brought in. Use Put in Place for them, as others lie in this project already"),
+            n => {
+                mark = Said::look;
+                format!("{n} scans were brought in. Use Put in Place for them, as others lie in this project already")
+            }
         };
         let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
         let left: Vec<_> = report["left_out"].as_array().into_iter().flatten().map(|l| format!("\u{201c}{}\u{201d} ({})", text(&l["name"]), text(&l["why"]))).collect();
@@ -1280,6 +1312,8 @@ impl Joiner {
             Task::Whole(_) => "Could not make one scan of the project",
             Task::Put(..) => "Could not put the scan in place",
             Task::Settle(_) => "Could not fit the scans together",
+            Task::Export(_, false) => "Could not save for EXStar",
+            Task::Export(_, true) => "Could not save the project for EXStar",
             _ if opening => "Could not open the scan",
             _ => "That did not work",
         };
@@ -1305,6 +1339,7 @@ impl Joiner {
         // The next build looks at which way is up. Without a scan there is nothing to look at.
         self.unchecked = false;
         let (saved, wanted) = (self.saved(), self.notes.wanted.unwrap_or(spacing));
+        let object = self.scan.as_ref().and_then(|s| s.cover.object());
         shared.update(|s| {
             s.joining.job = None;
             if s.joining.start != start {
@@ -1315,6 +1350,7 @@ impl Joiner {
                 s.joining.project = project::of(name);
             }
             (s.joining.frames, s.joining.spacing, s.joining.table, s.joining.saved) = (frames, spacing, table, saved);
+            s.joining.object = object;
             s.joining.opening = false;
             s.joining.asked += u64::from(!aside);
             s.listed += u64::from(!same);
@@ -1341,6 +1377,15 @@ impl Joiner {
             }
         });
     }
+}
+
+/// How long to wait before it is tried again.
+const MESH_AGAIN: Duration = Duration::from_secs(15);
+
+/// Whether there is a mesh that the disk refused, and nobody is at work.
+fn mesh_waits(s: &live::State) -> bool {
+    let j = &s.joining;
+    crate::commands::only_here(j) && !j.on && !j.editing.busy() && j.baking.is_none() && j.tasks.is_empty()
 }
 
 fn stop_joining(shared: &Shared, why: &str) {
@@ -1370,6 +1415,7 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                         eprintln!("{e}");
                     }
                     joiner.catch_up(shared);
+                    joiner.keep_mesh(shared);
                     joiner.let_go();
                     // Dropping the recorder writes what is still waiting.
                     return;
@@ -1383,6 +1429,12 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                 if joiner.lags(state.joining.on, state.joining.start) {
                     drop(state);
                     joiner.make_good(shared);
+                    state = shared.lock();
+                    continue;
+                }
+                if Instant::now() >= joiner.mesh_due && mesh_waits(&state) {
+                    drop(state);
+                    joiner.keep_mesh(shared);
                     state = shared.lock();
                     continue;
                 }
@@ -1495,7 +1547,12 @@ pub fn depth_loop(shared: &Shared, mut live: Option<depth::Live>, card: Result<C
                         state.tilt_deg = live.tilt.map(|t| t.map(f64::to_degrees));
                         state.engine.clone_from(&live.engine);
                     }
+                    joiner.pair = joiner.pairs.wanted().then(|| {
+                        let seen = pairs::Seen { tilt: live.tilt, calibration: live.calibration().clone(), exposure: shared.lock().exposure };
+                        Pair { right: right.data.to_vec(), left: left.data.to_vec(), seen }
+                    });
                     joiner.take(shared, shot);
+                    joiner.pair = None;
                 }
                 Err(e) => shared.update(|s| s.message = Some(Said::bad(format!("depth: {e}")))),
             }
@@ -2145,6 +2202,25 @@ mod tests {
         // Opened again, it tells that this is not all there was, and then is as good as any.
         assert!(rig.work(Task::Open(dir.clone())).is_some_and(|m| m.contains("what was kept")));
         assert!(rig.joiner.scan.as_ref().unwrap().frames > 0 && !bare() && frames::whole(&dir).is_ok());
+    }
+
+    #[test]
+    fn a_mesh_the_disk_refuses_is_saved_by_itself_later() {
+        let Some(mut rig) = Rig::new("refused-mesh") else { return };
+        rig.scan(0..10);
+        let dir = rig.folder();
+        rig.shared.lock().joining.on = false;
+        // A folder where the new file should be.
+        std::fs::create_dir(dir.join("mesh.bin.new")).unwrap();
+        assert!(rig.work(Task::Mesh(Make::default())).is_some_and(|m| m.starts_with(crate::commands::MESH_UNSAVED)));
+        assert!(mesh_waits(&rig.shared.lock()) && !dir.join("mesh.bin").exists());
+        rig.joiner.keep_mesh(&rig.shared);
+        assert!(mesh_waits(&rig.shared.lock()) && Instant::now() < rig.joiner.mesh_due, "not again at once");
+        std::fs::remove_dir(dir.join("mesh.bin.new")).unwrap();
+        rig.joiner.keep_mesh(&rig.shared);
+        let said = rig.shared.lock().message.take();
+        assert!(!mesh_waits(&rig.shared.lock()) && dir.join("mesh.bin").is_file());
+        assert_eq!(said, Some(Said::good("The mesh is saved with the scan now")));
     }
 
     #[test]

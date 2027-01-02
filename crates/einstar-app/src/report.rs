@@ -66,7 +66,7 @@ pub fn way(mend: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "scan.refine" => ("processing", "points", "Goes to Points, where Refine is"),
         "model.table" => ("processing", "points", "Goes to Points, where Hide Table is"),
         "model.mesh" => ("processing", "mesh", "Goes to Mesh, to make one"),
-        "mesh.problems" => ("processing", "edit", "Goes to Edit, where Find Problems is"),
+        "mesh.problems" => ("processing", "mesh", "Goes to Mesh, where Find Problems is"),
         _ => return None,
     })
 }

@@ -68,6 +68,8 @@ pub struct Scan {
     pub on: bool,
     pub frames: u64,
     pub problem: Option<String>,
+    /// What the person who scans should do now, such as going closer.
+    pub hint: Option<String>,
     pub spacing: f64,
     pub next_spacing: f64,
     pub range: [f64; 2],
@@ -94,6 +96,8 @@ pub struct Scan {
     pub saved: Option<(String, f64)>,
     /// What to say as long as the disk does not take all of it.
     pub unwritten: Option<String>,
+    /// Its mesh is nowhere but in the program, as the disk did not take it.
+    pub mesh_unsaved: bool,
     pub job: Option<(String, f64)>,
     /// The shapes and dimensions measured on it.
     pub inspect: Option<crate::features::Inspect>,
@@ -113,6 +117,8 @@ pub struct Scan {
     pub stray: Option<crate::edit::Stray>,
     /// The scanner lies still, so the scan waits by itself.
     pub resting: bool,
+    /// About where the object is, as the scan is shown, and how far it reaches from there.
+    pub object: Option<([f64; 3], f64)>,
     /// Where the scan should be better was asked for, and is shown as soon as it is found.
     pub checking: bool,
     /// Whether the program can make one scan of this one and another.
@@ -239,6 +245,7 @@ impl Status {
                 on: yes(&s["on"]),
                 frames: count(&s["frames"]),
                 problem: text(&s["problem"]),
+                hint: text(&s["hint"]["say"]),
                 spacing: number(&s["spacing_mm"]),
                 next_spacing: number(&s["next_spacing_mm"]),
                 range: [number(&s["range_mm"][0]), number(&s["range_mm"][1])],
@@ -260,6 +267,7 @@ impl Status {
                 beside: s["others"]["scans"].as_array().map_or(0, Vec::len),
                 left_out: s["others"]["trouble"].as_array().into_iter().flatten().filter_map(|t| Some((t["name"].as_str()?.into(), t["why"].as_str()?.into()))).collect(),
                 unwritten: text(&s["unwritten"]),
+                mesh_unsaved: yes(&s["mesh_unsaved"]),
                 saved: text(&s["saved"]["name"]).map(|name| (name, number(&s["saved"]["bytes"]))),
                 job: text(&s["job"]["what"]).map(|what| (what, number(&s["job"]["share"]))),
                 refined: s["refined"].is_object().then(|| Refined {
@@ -274,6 +282,7 @@ impl Status {
                     triangles: count(&s["model"]["triangles"]),
                 }),
                 resting: yes(&s["resting"]),
+                object: serde_json::from_value(s["object"]["at_mm"].clone()).ok().zip(s["object"]["reach_mm"].as_f64()),
                 checking: yes(&s["checking"]),
                 saves: s["saves"].as_array().map(|a| a.iter().filter_map(text).collect()),
                 thin: thin(&s["thin"]),
@@ -400,14 +409,25 @@ impl Status {
         self.some() && self.scan.saved.is_none() && !self.shown()
     }
 
+    /// What is lost when this scan is left, if anything.
+    pub fn loses(&self) -> Option<&'static str> {
+        let s = &self.scan;
+        match () {
+            () if self.unsaved() && s.frames > 0 => Some("This scan is not saved. It will be lost."),
+            () if s.unwritten.is_some() => Some("The last part of this scan is not saved yet, as the disk does not take it. It will be lost."),
+            () if s.mesh_unsaved => Some("The mesh of this scan is not saved, as the disk does not take it. It will be lost."),
+            () => None,
+        }
+    }
+
     /// What ends when the program does, if that is worth a question. `shared`: others use it too.
     pub fn at_stake(&self, shared: bool) -> Vec<String> {
         let s = &self.scan;
         let mut all = Vec::new();
         if self.unsaved() {
             all.push("This scan is not saved. It will be lost.".into());
-        } else if s.unwritten.is_some() {
-            all.push("The last part of this scan is not saved yet, as the disk does not take it. It will be lost.".into());
+        } else if let Some(what) = self.loses() {
+            all.push(what.into());
         } else if s.on && s.frames == 0 {
             all.push("A scan is about to begin. It stops.".into());
         } else if s.on {
@@ -458,8 +478,11 @@ impl Status {
         if self.shown() {
             return "The finished model of an EXStar project".into();
         }
+        if let (true, true, Some(hint)) = (s.on, self.some(), &s.hint) {
+            return hint.clone();
+        }
         let later = if self.some() && s.next_spacing != s.spacing { format!(" · shown with {} mm detail, {} mm with the next scan or Refine", s.spacing, s.next_spacing) } else { String::new() };
-        let yet = if s.unwritten.is_some() { ", the last part not yet" } else { "" };
+        let yet = if s.unwritten.is_some() { ", the last part not yet" } else if s.mesh_unsaved { ", its mesh not yet" } else { "" };
         let saved = s.saved.as_ref().map(|(_, bytes)| format!(" · {} saved{yet}", size(*bytes))).unwrap_or_default();
         match (s.on, self.some()) {
             (true, false) => "Point the scanner at the object".into(),
@@ -708,6 +731,7 @@ mod tests {
             (json!({}), ""),
             (json!({ "on": true }), "Point the scanner at the object"),
             (json!({ "on": true, "problem": "Lost", "resting": true }), "Lost"),
+            (json!({ "on": true, "frames": 12, "hint": { "name": "near", "say": "Too close: move back a little" } }), "Too close: move back a little"),
             (json!({ "on": true, "frames": 12, "resting": true }), "Waiting: pick up the scanner to go on"),
             (json!({ "on": true, "frames": 12, "saved": saved }), "Scanning · 12 frames joined · 2.3 GB saved"),
             (json!({ "frames": 12, "next_spacing_mm": 0.5 }), "Paused · 12 frames joined · shown with 1 mm detail, 0.5 mm with the next scan or Refine"),
@@ -792,6 +816,7 @@ mod tests {
             (json!({ "on": true }), false, &["A scan is about to begin"]),
             (json!({ "frames": 12, "on": true }), false, &["This scan is not saved"]),
             (json!({ "frames": 12, "saved": saved, "unwritten": "The disk is full" }), false, &["The last part of this scan"]),
+            (json!({ "frames": 12, "saved": saved, "mesh_unsaved": true }), false, &["The mesh of this scan"]),
             (json!({ "frames": 12, "saved": saved, "on": true, "cuts": 1 }), true, &["A scan is running. It stops; its 12 frames", "The web page"]),
             (json!({ "frames": 12, "saved": saved, "job": { "what": "Refining", "share": 0.5 } }), false, &["\u{201c}Refining\u{201d}"]),
         ] {

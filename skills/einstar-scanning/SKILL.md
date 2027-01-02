@@ -135,7 +135,7 @@ To see several scans of a project as one thing, put them in place:
 With two scans or more in place, finish with `scan.settle {}` and `wait {"for": "ready"}`. It fits all of them to each other
 at once, so that small errors do not add up round something big. It works on the open project, and nothing in the scans
 changes. Pass on the `message`: how far apart they are where they meet, which one fits worst, and which ones have nothing in
-common with the others and stayed where they were. "Nothing was moved" is not a fault: they already lay as well as they can.
+common with the others and stayed where they were. "Nothing was moved" says that no better place was found, not that the scans lie right: look at how far apart they are.
 It does not find a scan that lies in the wrong place; put that right with `scan.place` first. Run it again after placing
 another scan. `project.undo` takes the last `scan.settle`, `scan.place` or `scan.unplace` back.
 
@@ -182,8 +182,8 @@ The person has steps 1 to 4 in one press: Finish, beside Scan. If it is running,
    scanning, cutting or refining `current` is false: make it again, and give every setting again: what is left
    out is as usual, not as last time. To measure something exactly, make it with `"smooth": "off"`.
 4. Check: `model.report` is the card the person sees in the window: what was covered, how fine, frames without a place,
-   colours, the mesh, the size. Each line has a `mark` (good, look, bad, unknown), what to `say`, and the command that can `mend`
-   it, or null when only the person can, by scanning more. `at` is there when it is about one place. It can take 40 seconds.
+   colours, the mesh, the size. Each line has a `mark` (good: measured to be so; fact: only told; look, bad, unknown), what to
+   `say`, and the command that can `mend` it, or null when only the person can, by scanning more. `at` is there when it is about one place. It can take 40 seconds.
    Mend what is bad, tell what is left, and run nothing that needs a confirmation only because `mend` names it. The numbers
    behind it are in `model.check`, which is of the mesh now. Also take a measure the person knows: `model.measure` with two
    pixels of a picture.
@@ -280,7 +280,7 @@ taken back with `mesh.undo`, also after the scan was closed.
 3. To take something away, choose it first, look, then act. `mesh.select {"by": "outline", "picture": 5, "outline":
    [[x, y], ...]}` takes only what can be seen there; `"through": true` also what is behind. `{"by": "near", "points":
    [[x, y, z]], "radius_mm": 3}` is a brush, `{"by": "piece", ...}` a whole loose piece. `mesh.stray {"mm": 5}` chooses
-   all small pieces. Then `mesh.delete` leaves a hole; `mesh.erase` closes the place the way the surface around it goes,
+   all small pieces, and `mesh.remove_loose {"mm": 5}` takes them away in one step. Then `mesh.delete` leaves a hole; `mesh.erase` closes the place the way the surface around it goes,
    for a sticker or a scar.
 4. To work a place over, choose it and use `mesh.smooth {"mm": 3}` for noise and ripples, `mesh.fewer {"keep_percent": 50}`
    or `mesh.more {}` for its triangles. With nothing chosen these take the WHOLE mesh, so look at `chosen` first. Smoothing

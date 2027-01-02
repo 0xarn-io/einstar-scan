@@ -6,8 +6,8 @@ Do not turn the mesh into a solid: the result is thousands of small faces that n
 sketches and features, and use the mesh to take sizes from and to check with.
 
 1. Look at the views and photos and read `features.json`. Say in a few words what the part is, what it is made of (plate, boss,
-   holes, ribs) and in which order you will build it. Parts are usually symmetric and have round sizes: 59.93 is most
-   likely 60. Use the round number where it is within the uncertainty, and keep a list of what you rounded.
+   holes, ribs) and in which order you will build it. Where a round number lies within `give_or_take_mm`, use it: 60 for
+   59.93. Keep a list of what you rounded.
 2. Write down the checks before you build: the size along its own sides (`own.faces`, and `own.box` where a side is open), each
    hole's diameter and place, each thickness.
 3. Put the scan in: `file.insert_mesh {"path": "<this folder>/{mesh}"}`. Leave `origin` and `units` alone, or it no
@@ -21,19 +21,19 @@ sketches and features, and use the mesh to take sizes from and to check with.
    axis through [0, 0, 0]. Then it lies on the scan, and needs no shift. Real parts can lean by some tenths of a degree besides:
    the `facing` of a `shape` tells.
 5. Make holes and bosses from the cylinders in `shapes`: the axis from `at` and `axis`, the size from `diameter_mm`.
-   A plane with a `flatness_mm` above 0.5 is bent: decide from the sections whether the part is meant to be flat there.
+   Where the `flatness_mm` of a plane is above 0.5, see in the sections how it runs before you build it flat.
    A cylinder's `length_mm` is only what was seen of it; where it begins and ends, the planes say.
-6. Fillets and chamfers last. A scan makes every sharp edge look like a fillet of 0.3 to 2.5 mm, and fills inner
-   corners: do not copy those. Look in the photos whether an edge is crisp. Take a
+6. Fillets and chamfers last. In a scan a sharp edge is a small rounding too, as points are `scan.detail_mm` apart: see in
+   the photos whether an edge is crisp, and build that. Take a
    thread from its standard by the measured diameter.
 7. Check against the scan: `pointcloud.insert {"path": "<this folder>/points.ply"}`, then
    `pointcloud.deviation {"cloud": "<its name>", "body": "<your body>", "tolerance": 0.2}`
-   gives the distances of the scan from your part and the worst places. Look at each of the worst places. It is one of:
-   something you left out, a wrong size, or the scan being wrong there (see below). Fix the first two and go on.
+   gives the distances of the scan from your part and the worst places. Look at each of the worst places. Fix what
+   you left out and wrong sizes. Where the part agrees with the photos and not with the points, leave it and report it.
    Do not check with the mesh itself: it has hardly any corners on flat faces, so the share would be far too small. If
    something else was left in the scan, write a PLY without those points to a place of your own and take that.
-   Rounded edges, inner corners and thin pins count against you although the scan is wrong there: give the share without them, too.
-   This check says nothing about what was not scanned: a part can fit the scan everywhere and still be wrong there.
+   Edges that are crisp in the part and rounded in the scan count as distance: give the share without them, too.
+   `points.ply` has nothing of what was not scanned, so this check says nothing about those places.
 8. Report the numbers: the share within the tolerance, the largest distance that is not explained, what you rounded,
-   and what you could not know from the scan.
+   and which sizes lie where nothing was scanned.
 

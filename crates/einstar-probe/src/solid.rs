@@ -1,8 +1,9 @@
 //! Makes one solid body of a mesh that has holes, as a print needs it. For any place it can be
 //! told how much of all around it is covered by the mesh as seen from there: all of it inside of
-//! a closed thing, nothing outside, and a part of it where there are holes. Where that is half is
-//! the new surface. It lies on the old one wherever there is one, goes smoothly across holes, is
-//! always closed, and never runs through itself.
+//! a closed thing, nothing outside, and a part of it where there are holes. The new surface is
+//! where that is as much as on the old surface near there, in the middle between its two sides:
+//! half on a closed thing, less where much is missing. So it lies on the old one wherever there is
+//! one, goes on from its edges the way it bends, is always closed, and never runs through itself.
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
@@ -20,9 +21,18 @@ use crate::track::dot;
 /// Groups of triangles further away than so many times their size are taken as a whole.
 const FAR: f64 = 2.2;
 const LEAF: usize = 8;
+/// The same for how much is covered on the surface, which need not be as exact.
+const EVENLY: f64 = 1.5;
+/// Surface that covers less than this share of all around itself is almost flat, and the share
+/// the new surface goes by where it is flat.
+const ROUND: f64 = 0.12;
+const FLAT: f64 = 0.3;
 /// An edge goes around like that of a cloth when it has this share of the area a circle as long
 /// as it would have.
 const CLOTH: f64 = 0.1;
+/// And when the surface at the edge looks up like this on the whole (the cosine). Around the open
+/// back of a thing it looks sideways.
+const LIES: f64 = 0.5;
 /// The wall below an edge is evened out over so many steps each way.
 const EVEN: f64 = 4.0;
 /// New corners keep this share of an edge of the lattice away from its ends, so that no triangle
@@ -48,11 +58,13 @@ struct Group {
     /// And times that once more. Of its places k and l only those in `PAIRS`, as it is the same
     /// the other way round.
     curl: [[f64; 6]; 3],
+    /// How much is covered on the surface itself, in the middle between its two sides.
+    lean: f64,
 }
 
 const PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
 
-const NOTHING: Group = Group { low: [f64::INFINITY; 3], high: [f64::NEG_INFINITY; 3], at: [0.0; 3], reach: 0.0, area: 0.0, way: [0.0; 3], bend: [[0.0; 3]; 3], curl: [[0.0; 6]; 3] };
+const NOTHING: Group = Group { low: [f64::INFINITY; 3], high: [f64::NEG_INFINITY; 3], at: [0.0; 3], reach: 0.0, area: 0.0, way: [0.0; 3], bend: [[0.0; 3]; 3], curl: [[0.0; 6]; 3], lean: 0.0 };
 
 impl Group {
     /// How far along a line, between `near` and `far`, its box begins.
@@ -183,6 +195,56 @@ impl Body {
             }
         }
         sum / (4.0 * PI)
+    }
+
+    /// How much of all around is covered on the surface itself, in the middle between its two
+    /// sides, for each group of faces.
+    fn leans(&self, step: f64, covered: impl Fn(Vec3) -> f64 + Sync) -> Vec<f64> {
+        (self.leaves..2 * self.leaves).into_par_iter().map(|n| {
+            let area = |f: &[Vec3; 3]| length(cross(minus(f[1], f[0]), minus(f[2], f[0])));
+            let Some(f) = self.faces[self.of(n)].iter().max_by(|a, b| area(a).total_cmp(&area(b))).filter(|f| area(f) > 0.0) else { return 0.0 };
+            let way = cross(minus(f[1], f[0]), minus(f[2], f[0]));
+            let way = way.map(|v| v / length(way) * 0.002 * step);
+            let at = |side: f64| -> Vec3 { std::array::from_fn(|k| (f[0][k] + f[1][k] + f[2][k]) / 3.0 + side * way[k]) };
+            (covered(at(1.0)) + covered(at(-1.0))) / 2.0
+        }).collect()
+    }
+
+    fn lean_on(&mut self, leans: Vec<f64>) {
+        for (n, lean) in leans.into_iter().enumerate() {
+            self.groups[self.leaves + n].lean = lean;
+        }
+        for n in (1..self.leaves).rev() {
+            let (a, b) = (self.groups[2 * n], self.groups[2 * n + 1]);
+            self.groups[n].lean = (a.lean * a.area + b.lean * b.area) / (a.area + b.area).max(1e-30);
+        }
+    }
+
+    /// The same for any place, as the surface all around has it: what is close counts most.
+    fn lean(&self, p: Vec3, close: f64) -> f64 {
+        let (mut sum, mut all) = (0.0, 0.0);
+        let mut stack = [0usize; 64];
+        let mut left = 1;
+        stack[0] = 1;
+        while left > 0 {
+            left -= 1;
+            let n = stack[left];
+            let g = &self.groups[n];
+            if g.area <= 0.0 {
+                continue;
+            }
+            let to = minus(g.at, p);
+            let far = dot(to, to);
+            if n >= self.leaves || far > (EVENLY * g.reach).powi(2) {
+                let far = far + close * close;
+                let much = g.area / (far * far.sqrt());
+                (sum, all) = (sum + much * g.lean, all + much);
+            } else {
+                (stack[left], stack[left + 1]) = (2 * n, 2 * n + 1);
+                left += 2;
+            }
+        }
+        sum / all.max(1e-300)
     }
 
     /// The first face a line from `p` meets on its way, after `from` and before `most`: how far
@@ -392,6 +454,18 @@ fn skirts(points: &mut Vec<Vec3>, triangles: &[[u32; 3]], step: f64, foot: f64) 
             to.map(|v| v / length(to).max(1e-9))
         }).collect();
         let down: Vec<bool> = evened(&on, wide).iter().map(|v| v[2] < -0.5 * length(*v)).collect();
+        let (mut up, mut edge) = (0.0, 0.0);
+        for i in (0..n).filter(|i| !down[*i]) {
+            let (a, b) = side(i);
+            let Some(&c) = third.get(&(a, b)) else { continue };
+            let [a, b, c] = [a, b, c].map(|c| points[c as usize]);
+            let (way, long) = (cross(minus(a, b), minus(c, b)), length(minus(b, a)));
+            up += long * way[2] / length(way).max(1e-12);
+            edge += long;
+        }
+        if up < LIES * edge {
+            continue;
+        }
         // An edge is ragged. Each tooth would get a thin pillar, so below it the wall is even.
         let top: Vec<Vec3> = rim.iter().map(|&c| points[c as usize]).collect();
         let even = evened(&evened(&top, wide), wide);
@@ -407,6 +481,16 @@ fn skirts(points: &mut Vec<Vec3>, triangles: &[[u32; 3]], step: f64, foot: f64) 
     walls
 }
 
+/// The share of all around that is covered where the new surface goes, for what is covered on the
+/// old surface near there. On a round thing both are the same all over, however little of it there
+/// is, so the surface goes on round.
+fn level(lean: f64) -> f64 {
+    // What is almost flat would get a back as deep as it is wide. It gets a shallow one.
+    let up = if lean < ROUND { FLAT - (FLAT - ROUND) / ROUND * lean } else { lean };
+    // Further away than half from what is covered there the old surface itself would go.
+    up.min(lean + 0.42).clamp(0.03, 0.5)
+}
+
 /// Makes a solid of these triangles, with corners about `step` apart. With `foot` it stands on
 /// a flat face at this height, and what is missing between it and there is made up. Only the
 /// largest body stays, without hollows; with `all`, every one and every hollow that has at least
@@ -417,7 +501,7 @@ pub fn solid(points: &[Vec3], triangles: &[[u32; 3]], step: f64, foot: Option<f6
         let walls = skirts(&mut points, &triangles, step, foot);
         triangles.extend(walls);
     }
-    let body = Body::new(&points, &triangles);
+    let mut body = Body::new(&points, &triangles);
     let room = body.groups[1];
     if room.low[0] > room.high[0] {
         return Err("there is nothing of the mesh to make a solid of".into());
@@ -433,12 +517,14 @@ pub fn solid(points: &[Vec3], triangles: &[[u32; 3]], step: f64, foot: Option<f6
         return Err("the mesh is too large for so much detail".into());
     }
     // Over 0 inside. What is missing at the foot is closed by the same mesh upside down below it.
+    let covered = |body: &Body, p: Vec3| body.covered(p) + foot.map_or(0.0, |f| body.covered([p[0], p[1], 2.0 * f - p[2]]));
+    let leans = body.leans(step, |p| covered(&body, p));
+    body.lean_on(leans);
     let inside = |p: Vec3| -> f64 {
-        match foot {
-            Some(f) if p[2] < f => -0.5,
-            Some(f) => body.covered(p) + body.covered([p[0], p[1], 2.0 * f - p[2]]) - 0.5,
-            None => body.covered(p) - 0.5,
+        if foot.is_some_and(|f| p[2] < f) {
+            return -0.5;
         }
+        covered(&body, p) - level(body.lean(p, step))
     };
 
     // All cubes the old surface goes through, and then on from each the new one goes through.

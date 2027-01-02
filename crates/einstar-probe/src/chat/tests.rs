@@ -832,3 +832,31 @@ fn what_it_wrote_is_known_from_the_program() {
     assert_eq!(made(&r), [Value::Null, file.clone()]);
     assert!(Path::new(file.as_str().unwrap()).is_file());
 }
+
+#[test]
+fn a_part_is_described_from_what_goes_along_and_nothing_is_done() {
+    let mut r = Rig::ready("describe", false);
+    r.press("agent_permission", json!({ "id": "claude", "value": "all" }));
+    r.press("say", json!({ "text": "Describe this part for the pack.\n\nA lid", "picture": true, "view": { "yaw": 30, "pitch": 20 }, "for": "pack" }));
+    let said = r.wire.last("session/prompt")["params"]["prompt"].clone();
+    let all: String = said.as_array().unwrap().iter().filter_map(|p| p["text"].as_str()).collect();
+    assert!(said.as_array().unwrap().iter().any(|p| p["type"] == "image"), "{all}");
+    assert!(all.contains("A lid") && all.contains("I cannot tell") && all.contains(r#""size_mm":[40.0,40.0,0.0]"#), "{all}");
+    // The person sees what they pressed, not the small print.
+    let shown = r.state()["items"][0].clone();
+    assert!(shown["text"] == "Describe this part for the pack.\n\nA lid" && shown["for"] == "pack", "{shown}");
+    // Whatever it may do otherwise: here it only answers.
+    for id in ["model.picture", "model.cut", "scanner.start"] {
+        assert_eq!(r.door(id, json!({})).unwrap_err()["kind"], "declined");
+    }
+    assert!(!r.worker.inner.shared.lock().wanted && r.state()["waiting"] == 0);
+    r.hear(&json!({ "jsonrpc": "2.0", "id": 77, "method": "session/request_permission", "params": {
+        "sessionId": "s", "toolCall": { "toolCallId": "x", "title": "Run something" }, "options": [{ "optionId": "a", "kind": "allow_once" }, { "optionId": "c", "kind": "reject_once" }],
+    } }));
+    assert!(r.state()["waiting"] == 0 && r.wire.reply(77)["result"]["outcome"]["optionId"] != "a", "{}", r.wire.reply(77));
+    r.news(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "It is a flat plate." } }));
+    r.answer("session/prompt", json!({ "stopReason": "end_turn" }));
+    // The next message is like any other.
+    r.press("say", json!({ "text": "go on" }));
+    assert!(r.door("state.read", json!({})).is_ok());
+}

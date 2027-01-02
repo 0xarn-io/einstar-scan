@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use crate::calibration::{mul, Calibration, Camera, Vec3};
 use crate::capture::{self, HEIGHT, WIDTH};
 use crate::cover::Cover;
+use crate::steep::Sides;
 use crate::depth::{self, rotation, Live};
 use crate::frames::{Notes, Recording};
 use crate::gpu::Card;
@@ -148,12 +149,16 @@ pub struct Scan {
     /// For the next frame, in case it has no colour picture: another one to look for stickers in,
     /// of the same size, and what took it, at its full size.
     pub instead: Option<(Vec<u8>, Camera)>,
+    /// For the next frame: the stickers that were saved with it.
+    pub saved: Vec<Sticker>,
     /// What took the picture that the last stickers were looked for in, when not the colour camera.
     eye: Option<Camera>,
     /// The first frame showed something flat to stand on, now at height 0.
     pub table: bool,
     /// How often and how well each place was seen.
     pub cover: Cover,
+    /// The sides that are only seen too flat.
+    pub sides: Sides,
     /// Counts how often the scan started over by itself.
     pub run: u32,
     /// Only what lies between these distances from the scanner is used, in mm.
@@ -190,9 +195,11 @@ impl Scan {
             board: Board::default(),
             seen: Vec::new(),
             instead: None,
+            saved: Vec::new(),
             eye: None,
             table: false,
             cover: Cover::default(),
+            sides: Sides::default(),
             run: 0,
             range: RANGE,
             markers: Ticked::default(),
@@ -225,6 +232,7 @@ impl Scan {
         self.volume.above = None;
         self.volume.clear();
         self.cover.clear();
+        self.sides.clear();
         self.frames = 0;
         self.look_away();
         self.lost = 0;
@@ -333,6 +341,11 @@ impl Scan {
     /// Adds a depth image (tenths of a millimetre) and the colour picture taken with it.
     /// `id` counts the camera's frames, those left out included.
     pub fn add(&mut self, id: u32, depth: &[u16], color: Option<&[u8]>) -> Result<Step, String> {
+        self.add_if(id, depth, color, &|_| true)
+    }
+
+    /// The same, but the model only takes the image in when `sure` agrees with the place found.
+    pub fn add_if(&mut self, id: u32, depth: &[u16], color: Option<&[u8]>, sure: &dyn Fn(&Step) -> bool) -> Result<Step, String> {
         self.forget_views();
         let (surface, texture) = rayon::join(
             || self.surface(depth, self.size, self.volume.lens, depth::cores()),
@@ -342,7 +355,8 @@ impl Scan {
         let instead = self.instead.take().filter(|_| color.is_none());
         self.eye = instead.as_ref().map(|i| half_size(&i.1));
         let shows = color.or(instead.as_ref().map(|i| &i.0[..]));
-        let (seen, flat) = shows.map_or_else(Default::default, |rgb| stickers::find_all(rgb, PICTURE, self.eye(), &surface, &self.markers));
+        let (mut seen, flat) = shows.map_or_else(Default::default, |rgb| stickers::find_all(rgb, PICTURE, self.eye(), &surface, &self.markers));
+        seen.extend(chosen(&std::mem::take(&mut self.saved), &self.markers));
         let all = [seen.clone(), rays::stickers(&self.board.known(), &flat, self.eye())].concat();
         self.seen = seen;
         let (Some(middle), Some(probe)) = (surface.middle(), Probe::new(&surface, texture.as_deref(), all)) else {
@@ -369,6 +383,7 @@ impl Scan {
         } else {
             self.locate(&probe, landmarks.as_deref(), id)?
         };
+        let step = if step.problem.is_none() && !sure(&step) { Step { problem: Some(UNSURE), ..step } } else { step };
         let (all, centre) = (probe.stickers, probe.middle);
         // The next frame is compared with all of this one, also with what lies behind.
         let sight = surface.sight(&Pose::default(), RAY_STEP);
@@ -379,6 +394,7 @@ impl Scan {
                 }
             }
             self.blend(&surface, middle, color)?;
+            self.sides.add(&surface, &self.pose, &self.level, self.table, &self.cover);
             self.board.learn(&self.pose, &self.seen);
             self.seen.retain(|s| !self.board.in_tag(&self.pose, s));
             if self.places.iter().all(|p| !near(&p.sight.from, &self.pose, 40.0, 10.0)) {
@@ -447,11 +463,13 @@ impl Scan {
     }
 
     /// The next frame is compared with this one, whose place is known, as if it had just been
-    /// added. `motion` is how the scanner moved from one frame to the next.
-    pub fn go_on_from(&mut self, id: u32, surface: &Surface, color: Option<&[u8]>, pose: Pose, motion: Pose) -> Result<(), String> {
+    /// added. `saved` are the stickers that were saved with it, and `motion` is how the scanner
+    /// moved from one frame to the next.
+    pub fn go_on_from(&mut self, id: u32, surface: &Surface, color: Option<&[u8]>, saved: &[Sticker], pose: Pose, motion: Pose) -> Result<(), String> {
         let texture = color.map(picture).transpose()?.map(|rgb| Arc::new(Texture::new(rgb, PICTURE, &self.camera)));
         let landmarks = texture.as_ref().map(|t| Arc::new(Landmarks::new(t, &surface.points(2))));
-        let seen = color.map_or(Vec::new(), |rgb| stickers::find(rgb, PICTURE, &self.camera, surface, &self.markers));
+        let mut seen = color.map_or(Vec::new(), |rgb| stickers::find(rgb, PICTURE, &self.camera, surface, &self.markers));
+        seen.extend(chosen(saved, &self.markers));
         self.last = Some(Last { id, sight: surface.sight(&Pose::default(), RAY_STEP), stickers: Board::of(&seen), texture, landmarks });
         (self.pose, self.motion, self.known, self.unsure, self.doubt, self.lost) = (pose, motion, true, 0, false, 0);
         Ok(())
@@ -944,6 +962,8 @@ fn at_once<T: Send>(n: usize, work: impl Fn(usize) -> T + Sync + Send) -> Vec<T>
 
 const LOST: &str = "Lost: go back to a part you already scanned";
 const STILL: &str = "Probably found the place: move the scanner a little";
+/// Said only by `add_if`, and never shown.
+pub const UNSURE: &str = "Not sure enough of the place";
 
 /// The camera for pictures of half the size.
 pub fn half_size(camera: &Camera) -> Camera {
@@ -1125,6 +1145,7 @@ pub fn track(dir: &Path, spacing: Option<f64>, tried: Option<&Tried>) -> Result<
         scan.aim(frame.lens, &frame.camera);
         let started = Instant::now();
         scan.outside = lead.guess(time(frame.id));
+        scan.saved = std::mem::take(&mut frame.stickers);
         let step = scan.add(frame.id, &frame.depth, frame.color.as_deref())?;
         if step.problem.is_none() {
             lead.placed(time(frame.id), &step.pose);

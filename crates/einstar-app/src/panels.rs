@@ -156,6 +156,8 @@ pub struct Panels {
     told: Option<PanelError>,
     /// The panel that was held when this picture began.
     held: Option<InstanceId>,
+    /// Those to open as soon as no other card is in their place.
+    later: Vec<Which>,
 }
 
 /// What the panel system asks for and these panels do not need: they are drawn by the window,
@@ -209,7 +211,7 @@ impl Panels {
         host.set_wide_grab(true);
         host.set_gap(SHELL_GAP)?;
         let kept = (0, runtime.layout().layout().clone());
-        let mut panels = Panels { runtime, host, shared, parts: Parts::default(), kept, told: None, held: None };
+        let mut panels = Panels { runtime, host, shared, parts: Parts::default(), kept, told: None, held: None, later: Vec::new() };
         // Those that came with a newer version than the one that kept this.
         for which in ALL.iter().copied().filter(|w| panels.runtime.layout().layout().instance(&w.instance()).is_err()).collect::<Vec<_>>() {
             let destination = Some(panels.beside_others(which)?);
@@ -380,6 +382,11 @@ impl Panels {
         let result = (|| {
             let (_, mut services) = self.parts.split();
             self.runtime.update(&mut services)?;
+            // Only now it knows which of them are there.
+            for which in offered.iter().copied().filter(|w| self.later.contains(w)).collect::<Vec<_>>() {
+                self.set_open(which, true);
+                self.unfold(which);
+            }
             self.reconcile()?;
             self.host.capture_reservations(&self.runtime, &DirectLayoutStore)?;
             self.host.prepare_in_domain(&self.runtime, logical_rect(view), logical_rect(room), &taken)
@@ -528,12 +535,15 @@ impl Panels {
     }
 
     pub fn is_open(&self, which: Which) -> bool {
-        self.runtime.layout().layout().instance(&which.instance()).is_ok_and(|i| i.requested_open)
+        self.later.contains(&which) || self.runtime.layout().layout().instance(&which.instance()).is_ok_and(|i| i.requested_open)
     }
 
     /// Where it was before, if it had been closed.
     pub fn set_open(&mut self, which: Which, open: bool) {
-        if open != self.is_open(which) {
+        self.later.retain(|w| *w != which);
+        if open && !self.is_open(which) && !self.shared.borrow().offered.contains(&which) {
+            self.later.push(which);
+        } else if open != self.is_open(which) {
             let (kind, instance) = (which.kind(), which.instance());
             let result = self.apply(if open { Mutation::Open { kind, instance, destination: None } } else { Mutation::Close { instance } });
             self.tell(result);
@@ -973,6 +983,26 @@ mod tests {
         b.offered = &[Which::Settings];
         b.rest();
         assert_eq!(b.at().unwrap(), alone);
+    }
+
+    /// A button closes the card that covers its panel, which was closed before that.
+    #[test]
+    fn one_that_is_covered_opens_when_it_can() {
+        let mut b = Bench::new(None);
+        b.rest();
+        b.panels.set_open(Which::Settings, false);
+        b.offered = &[Which::Task];
+        b.rest();
+        b.panels.set_open(Which::Settings, true);
+        assert!(b.panels.is_open(Which::Settings) && b.panels.told.is_none());
+        b.offered = &[Which::Settings];
+        b.rest();
+        let seen = |b: &Bench| b.panels.host.frame().unwrap().layout.sections.iter().any(|s| s.instance == Which::Settings.instance());
+        assert!(seen(&b) && b.panels.later.is_empty() && b.panels.told.is_none());
+        // Closed again it stays so.
+        b.panels.set_open(Which::Settings, false);
+        b.rest();
+        assert!(!seen(&b) && !b.panels.is_open(Which::Settings));
     }
 
     #[test]

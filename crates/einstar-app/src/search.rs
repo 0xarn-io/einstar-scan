@@ -12,7 +12,7 @@ use crate::{keys, themes};
 pub const KEY: &str = "Ctrl+K";
 
 /// Which command of the program a button stands for: what is said of that one counts as well.
-const SAME: [(&str, &str); 72] = [
+const SAME: [(&str, &str); 73] = [
     ("start", "scanner.start"),
     ("scan", "scan.start"),
     ("back", "scan.back"),
@@ -36,6 +36,8 @@ const SAME: [(&str, &str); 72] = [
     ("bridge", "mesh.bridge"),
     ("mesh undo", "mesh.undo"),
     ("mesh redo", "mesh.redo"),
+    ("loose", "mesh.remove_loose"),
+    ("pieces", "mesh.pieces"),
     ("with brush", "mesh.select"),
     ("with lasso", "mesh.select"),
     ("with area", "mesh.select"),
@@ -78,7 +80,6 @@ const SAME: [(&str, &str); 72] = [
     ("dfm flat", "mesh.cut_flat"),
     ("dfm walls", "mesh.show_walls"),
     ("save table pdf", "dimension.export"),
-    ("split", "mesh.pieces"),
     ("save part", "mesh.save_chosen"),
     ("keep part", "mesh.keep"),
     ("make datum", "shape.datums"),
@@ -88,7 +89,7 @@ const SAME: [(&str, &str); 72] = [
 ];
 
 /// Other words one may look for.
-const WORDS: [(&str, &str); 89] = [
+const WORDS: [(&str, &str); 97] = [
     ("start", "lights lamp on off connect"),
     ("scan", "record capture pause continue"),
     ("gaps", "holes missing coverage"),
@@ -105,7 +106,16 @@ const WORDS: [(&str, &str); 89] = [
     ("find", "holes hole fill close gaps repair bad spots loose bits"),
     ("bridge", "holes hole gap"),
     ("erase", "bump sticker remove"),
-    ("smooth", "noise ripples soften"),
+    ("loose", "edit floating islands dust small pieces clean stray noise delete"),
+    ("pieces", "split separate parts bodies loose list islands save keep only"),
+    ("with brush", "edit brush select choose"),
+    ("with lasso", "edit outline lasso select choose rectangle circle polygon"),
+    ("with area", "select choose flat face edge color colour"),
+    ("with piece", "select choose island part"),
+    ("repair_all", "fix heal mend holes clean"),
+    ("push", "offset grow shrink fit clearance out in"),
+    ("scale", "resize size percent shrink larger smaller"),
+    ("smooth", "edit noise ripples soften"),
     ("fewer", "reduce decimate simplify"),
     ("more", "subdivide refine"),
     ("flatten", "plane flat"),
@@ -142,7 +152,7 @@ const WORDS: [(&str, &str); 89] = [
     ("report", "quality good judge coverage"),
     ("join all", "merge combine several one scan"),
     ("centre", "center middle origin zero ground height floor position"),
-    ("position", "rotate rotation translate shift turn angle degrees origin zero coordinates"),
+    ("position", "rotate rotation translate shift turn angle degrees drag handle gizmo arrows rings coordinates"),
     ("axes", "axis x y z origin zero level orient up front lie flat"),
     ("square", "straighten align axis axes rotate level orient"),
     ("position reset", "origin zero undo original level"),
@@ -150,6 +160,7 @@ const WORDS: [(&str, &str); 89] = [
     ("settle", "align register together project"),
     ("find shapes", "automatic holes planes posts features"),
     ("parallel", "orthographic perspective isometric"),
+    ("missing", "coverage holes gaps seen little not scanned overlay"),
     ("open file", "project pack load import"),
     ("save file", "project pack backup copy send"),
     ("news", "whats new changes changelog versions updates release notes help"),
@@ -164,8 +175,6 @@ const WORDS: [(&str, &str); 89] = [
     ("dfm flat", "foot base bottom stand level plane trim 3d print"),
     ("dfm 3mf", "export 3d print printer slicer"),
     ("dfm stl", "export 3d print printer slicer"),
-    ("repair_all", "fix mend heal clean holes"),
-    ("split", "separate parts bodies loose list"),
     ("save part", "export separate piece"),
     ("keep part", "isolate delete others rest"),
     ("make datum", "reference drawing zero"),
@@ -188,7 +197,7 @@ const FIRST: [(&str, &str); 10] = [
     ("thickness", "dfm walls"),
     ("wall thickness", "dfm walls"),
     ("crop", "box"),
-    ("pieces", "split"),
+    ("pieces", "pieces"),
     ("align", "datums line up"),
     ("floor", "table"),
     ("ground", "table"),
@@ -216,7 +225,7 @@ struct Alone {
     asks: &'static [(&'static str, &'static str, Kind)],
 }
 
-static ALONE: [Alone; 14] = [
+static ALONE: [Alone; 12] = [
     Alone { id: "scanner.brightness", label: "Brightness", icon: "lamp", about: "Of the infrared pictures the depth comes from. More for dark things, less for shiny ones", path: "Scanner", asks: &[("steps", "Brightness, 0 is usual", Kind::Whole(-3.0, 3.0))] },
     Alone { id: "scanner.color_light", label: "Colour Light", icon: "camera", about: "White light and the colour camera. Without it the scan has no colours", path: "Scanner", asks: &[("on", "Colour light on", Kind::Flag)] },
     Alone { id: "scan.detail", label: "Detail", icon: "sliders", about: "Finer detail fills up sooner. Used by the next new scan, and by Refine", path: "Scan", asks: &[("mm", "Detail, mm", Kind::Number(0.2, 3.0))] },
@@ -229,8 +238,6 @@ static ALONE: [Alone; 14] = [
     Alone { id: "scan.cancel", label: "Cancel the Work", icon: "stop", about: "Stops what is being worked on. What is saved stays as it was", path: "Scan", asks: &[] },
     Alone { id: "model.holes", label: "Holes in the Quick Surface", icon: "gaps", about: "Which holes of the quick surface are filled. A mesh has its own setting", path: "Points", asks: &[("fill", "Fill", Kind::Choice(&[("keep", "None"), ("small", "Small ones"), ("all", "All")]))] },
     Alone { id: "model.delete_stray", label: "Delete Small Pieces", icon: "delete", about: "Deletes the small pieces of the points that are marked. Undo Cut brings them back", path: "Points", asks: &[] },
-    Alone { id: "mesh.push", label: "Push Out or In", icon: "thicken", about: "Moves the surface of the mesh out or in: what is chosen, or all of it", path: "Mesh", asks: &[("mm", "Out by, mm. Below 0 is in", Kind::Number(-100.0, 100.0))] },
-    Alone { id: "mesh.scale", label: "Scale the Mesh", icon: "box", about: "Makes the whole mesh larger or smaller. The scanned points keep their size", path: "Mesh", asks: &[("percent", "Size, % of now", Kind::Number(1.0, 10000.0))] },
 ];
 
 /// The commands this page knows by name, each with the values it asks for. For a test of the
@@ -368,17 +375,17 @@ impl Window {
 
     /// Looks at things as they will be once that tab is open.
     fn as_in<R>(&mut self, home: (Workspace, &'static str), look: impl FnOnce(&Self) -> R) -> R {
-        if home.0 == self.status.workspace && home.1 == self.tabs.now(home.0) && (home.1 != "edit" || self.editing) {
+        if home.0 == self.status.workspace && home.1 == self.tabs.now(home.0) {
             return look(self);
         }
         let (status, editing) = (self.status.clone(), self.editing);
         self.status.workspace = home.0;
-        self.editing = home.1 == "edit" && self.command("edit").0;
+        self.editing = false;
         // The tabs for the points and the mesh show what they are for.
         if let Some(mesh) = self.status.scan.mesh.as_mut().filter(|m| m.current) {
             match home.1 {
                 "points" => mesh.shown = false,
-                "mesh" | "edit" | "dfm" => mesh.shown = true,
+                "mesh" | "dfm" => mesh.shown = true,
                 _ => {}
             }
         }
@@ -433,20 +440,14 @@ impl Window {
                             }
                         }
                     }
-                    // Tools that are only in the card of this tab.
-                    if tab == "edit" {
-                        found.extend(rework::TOOLS.iter().filter(|t| rework::BODY.contains(&t.id)).map(|t| entry(t.id, t.name, t.icon, &format!("{} › {name}", p.name), w.command(t.id))));
+                    // Buttons that are only in the card of a tool.
+                    if tab == "mesh" {
                         found.extend(split::BUTTONS.iter().map(|b| entry(b.0, b.1, b.2, &format!("{} › {name}, Pieces", p.name), w.command(b.0))));
                     }
                     if tab == "features" {
                         found.extend(features::DATUMS.iter().map(|d| entry(d.0, d.1, d.2, &format!("{} › {name}, Datums", p.name), w.command(d.0))));
                     }
-                    let (can, why) = if tab == "edit" && !w.editing { w.command("edit") } else { (true, "") };
-                    // Without a mesh to edit, that is why.
-                    for e in found.iter_mut().filter(|e| !can && !e.can) {
-                        e.path = format!("{} › {name}: {why}", p.name);
-                    }
-                    found.push(entry(&format!("tab {} {tab}", p.id), &format!("{name} tab"), p.icon, p.name, (can, why)));
+                    found.push(entry(&format!("tab {} {tab}", p.id), &format!("{name} tab"), p.icon, p.name, (true, "")));
                     found
                 });
                 for mut e in found {
@@ -462,26 +463,44 @@ impl Window {
             }
         }
         let has = |all: &[Entry], id: &str| all.iter().any(|a| a.id == id);
-        for (id, label, icon) in [("first", "Start Page", "home"), ("open file", "Open a Project File", "folder"), ("save file", self.save_file_label().trim_end_matches('…'), "save"), ("from exstar", "Open an EXStar Project", "folder"), ("show exstar", "Show EXStar's Model", "folder"), ("news", "What Is New", "help"), ("about", "About", "help"), ("assistant", "Assistant", "assistant")] {
-            if !has(&all, id) && (id != "assistant" || self.chat.there) {
-                all.push(entry(id, label, icon, if id == "assistant" { "Title bar" } else { "File menu" }, self.command(id)));
-            }
-        }
-        for item in self.save_items("Save as ").iter().filter(|i| !i.is_sep()) {
-            if !has(&all, &item.id) {
-                let mut e = entry(&item.id, &item.label, "save", "File menu", self.command(&item.id));
-                if !item.shortcut.is_empty() {
+        // What is only in the File menu, with the way to it. Alone a line says more than under its menu.
+        for top in self.file_menu() {
+            let (menu, lines) = if top.children.is_empty() { (None, vec![top]) } else { (Some(top.label), top.children) };
+            for item in lines.iter().filter(|i| !i.is_sep()) {
+                if has(&all, &item.id) {
+                    continue;
+                }
+                let short = item.label.trim_end_matches('…');
+                let label = match (&*item.id, menu.as_deref()) {
+                    ("open", _) => "Open a Saved Scan".to_string(),
+                    ("open file", _) => "Open a Project File".to_string(),
+                    ("from exstar", _) => "Open an EXStar Project".to_string(),
+                    ("show exstar", _) => "Show EXStar's Model".to_string(),
+                    ("solidcraft", _) => "Open in SolidCraft".to_string(),
+                    ("pack agent", _) => "Pack for an Agent".to_string(),
+                    ("pack cad", _) => "Pack for CAD".to_string(),
+                    ("to exstar", _) => "Save a project for EXStar".to_string(),
+                    (_, Some("Save mesh as")) => format!("Save as {short}"),
+                    (_, Some(menu)) => format!("{menu} {short}"),
+                    (_, None) => short.to_string(),
+                };
+                let place = short.split(',').next().unwrap_or(short);
+                let path = menu.as_ref().map_or(format!("File › {place}"), |m| format!("File › {m} › {place}"));
+                let mut e = entry(&item.id, &label, &item.icon, &path, self.command(&item.id));
+                if item.shortcut == "Ctrl+S" {
                     e.key = keys::of("save");
                 }
                 all.push(e);
             }
+        }
+        if self.chat.there && !has(&all, "assistant") {
+            all.push(entry("assistant", "Assistant", "assistant", "Title bar", self.command("assistant")));
         }
         for p in &PLACES {
             if p.id != PLACES[now as usize].id {
                 all.push(entry(p.id, &format!("{} workspace", p.name), p.icon, "Workspaces", self.command(p.id)));
             }
         }
-        all.push(entry("preferences", "Preferences", "settings", "File menu", (true, "")));
         for (handle, label, icon) in prefs::pages(self.chat.there) {
             all.push(entry(handle, &label, icon, "Preferences", (true, "")));
         }
@@ -501,7 +520,6 @@ impl Window {
             "scan.copy" | "scan.rename" if s.saved.is_none() => (false, "Open a scan first, or make one"),
             "model.delete_stray" if s.stray.is_none() => (false, "Mark them with Small Pieces first"),
             "model.holes" if !self.status.can(Do::Holes) => (false, "Points alone have no holes to fill"),
-            "mesh.push" | "mesh.scale" if !self.status.can(Do::Edit) => (false, "Make the mesh first: this works on the mesh"),
             _ if s.on => (false, "Pause the scan first"),
             _ if s.job.is_some() => (false, "Wait until the work on the scan is done, or cancel it"),
             _ => (true, ""),
@@ -517,7 +535,7 @@ impl Window {
         let list: Vec<Value> = all
             .iter()
             .map(|e| {
-                let same = SAME.iter().find(|s| s.0 == e.id).map(|s| s.1.to_string()).or_else(|| rework::tip(&e.id).map(|_| format!("mesh.{}", e.id)));
+                let same = SAME.iter().find(|s| s.0 == e.id).map(|s| s.1.to_string()).or_else(|| cards::of(&e.id).map(|c| format!("mesh.{}", c.id)));
                 let of = self.search.commands.iter().find(|c| c["id"] == *same.as_deref().unwrap_or(&e.id));
                 let words = WORDS.iter().filter(|w| w.0 == e.id).map(|w| w.1);
                 let doc: Vec<&str> = [&*e.tip, &*e.group, of.and_then(|c| c["doc"].as_str()).unwrap_or_default()].into_iter().chain(words).collect();
@@ -675,7 +693,7 @@ impl Window {
     }
 
     /// One of the lines was chosen: it is pressed, in its tab.
-    fn press_found(&mut self, ctx: &egui::Context, entry: Entry, now: f64) {
+    pub(super) fn press_found(&mut self, ctx: &egui::Context, entry: Entry, now: f64) {
         self.search.recent.retain(|id| *id != entry.id);
         self.search.recent.insert(0, entry.id.clone());
         self.search.recent.truncate(5);
@@ -716,7 +734,7 @@ impl Window {
             }
             return;
         }
-        if self.tabs.now(place) != tab || tab == "edit" && !self.editing {
+        if self.tabs.now(place) != tab {
             self.open_tab(ctx, tab);
         }
         if way.entry.id.starts_with("tab ") {
@@ -747,8 +765,6 @@ impl Window {
             ("scan.sounds", _) => on(s.sounds == Some(true)),
             ("scan.rename", _) => s.scan.saved.as_ref().map_or(String::new(), |n| self.tree.title(&n.0)),
             ("model.holes", _) => s.scan.holes.clone(),
-            ("mesh.push", _) => "0.2".into(),
-            ("mesh.scale", _) => "100".into(),
             _ => String::new(),
         }
     }

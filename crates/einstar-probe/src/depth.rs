@@ -34,6 +34,38 @@ const P2: u8 = 80;
 const CENSUS_BITS: u8 = 62;
 const MIN_REGION: usize = 150;
 
+/// Why the matching found no depth for a pixel. It is written into the NaN that stands for that, so that
+/// keeping it costs nothing. Only the processor does so.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Why {
+    /// The left camera does not see all around the pixel.
+    Unseen,
+    /// What fits best lies at the end of the depths looked at.
+    AtEnd,
+    /// What fits best lies outside of what the right camera sees.
+    Outside,
+    /// The place in the right picture fits better to another one in the left.
+    OneSided,
+    /// Something else fits nearly as well.
+    Unclear,
+    /// The patch around it that hangs together is too small to be trusted.
+    Small,
+    /// The brightness around it does not fit. Only with `SURE`.
+    Unsure,
+}
+
+impl Why {
+    pub const ALL: [Why; 7] = [Why::Unseen, Why::AtEnd, Why::Outside, Why::OneSided, Why::Unclear, Why::Small, Why::Unsure];
+
+    const fn mark(self) -> f32 {
+        f32::from_bits(f32::NAN.to_bits() | self as u32)
+    }
+
+    fn of(disparity: f32) -> Option<Why> {
+        disparity.is_nan().then(|| Self::ALL[((disparity.to_bits() & 7) as usize).min(Self::ALL.len() - 1)])
+    }
+}
+
 struct Rectification {
     /// Rotation from each camera into the shared rectified frame.
     left: Mat3,
@@ -182,6 +214,7 @@ struct Matcher {
     right_map: Vec<Option<[Tap; 4]>>,
     d_min: i32,
     d_count: usize,
+    windows: &'static [Window],
 }
 
 struct Matched {
@@ -203,6 +236,7 @@ impl Matcher {
             d_min,
             d_count: (rect.disparity(near).ceil() as i32 - d_min) as usize,
             rect,
+            windows: windows(),
         })
     }
 
@@ -217,6 +251,18 @@ impl Matcher {
         })
     }
 
+    fn settings(&self) -> gpu::Settings<'static> {
+        gpu::Settings {
+            size: (W, H),
+            // Correcting the camera shift changes the count a little.
+            candidates: self.d_count + 16,
+            census_bits: CENSUS_BITS,
+            p1: P1,
+            p2: P2,
+            windows: self.windows,
+        }
+    }
+
     /// The same as `run`, on the graphics card.
     fn run_on(&self, gpu: &Gpu, left: &[f32], right: &[f32]) -> Result<Vec<f32>, String> {
         let mut disparity = gpu.matched(left, right, self.d_min, self.d_count)?;
@@ -228,30 +274,62 @@ impl Matcher {
 
     fn run(&self, left: Vec<f32>, right: Vec<f32>, work: &mut [Workspace]) -> Matched {
         let (cl, cr) = std::thread::scope(|scope| {
-            let threads = cores() / (STRETCHES.len() + 1);
-            let cr = STRETCHES.map(|stretch| {
+            let threads = cores() / (self.windows.len() + 1);
+            let cr: Vec<_> = self.windows.iter().map(|&window| {
                 let right = &right;
-                scope.spawn(move || census(right, stretch, threads))
-            });
-            (census(&left, 1.0, threads), cr.map(|c| c.join().unwrap()))
+                scope.spawn(move || census(right, window, threads))
+            }).collect();
+            (census(&left, PLAIN, threads), cr.into_iter().map(|c| c.join().unwrap()).collect::<Censuses>())
         });
-        let mut disparity = match_strips(&cl, cr.each_ref().map(|c| &c[..]), self.d_min, self.d_count, work);
+        let mut disparity = match_strips(&cl, &cr.iter().map(|c| &c[..]).collect::<Vec<_>>(), self.d_min, self.d_count, work);
         remove_small_regions(&mut disparity);
         refine(&left, &right, &mut disparity, looks(), sure());
         Matched { left, right, cl, cr, disparity }
     }
 }
 
-/// Widths at which the right view is compared. A surface that falls away sideways looks
-/// squeezed in one view and stretched in the other; each step covers about +-20%.
-const STRETCHES: [f32; 5] = [1.0, 0.7, 1.45, 0.5, 2.0];
+/// How the right view is compared with the left one.
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    /// Pixels from one column to the next. A surface that falls away sideways looks squeezed in one
+    /// view and stretched in the other; each step covers about +-20%.
+    pub stretch: f32,
+    /// Pixels each row lies further right than the one above. A surface that falls away upwards or
+    /// downwards, as the side of a thing that is looked down on, looks sheared.
+    pub lean: f32,
+}
 
-/// The right view's census for each of `STRETCHES`; the first is the plain one.
-type Censuses = [Vec<Option<u64>>; 5];
+const PLAIN: Window = Window { stretch: 1.0, lean: 0.0 };
 
-/// 9x7 census transform with the window's columns `stretch` pixels apart; `None` where
-/// the window leaves the image.
-fn census(img: &[f32], stretch: f32, threads: usize) -> Vec<Option<u64>> {
+const fn upright(stretch: f32) -> Window {
+    Window { stretch, lean: 0.0 }
+}
+
+const fn leaning(lean: f32) -> Window {
+    Window { stretch: 1.0, lean }
+}
+
+/// The first is the plain one. Those that lean are used with `LEAN` only.
+const WINDOWS: [Window; 9] = [PLAIN, upright(0.7), upright(1.45), upright(0.5), upright(2.0), leaning(0.7), leaning(-0.7), leaning(1.4), leaning(-1.4)];
+const UPRIGHT: usize = 5;
+
+/// 1 also compares with windows that lean, for surfaces that fall away upwards or downwards.
+const LEAN: &str = "EINSTAR_DEPTH_LEAN";
+
+fn windows() -> &'static [Window] {
+    let lean = std::env::var(LEAN).is_ok_and(|v| v.trim() == "1");
+    &WINDOWS[..if lean { WINDOWS.len() } else { UPRIGHT }]
+}
+
+/// The right view's census for each window.
+type Censuses = Vec<Vec<Option<u64>>>;
+
+/// 9x7 census transform; `None` where the window leaves the image.
+fn census(img: &[f32], window: Window, threads: usize) -> Vec<Option<u64>> {
+    if window.lean != 0.0 {
+        return census_leaning(img, window, threads);
+    }
+    let stretch = window.stretch;
     let columns: [(isize, f32); 9] = std::array::from_fn(|i| {
         let at = (i as f32 - 4.0) * stretch;
         (at.floor() as isize, at - at.floor())
@@ -288,6 +366,37 @@ fn census(img: &[f32], stretch: f32, threads: usize) -> Vec<Option<u64>> {
     out
 }
 
+/// The same for a window whose rows lie at different places.
+fn census_leaning(img: &[f32], Window { stretch, lean }: Window, threads: usize) -> Vec<Option<u64>> {
+    let margin = (4.0 * stretch + 3.0 * lean.abs()).ceil() as usize + 1;
+    let places: [[(isize, f32); 9]; 7] = std::array::from_fn(|j| {
+        std::array::from_fn(|i| {
+            let at = (i as f32 - 4.0) * stretch + (j as f32 - 3.0) * lean;
+            ((j as isize - 3) * W as isize + at.floor() as isize, at - at.floor())
+        })
+    });
+    let mut out = vec![None; W * H];
+    in_rows(&mut out, threads, |first, rows| {
+        for (k, out) in rows.iter_mut().enumerate() {
+            let (x, y) = (k % W, first + k / W);
+            if y < 3 || y + 3 >= H || x < margin || x >= W - margin {
+                continue;
+            }
+            let at = y * W + x;
+            let centre = img[at];
+            let (mut bits, mut whole) = (0u64, true);
+            for (n, &(step, f)) in places.iter().flatten().enumerate() {
+                let k = at.wrapping_add_signed(step);
+                let (a, b) = (img[k], img[k + 1]);
+                whole &= a >= 0.0 && b >= 0.0;
+                bits = bits << 1 | u64::from(n != 31 && a * (1.0 - f) + b * f > centre);
+            }
+            *out = whole.then_some(bits);
+        }
+    });
+    out
+}
+
 /// One step of semi-global aggregation. `prev` has one padding entry on each side.
 /// Results are at most CENSUS_BITS + P2, so bytes are enough.
 #[inline(always)]
@@ -308,7 +417,7 @@ fn step(cost: &[u8], prev: &[u8], prev_min: u8, out: &mut [u8]) -> u8 {
 
 /// Matches horizontal strips at the same time, one thread each. Strips overlap so that
 /// matching near a seam still sees the rows beyond it.
-fn match_strips(cl: &[Option<u64>], cr: [&[Option<u64>]; 5], d_min: i32, d_count: usize, work: &mut [Workspace]) -> Vec<f32> {
+fn match_strips(cl: &[Option<u64>], cr: &[&[Option<u64>]], d_min: i32, d_count: usize, work: &mut [Workspace]) -> Vec<f32> {
     const OVERLAP: usize = 8;
     let mut out = vec![f32::NAN; W * H];
     let rows = H.div_ceil(work.len());
@@ -318,7 +427,7 @@ fn match_strips(cl: &[Option<u64>], cr: [&[Option<u64>]; 5], d_min: i32, d_count
                 let first = i * rows;
                 let from = first.saturating_sub(OVERLAP);
                 let to = (first + part.len() / W + OVERLAP).min(H);
-                let d = match_pair(&cl[from * W..to * W], cr.map(|c| &c[from * W..to * W]), d_min, d_count, work);
+                let d = match_pair(&cl[from * W..to * W], &cr.iter().map(|c| &c[from * W..to * W]).collect::<Vec<_>>(), d_min, d_count, work);
                 part.copy_from_slice(&d[(first - from) * W..][..part.len()]);
             });
         }
@@ -344,9 +453,9 @@ fn candidates(x: usize, d_min: i32, n: usize) -> (Range<usize>, Range<usize>) {
 
 /// Matching cost of every candidate disparity, for one row.
 #[inline(always)]
-fn row_cost(cl: &[Option<u64>], cr: [&[Option<u64>]; 5], d_min: i32, n: usize, cost: &mut [u8]) {
-    let bits = cr.map(|cr| cr.iter().map(|r| r.unwrap_or(0)).collect::<Vec<u64>>());
-    let valid = cr.map(|cr| cr.iter().map(Option::is_some).collect::<Vec<bool>>());
+fn row_cost(cl: &[Option<u64>], cr: &[&[Option<u64>]], d_min: i32, n: usize, cost: &mut [u8]) {
+    let bits: Vec<_> = cr.iter().map(|cr| cr.iter().map(|r| r.unwrap_or(0)).collect::<Vec<u64>>()).collect();
+    let valid: Vec<_> = cr.iter().map(|cr| cr.iter().map(Option::is_some).collect::<Vec<bool>>()).collect();
     for (x, row) in cost.chunks_exact_mut(n).enumerate() {
         let Some(l) = cl[x] else {
             row.fill(CENSUS_BITS / 2);
@@ -366,17 +475,17 @@ fn row_cost(cl: &[Option<u64>], cr: [&[Option<u64>]; 5], d_min: i32, n: usize, c
 
 /// Sub-pixel disparity per left pixel, NaN where unmatched. Takes any number of rows.
 /// Memory speed is the limit here, so only the sums of the first sweep are stored.
-fn match_pair(cl: &[Option<u64>], cr: [&[Option<u64>]; 5], d_min: i32, d_count: usize, work: &mut Workspace) -> Vec<f32> {
+fn match_pair(cl: &[Option<u64>], cr: &[&[Option<u64>]], d_min: i32, d_count: usize, work: &mut Workspace) -> Vec<f32> {
     /// The same code, compiled for processors with AVX2 and with AVX-512 bit counting:
     /// several times faster.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,popcnt")]
-    fn fast(cl: &[Option<u64>], cr: [&[Option<u64>]; 5], d_min: i32, d_count: usize, work: &mut Workspace) -> Vec<f32> {
+    fn fast(cl: &[Option<u64>], cr: &[&[Option<u64>]], d_min: i32, d_count: usize, work: &mut Workspace) -> Vec<f32> {
         match_pair_any(cl, cr, d_min, d_count, work)
     }
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,popcnt,avx512f,avx512bw,avx512vl,avx512vpopcntdq")]
-    fn newest(cl: &[Option<u64>], cr: [&[Option<u64>]; 5], d_min: i32, d_count: usize, work: &mut Workspace) -> Vec<f32> {
+    fn newest(cl: &[Option<u64>], cr: &[&[Option<u64>]], d_min: i32, d_count: usize, work: &mut Workspace) -> Vec<f32> {
         match_pair_any(cl, cr, d_min, d_count, work)
     }
     #[cfg(target_arch = "x86_64")]
@@ -393,7 +502,7 @@ fn match_pair(cl: &[Option<u64>], cr: [&[Option<u64>]; 5], d_min: i32, d_count: 
 }
 
 #[inline(always)]
-fn match_pair_any(cl: &[Option<u64>], cr: [&[Option<u64>]; 5], d_min: i32, d_count: usize, work: &mut Workspace) -> Vec<f32> {
+fn match_pair_any(cl: &[Option<u64>], cr: &[&[Option<u64>]], d_min: i32, d_count: usize, work: &mut Workspace) -> Vec<f32> {
     let n = d_count;
     let height = cl.len() / W;
     work.resize(W * height * n, 0);
@@ -410,8 +519,8 @@ fn match_pair_any(cl: &[Option<u64>], cr: [&[Option<u64>]; 5], d_min: i32, d_cou
         let mut previous_min = current_min.clone();
         for row in 0..height {
             let y = if backward { height - 1 - row } else { row };
-            let (cl, cr) = (&cl[y * W..][..W], cr.map(|c| &c[y * W..][..W]));
-            row_cost(cl, cr, d_min, n, &mut cost);
+            let (cl, cr) = (&cl[y * W..][..W], cr.iter().map(|c| &c[y * W..][..W]).collect::<Vec<_>>());
+            row_cost(cl, &cr, d_min, n, &mut cost);
             let stored = &mut work[y * W * n..][..W * n];
             let total = if backward {
                 second_sweep.copy_from_slice(stored);
@@ -483,17 +592,21 @@ fn pick(cl: &[Option<u64>], cr: &[Option<u64>], d_min: i32, n: usize, total: &[u
         let best = *t.iter().min().unwrap();
         let i = t.iter().position(|&v| v == best).unwrap();
         if i == 0 || i + 1 == n {
+            disparity[x] = Why::AtEnd.mark();
             continue;
         }
         let xr = x as i32 - d_min - i as i32;
         if !(0..W as i32).contains(&xr) || cr[xr as usize].is_none() {
+            disparity[x] = Why::Outside.mark();
             continue;
         }
         if usize::from(lowest_at[xr as usize]).abs_diff(i) > 1 {
+            disparity[x] = Why::OneSided.mark();
             continue;
         }
         let second = t[..i - 1].iter().chain(&t[i + 2..]).min();
         if second.is_some_and(|&s| f32::from(best) * 1.1 > f32::from(s)) {
+            disparity[x] = Why::Unclear.mark();
             continue;
         }
         let (a, b, c) = (f32::from(t[i - 1]), f32::from(best), f32::from(t[i + 1]));
@@ -532,7 +645,7 @@ fn remove_small_regions(d: &mut [f32]) {
         }
         if region.len() < MIN_REGION {
             for i in region {
-                d[i] = f32::NAN;
+                d[i] = Why::Small.mark();
             }
         }
     }
@@ -610,7 +723,7 @@ fn keep_creases(disparity: &mut [f32]) {
                 (Some((a, to_a)), Some((b, to_b))) => (d - (a * to_b + b * to_a) / (to_a + to_b)).abs() < 1.0,
                 _ => false,
             });
-            (i, if between { d } else { f32::NAN })
+            (i, if between { d } else { Why::Unsure.mark() })
         })
         .collect();
     for (i, d) in kept {
@@ -963,17 +1076,8 @@ impl Live {
     pub fn new(calib: Calibration) -> Result<Self, String> {
         // Memory speed limits matching, so more than 12 strips would be slower again.
         let matcher = Matcher::new(&calib, [0.0; 3], LIVE_MIN_DEPTH, LIVE_MAX_DEPTH)?;
-        let settings = gpu::Settings {
-            size: Self::SIZE,
-            // Correcting the camera shift changes the count a little.
-            candidates: matcher.d_count + 16,
-            census_bits: CENSUS_BITS,
-            p1: P1,
-            p2: P2,
-            stretches: &STRETCHES,
-        };
         let card = Card::open();
-        let gpu = card.clone().and_then(|card| Gpu::new(&card, &settings));
+        let gpu = card.clone().and_then(|card| Gpu::new(&card, &matcher.settings()));
         Ok(Live {
             matcher,
             engine: match (&gpu, &card) {
@@ -1008,6 +1112,10 @@ impl Live {
         Camera { r: transpose(&self.matcher.rect.left), t: [0.0; 3], ..self.calib.ir_left.clone() }
     }
 
+    pub fn calibration(&self) -> &Calibration {
+        &self.calib
+    }
+
     /// Uses another calibration from now on.
     pub fn change(&mut self, calib: Calibration) -> Result<(), String> {
         self.matcher = Matcher::new(&calib, [0.0; 3], LIVE_MIN_DEPTH, LIVE_MAX_DEPTH)?;
@@ -1035,10 +1143,10 @@ impl Live {
         }
         // The camera shift needs the census of both images.
         let (disparity, census) = match found {
-            Some(Ok(disparity)) => (disparity, self.tilt.is_none().then(|| [&left, &right].map(|image| census(image, 1.0, cores())))),
+            Some(Ok(disparity)) => (disparity, self.tilt.is_none().then(|| [&left, &right].map(|image| census(image, PLAIN, cores())))),
             _ => {
                 let m = self.matcher.run(left, right, &mut self.work);
-                let [plain, ..] = m.cr;
+                let plain = m.cr.into_iter().next().unwrap_or_default();
                 (m.disparity, Some([m.cl, plain]))
             }
         };
@@ -1200,6 +1308,48 @@ pub fn sight(calib: &Calibration, ir0: &[u8], ir1: &[u8]) -> Result<Sight, Strin
     Ok(Sight { rows: row_samples(rect, &cl, &cr[0], &disparity), f: rect.f, left, points, back: transpose(&rect.left) })
 }
 
+/// What the live view makes of one pair, and why it finds no depth where it does not.
+pub struct Explained {
+    rect: Rectification,
+    /// Both views, 0 to 255, and -1 where the camera sees nothing.
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    /// NaN where there is no depth.
+    pub disparity: Vec<f32>,
+    pub why: Vec<Option<Why>>,
+    /// The same when much nearer and further things are looked for, too.
+    pub wide: Vec<f32>,
+}
+
+impl Explained {
+    /// Nearer than that and further away the live view looks for nothing.
+    pub const RANGE: [f64; 2] = [LIVE_MIN_DEPTH, LIVE_MAX_DEPTH];
+
+    /// `tilt` is how far the right camera has turned.
+    pub fn of(calib: &Calibration, tilt: Vec3, ir0: &[u8], ir1: &[u8]) -> Result<Self, String> {
+        let mut work = vec![Workspace::new(); (cores() / 2).clamp(1, 12)];
+        let live = Matcher::new(calib, tilt, LIVE_MIN_DEPTH, LIVE_MAX_DEPTH)?;
+        let (left, right) = live.rectify(ir0, ir1);
+        let wide = Matcher::new(calib, tilt, 0.6 * LIVE_MIN_DEPTH, MAX_DEPTH)?.run(left.clone(), right.clone(), &mut work).disparity;
+        let Matched { left, right, disparity, .. } = live.run(left, right, &mut work);
+        Ok(Explained { rect: live.rect, left, right, why: disparity.iter().map(|d| Why::of(*d)).collect(), disparity, wide })
+    }
+
+    /// Focal length and centre of the left view, in pixels, as `Live::lens` gives it.
+    pub fn lens(&self) -> [f64; 3] {
+        [self.rect.f, self.rect.cx_left, self.rect.cy]
+    }
+
+    /// How many pixels further left the right view shows what lies `z` mm away.
+    pub fn disparity_at(&self, z: f64) -> f64 {
+        self.rect.disparity(z)
+    }
+
+    pub fn depth_at(&self, disparity: f64) -> f64 {
+        self.rect.depth(disparity)
+    }
+}
+
 pub fn run(calib: &Calibration, dir: &Path, correct: bool) -> Result<Value, String> {
     let stems = list(dir)?;
     // First pass with the stored calibration, to see how far the cameras have shifted.
@@ -1219,7 +1369,7 @@ pub fn run(calib: &Calibration, dir: &Path, correct: bool) -> Result<Value, Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn rotation_y(degrees: f64) -> Mat3 {
@@ -1228,14 +1378,14 @@ mod tests {
     }
 
     /// A camera at `x` mm along the baseline, turned by `degrees`.
-    fn camera(x: f64, degrees: f64, cx: f64) -> Camera {
+    pub fn camera(x: f64, degrees: f64, cx: f64) -> Camera {
         let r = rotation_y(degrees);
         let t = mul(&r, [-x, 0.0, 0.0]);
         Camera { fx: 1160.0, fy: 1162.0, cx, cy: 500.0, dist: [0.0; 5], r, t }
     }
 
     /// Smooth random dots, drawn on the plane z = 300 + slope x.
-    fn texture(x: f64, y: f64) -> f64 {
+    pub fn texture(x: f64, y: f64) -> f64 {
         let noise = |i: i64, j: i64| {
             let h = (i.wrapping_mul(374_761_393) ^ j.wrapping_mul(668_265_263)) as u64;
             let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
@@ -1347,6 +1497,31 @@ mod tests {
         assert!(share > 0.3 && median < 0.1, "{share} matched, median {median} mm");
     }
 
+    /// What falls away upwards or downwards, as the side of a thing that is looked down on, looks
+    /// sheared. Windows that lean find it where upright ones see something else in every row.
+    #[test]
+    fn leaning_windows_match_what_falls_away_upwards() {
+        const PER_ROW: f32 = 1.2;
+        // The right view has the dots of each row of the left one further left by 1.2 pixels a row.
+        let shift = |y: usize| 60.0 + PER_ROW * (y as f32 - 60.0);
+        let dots = |x: f64, y: usize| (texture(0.45 * x, 0.45 * y as f64)) as f32;
+        let picture = |moved: bool| -> Vec<f32> {
+            (0..W * H).map(|i| dots((i % W) as f64 + if moved { f64::from(shift(i / W)) } else { 0.0 }, i / W)).collect()
+        };
+        let (left, right) = (picture(false), picture(true));
+        let cl = census(&left, PLAIN, cores());
+        let found = |windows: &[Window]| {
+            let cr: Vec<_> = windows.iter().map(|&w| census(&right, w, cores())).collect();
+            let mut work = vec![Workspace::new(); 4];
+            let d = match_strips(&cl, &cr.iter().map(|c| &c[..]).collect::<Vec<_>>(), 20, 200, &mut work);
+            let inside = (40..150).flat_map(|y| (300..600).map(move |x| (y, x)));
+            inside.clone().filter(|&(y, x)| (d[y * W + x] - shift(y)).abs() < 1.5).count() as f64 / inside.count() as f64
+        };
+        let (upright, leaning) = (found(&WINDOWS[..UPRIGHT]), found(&WINDOWS));
+        println!("found {:.0}% with upright windows, {:.0}% with leaning ones", upright * 100.0, leaning * 100.0);
+        assert!(leaning > 0.5 && leaning > 1.3 * upright, "{upright} {leaning}");
+    }
+
     /// Brightness that does not fit, as of a blurred table past the edge of a thing, is not depth.
     #[test]
     fn leaves_out_what_does_not_fit() {
@@ -1397,13 +1572,17 @@ mod tests {
         let calib = Calibration { color: left.clone(), ir_left: left.clone(), ir_right: right.clone() };
         for slope in [0.2, 1.2] {
             let ir0: Vec<u8> = render(&right, slope).into_iter().rev().collect();
-            compare_engines(&calib, &ir0, &render(&left, slope));
+            for windows in [&WINDOWS[..UPRIGHT], &WINDOWS] {
+                compare_engines(&calib, &ir0, &render(&left, slope), windows);
+            }
         }
     }
 
-    fn compare_engines(calib: &Calibration, ir0: &[u8], ir1: &[u8]) {
-        let live = Live::new(calib.clone()).unwrap();
-        let gpu = live.gpu.as_ref().unwrap_or_else(|| panic!("not compared: {}", live.engine));
+    fn compare_engines(calib: &Calibration, ir0: &[u8], ir1: &[u8], windows: &'static [Window]) {
+        let mut live = Live::new(calib.clone()).unwrap();
+        live.matcher.windows = windows;
+        let card = live.card.as_ref().unwrap_or_else(|_| panic!("not compared: {}", live.engine));
+        let gpu = &Gpu::new(card, &live.matcher.settings()).unwrap();
         let (left, right) = live.matcher.rectify(ir0, ir1);
         for _ in 0..2 {
             live.matcher.run_on(gpu, &left, &right).unwrap();

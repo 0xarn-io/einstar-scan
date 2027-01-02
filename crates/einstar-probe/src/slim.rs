@@ -18,6 +18,9 @@ const NONE: u32 = u32::MAX;
 const NEEDLE: f64 = 0.3;
 /// Needles often lie in a bunch. One of them may get this much lower while another goes.
 const LOWER: f64 = 0.3;
+/// None gets longer than so many short edges, or corner after corner would go to the same one
+/// where it is flat.
+const LONG: f64 = 6.0;
 /// None gets lower than this share of its longest edge, or it would count as a problem.
 const FLAT: f64 = 0.02;
 /// The others may turn this far (the cosine), which is about 18 degrees.
@@ -83,7 +86,7 @@ impl Net<'_> {
         for n in self.around(from).filter(|n| !self.triangles[*n as usize].contains(&to)) {
             let t = self.triangles[n as usize];
             let first = self.faced[n as usize].map(f64::from);
-            let ((old, before, _), (new, now, long)) = (self.faces(t), self.faces(t.map(|c| if c == from { to } else { c })));
+            let ((old, before, was), (new, now, long)) = (self.faces(t), self.faces(t.map(|c| if c == from { to } else { c })));
             let like = |a: Vec3, b: Vec3| dot(a, b) / (length(a) * length(b)).max(1e-30);
             // What is small all around goes as well, later on.
             if long < short {
@@ -92,6 +95,9 @@ impl Net<'_> {
                     return None;
                 }
                 continue;
+            }
+            if long > was.max(LONG * short) {
+                return None;
             }
             if now < thin.min(LOWER * before) || now < before.min(FLAT * long) {
                 return None;
@@ -130,7 +136,7 @@ pub fn slim(points: Vec<Vec3>, triangles: Vec<[u32; 3]>, short: f64, held: impl 
     let (mut spots, mut still): (HashSet<[i64; 3]>, HashSet<[i64; 3]>) = Default::default();
     for _ in 0..TRIES {
         let (new, left) = once(&points, triangles.clone(), short, &held, |p| !still.is_empty() && still.contains(&of(p)));
-        let found: Vec<[i64; 3]> = crossed(&new, &left, short).into_iter().flat_map(|n| left[n as usize]).map(|c| of(new[c as usize])).filter(|s| !spots.contains(s)).collect();
+        let found: Vec<[i64; 3]> = crossed(&new, &left, short / 24.0).into_iter().flat_map(|n| left[n as usize]).map(|c| of(new[c as usize])).filter(|s| !spots.contains(s)).collect();
         // What is left was so before.
         if found.is_empty() {
             return (new, left);
@@ -143,13 +149,13 @@ pub fn slim(points: Vec<Vec3>, triangles: Vec<[u32; 3]>, short: f64, held: impl 
     (points, triangles)
 }
 
-/// The triangles that run through others.
-fn crossed(points: &[Vec3], triangles: &[[u32; 3]], short: f64) -> Vec<u32> {
+/// The triangles that run through others, when corners are at whole steps.
+pub fn crossed(points: &[Vec3], triangles: &[[u32; 3]], step: f64) -> Vec<u32> {
     let low = points.par_iter().copied().reduce(|| [f64::INFINITY; 3], |a, b| std::array::from_fn(|k| a[k].min(b[k])));
     let high = points.par_iter().copied().reduce(|| [f64::NEG_INFINITY; 3], |a, b| std::array::from_fn(|k| a[k].max(b[k])));
     // Places are told in whole steps there, as fine as they have room for.
     let wide = (0..3).map(|k| high[k] - low[k]).fold(0.0, f64::max);
-    let step = (short / 24.0).max(wide / f64::from(MOST));
+    let step = step.max(wide / f64::from(MOST));
     let corners: Vec<Corner> = points.par_iter().map(|p| {
         let [x, y, z]: [u32; 3] = std::array::from_fn(|k| ((p[k] - low[k]) / step).round() as u32);
         [x & 0xffff | y << 16, z & 0xffff, 0, x >> 16 << 8 | y >> 16 << 16 | z >> 16 << 24]
@@ -253,13 +259,13 @@ mod tests {
         let mut triangles = mesh.triangles;
         let half = triangles.len() / 2;
         triangles[half..].iter_mut().for_each(|t| t.swap(1, 2));
-        assert!(crossed(&points, &triangles, 1.5).is_empty());
+        assert!(crossed(&points, &triangles, 1.5 / 24.0).is_empty());
         let (p, t) = once(&points, triangles.clone(), 1.5, &|_| false, |_| false);
-        assert!(!crossed(&p, &t, 1.5).is_empty(), "this tries nothing");
+        assert!(!crossed(&p, &t, 1.5 / 24.0).is_empty(), "this tries nothing");
         let count = triangles.len();
         let (p, t) = slim(points, triangles, 1.5, |_| false);
         println!("{count} triangles, now {}", t.len());
-        assert!(crossed(&p, &t, 1.5).is_empty() && flaws(&t) == 0 && t.len() * 4 < count * 3, "{}", t.len());
+        assert!(crossed(&p, &t, 1.5 / 24.0).is_empty() && flaws(&t) == 0 && t.len() * 4 < count * 3, "{}", t.len());
     }
 
     #[test]

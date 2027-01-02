@@ -12,6 +12,8 @@ struct Params {
     first: u32,
     /// Depth that may be further off than this gets a mark; 0 marks none.
     sure: f32,
+    /// Pixels each row of the window lies further right than the one above.
+    lean: f32,
 }
 
 const NONE: f32 = -1e6;
@@ -23,7 +25,7 @@ const VALID: u32 = 0x80000000u;
 @group(0) @binding(0) var<uniform> params: Params;
 /// The rectified left image, then the right one; negative outside the camera image.
 @group(0) @binding(1) var<storage, read> images: array<f32>;
-/// Left census, then the right one at each stretch. The top bit says it is valid.
+/// Left census, then the right one for each window. The top bit says it is valid.
 @group(0) @binding(2) var<storage, read_write> census: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read_write> cost: array<u32>;
 @group(0) @binding(4) var<storage, read_write> sums: array<vec2<u32>>;
@@ -36,9 +38,9 @@ fn census_transform(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = i32(id.x);
     let y = i32(id.y);
     let out = params.layer * W * H + id.y * W + id.x;
-    let plain = params.stretch == 1.0;
+    let plain = params.stretch == 1.0 && params.lean == 0.0;
     let next = select(1, 0, plain);
-    let margin = i32(ceil(4.0 * params.stretch)) + next;
+    let margin = i32(ceil(4.0 * params.stretch + 3.0 * abs(params.lean))) + next;
     census[out] = vec2(0u);
     if y < 3 || y + 3 >= i32(H) || x < margin || x >= i32(W) - margin {
         return;
@@ -48,7 +50,7 @@ fn census_transform(@builtin(global_invocation_id) id: vec3<u32>) {
     var bits = vec2(0u);
     for (var j = -3; j <= 3; j++) {
         for (var i = -4; i <= 4; i++) {
-            let at = f32(i) * params.stretch;
+            let at = f32(i) * params.stretch + f32(j) * params.lean;
             let f = at - floor(at);
             let k = image + (y + j) * i32(W) + x + i32(floor(at));
             let a = images[k];

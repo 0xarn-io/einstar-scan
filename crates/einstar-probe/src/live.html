@@ -161,8 +161,8 @@
   <i></i>
   <span class="group" data-in="processing" id="edit" title="Works on the mesh you made. What is taken away can be brought back" hidden>Mesh
     <button class="tool" id="round" aria-pressed="false" title="Draw around what you want to choose. Hold Ctrl to take it away from what is chosen">Draw around</button>
-    <button class="tool" id="brush" aria-pressed="false" title="Paint over what you want to choose. Hold Ctrl to take it away from what is chosen">Brush</button>
-    <label title="How far the brush reaches around the pointer"><input type="number" id="radius" min="0.5" max="200" step="0.5" value="5" aria-label="Radius of the brush in mm"> mm</label>
+    <button class="tool" id="brush" aria-pressed="false" title="Paint over what you want to choose. Hold Ctrl to take it away from what is chosen">Paint</button>
+    <label title="How far the brush reaches around the pointer"><input type="number" id="radius" min="0.5" max="200" step="0.5" value="5" aria-label="Radius in mm"> mm</label>
     <button class="tool" data-to="grow" title="One row of triangles more all around">More</button><button class="tool" data-to="shrink" title="One row of triangles less all around">Less</button><button class="tool" data-to="piece" title="All of each piece that something is chosen of">Whole piece</button><button class="tool" data-to="invert" title="All that is not chosen now, in place of what is">The others</button><button class="tool" data-to="clear" title="Nothing is chosen any more">None</button>
     <button class="tool" id="delete">Delete</button><button class="tool" id="erase" title="Takes what is chosen away and lets the surface around it go on there">Erase and fill</button>
     <button class="tool" id="stray" title="Chooses all loose pieces smaller than 5 mm, to look at before you delete them">Small pieces</button><button class="tool" id="find" title="Looks for holes, bad spots and loose bits">Find problems</button><button class="tool" id="repair" title="Repairs all of them as one step. Holes more than 100 mm around stay open" hidden>Repair all</button><span id="problems" style="white-space: nowrap"></span>
@@ -1470,6 +1470,8 @@ function showScan(scan) {
 }
 
 let make = {};
+// Why the edits of the mesh could not be read.
+let scanUnread = null;
 const TYPES = { open: { holes: "keep", closed: false }, clean: { holes: "small", closed: false }, watertight: { holes: "small", closed: true } };
 // A program that has a name for it takes that, and nothing beside it.
 const typed = type => !type ? {} : "type" in make ? { type, holes: undefined, closed: undefined } : TYPES[type];
@@ -1494,6 +1496,7 @@ function showWorkspace({ workspace, scan }) {
   $("make").textContent = made ? "Make it again" : "Make mesh";
   $("made").textContent = !made || current ? "" : "The scan has changed since this mesh was made.";
   make = scan.make || {};
+  scanUnread = scan.unread;
   if (scan.make) { follow1("makeType", scan.make.type || (scan.make.closed ? "watertight" : { keep: "open", small: "clean" }[scan.make.holes] || "")); follow1("makeSmooth", scan.make.smooth); }
   $("resultMesh").disabled = !current;
   follow1("result", meshShown ? "mesh" : scan.result);
@@ -1562,7 +1565,12 @@ $("toggle").addEventListener("click", () => {
 const send = async (what, more) => {
   try {
     const reply = await fetch(what, { method: "POST", body: more && JSON.stringify(more) });
-    if (!reply.ok) $("message").textContent = (refusal = { text: await reply.text(), until: performance.now() + 5000 }).text;
+    const why = reply.ok ? "" : await reply.text();
+    // What the disk does not take of the open scan is given up only when that is said.
+    if (/would be lost|New Scan leaves it/.test(why) && /^\/(scan\?new|open\?|exstar\/)/.test(what) && confirm(why + "\n\nLeave this scan all the same?")) {
+      return await send("/scan?leave") && (what === "/scan?new" || send(what, more));
+    }
+    if (!reply.ok) $("message").textContent = (refusal = { text: why, until: performance.now() + 5000 }).text;
     // What was refused gives way to what is in use, with the next state.
     if (!reply.ok) for (const id in last) delete last[id];
     return reply.ok;
@@ -1573,7 +1581,8 @@ $("sounds").addEventListener("change", e => send("/sounds?" + (e.target.checked 
 $("scan").addEventListener("click", e => send("/scan?" + (e.target.classList.contains("on") ? "off" : "on")));
 $("fresh").addEventListener("click", () => send("/scan?new"));
 for (const id of ["toScanning", "toProcessing", "toInspection"]) $(id).addEventListener("click", () => send("/workspace?" + id.slice(2).toLowerCase()));
-$("make").addEventListener("click", () => send("/mesh", { ...make, ...typed($("makeType").value), smooth: $("makeSmooth").value }));
+// Who makes the mesh again gives its edits up with it, but not without a word those that could not be read.
+$("make").addEventListener("click", () => (!scanUnread || confirm(scanUnread + "\n\nOpening the scan again may bring the edits back. Make the mesh again without them?")) && send("/mesh", { lose_edits: true, ...make, ...typed($("makeType").value), smooth: $("makeSmooth").value }));
 $("result").addEventListener("change", e => send("/result?" + e.target.value));
 $("detail").addEventListener("change", e => send("/detail?" + e.target.value));
 for (const id of ["nearest", "farthest"]) $(id).addEventListener("change", async () => {

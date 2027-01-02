@@ -207,6 +207,8 @@ pub fn lay_all(dir: &Path, scans: &[(&str, Option<&Lies>)], step: Option<&str>) 
     let place = |(folder, lies): &(&str, Option<&Lies>)| -> Result<Value, String> {
         let Some(l) = lies else { return Ok(Value::Null) };
         let scan = dir.join(folder);
+        // The place is told by where its frames are.
+        frames::whole(&scan)?;
         let poses = Recording::open(&scan)?.poses(&Notes::load(&scan)?);
         let all: Vec<(usize, Pose)> = poses.iter().enumerate().filter_map(|(k, p)| Some((k, (*p)?))).collect();
         let seen: Vec<Value> = all.iter().step_by(all.len().div_ceil(16).max(1)).map(|(k, p)| json!([k, frames::pose_json(p)])).collect();

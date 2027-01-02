@@ -420,6 +420,33 @@ pub mod tests {
     }
 
     #[test]
+    fn the_line_of_a_menu_under_the_pointer_reads_in_every_theme() {
+        crate::look::install();
+        let ctx = egui::Context::default();
+        crate::look::fonts(&ctx);
+        let (mut lost, mut rims) = (Vec::new(), Vec::new());
+        for id in all() {
+            wear(id, &[], None);
+            let t = Tokens::get();
+            let drawn = ctx.run_ui(Default::default(), |ui| {
+                ui.painter().rect_filled(ui.max_rect(), 0.0, t.dialog_body);
+                let mut item = ui_kit::MenuItem::new("a", "Save mesh as", "");
+                (item.highlighted, item.shortcut, item.checked) = (true, "Ctrl+S", Some(true));
+                item.show(ui);
+            });
+            assert!(words(&drawn).iter().any(|w| w == "Save mesh as"), "{id}");
+            lost.extend(vanished(&drawn, 4.5).into_iter().map(|what| format!("{id}: {what}")));
+            if drawn.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.stroke.width > 0.0)) {
+                rims.push(id);
+            }
+        }
+        wear("dark", &[], None);
+        assert!(lost.is_empty(), "{}", lost.join("\n"));
+        // Only there the row cannot be told by its ground.
+        assert_eq!(rims, ["1-bit", "1-bit-dark", "solarized-dark", "solidcraft-95"]);
+    }
+
+    #[test]
     fn a_theme_goes_out_and_comes_back() {
         crate::look::install();
         for id in all() {

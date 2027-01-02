@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -14,7 +14,7 @@ use crate::calibration::Vec3;
 use crate::closed;
 use crate::fewer::{self, Fewer, Shape};
 use crate::finish::{length, minus, Cut, Finish, Holes};
-use crate::frames::{numbers, pose_from, pose_json, Notes, Recording};
+use crate::frames::{self, numbers, pose_from, pose_json, Notes, Recording};
 use crate::gpu::Card;
 use crate::markers::Ticked;
 use crate::mesh::{folded, position, Mesh};
@@ -25,7 +25,7 @@ use crate::scan::Scan;
 use crate::smooth::{self, Smooth};
 use crate::stickers::Sticker;
 use crate::tidy;
-use crate::tight;
+use crate::tight::{self, Stand};
 use crate::track::Pose;
 use crate::volume::{cube_id, Corner, Volume, GRID, PARTS};
 
@@ -243,7 +243,7 @@ impl Made {
             drop(to);
             std::fs::rename(&new, &file)
         };
-        write().inspect_err(|_| std::fs::remove_file(&new).unwrap_or_default()).map_err(|e: std::io::Error| format!("{}: {e}", file.display()))
+        write().inspect_err(|_| std::fs::remove_file(&new).unwrap_or_default()).map_err(|e: std::io::Error| frames::reason(&e))
     }
 
     /// The one beside the frames, if there is one. `stickers` are those of the scan.
@@ -260,6 +260,13 @@ impl Made {
         };
         read(&data, stickers).map(Some).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "The mesh is damaged; make it again"))
     }
+}
+
+/// Held while a mesh is saved with its scan and until the program knows that it is, so that an older
+/// one never takes the place of a newer one.
+pub fn saving() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What a file holds that begins with this: what is said about a mesh, and the mesh.
@@ -354,7 +361,8 @@ pub fn make(card: &Card, scan: &mut Scan, recording: &Recording, notes: &Notes, 
         return Err("there is not enough surface for a mesh".into());
     }
     let begin = if how.detail.is_some() { 0.8 } else { 0.1 };
-    let (mesh, more) = aside(|| shaped(mesh, space.0, how, &mut |share| go(begin + (0.9 - begin) * share)))?;
+    let stand = Stand { level: space.1, table: finish.no_table.then_some(0.0), cuts: finish.cuts.clone() };
+    let (mesh, more) = aside(|| shaped(mesh, space.0, how, &stand, &mut |share| go(begin + (0.9 - begin) * share)))?;
     let told = told.into_iter().chain(more).reduce(|a, b| format!("{a} {b}"));
     go(0.9)?;
     let apart = aside(|| apart(&points, &corners_at(&mesh, space.0, space.1), &mesh.triangles));
@@ -375,7 +383,7 @@ pub fn make(card: &Card, scan: &mut Scan, recording: &Recording, notes: &Notes, 
 
 /// Smooths a mesh, closes it and makes do with fewer triangles, as far as that is asked for.
 /// Also returns what someone should know about the result.
-fn shaped(mut mesh: Mesh, spacing: f64, how: &Make, go: &mut (dyn FnMut(f64) -> Result<(), String> + Send)) -> Result<(Mesh, Vec<String>), String> {
+fn shaped(mut mesh: Mesh, spacing: f64, how: &Make, stand: &Stand, go: &mut (dyn FnMut(f64) -> Result<(), String> + Send)) -> Result<(Mesh, Vec<String>), String> {
     let (mut told, step) = (Vec::new(), spacing / PARTS as f64);
     let closing = how.kind == Kind::Watertight;
     let left_out = |pieces: usize, share: f64| (pieces > 0).then(|| format!("Loose pieces were left out, {pieces} of them larger than a square centimetre: {:.1} % of the surface in all.", share * 100.0));
@@ -386,7 +394,8 @@ fn shaped(mut mesh: Mesh, spacing: f64, how: &Make, go: &mut (dyn FnMut(f64) -> 
         mesh = mesh_of(shape, spacing);
     }
     go(0.3)?;
-    if how.kind == Kind::Clean {
+    // What sticks out at a ragged edge would show on what is made up beside it.
+    if how.kind == Kind::Clean || closing {
         let (tidy, pieces, share) = tidy::tidied(shape_of(mesh, spacing), spacing / 2.0);
         mesh = mesh_of(tidy, spacing);
         told.extend(left_out(pieces, share));
@@ -399,7 +408,7 @@ fn shaped(mut mesh: Mesh, spacing: f64, how: &Make, go: &mut (dyn FnMut(f64) -> 
     }
     let mut shape = shape_of(mesh, spacing);
     if closing {
-        let (whole, pieces, share, closed_so) = tight::tight(shape, spacing, &mut |share| go(0.3 + 0.4 * share))?;
+        let (whole, pieces, share, closed_so) = tight::tight(shape, spacing, stand, &mut |share| go(0.3 + 0.4 * share))?;
         shape = whole;
         singled(&mut shape.points, step);
         told.extend(left_out(pieces, share));
@@ -653,7 +662,7 @@ mod tests {
         let mut before = f64::INFINITY;
         for smooth in [Smooth::Off, Smooth::Light, Smooth::Strong] {
             let how = Make { smooth, kind: Kind::Open, ..Make::default() };
-            let mesh = shaped(mesh_of(shape.clone(), spacing), spacing, &how, &mut |_| Ok(())).unwrap().0;
+            let mesh = shaped(mesh_of(shape.clone(), spacing), spacing, &how, &Stand::default(), &mut |_| Ok(())).unwrap().0;
             let worst = mesh.corners.iter().zip(&shape.points).map(|(c, p)| length(minus(position(c, spacing), *p))).fold(0.0, f64::max);
             println!("{}: {:.4} mm uneven, moved {worst:.3} mm at most, edge at {:.3}", smooth.name(), even(&mesh), edge(&mesh));
             assert!(even(&mesh) < before && worst < smooth.most() + 1e-9);
@@ -662,7 +671,7 @@ mod tests {
             assert!(edge(&mesh) > 20.0 - 0.12);
         }
         let how = Make { kind: Kind::Watertight, triangles: Some(1000), smooth: Smooth::Light, ..Make::default() };
-        let mesh = shaped(mesh_of(shape, spacing), spacing, &how, &mut |_| Ok(())).unwrap().0;
+        let mesh = shaped(mesh_of(shape, spacing), spacing, &how, &Stand::default(), &mut |_| Ok(())).unwrap().0;
         assert!(mesh.triangles.len() <= 1000 && mesh.triangles.len() > 900 && crate::fewer::flaws(&mesh.triangles) == 0);
         // Corners in one place are put beside each other.
         let mut same = vec![[1.0, 2.0, 3.0]; 20];

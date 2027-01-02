@@ -563,6 +563,10 @@ fn pictured<'a>(shared: &'a Shared, scans: &Path, m: &Model, plain: &Plain, off:
     if on {
         return Err("Pause the scan first: photos are put on when it rests".into());
     }
+    // The model itself can always be saved: that is the way out when the disk takes no more of the scan.
+    if let Err(why) = frames::whole(&dir) {
+        return Ok(Err(why));
+    }
     let baking = Baking::start(shared, off)?;
     let (recording, poses) = taken(shared, &dir, m)?;
     // The photos show the thing as large as it was.
@@ -579,8 +583,11 @@ fn pictured<'a>(shared: &'a Shared, scans: &Path, m: &Model, plain: &Plain, off:
 }
 
 /// The frames of the scan in `dir`, and where each was taken in the space of `m`, which has to
-/// be the model of it that is open. Fails for what may go well at another time.
+/// be the model of it that is open. Fails for what may go well at another time, and when the disk
+/// lacks a part of the scan: photos would be missing, or lie where their frames were before.
 pub fn taken(shared: &Shared, dir: &Path, m: &Model) -> Result<(Recording, Vec<Option<Pose>>), String> {
+    frames::settled().map_err(|_| "The last frames are still being saved. Try again in a moment")?;
+    frames::whole(dir)?;
     let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
     // What was read has to belong to this model and not to what came after it: after Refine
     // the old one stays for a moment.

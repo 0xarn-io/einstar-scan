@@ -39,8 +39,9 @@ float, join as tabs or fold.
 
 - **Watch it grow.** Live pictures, depth and a 3D model that grows as you move. The scanner's own buttons and light
   work, too. Pause and go on whenever you like, also with a scan from another day.
-- **A coach.** Short sounds, the scanner's light and a line on the screen say when it is lost, too near or too far. Put
-  the scanner down and the scan waits. Find Gaps marks what was missed and says where to go over it again.
+- **A coach.** Short sounds, the scanner's light and a line on the screen say when it is lost, too near or too far,
+  or sees a side too flat to measure. Put the scanner down and the scan waits. The model shows orange what was seen too
+  little, and striped red where a side is still missing. Find Gaps marks what was missed and says where to go over it again.
 - **Markers where shape is not enough.** Round stickers, or numbered tags that the program prints itself
   ([a ready sheet](docs/tags-20mm.pdf)).
 - **Calibration.** Check the scanner with ordinary pictures, or make a new calibration with its board or a printed sheet.
@@ -54,10 +55,11 @@ float, join as tabs or fold.
   to CAD.
 - **Three types of mesh.** Open, as it was scanned; open and cleaned, with small holes filled and loose bits gone; or
   watertight, one closed surface for printing.
-- **Mesh tools.** Choose by painting, drawing around or by area. Erase and fill, bridge, repair all problems in one step,
-  split into pieces, smooth, flatten, sharpen edges, more or fewer triangles, scale, a wall for an open surface, hollow for a closed one.
+- **Mesh tools**, each with a small card of its own. Remove loose bits, and repair all problems in one step. Choose by painting,
+  drawing around or by area, then delete, or erase and fill. Smooth, flatten, sharpen edges, more or fewer triangles, scale, a
+  wall for an open surface, hollow for a closed one.
 - **Ready to print.** The tab DFM makes one closed body of the mesh and checks it for filament, resin or powder: walls that
-  are too thin, something flat to stand on, and how much of it is made up. Show Walls colours the mesh by how thick it is, and
+  are too thin, something flat to stand on, and how much was filled in, not scanned. Show Walls colours the mesh by how thick it is, and
   Cut Flat cuts it along a plane and closes it there.
 - **Save** as STL, 3MF with colours, OBJ, PLY, GLB with the colour photos on the surface, or plain points. Or press Open in
   SolidCraft to go on in CAD, if you have it.
@@ -93,7 +95,7 @@ down for other programs.
 
 ![The assistant: told to make the scan watertight, an agent does it and says what came out](docs/pictures/assistant.png)
 
-What the buttons do, an AI agent can do too, while you hold the scanner and watch: there are 143 commands for it. Write to
+What the buttons do, an AI agent can do too, while you hold the scanner and watch: there are 144 commands for it. Write to
 one in the Assistant panel (Claude Code or another agent, under your own sign-in, or an API key of your own), or connect
 one over MCP or from a script. In the panel, its commands here ask you before the lights go on, before a file is written and
 before anything is replaced, unless you choose otherwise. [docs/agents.md](docs/agents.md) says how to set one up, what it
@@ -142,7 +144,7 @@ the scanner to a file for the printer or for CAD.
 - **Graphics cards** of other makers than NVIDIA are not tried. Where the card has little free memory, the model gets coarser.
   Large things need a coarser detail from the start.
 - **Cuts** can be undone, but not redone. A scan saved for EXStar does not take its cuts along.
-- **Made printable** does not mean as designed. What was not scanned is made up, and a hole that was seen badly can come out
+- **Made printable** does not mean as designed. What was not scanned is filled in, and a hole that was seen badly can come out
   closed.
 - **Stickers and tags** are found with the colour light off, too, but fewer and less exactly.
 - **A phone or tracker on the scanner** can help to find the place again after it was lost. This is off at first, and nobody has

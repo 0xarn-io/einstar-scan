@@ -20,7 +20,7 @@ use crate::infrared::chosen;
 use crate::markers::Ticked;
 use crate::planes::cross;
 use crate::rays;
-use crate::scan::{half_size, Scan, EARLY, LITTLE};
+use crate::scan::{half_size, Scan, Step, EARLY, LITTLE, UNSURE};
 use crate::stickers::{distance, Board, Pin, Sticker, PATTERN, TAG};
 use crate::tags::Seen;
 use crate::track::{Pose, Surface};
@@ -805,7 +805,7 @@ fn follow_gaps(scan: &mut Scan, recording: &Recording, poses: &mut [Option<Pose>
             };
             scan.aim(from.lens, &from.camera);
             let surface = scan.surface(&from.depth, from.size, from.lens, cores())?;
-            scan.go_on_from(from.id, &surface, from.color.as_deref(), pose, motion)?;
+            scan.go_on_from(from.id, &surface, from.color.as_deref(), &from.stickers, pose, motion)?;
             let mut missed = 0;
             while at < end {
                 if done % 8 == 0 && !progress("Following lost frames", (done as f64 / (2 * lost.max(1)) as f64).min(1.0)) {
@@ -815,21 +815,22 @@ fn follow_gaps(scan: &mut Scan, recording: &Recording, poses: &mut [Option<Pose>
                 if missed < MISSED {
                     let frame = recording.read(order[at])?;
                     scan.aim(frame.lens, &frame.camera);
-                    let step = scan.add(number(frame.id), &frame.depth, frame.color.as_deref())?;
+                    scan.saved = frame.stickers;
+                    let known = poses[order[at]];
+                    // What is a little off takes all that follow along with it.
+                    let sure = |step: &Step| match known {
+                        Some(known) => {
+                            let (shift, turn) = known.distance(&step.pose);
+                            shift <= 3.0 && turn <= 1.0
+                        }
+                        None => step.fit.is_some_and(|f| f.agree > 0.95 || f.hold > 0.04 || f.whole.is_some_and(|a| a > 0.7)),
+                    };
+                    let step = scan.add_if(number(frame.id), &frame.depth, frame.color.as_deref(), &sure)?;
                     if step.problem.is_none() {
                         missed = 0;
-                        // What is a little off takes all that follow along with it.
-                        let firmly = step.fit.is_some_and(|f| f.agree > 0.95 || f.hold > 0.04 || f.whole.is_some_and(|a| a > 0.7));
-                        match poses[order[at]] {
-                            Some(known) => {
-                                let (shift, turn) = known.distance(&step.pose);
-                                if shift > 3.0 || turn > 1.0 {
-                                    (poses[order[at]], missed) = (None, MISSED);
-                                }
-                            }
-                            None if firmly => poses[order[at]] = Some(step.pose),
-                            None => missed = MISSED,
-                        }
+                        poses[order[at]] = known.or(Some(step.pose));
+                    } else if step.problem == Some(UNSURE) {
+                        (poses[order[at]], missed) = (None, MISSED);
                     } else {
                         missed += 1;
                     }
@@ -1107,6 +1108,48 @@ mod tests {
         let off: Vec<(usize, f64, f64)> = (12..52).filter_map(|i| poses[i].map(|p| { let (mm, deg) = first.after(&truth[i]).distance(&p); (i, mm, deg) })).collect();
         println!("{} of 40 found, off by at most {:.2} mm", off.len(), off.iter().map(|o| o.1).fold(0.0, f64::max));
         assert!(off.len() >= 38 && off.iter().all(|o| o.1 < 1.5 && o.2 < 0.4), "{off:.2?}");
+        std::fs::remove_dir_all(&scans).unwrap();
+    }
+
+    /// Nothing but stickers on a bare table tells where its frames were taken, and no colour picture
+    /// shows them.
+    #[test]
+    fn follows_lost_frames_by_saved_stickers() {
+        let Some(mut scan) = start() else { return };
+        let scans = std::env::temp_dir().join(format!("einstar-saved-{}", std::process::id()));
+        let recorder = Recorder::create(&scans).unwrap();
+        let camera = crate::calibration::Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
+        let truth: Vec<Pose> = (0..40).map(|i| place(f64::from(i) * 2.0)).collect();
+        for (i, at) in truth.iter().enumerate() {
+            let pose = (!(10..30).contains(&i)).then_some(*at);
+            let depth = photograph(at, false, i as u32);
+            let surface = scan.surface(&depth, crate::depth::Live::SIZE, LENS, cores()).unwrap();
+            let picture = crate::scan::tests::picture_of(at, &crate::scan::tests::STICKERS);
+            let stickers = crate::stickers::find(&picture, crate::scan::PICTURE, &half_size(&camera), &surface, &scan.markers);
+            assert!(stickers.len() >= 3, "{} stickers seen from place {i}", stickers.len());
+            recorder.keep(Frame { id: i as u32, run: 0, pose, lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth, color: None, stickers }).unwrap();
+        }
+        let dir = recorder.dir.clone();
+        drop(recorder);
+        let recording = Recording::open(&dir).unwrap();
+        let mut notes = Notes::default();
+        let poses = recording.poses(&notes);
+        build(&mut scan, &recording, poses, &mut notes, 1.0, None, &mut |_, _| true).unwrap();
+        let mut poses = notes.poses.clone();
+        let first = poses[0].unwrap().after(&truth[0].inverse());
+        // What is not sure enough leaves nothing behind, no stickers either.
+        let (before, lost) = (recording.read(9).unwrap(), recording.read(10).unwrap());
+        let surface = scan.surface(&before.depth, before.size, before.lens, cores()).unwrap();
+        scan.go_on_from(before.id, &surface, None, &before.stickers, poses[9].unwrap(), Pose::default()).unwrap();
+        let held = (scan.frames, scan.board.count());
+        scan.saved = lost.stickers;
+        assert_eq!(scan.add_if(lost.id, &lost.depth, None, &|_| false).unwrap().problem, Some(UNSURE));
+        assert_eq!((scan.frames, scan.board.count()), held);
+        scan.look_away();
+        follow_gaps(&mut scan, &recording, &mut poses, &notes, &mut |_, _| true).unwrap();
+        let off: Vec<(usize, f64, f64)> = (10..30).filter_map(|i| poses[i].map(|p| { let (mm, deg) = first.after(&truth[i]).distance(&p); (i, mm, deg) })).collect();
+        println!("{} of 20 found, off by at most {:.2} mm", off.len(), off.iter().map(|o| o.1).fold(0.0, f64::max));
+        assert!(off.len() >= 18 && off.iter().all(|o| o.1 < 1.5 && o.2 < 0.4), "{off:.2?}");
         std::fs::remove_dir_all(&scans).unwrap();
     }
 

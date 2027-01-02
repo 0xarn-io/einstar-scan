@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::depth::Window;
 use crate::room::Meter;
 
 /// Marks pixels without a match on the card, where NaN is not reliable.
@@ -27,7 +28,7 @@ pub struct Settings<'a> {
     pub census_bits: u8,
     pub p1: u8,
     pub p2: u8,
-    pub stretches: &'a [f32],
+    pub windows: &'a [Window],
 }
 
 /// A graphics card ready for computing. Clones share it.
@@ -279,7 +280,7 @@ pub struct Gpu {
     size: (usize, usize),
     /// Groups of four candidates.
     words: usize,
-    stretches: Vec<f32>,
+    windows: Vec<Window>,
     params: wgpu::Buffer,
     images: wgpu::Buffer,
     disparity: wgpu::Buffer,
@@ -298,7 +299,7 @@ impl Gpu {
     pub fn new(card: &Card, settings: &Settings) -> Result<Self, String> {
         let (w, h) = settings.size;
         let words = settings.candidates.div_ceil(4);
-        let layers = settings.stretches.len() + 1;
+        let layers = settings.windows.len() + 1;
         let source = format!(
             "const W: u32 = {w}u;\nconst H: u32 = {h}u;\nconst WORDS: u32 = {words}u;\nconst LAYERS: u32 = {layers}u;\n\
              const CENSUS_BITS: u32 = {}u;\nconst P1: u32 = {}u;\nconst P2: u32 = {}u;\n{}",
@@ -321,7 +322,7 @@ impl Gpu {
         );
         let (bindings, [census, cost, path, right, pick, refine, again]) = card.kernels(
             source,
-            (&params, 32),
+            (&params, 48),
             &[&images, &census, &cost, &sums, &right, &disparity, &refined],
             1,
             ["census_transform", "matching_cost", "follow_path", "match_right", "pick", "refine", "refine_again"],
@@ -331,7 +332,7 @@ impl Gpu {
             card: card.clone(),
             size: settings.size,
             words,
-            stretches: settings.stretches.to_vec(),
+            windows: settings.windows.to_vec(),
             params,
             images,
             disparity,
@@ -354,17 +355,19 @@ impl Gpu {
         }
         let (w, h) = (self.size.0 as u32, self.size.1 as u32);
         let mut slots = Vec::new();
-        let mut slot = |layer: usize, stretch: f32, (dx, dy): (i32, i32), first: bool| {
+        let mut slot = |layer: usize, Window { stretch, lean }: Window, (dx, dy): (i32, i32), first: bool| {
             slots.extend([d_min, n as i32, layer as i32].iter().flat_map(|v| v.to_le_bytes()));
             slots.extend(stretch.to_le_bytes());
             slots.extend([dx, dy, i32::from(first), 0].iter().flat_map(|v| v.to_le_bytes()));
+            slots.extend(lean.to_le_bytes());
             slots.resize(slots.len().next_multiple_of(SLOT), 0);
         };
-        for (layer, stretch) in std::iter::once(1.0).chain(self.stretches.iter().copied()).enumerate() {
-            slot(layer, stretch, (0, 0), false);
+        let plain = Window { stretch: 1.0, lean: 0.0 };
+        for (layer, window) in std::iter::once(plain).chain(self.windows.iter().copied()).enumerate() {
+            slot(layer, window, (0, 0), false);
         }
         for (i, path) in PATHS.into_iter().enumerate() {
-            slot(0, 1.0, path, i == 0);
+            slot(0, plain, path, i == 0);
         }
         self.card.queue.write_buffer(&self.params, 0, &slots);
         self.card.queue.write_buffer(&self.images, 0, &bytes(left));
@@ -372,7 +375,7 @@ impl Gpu {
 
         let mut commands = self.card.device.create_command_encoder(&Default::default());
         let mut pass = commands.begin_compute_pass(&Default::default());
-        let layers = self.stretches.len() + 1;
+        let layers = self.windows.len() + 1;
         pass.set_pipeline(&self.census);
         for layer in 0..layers {
             pass.set_bind_group(0, &self.bindings, &[(layer * SLOT) as u32]);

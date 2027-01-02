@@ -18,6 +18,9 @@ Changed here: the `Cargo.toml` files of the three workspaces, which name fewer c
 and in `crates/panel-layout/src/geometry.rs`: panels that stand under each other are as high as their content, like
 one that stands alone, until their shares are set by hand.
 
+Adapted and not copied: `crates/einstar-app/src/gizmo.rs`, the handle that moves and turns a scan, from
+`crates/ui-egui/src/gizmo.rs`. The file says what differs.
+
 Left out on purpose: SolidCraft's name, logo, app icon, brand kit and icon artwork. Those are
 under its `LICENSE-BRAND` and may not be used. The icons in `crates/einstar-app` are our own.
 

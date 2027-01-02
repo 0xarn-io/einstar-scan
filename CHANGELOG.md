@@ -1,5 +1,82 @@
 # Changes
 
+## 0.6.18 (2 January 2027)
+
+- The tools that edit the mesh are in the tab Mesh, beside Make Mesh. The tab Edit is gone.
+- Each tool for the mesh has a small card of its own, with what to do, its settings and its button, and says that it works on
+  the mesh. Until now one long card had them all. What you set for a tool stays while the program runs.
+- A tool that changes the mesh does it when you press Apply in its card, no longer at the press of its button in the toolbar.
+  Delete, Erase and Fill, Undo and Redo work at once, as before, and so do the second press of Bridge and a press on the
+  mark of a problem, which repairs that one.
+- What is chosen, and what you can do with it, shows only while something is chosen.
+- Remove Loose Bits takes away all small pieces that float beside the object in one press, and says how many went. For agents:
+  `mesh.remove_loose`.
+- Push, Scale and Pieces have buttons. Smooth, Flatten and Push can be painted on.
+- In a narrow window the buttons you need most stay in the toolbar of the tab Mesh. The others are in the menu of their group.
+- Each button brings its own panel in sight, whatever was open before, and closes it only when that is the one you see.
+  Until now some buttons seemed to do nothing.
+- Cut Flat stays where you put it while you do something else.
+- When Put in Place finds no better place, it says so, and no longer that the scans lie as well as they can.
+- New Scan asks before it leaves a scan that could not be saved. Until now it was refused.
+- Keep Box needs one press, not two, to lay a new box after the scan was moved.
+- The File menu is short: what opens, saves and sends is in menus of its own, **Open**, **Save mesh as**, **Save points as**
+  and **Send to**. In the toolbar the picture of Save saves at once, and the word under it opens the same menus. All keys
+  are as they were, and the search says where a command is, such as File › Save mesh as › STL.
+- Move and Turn shows a handle on the scan: drag an arrow to move it along X, Y or Z, a square to move it in a plane, and a
+  ring to turn it. The numbers in the card go along, and beside the pointer it says how far. Hold Ctrl for whole mm and steps
+  of 15°; Esc puts it back. Each drag is one step for Undo.
+- What you type into Move and Turn is shown on the scan at once, and done with Apply.
+- Move and Turn and Axes have a card each. The zero point is with the axes.
+- The card names the last step, such as "Moved 12 mm along x".
+- In the question before a pack, Ask the Assistant has the agent you chose write what the part is and which sizes have to
+  fit. It gets a picture of the scan as you see it, its sizes and what you wrote. Its text comes after yours, for you to read
+  and change; nothing is packed by that. You can answer back in the Assistant panel and press Use It for the Pack there.
+- What you type in that question, and in Your own instructions for the Assistant, begins at the top of the field.
+- When something cannot be saved, the message has the way on beside it: Try Again, which asks anew for the place of a file,
+  Free Up Space, Open Folder, or Save Model. It stays for a minute instead of ten seconds.
+- Opening something else while a part of the scan cannot be written to the disk asks whether to leave the scan, and then
+  opens it. Until now it was refused, and you had to press New Scan first and open the other scan again. The question has
+  Save Model in it, too.
+- A mesh that the disk did not take when it was made is saved by itself once there is room, with the edits made since. Until
+  now it was lost when the scan was closed, without a question, and Save Project asked you to make it again, which gave up its
+  edits. Opened again, those edits are in the mesh and cannot be undone any more. Add Another Scan waits for it, too.
+- A pack for an agent and a GLB wait for the last frames of a scan. When the disk lacks some of them, they are made without
+  photos and say why; the last photos could be missing without a word. The report card says then that the frames cannot be
+  counted.
+- The page in the browser asks before it leaves a scan that the disk does not take. Until now it could only refuse.
+- When a file cannot be written, the window says why in plain words, such as that another program has it open.
+- While you scan, the model shows where another pass is needed. Orange was seen too little: too seldom, from too far away or
+  too flat. It goes away as you scan. Striped red is the inside of the surface, which you see where nothing was scanned
+  yet, such as the far side of a thing. Only the object is marked, not the table or the room. Missing, beside Find Gaps, and
+  Preferences turn it off.
+- While scanning, the program says when a side is seen too flat to measure ("Go lower", "Go round to it"), and the window shows
+  the hints that only the web page showed.
+- A mesh of the type Watertight is a full, smooth body also when only one side was scanned. Where nothing was scanned the
+  surface goes on the way the scan bends, so a bottle comes out round, where it was closed with large flat triangles. What
+  ends at the table stands flat there. The program says how much of it was not scanned, and that is red in the colours of how
+  well it was seen. It works for large things as well, which keep their detail where they were scanned.
+- Make Printable fills an open back the same way, where it made it hollow, and gives a flat foot also to what was scanned from
+  one side only.
+- For finding out why a scan has no depth somewhere, its infrared pictures can be kept: `EINSTAR_KEEP_INFRARED` names the
+  folder. `einstar-probe --missing-depth` then shows where depth is missing, and why. Both are described in the guide. Nothing
+  is kept unless you ask for it.
+- `EINSTAR_DEPTH_LEAN=1` compares the two infrared pictures also the way a surface looks that falls away upwards or downwards,
+  such as the side of a thing that is looked down on from steeply above. Off unless you ask for it, while it is being tried.
+- The outlines of the gaps, in the window and in a pack for an agent, lie where the gaps are. Until now they were somewhere else
+  as soon as the scan had been moved or turned.
+- The report card says what was measured and no more. A tick stands only where a number makes it good; a dash stands for a plain
+  fact. For a closed mesh it says how much of the surface is filled in, not scanned, and on which sides.
+- The photos in a pack for an agent are first those of what was scanned. Beside each that also shows places that were only filled in
+  lies a picture of where they are, and the pack says how large a share of the photo was scanned.
+- A pack for an agent says how to use it, and no longer judges the scan: what each file and number is, which numbers come from
+  fitted shapes and which from the mesh, and where there is no size to take. The points of what was filled in are in a file of
+  their own, so that a part is only checked against what was scanned.
+- With `EINSTAR_FOLLOW_GAPS=1`, which is still being tried and off otherwise, Refine also finds places again by the stickers
+  that were saved with a scan, and a frame it is not sure enough of no longer gets into the model.
+- In the black and white themes the line of a menu under the pointer no longer disappears: its words stay, with a frame around
+  them. The marks of what is chosen in a menu can be seen there too. Solarized Dark and SolidCraft 95 have
+  the frame as well, since the line has the colour of the menu there.
+
 ## 0.6.17 (2 January 2027)
 
 - Joining two scans by three marked places refuses places where the object would be in the new scan twice, as when it

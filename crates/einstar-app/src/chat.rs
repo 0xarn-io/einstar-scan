@@ -213,6 +213,8 @@ struct Item {
     /// It was never sent: everything was stopped before.
     dropped: bool,
     picture: bool,
+    /// It asks what the part is, for its pack.
+    pack: bool,
     /// Of a step: how many changes go when this one is taken back now; 0 if it cannot be.
     undo: u64,
     undone: bool,
@@ -251,6 +253,7 @@ impl Item {
             queued: v["queued"] == true,
             dropped: v["dropped"] == true,
             picture: v["picture"] == true,
+            pack: v["for"] == "pack",
             undo: v["undo"].as_u64().unwrap_or(0),
             undone: v["undone"] == true,
             made: v["made"].as_str().map(PathBuf::from),
@@ -411,6 +414,12 @@ pub struct Chat {
     stood: Option<M4>,
     /// The place in an answer that was pressed.
     pub go: Option<Place>,
+    /// The part is being described for its pack: its message is at this place or after it.
+    describing: Option<usize>,
+    /// What came of that: the text, or why there is none.
+    pub described: Option<Result<String, String>>,
+    /// An answer that is to go into the question before a pack.
+    pub to_pack: Option<String>,
     /// The file or folder that was asked to be shown.
     pub show: Option<PathBuf>,
     /// Whether the program can make a pack for an agent.
@@ -449,6 +458,31 @@ pub struct Chat {
     jump: bool,
     /// How full the conversation is, and how much the agent can keep in mind.
     used: Option<[u64; 2]>,
+}
+
+/// Whether the agent can say what a part is before it is packed.
+#[derive(Debug, PartialEq)]
+pub enum Help {
+    /// There is no assistant.
+    None,
+    /// Why not now.
+    No(String),
+    /// Who would, and whether that costs the person's own money.
+    Ready(String, bool),
+    Works,
+}
+
+/// An answer without the links to places, which mean nothing outside the panel.
+fn unlinked(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some((before, after)) = rest.split_once("](view:") {
+        let Some((start, (_, end))) = before.rfind('[').zip(after.split_once(')')) else { break };
+        out.push_str(&before[..start]);
+        out.push_str(&before[start + 1..]);
+        rest = end;
+    }
+    out.push_str(rest);
+    out.trim().to_string()
 }
 
 /// What the panel has the program do: true if it did.
@@ -491,6 +525,9 @@ impl Chat {
         let talk = v["talk"].as_u64();
         if self.talk != talk {
             (self.talk, self.clearing, self.earlier) = (talk, None, 0);
+            if self.describing.take().is_some() {
+                self.described = Some(Err("The conversation was ended".into()));
+            }
             self.items.clear();
             self.folds.clear();
             self.standing.clear();
@@ -547,6 +584,78 @@ impl Chat {
         }
         if let Some(count) = v["count"].as_u64() {
             self.items.truncate(count as usize);
+        }
+        if let Some(done) = self.describing.and_then(|from| self.description(from)) {
+            (self.describing, self.described) = (None, Some(done));
+        }
+    }
+
+    /// What came of the message that is at `from` or after it, once it is answered.
+    fn description(&self, from: usize) -> Option<Result<String, String>> {
+        let n = from + self.items.iter().skip(from).position(|i| i.pack)?;
+        if self.items[n].dropped {
+            return Some(Err("It was stopped".into()));
+        }
+        match self.state {
+            State::Auth | State::Ended | State::Failed => return Some(Err(self.why.clone().unwrap_or_else(|| "The agent could not answer".into()))),
+            State::Ready if !self.items[n].queued => {}
+            _ => return None,
+        }
+        let after = || self.items[n + 1..].iter().take_while(|i| i.kind != Kind::User);
+        if let Some(note) = after().find(|i| i.kind == Kind::Note && i.error) {
+            return Some(Err(note.text.clone()));
+        }
+        // What it said before it tried something was not the answer yet.
+        let tried = after().collect::<Vec<_>>().iter().rposition(|i| matches!(i.kind, Kind::Tool | Kind::Ask)).map_or(0, |k| k + 1);
+        let said: Vec<String> = after().skip(tried).filter(|i| i.kind == Kind::Agent).map(|i| unlinked(&i.text)).collect();
+        let said = said.join("\n\n");
+        Some(if said.is_empty() { Err("The agent said nothing".into()) } else { Ok(said) })
+    }
+
+    pub fn help(&self) -> Help {
+        let Some(a) = self.chosen().filter(|a| self.state != State::Off || Some(&a.id) == self.usual.as_ref()) else {
+            return match self {
+                Chat { there: false, .. } => Help::None,
+                Chat { looking: true, .. } => Help::No("Looking for agents…".into()),
+                _ => Help::No("Choose an agent in the Assistant panel first".into()),
+            };
+        };
+        match self.state {
+            _ if self.describing.is_some() => Help::Works,
+            State::Busy | State::Starting => Help::No("The Assistant is busy with something else".into()),
+            _ if self.state == State::Ready || self.settled() => Help::Ready(a.name.clone(), a.id == KEYED),
+            _ => Help::No(format!("{} is not ready: see to it in the Assistant panel first", a.name)),
+        }
+    }
+
+    /// Has the agents looked for, if that was not done yet.
+    pub fn look(&mut self, tell: Tell<'_>) {
+        if self.there && !std::mem::replace(&mut self.looked, true) {
+            tell("look", json!({}));
+        }
+    }
+
+    /// Asks the agent what this part is, as a message like any other. `typed` is what the person
+    /// wrote about it already.
+    pub fn describe(&mut self, typed: &str, tell: Tell<'_>) {
+        if !matches!(self.help(), Help::Ready(..)) {
+            return;
+        }
+        let text = if typed.is_empty() { "Describe this part for the pack.".to_string() } else { format!("Describe this part for the pack. I wrote about it:\n\n{typed}") };
+        let mut with = json!({ "text": text, "picture": self.model, "for": "pack" });
+        if self.model && self.view.is_object() {
+            with["view"] = self.view.clone();
+        }
+        self.described = None;
+        if tell("say", with) {
+            self.describing = Some(self.items.len());
+        }
+    }
+
+    /// Stops that; what was said stays in the panel.
+    pub fn leave_description(&mut self, tell: Tell<'_>) {
+        if self.describing.take().is_some() {
+            tell("stop", json!({}));
         }
     }
 
@@ -923,6 +1032,11 @@ impl Chat {
             }
         }
         let (mut answer, mut n, mut go) = (None, self.from(), None);
+        // The newest answer about what the part is can go to its pack, also after some back and forth.
+        let asked = self.items.iter().position(|i| i.pack).filter(|_| self.packs && self.state == State::Ready && self.describing.is_none());
+        // One that was stopped or failed has a note behind it.
+        let whole = |n: usize| self.items[n].kind == Kind::Agent && self.items[n].scan == self.scan && self.items.get(n + 1).is_none_or(|i| i.kind != Kind::Note);
+        let usable = asked.and_then(|k| (k..self.items.len()).rev().find(|n| whole(*n)));
         if n > 0 && ui_kit::button(ui, "Show earlier", Button::Small).clicked() {
             self.earlier += LATEST;
         }
@@ -949,6 +1063,9 @@ impl Chat {
                     let mut pressed = None;
                     ui.push_id(n, |ui| ui_kit::assistant_prose(ui, |ui| said(ui, &item.blocks, &mut pressed)));
                     go = pressed.map(|p| Place { scan: item.scan, ..p.moved(item.stood, self.stood) }).or(go);
+                    if usable == Some(n) && ui_kit::button(ui, "Use It for the Pack", Button::Small).backing_on_hover_text("Puts this text into the question before a pack. Nothing is packed yet").clicked() {
+                        self.to_pack = Some(unlinked(&item.text));
+                    }
                 }
                 Kind::Thought => {
                     let t = Tokens::get();
@@ -1265,7 +1382,7 @@ impl Chat {
         self.permissions(ui, tell);
         self.agent_cards(ui, tell);
         ui_kit::settings_section(ui, "instructions", "Your own instructions", |ui| {
-            let typing = ui_kit::text_area(ui, "Your own instructions", seen_id(ui, "assistant instructions"), &mut self.writing, 5, INSTRUCTIONS).has_focus();
+            let typing = crate::brief::lines(ui, "Your own instructions", seen_id(ui, "assistant instructions"), &mut self.writing, 5).has_focus();
             shorten(&mut self.writing, INSTRUCTIONS);
             ui_kit::settings_short_note(ui, "Told to the agent at the start of every conversation, such as the language to answer in.");
             if typing {
@@ -1531,7 +1648,7 @@ fn to_copy(ui: &mut Ui, command: &str) {
 }
 
 /// How a step goes. The ring that turns shows in every theme.
-fn status(ui: &mut Ui, state: AssistantToolState) {
+pub fn status(ui: &mut Ui, state: AssistantToolState) {
     let (t, turns) = (Tokens::get(), matches!(state, AssistantToolState::Running));
     let rect = ui_kit::assistant_tool_status(ui, state).rect;
     let color = readable(t.form_primary, t.panel, 2.5);
