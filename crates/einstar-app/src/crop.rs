@@ -5,7 +5,7 @@ use egui::Ui;
 use serde_json::{json, Value};
 use solidcraft_ui_kit::{self as ui_kit, Button, StatusTone};
 
-use crate::camera::V3;
+use crate::camera::{M4, V3};
 use crate::edit::pair;
 use crate::Host;
 
@@ -27,6 +27,8 @@ pub struct Crop {
     outside: u64,
     version: u64,
     why: Option<String>,
+    /// Where the scan stood when it was laid: it does not go along when the scan is moved.
+    pub stood: Option<M4>,
 }
 
 fn sides_of(v: &Value) -> Option<[[Option<f64>; 2]; 3]> {
@@ -36,14 +38,14 @@ fn sides_of(v: &Value) -> Option<[[Option<f64>; 2]; 3]> {
 
 impl Crop {
     /// Round what was seen best, as the program finds it.
-    pub fn begin(host: &dyn Host, below: bool) -> Result<Self, String> {
+    pub fn begin(host: &dyn Host, below: bool, stood: Option<M4>) -> Result<Self, String> {
         let told = host.ask("model.box", &json!({}))?;
         let mut sides = sides_of(&told["box"]).ok_or("There is no model to lay a box round")?;
         if below {
             sides = [[None; 2], [None; 2], [sides[2][0], None]];
         }
         let turn = if below { 0.0 } else { told["box"]["turn_deg"].as_f64().unwrap_or(0.0) };
-        Ok(Crop { sides, turn, below, counted: None, points: 0, outside: 0, version: 0, why: None })
+        Ok(Crop { sides, turn, below, counted: None, points: 0, outside: 0, version: 0, why: None, stood })
     }
 
     fn body(&self) -> Value {
@@ -178,7 +180,7 @@ mod tests {
     #[test]
     fn a_box_is_turned_about_its_middle_and_keeps_its_size() {
         let sides = [[Some(90.0), Some(110.0)], [Some(-5.0), Some(5.0)], [Some(0.0), Some(8.0)]];
-        let mut c = Crop { sides, turn: 0.0, below: false, counted: None, points: 0, outside: 0, version: 0, why: None };
+        let mut c = Crop { sides, turn: 0.0, below: false, counted: None, points: 0, outside: 0, version: 0, why: None, stood: None };
         c.turn_to(90.0);
         let faces = c.faces([[0.0; 3]; 2]);
         // Its first side goes along y now, and its middle is where it was.

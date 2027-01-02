@@ -8,7 +8,7 @@ use rayon::prelude::*;
 
 use crate::calibration::{mul, Vec3};
 use crate::planes::{cross, normalize};
-use crate::thing::{coarse, cube, Spot, Thing, FINE, FLOOR};
+use crate::thing::{coarse, cube, through, Spot, Thing, FINE, FLOOR};
 use crate::track::{dot, solve, Pose};
 
 /// Cubes along the longest side of an object.
@@ -101,22 +101,8 @@ impl Room {
         let clear = 1.5 * side + 1.0;
         let mut cells: Vec<Cell> = (0..count.iter().product()).into_par_iter().map(|i| {
             let p = centre(i);
-            let (mut through, mut there) = (0, 0);
-            for v in &thing.views {
-                let q = v.into.apply(p);
-                let [f, cx, cy] = v.lens;
-                let (x, y) = (q[0] / q[2] * f + cx, q[1] / q[2] * f + cy);
-                if q[2] < 50.0 || x < 0.0 || y < 0.0 || x >= v.size.0 as f64 || y >= v.size.1 as f64 {
-                    continue;
-                }
-                let z = f64::from(v.depth[y as usize * v.size.0 + x as usize]);
-                if z > 0.0 {
-                    through += usize::from(z > q[2] + clear);
-                    there += usize::from((z - q[2]).abs() <= clear);
-                }
-            }
             let sunk = thing.table.is_some_and(|t| t.apply(p)[2] < -clear - FLOOR);
-            if sunk || through > 1 && through > 2 * there { Cell::Empty } else { Cell::Unknown }
+            if sunk || through(&thing.views, p, clear) { Cell::Empty } else { Cell::Unknown }
         }).collect();
         // The closest spot of every cube near the surface.
         let mut close: HashMap<usize, (f64, u32)> = HashMap::new();
@@ -582,11 +568,6 @@ impl<'a> Pair<'a> {
         let mut fits: Vec<Fit> = picked.par_iter().map(|f| compare(a, b, &settle(a, b, f.pose, &GATES, 2), 1)).collect();
         fits.sort_by(|a, b| b.score().total_cmp(&a.score()));
         self.closely(self.different(fits, 60), a.side.max(b.side) / 2.0)
-    }
-
-    /// Whether the object itself is elsewhere when all around it lies like this.
-    pub fn moved(&self, pose: &Pose) -> bool {
-        moved(&self.rooms[0], &self.rooms[1], pose)
     }
 
     /// How they lie together just there, without moving anything.

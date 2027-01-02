@@ -3,6 +3,7 @@
 
 mod add;
 mod body;
+mod brief;
 mod calibrate;
 mod camera;
 mod chat;

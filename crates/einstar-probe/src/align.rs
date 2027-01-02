@@ -11,9 +11,9 @@ use crate::frames::{Notes, Recording};
 use crate::planes::normalize;
 use crate::refine::{Progress, STOPPED};
 use crate::same;
-use crate::shape::{Fit, Pair};
+use crate::shape::{Fit, Pair, Skin};
 use crate::stickers::{distance, frame, Board, Sticker, PATTERN, SURE};
-use crate::thing::{Split, Thing};
+use crate::thing::{Split, Spot, Thing, FINE};
 use crate::track::{dot, solve_rigid, Pose};
 
 /// Markers that lie right may still have surfaces that disagree by this much.
@@ -22,6 +22,12 @@ const AGAINST: f64 = 0.15;
 const SOME: f64 = 0.01;
 /// The surfaces may move what the markers say by this much, in mm.
 const SETTLE: f64 = 3.0;
+/// An object was moved if this much of it is where the other scan saw nothing, and that is more
+/// than `RATHER` of what can be compared. At edges some always is.
+const MOVED: f64 = 0.15;
+const RATHER: f64 = 0.35;
+/// With less of it than this in view of the other scan there is no telling.
+const SEEN: f64 = 0.05;
 /// Two ways that end this close to each other, in mm, are the same.
 const SAME: f64 = 1.0;
 
@@ -75,6 +81,8 @@ struct Found {
 
 /// What is compared of two scans: all they show, and the object in each alone.
 struct Pairs<'a> {
+    scans: [&'a Scan; 2],
+    skins: [Skin; 2],
     whole: Pair<'a>,
     object: Option<Pair<'a>>,
 }
@@ -82,7 +90,42 @@ struct Pairs<'a> {
 impl<'a> Pairs<'a> {
     fn new(one: &'a Scan, other: &'a Scan) -> Self {
         let object = one.thing(true).zip(other.thing(true)).map(|(a, b)| Pair::new(a, b));
-        Pairs { whole: Pair::new(&one.whole.thing, &other.whole.thing), object }
+        let skins = [one, other].map(|s| Skin::of(&s.whole.thing.spots, None, 2.0 * FINE, 0));
+        Pairs { scans: [one, other], skins, whole: Pair::new(&one.whole.thing, &other.whole.thing), object }
+    }
+
+    /// How much of an object at `pose` is where one of the scans has the same surface, and how
+    /// much where it saw that there is nothing.
+    fn sees(&self, scan: usize, object: &Thing, pose: &Pose) -> [f64; 2] {
+        /// More only take longer.
+        const SAMPLES: usize = 1500;
+        let (skin, thing) = (&self.skins[scan], &self.scans[scan].whole.thing);
+        let some: Vec<_> = object.spots.iter().step_by(object.spots.len().div_ceil(SAMPLES).max(1)).collect();
+        let share = |is: &dyn Fn(&Spot) -> bool| some.iter().filter(|s| is(s)).count() as f64 / some.len().max(1) as f64;
+        let on = |s: &Spot| skin.meets(pose.apply(s.at), mul(&pose.r, s.facing)).is_some_and(|m| m.0.abs() < 2.0 * FINE);
+        [share(&on), share(&|s| thing.nothing(pose.apply(s.at)))]
+    }
+
+    /// Whether the object itself is elsewhere when all around it lies like this, if that can be
+    /// told. It is compared with all the other scan shows: that may take something else for its object.
+    fn moved(&self, pose: &Pose) -> Option<bool> {
+        let [one, other] = self.scans;
+        let (a, b) = one.thing(true).zip(other.thing(true))?;
+        let both = [self.sees(0, b, pose), self.sees(1, a, &pose.inverse())];
+        let told = both.iter().any(|[on, empty]| on + empty > SEEN);
+        told.then(|| both.iter().any(|[on, empty]| *empty > MOVED && *empty > RATHER * (on + empty)))
+    }
+
+    /// Whether the markers all around tell the place of the object, too. Where neither scan saw
+    /// the spot the object has in the other one, it may still fit on itself elsewhere.
+    fn stayed(&self, pose: &Pose) -> bool {
+        let elsewhere = |pair: &Pair| pair.places().first().is_some_and(|f| f.doubt().is_none() && f.tight > 0.5);
+        self.moved(pose).map_or_else(|| !self.object.as_ref().is_some_and(elsewhere), |moved| !moved)
+    }
+
+    /// Nothing but the object stands on the table in both.
+    fn alone(&self) -> bool {
+        self.scans.iter().all(|s| s.thing(true).zip(s.above.as_ref()).is_some_and(|(o, a)| o.spots.len() == a.spots.len()))
     }
 }
 
@@ -102,7 +145,24 @@ pub fn place(first: &Path, second: &Path, told: Option<&(Place, [Pose; 2])>, pro
             let points: Vec<(Vec3, Vec3)> = points.iter().map(|p| (a.apply(p.0), b.apply(p.1))).collect();
             told_to(&pairs, by_points(&points)?, 6.0, true)?
         }
-        _ => closer(&pairs, search(&one, &other, &pairs, place, progress)?),
+        _ => {
+            let mut kept = None;
+            let found = search(&one, &other, &pairs, place, &mut kept, progress).map(|f| closer(&pairs, f));
+            match (found, kept) {
+                // Its own markers tell the place of an object, and with nothing around it, it is what was scanned.
+                (Ok(f), Some(_)) if f.ways.doubt.is_none() && (f.ways.how != "shape" || pairs.alone()) => f,
+                (found, Some((fit, by))) if found.as_ref().err().is_none_or(|e| e != STOPPED) => {
+                    // No more are shown than eight.
+                    let mut fits = found.map(|f| f.ways.fits).unwrap_or_default();
+                    fits.truncate(7);
+                    let why = either(fits.len(), by);
+                    fits.push(fit);
+                    let ways = Ways { fits, how: "shape", doubt: None };
+                    return ask(&one.whole, &other.whole, [first, second], &ways, why, progress).map(|a| Laid::Unsure(Box::new(a)));
+                }
+                (found, _) => found?,
+            }
+        }
     };
     if let Some(doubt) = found.ways.doubt {
         let (one, other) = (one.side(found.object), other.side(found.object));
@@ -118,6 +178,19 @@ pub fn laid(first: &Path, second: &Path, pose: Pose, progress: Progress) -> Resu
     let (one, other) = (Scan::open(first, false, progress)?, Scan::open(second, false, progress)?);
     let found = told_to(&Pairs::new(&one, &other), pose, 2.0, true)?;
     Ok((one.side(found.object), other.side(found.object), found.ways))
+}
+
+/// What to choose between when markers all around have the object elsewhere than it is: so many
+/// ways that lay it on itself, and then the one `by` the markers.
+fn either(ways: usize, by: &str) -> String {
+    let twice = format!("the {by} lie on each other and the object is there twice, right for parts of something bigger");
+    let itself = match ways {
+        0 => return format!("The object was moved among the {by} in between. Here {twice}. For one object look by the surfaces or mark places by hand"),
+        1 => "Way 1".into(),
+        2 => "Ways 1 and 2".into(),
+        n => format!("Ways 1 to {n}"),
+    };
+    format!("The object was moved among the {by} in between. {itself}: the object lies on itself, right for one object. Way {}: {twice}", ways + 1)
 }
 
 /// Tags count for more than stickers, and those for more than surfaces.
@@ -155,18 +228,28 @@ fn say(found: &Found, fit: &Fit) -> String {
 
 /// What becomes of a place someone told, which is right to about `off` mm. A place they
 /// showed by hand counts also where the surfaces say nothing.
-fn told_to(Pairs { whole, object }: &Pairs, pose: Pose, off: f64, by_hand: bool) -> Result<Found, String> {
+fn told_to(pairs: &Pairs, pose: Pose, off: f64, by_hand: bool) -> Result<Found, String> {
+    let Pairs { whole, object, .. } = pairs;
+    let moved = |f: &Fit| pairs.moved(&f.pose) == Some(true);
     let settled = |pair: &Pair| pair.at(pose, off).filter(|f| f.tight > SOME && f.against < 0.3 && f.pose.distance(&pose).1 < 20.0 && pair.between(&f.pose, &pose) < 4.0 * off);
     // Where nothing was moved all of it counts, and the object only where it was.
-    let all = settled(whole).filter(|f| object.as_ref().is_none_or(|o| !o.moved(&f.pose)));
-    if let Some(fit) = all.filter(|f| f.tight > 5.0 * SOME && f.hold > 0.0005) {
+    let any = settled(whole);
+    let all = any.filter(|f| !moved(f));
+    let near = if by_hand { 4.0 * off } else { off };
+    let own = object.as_ref().and_then(settled).filter(|f| !moved(f) && whole.between(&f.pose, &pose) < near);
+    // What is around an object that lies well may have been moved.
+    if let Some(fit) = all.filter(|f| f.tight > 5.0 * SOME && f.hold > 0.0005 && (f.against < AGAINST || own.is_none())) {
         return Ok(Found { ways: Ways { fits: vec![fit], how: "chosen", doubt: None }, object: false, tags: 0, stickers: 0 });
     }
-    let fits = [object.as_ref().and_then(settled).map(|f| (f, true)), all.map(|f| (f, false))];
+    let fits = [own.map(|f| (f, true)), all.map(|f| (f, false))];
     let best = fits.into_iter().flatten().max_by(|a, b| a.0.score().total_cmp(&b.0.score()));
+    // Someone may want all around it to lie together, though the object was moved.
+    let best = best.or(any.filter(|f| whole.between(&f.pose, &pose) < near).map(|f| (f, false)));
+    let there = whole.there(pose);
+    let twice = there.tight > 5.0 * SOME && there.against < 0.3 && moved(&there);
     let (fit, object) = match best {
         Some(best) => best,
-        None if by_hand => (whole.there(pose), false),
+        None if by_hand || twice => (there, false),
         None => return Err("The two scans do not lie on each other there".into()),
     };
     Ok(Found { ways: Ways { fits: vec![fit], how: "chosen", doubt: None }, object, tags: 0, stickers: 0 })
@@ -180,8 +263,11 @@ fn closer(pairs: &Pairs, found: Found) -> Found {
     }
     let mut ends: Vec<Found> = Vec::new();
     for fit in &found.ways.fits {
-        let end = told_to(pairs, fit.pose, 2.0, false).unwrap_or(Found { ways: Ways { fits: vec![*fit], ..found.ways }, ..found });
-        let same = |e: &Found| pairs.whole.between(&e.ways.fits[0].pose, &end.ways.fits[0].pose) < SAME;
+        let end = told_to(pairs, fit.pose, 2.0, false).ok().filter(|e| e.object || e.ways.fits[0].against < AGAINST);
+        let end = end.unwrap_or(Found { ways: Ways { fits: vec![*fit], ..found.ways }, ..found });
+        // Nor is it one of its own when the object slides from there to where it lies better.
+        let slid = pairs.object.as_ref().and_then(|o| o.at(fit.pose, 2.0)).map(|f| f.pose);
+        let same = |e: &Found| [Some(end.ways.fits[0].pose), slid].iter().flatten().any(|p| pairs.whole.between(&e.ways.fits[0].pose, p) < SAME);
         if !ends.iter().any(same) {
             ends.push(end);
         }
@@ -191,11 +277,13 @@ fn closer(pairs: &Pairs, found: Found) -> Found {
     Found { ways: Ways { fits: ends.iter().map(|e| e.ways.fits[0]).collect(), how: "shape", doubt }, object, ..found }
 }
 
-/// The surest way there is, or only the one that was asked for.
-fn search(one: &Scan, other: &Scan, Pairs { whole, object: objects }: &Pairs, only: &Place, progress: Progress) -> Result<Found, String> {
+/// The surest way there is, or only the one that was asked for. `kept` is where the markers all
+/// around lie together and which those are, when the object does not lie on itself there.
+fn search(one: &Scan, other: &Scan, pairs: &Pairs, only: &Place, kept: &mut Option<(Fit, &'static str)>, progress: Progress) -> Result<Found, String> {
+    let Pairs { whole, object: objects, .. } = pairs;
     let wanted = |p: &Place| matches!(only, Place::Found) || std::mem::discriminant(only) == std::mem::discriminant(p);
     // All around an object can lie as before while the object itself was turned over.
-    let stayed = |pose: &Pose| objects.as_ref().is_none_or(|pair| !pair.moved(pose));
+    let stayed = |pose: &Pose| pairs.moved(pose) != Some(true);
     let scopes: Vec<(bool, &Pair, [Vec<Sticker>; 2])> = std::iter::once((false, whole)).chain(objects.as_ref().map(|o| (true, o)))
         .map(|(object, pair)| (object, pair, [one.markers(object), other.markers(object)])).collect();
     // What the markers say, exactly as the surfaces then have it where they tell.
@@ -203,7 +291,12 @@ fn search(one: &Scan, other: &Scan, Pairs { whole, object: objects }: &Pairs, on
         let there = pair.there(pose);
         let fit = pair.at(pose, 2.0).filter(|f| f.tight > SOME && f.hold > 0.0005 && f.against < AGAINST && pair.between(&f.pose, &pose) < SETTLE);
         let fit = fit.or((enough && there.against < AGAINST).then_some(there))?;
-        (object || stayed(&fit.pose)).then_some(fit)
+        (object || pairs.stayed(&fit.pose)).then_some(fit)
+    };
+    // Certain markers all around that only the object does not go with. Moved, it speaks against them.
+    let around = |object: bool, pair: &Pair, pose: Pose| -> Option<Fit> {
+        let close = pair.at(pose, 2.0).filter(|f| f.tight > SOME && f.hold > 0.0005 && f.against < 2.0 * AGAINST && pair.between(&f.pose, &pose) < SETTLE);
+        Some(close.unwrap_or_else(|| pair.there(pose))).filter(|f| !object && f.against < 2.0 * AGAINST && !pairs.stayed(&f.pose))
     };
     let (mut tags, mut stickers) = (0, 0);
     // One tag for each: all around and on the object.
@@ -222,6 +315,7 @@ fn search(one: &Scan, other: &Scan, Pairs { whole, object: objects }: &Pairs, on
         match settled(*object, pair, pose, together > 2) {
             Some(fit) if together > 1 => return Ok(Found { ways: Ways { fits: vec![fit], how: "tags", doubt: None }, object: *object, tags: together, stickers: 0 }),
             Some(fit) => _ = guess.get_or_insert((Ways { fits: vec![fit], how: "tags", doubt: Some("Only one numbered tag is on both. See whether it is right") }, *object)),
+            None if together > 2 && kept.is_none() => *kept = around(*object, pair, pose).map(|f| (f, "tags")),
             None => {}
         }
     }
@@ -239,7 +333,12 @@ fn search(one: &Scan, other: &Scan, Pairs { whole, object: objects }: &Pairs, on
         if !wanted(&Place::Stickers) {
             continue;
         }
-        let Some(fit) = settled(*object, pair, pose, sure && together > SURE) else { continue };
+        let Some(fit) = settled(*object, pair, pose, sure && together > SURE) else {
+            if sure && together > SURE && kept.is_none() {
+                *kept = around(*object, pair, pose).map(|f| (f, "stickers"));
+            }
+            continue;
+        };
         if sure {
             return Ok(Found { ways: Ways { fits: vec![fit], how: "stickers", doubt: None }, object: *object, tags, stickers: together });
         }
@@ -254,8 +353,7 @@ fn search(one: &Scan, other: &Scan, Pairs { whole, object: objects }: &Pairs, on
     }
     // What stands on a table tells more than the table, which fits in many places about as well.
     let above = one.above.as_ref().zip(other.above.as_ref());
-    let alone = one.thing(true).zip(other.thing(true)).zip(above).is_some_and(|((a, b), (p, q))| a.spots.len() == p.spots.len() && b.spots.len() == q.spots.len());
-    if let Some((a, b)) = above.filter(|_| !alone) {
+    if let Some((a, b)) = above.filter(|_| !pairs.alone()) {
         if let Some(fit) = unmoved(&Pair::new(a, b), whole).filter(|f| stayed(&f.pose)) {
             return Ok(Found { ways: Ways { fits: vec![fit], how: "shape", doubt: None }, object: false, tags, stickers });
         }
@@ -441,13 +539,50 @@ mod tests {
             let [one, other] = dirs.each_ref().map(|d| Scan::open(d, false, &mut |_, _| true).unwrap());
             // Where the table, and tags on it, would have it.
             let around = one.whole.level().inverse().after(&other.whole.level());
-            let pair = Pair::new(one.thing(true).unwrap(), other.thing(true).unwrap());
-            assert!(pair.moved(&around), "{shape}");
+            let pairs = Pairs::new(&one, &other);
+            println!("{shape}: {:.2?}", pairs.sees(0, other.thing(true).unwrap(), &around));
+            assert!(pairs.moved(&around) == Some(true), "{shape}");
             if shape == "brick" {
                 // It fits both ways round, and only someone who saw it turned can tell.
                 let found = place(&dirs[0], &dirs[1], None, &mut |_, _| true).unwrap();
                 assert!(matches!(found, Laid::Unsure(ref a) if a.ways.len() > 1));
             }
+        }
+        std::fs::remove_dir_all(&scans).unwrap();
+    }
+
+    /// The tags cannot tell whether the object or the sheet counts.
+    #[test]
+    fn an_object_moved_on_a_sheet_of_tags_is_asked_about() {
+        let scans = std::env::temp_dir().join(format!("einstar-align-sheet-{}", std::process::id()));
+        for beside in [true, false] {
+            let ([a, b], [by_thing, by_sheet]) = crate::both::tests::sheet(&scans.join(beside.to_string()), beside);
+            let [one, other] = [&a, &b].map(|d| Scan::open(d, true, &mut |_, _| true).unwrap());
+            let pairs = Pairs::new(&one, &other);
+            assert!(pairs.moved(&by_sheet) == Some(true) && pairs.moved(&by_thing) == Some(false));
+            let at: Vec<Vec3> = other.object.as_ref().unwrap().spots.iter().step_by(100).map(|s| s.at).collect();
+            let far = by_sheet.inverse().after(&by_thing);
+            println!("{} tags, moved by {:.0} mm", Board::of(&other.markers(false)).within(&Board::of(&one.markers(false))).unwrap().1, off(&far, &Pose::default(), &at));
+            let tell = |told: Option<&(Place, [Pose; 2])>| place(&a, &b, told, &mut |_, _| true).unwrap();
+            if !beside {
+                // Nothing else stands there, so the object is what was scanned.
+                let placed = sure(tell(None));
+                println!("{} {:.2} mm off", placed.say, off(&placed.pose, &by_thing, &at));
+                assert!(placed.how == "shape" && off(&placed.pose, &by_thing, &at) < 0.5);
+                continue;
+            }
+            let Laid::Unsure(asked) = tell(None) else { panic!("it was not asked") };
+            println!("{}", asked.why);
+            assert!(asked.why.contains("Way 1:") && asked.why.contains("Way 2: the tags") && asked.ways.len() == 2 && asked.models.len() == 4);
+            // Each can be chosen, and stays what it was.
+            for (way, right) in asked.ways.iter().zip([&by_thing, &by_sheet]) {
+                let placed = sure(tell(Some(&(Place::At(way.0), asked.levels))));
+                println!("{} {:.2} mm off", placed.say, off(&placed.pose, right, &at));
+                assert!(placed.how == "chosen" && off(&placed.pose, right, &at) < 0.5);
+            }
+            // By the tags alone there is only theirs.
+            let Laid::Unsure(asked) = tell(Some(&(Place::Tags, [Pose::default(); 2]))) else { panic!("it was not asked") };
+            assert!(asked.ways.len() == 1 && asked.why.contains("Here the tags"));
         }
         std::fs::remove_dir_all(&scans).unwrap();
     }

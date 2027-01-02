@@ -383,6 +383,9 @@ pub struct State {
     pub quit: bool,
     /// White light and colour camera, switched together.
     pub color: bool,
+    /// Whether the infrared floodlight is on, by the last order the scanner confirmed. None when
+    /// one failed: it may be on then.
+    pub floodlight: Option<bool>,
     pub phase: &'static str,
     /// Why the last session ended, when it was not the Stop button, and other news.
     pub message: Option<String>,
@@ -581,6 +584,7 @@ impl Shared {
             wanted: false,
             quit: false,
             color: true,
+            floodlight: Some(false),
             phase: "off",
             message: None,
             exposure: 0,
@@ -815,6 +819,8 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
     let board = shared.lock().desk.guiding();
     if board {
         auto = AutoExposure::new(capture::BOARD_EXPOSURE);
+        // That is the floodlight, too, and it is not confirmed yet.
+        shared.update(|s| s.floodlight = None);
     }
     if let Err(e) = if board { capture::start_board(link) } else { capture::start(link, auto.exposure, color) } {
         return Some(format!("The scanner did not start: {e}"));
@@ -822,6 +828,7 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
     shared.update(|s| {
         s.phase = "on";
         s.exposure = auto.exposure;
+        s.floodlight = Some(board);
     });
     let session = shared.lock().session;
     let mut reason = Some("The scanner stopped sending images.".to_string());
@@ -894,7 +901,9 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
         // stays while the scanner lies still: a change of light could look like picking it up.
         let light = floodlight && images_came && find && !white;
         if lit != light {
-            match capture::set_floodlight(link, light) {
+            let result = capture::set_floodlight(link, light);
+            shared.update(|s| s.floodlight = result.is_ok().then_some(light));
+            match result {
                 Ok(()) => lit = light,
                 // It was tried three times. The end of a session turns everything off and checks that.
                 Err(e) if !light => {
@@ -1181,6 +1190,7 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
     let card = live.as_ref().map_or_else(Card::open, |l| l.card.clone());
     {
         let mut state = shared.lock();
+        state.floodlight = lights_off.then_some(false);
         state.scanner = source.ready() && (live.is_some() || source.makes_depth());
         state.engine = live.as_ref().map(|l| l.engine.clone()).unwrap_or_default();
         state.joining.unavailable = card.as_ref().err().cloned();
@@ -1214,7 +1224,7 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
             (errors, lights_off) = source.rest();
             tried = Instant::now();
             if lights_off {
-                shared.update(|s| (s.phase, s.message) = ("off", None));
+                shared.update(|s| (s.phase, s.message, s.floodlight) = ("off", None, Some(false)));
             }
         }
         {
@@ -1258,6 +1268,7 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
             s.pictures.clear();
             s.pause();
             s.phase = if lights_off { "off" } else { "unknown" };
+            s.floodlight = lights_off.then_some(false);
             s.message = match errors.first() {
                 Some(e) => Some(format!("Could not confirm that everything is off: {e}")),
                 None => reason.or(s.message.take()),

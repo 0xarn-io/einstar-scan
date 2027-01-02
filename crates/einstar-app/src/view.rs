@@ -142,6 +142,8 @@ pub struct View {
     pub slice: Option<Slice>,
     /// The box that is being laid round what is to stay.
     pub crop: Option<Crop>,
+    /// The box is worked on. Else it waits, unseen, until what is done in between is over.
+    pub boxing: bool,
     /// Which way the wheel zooms, 1 or −1.
     pub wheel: f64,
     rect: Rect,
@@ -197,6 +199,7 @@ impl View {
             flat: false,
             slice: None,
             crop: None,
+            boxing: false,
             wheel: 1.0,
             rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
             free: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
@@ -930,7 +933,7 @@ impl View {
                 self.dirty = true;
             }
         }
-        if pressed(Key::Escape) && self.crop.take().is_some() {
+        if pressed(Key::Escape) && self.boxing && self.crop.take().is_some() {
             self.dirty = true;
         }
         if pressed(Key::Escape) && self.tool.is_some_and(|t| t != Tool::Match && !t.chooses()) {
@@ -981,7 +984,7 @@ impl View {
             let marking = self.joining && self.model.is_some();
             scene.alone = self.tinted || !self.joining;
             scene.cut = self.open().unwrap_or(WHOLE);
-            scene.crop = self.crop.as_ref().map_or(crop::NOTHING, Crop::numbers);
+            scene.crop = self.crop.as_ref().filter(|_| self.boxing).map_or(crop::NOTHING, Crop::numbers);
             let live = if self.joining { self.place.filter(|_| self.following) } else { Some(UPRIGHT) };
             scene.draw(&Look {
                 camera: &self.camera,

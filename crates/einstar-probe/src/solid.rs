@@ -14,6 +14,7 @@ use crate::finish::{length, minus, rims};
 use crate::make::curve;
 use crate::mesh::root;
 use crate::planes::cross;
+use crate::slim::slim;
 use crate::track::dot;
 
 /// Groups of triangles further away than so many times their size are taken as a whole.
@@ -27,6 +28,8 @@ const EVEN: f64 = 4.0;
 /// New corners keep this share of an edge of the lattice away from its ends, so that no triangle
 /// is so thin that rounding could turn it over.
 const CLEAR: f64 = 0.06;
+/// Edges shorter than this share of a step are pulled together in the end.
+const SHORT: f64 = 0.4;
 /// So many places are looked at before anyone is told.
 const SOME: usize = 1 << 16;
 
@@ -405,26 +408,28 @@ fn skirts(points: &mut Vec<Vec3>, triangles: &[[u32; 3]], step: f64, foot: f64) 
 }
 
 /// Makes a solid of these triangles, with corners about `step` apart. With `foot` it stands on
-/// a flat face at this height, and what is missing between it and there is made up.
-pub fn solid(points: &[Vec3], triangles: &[[u32; 3]], step: f64, foot: Option<f64>, go: &mut dyn FnMut(f64) -> bool) -> Result<Option<Solid>, String> {
+/// a flat face at this height, and what is missing between it and there is made up. Only the
+/// largest body stays, without hollows; with `all`, every one and every hollow that has at least
+/// this share of its surface.
+pub fn solid(points: &[Vec3], triangles: &[[u32; 3]], step: f64, foot: Option<f64>, all: Option<f64>, go: &mut dyn FnMut(f64) -> bool) -> Result<Option<Solid>, String> {
     let (mut points, mut triangles) = (points.to_vec(), triangles.to_vec());
     if let Some(foot) = foot {
         let walls = skirts(&mut points, &triangles, step, foot);
         triangles.extend(walls);
     }
     let body = Body::new(&points, &triangles);
-    let all = body.groups[1];
-    if all.low[0] > all.high[0] {
+    let room = body.groups[1];
+    if room.low[0] > room.high[0] {
         return Err("there is nothing of the mesh to make a solid of".into());
     }
     // The foot lies a quarter of a step above one layer and below the next, so that each corner
     // in it has its place in the middle of an edge.
-    let low = foot.map_or(all.low[2], |f| f.min(all.low[2]));
+    let low = foot.map_or(room.low[2], |f| f.min(room.low[2]));
     // Sideways it lies a little beside everything, or a straight wall could go right through its
     // places, and those are then neither inside nor outside.
-    let from = [all.low[0] - 0.37 * step, all.low[1] - 0.41 * step, foot.map_or(low - 0.39 * step, |f| f - 0.25 * step)];
+    let from = [room.low[0] - 0.37 * step, room.low[1] - 0.41 * step, foot.map_or(low - 0.39 * step, |f| f - 0.25 * step)];
     let grid = Lattice { from, step };
-    if (0..3).any(|k| (all.high[k] - all.low[k]) / step > (ZERO / 2) as f64) {
+    if (0..3).any(|k| (room.high[k] - room.low[k]) / step > (ZERO / 2) as f64) {
         return Err("the mesh is too large for so much detail".into());
     }
     // Over 0 inside. What is missing at the foot is closed by the same mesh upside down below it.
@@ -564,11 +569,14 @@ pub fn solid(points: &[Vec3], triangles: &[[u32; 3]], step: f64, foot: Option<f6
     if !go(0.9) {
         return Ok(None);
     }
-    Ok(Some(largest(made, triangles)?))
+    let mut out = largest(made, triangles, all)?;
+    // What lies in the foot stays in it.
+    (out.points, out.triangles) = slim(out.points, out.triangles, SHORT * step, |p| foot.is_some_and(|f| (p[2] - f).abs() < 1e-9 * step.max(1.0)));
+    Ok(Some(out))
 }
 
-/// Only the largest body, without hollows.
-fn largest(points: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Result<Solid, String> {
+/// The largest body, and with `all` what else there is of some size.
+fn largest(points: Vec<Vec3>, triangles: Vec<[u32; 3]>, all: Option<f64>) -> Result<Solid, String> {
     let mut parent: Vec<u32> = (0..points.len() as u32).collect();
     for t in &triangles {
         let a = root(&mut parent, t[0]);
@@ -578,20 +586,22 @@ fn largest(points: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Result<Solid, String>
         }
     }
     let piece: Vec<u32> = (0..points.len() as u32).map(|c| root(&mut parent, c)).collect();
-    let mut volumes: HashMap<u32, f64> = HashMap::new();
+    let (mut volumes, mut areas): (HashMap<u32, f64>, HashMap<u32, f64>) = Default::default();
     for t in &triangles {
         // From a corner of the mesh, as far away ones would cost digits.
         let [a, b, c] = t.map(|c| minus(points[c as usize], points[0]));
         *volumes.entry(piece[t[0] as usize]).or_default() += dot(a, cross(b, c)) / 6.0;
+        *areas.entry(piece[t[0] as usize]).or_default() += length(cross(minus(b, a), minus(c, a))) / 2.0;
     }
     let Some((&main, _)) = volumes.iter().max_by(|a, b| a.1.total_cmp(b.1)).filter(|v| *v.1 > 0.0) else {
         return Err("this mesh encloses nothing: it is a surface seen from one side only".into());
     };
-    let list = |sign: f64| { let mut all: Vec<f64> = volumes.iter().filter(|v| *v.0 != main).map(|v| v.1 * sign).filter(|v| *v > 0.0).collect(); all.sort_by(|a, b| b.total_cmp(a)); all };
+    let stays = |p: u32| p == main || all.is_some_and(|share| areas[&p] >= share * areas[&main]);
+    let list = |sign: f64| { let mut all: Vec<f64> = volumes.iter().filter(|v| !stays(*v.0)).map(|v| v.1 * sign).filter(|v| *v > 0.0).collect(); all.sort_by(|a, b| b.total_cmp(a)); all };
     let (others, hollows) = (list(1.0), list(-1.0));
     let mut number = vec![u32::MAX; points.len()];
     let mut out = Solid { points: Vec::new(), triangles: Vec::new(), others, hollows };
-    for t in triangles.iter().filter(|t| piece[t[0] as usize] == main) {
+    for t in triangles.iter().filter(|t| stays(piece[t[0] as usize])) {
         out.triangles.push(t.map(|c| {
             let n = &mut number[c as usize];
             if *n == u32::MAX {
@@ -671,7 +681,7 @@ pub mod tests {
     fn a_ball_with_a_hole_and_a_cut_foot_is_made_whole() {
         // Open at the bottom, as on a table, and with a hole in its side that reaches down to there.
         let (points, all) = ball(20.0, |p| p[2] > -14.0 && !(p[0] > 14.0 && p[2] < 2.0));
-        let s = solid(&points, &all, 1.0, Some(-15.0), &mut |_| true).unwrap().unwrap();
+        let s = solid(&points, &all, 1.0, Some(-15.0), None, &mut |_| true).unwrap().unwrap();
         assert!(whole(&s.triangles) && s.others.is_empty() && s.hollows.is_empty());
         let low = s.points.iter().filter(|p| p[2] == -15.0).count();
         assert!(low > 300 && s.points.iter().all(|p| p[2] >= -15.0), "{low}");
@@ -682,7 +692,7 @@ pub mod tests {
         // Away from the holes it lies where the ball was.
         let off = s.points.iter().filter(|p| p[2] > 5.0).map(|p| (length(*p) - 20.0).abs()).fold(0.0, f64::max);
         assert!(off < 0.12, "{off}");
-        assert!(solid(&points, &all, 1.0, None, &mut |share| share < 0.3).unwrap().is_none(), "it can be stopped");
+        assert!(solid(&points, &all, 1.0, None, None, &mut |share| share < 0.3).unwrap().is_none(), "it can be stopped");
     }
 
     #[test]
@@ -694,7 +704,7 @@ pub mod tests {
             points.extend(more.iter().map(|p| std::array::from_fn::<f64, 3, _>(|k| p[k] + at[k])));
             all.extend(its.iter().map(|t| { let t = t.map(|c| c + from); if turned { [t[0], t[2], t[1]] } else { t } }));
         }
-        let s = solid(&points, &all, 1.0, None, &mut |_| true).unwrap().unwrap();
+        let s = solid(&points, &all, 1.0, None, None, &mut |_| true).unwrap().unwrap();
         assert!(whole(&s.triangles) && s.others.len() == 1 && s.hollows.len() == 1);
         assert!((volume(&s.points, &s.triangles) / (4.0 / 3.0 * PI * 8000.0) - 1.0).abs() < 0.01);
         assert!((s.hollows[0] / (4.0 / 3.0 * PI * 512.0) - 1.0).abs() < 0.03);
@@ -704,7 +714,7 @@ pub mod tests {
     fn a_sheet_alone_is_no_body_but_stands_on_a_foot() {
         let points: Vec<Vec3> = (0..=40).flat_map(|y| (0..=40).map(move |x| [f64::from(x), f64::from(y), 10.0])).collect();
         let sheet: Vec<[u32; 3]> = (0..40).flat_map(|y| (0..40).map(move |x| y * 41 + x)).flat_map(|c| [[c, c + 1, c + 42], [c, c + 42, c + 41]]).collect();
-        let s = solid(&points, &sheet, 1.0, Some(0.0), &mut |_| true).unwrap().unwrap();
+        let s = solid(&points, &sheet, 1.0, Some(0.0), None, &mut |_| true).unwrap().unwrap();
         let v = volume(&s.points, &s.triangles);
         assert!(whole(&s.triangles) && (v / 16_000.0 - 1.0).abs() < 0.04, "{v}");
     }

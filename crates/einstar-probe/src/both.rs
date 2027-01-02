@@ -572,6 +572,49 @@ pub mod tests {
         (dirs, (spaces[0].after(&spaces[1].inverse()), spaces[1]))
     }
 
+    /// Two scans of a thing on a sheet of numbered tags, and moved far along it in between. There
+    /// may be something `beside` it that stays. With them where the second one lies on the first
+    /// by the thing, and by the sheet.
+    pub fn sheet(folder: &Path, beside: bool) -> ([PathBuf; 2], [Pose; 2]) {
+        const SIDE: f64 = 24.0;
+        let camera = Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
+        let tags: Vec<(usize, [f64; 2])> = (0..12).map(|k| (3 + k, [[-90.0f64, -30.0, 30.0, 90.0][k % 4], [-85.0, 0.0, 85.0][k / 4]])).filter(|t| t.1[1] != 0.0 || t.1[0].abs() < 50.0).collect();
+        // Smaller than life, so that there is room to move it.
+        const SMALL: f64 = 0.55;
+        let lies = [Pose { t: [-62.0, -30.0 * SMALL, 42.0], ..Pose::default() }, Pose { r: rotation([0.0, 0.6, 0.0]), t: [62.0, -30.0 * SMALL, -42.0] }];
+        let spaces = spaces();
+        let dirs = [0, 1].map(|k: usize| {
+            let back = lies[k].inverse();
+            let stands = |p: Vec3| {
+                let own = SMALL * thing(back.apply(p).map(|v| v / SMALL));
+                if beside { own.min(block(p, [70.0, -12.0, 45.0], [9.0, 12.0, 14.0])) } else { own }
+            };
+            let make = |i: usize| {
+                let at = place(i as f64 * 15.0);
+                let depth = look(&at, 100.0, (k * 100 + i) as u32, |p| (-p[1]).min(stands(p)));
+                let color = crate::refine::spread(PICTURE.1, |row| {
+                    (0..PICTURE.0).flat_map(|col| {
+                        let way = mul(&at.r, [(col as f64 - 319.75) / 500.0, (row as f64 - 255.75) / 500.0, 1.0]);
+                        let far = -at.t[1] / way[1];
+                        let on = |far: f64| -> Vec3 { std::array::from_fn(|i| at.t[i] + far * way[i]) };
+                        let [x, _, z] = on(far);
+                        let white = tags.iter().find_map(|(id, [u, v])| paint(code(*id), [(x - u) / SIDE + 0.5, (v - z) / SIDE + 0.5]));
+                        // What stands there hides the sheet.
+                        let hidden = || (0..60).try_fold(0.5 * far, |f, _| { let d = stands(on(f)); if d < 0.3 { Err(()) } else if f > far { Ok(f) } else { Ok(f + d.min(20.0)) } }).is_err();
+                        let light = match white { Some(w) if way[1] > 0.0 && !hidden() => if w { 170 } else { 18 }, _ => 90 };
+                        [light; 3]
+                    }).collect::<Vec<u8>>()
+                }).concat();
+                Ok(Some(Frame { id: i as u32, run: 0, pose: Some(spaces[k].after(&at)), lens: LENS, camera: camera.clone(), size: Live::SIZE, depth, color: Some(color), stickers: Vec::new() }))
+            };
+            let up = Pose { r: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], t: [0.0; 3] };
+            let notes = Notes { spacing: Some(1.0), level: Some((up.after(&spaces[k].inverse()), true)), markers: Some(Ticked::all()), ..Notes::default() };
+            frames::write(folder, ["first", "second"][k], 24, make, |_| Ok(notes), &mut |_| true).unwrap()
+        });
+        let between = |on: Pose| spaces[0].after(&on).after(&spaces[1].inverse());
+        (dirs, [between(lies[0].after(&lies[1].inverse())), between(Pose::default())])
+    }
+
     /// Scans of something long that stays as it is, one next to the other, each this far along
     /// from the one before, and the space each of them is in.
     pub fn row(folder: &Path, shape: Shape, count: usize, along: f64) -> (Vec<PathBuf>, Vec<Pose>) {

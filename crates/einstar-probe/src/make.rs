@@ -25,6 +25,7 @@ use crate::scan::Scan;
 use crate::smooth::{self, Smooth};
 use crate::stickers::Sticker;
 use crate::tidy;
+use crate::tight;
 use crate::track::Pose;
 use crate::volume::{cube_id, Corner, Volume, GRID, PARTS};
 
@@ -398,18 +399,20 @@ fn shaped(mut mesh: Mesh, spacing: f64, how: &Make, go: &mut (dyn FnMut(f64) -> 
     }
     let mut shape = shape_of(mesh, spacing);
     if closing {
-        let (whole, pieces, share) = closed::closed(shape, &mut |share| go(0.3 + 0.1 * share))?;
+        let (whole, pieces, share, closed_so) = tight::tight(shape, spacing, &mut |share| go(0.3 + 0.4 * share))?;
         shape = whole;
         singled(&mut shape.points, step);
         told.extend(left_out(pieces, share));
+        told.extend(closed_so);
     }
-    go(0.4)?;
+    let from = if closing { 0.7 } else { 0.4 };
+    go(from)?;
     if let Some(fewer) = fewer {
         if !closing {
             // Where the surface touches itself, nothing could be taken away.
             shape = closed::untangled(shape, 0.0);
         }
-        shape = fewer::fewer(shape, fewer, step, &mut |share| go(0.4 + 0.6 * share))?;
+        shape = fewer::fewer(shape, fewer, step, &mut |share| go(from + (1.0 - from) * share))?;
         if how.triangles.is_some_and(|n| shape.triangles.len() > n + n / 20) {
             told.push(format!("The shape could not be kept with so few triangles. This mesh has {}.", shape.triangles.len()));
         }
@@ -701,6 +704,9 @@ mod tests {
                 let one: Vec<u32> = mesh.corners.iter().map(|c| { let n = same.len() as u32; *same.entry(crate::volume::steps(c)).or_insert(n) }).collect();
                 let joined: Vec<[u32; 3]> = mesh.triangles.iter().map(|t| t.map(|i| one[i as usize])).filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).collect();
                 println!("  {how} {} {:?}", made.json(true, true)["apart_mm"], made.told);
+                if let Ok(check) = crate::edit::Work::new(&made, None).unwrap().check_print(&crate::dfm::Limits::of(&json!(null)), &mut |_| true) {
+                    println!("    {}", check["list"].as_array().unwrap().iter().map(|l| l["say"].as_str().unwrap()).collect::<Vec<_>>().join("; "));
+                }
                 println!("    {} corners, {} triangles, {} mm, {:.1} s, flaws {} as numbered, {} by place, {} corners in a shared place", mesh.corners.len(), mesh.triangles.len(), made.model.spacing, made.seconds, fewer::flaws(&mesh.triangles), fewer::flaws(&joined), mesh.corners.len() as u32 - same.len() as u32 - count);
                 if let Ok(out) = std::env::var("PICTURES") {
                     // All of it, and its middle from close by.

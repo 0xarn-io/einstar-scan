@@ -42,6 +42,8 @@ pub fn state_json(s: &State) -> Value {
         "phase": s.phase,
         "workspace": s.workspace().name(),
         "color": s.color,
+        // As the scanner confirmed it; null when that failed, and it may be on.
+        "floodlight": s.floodlight,
         "message": s.message,
         "ir_exposure_us": s.exposure,
         "brightness": s.brightness,

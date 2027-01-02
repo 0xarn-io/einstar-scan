@@ -129,6 +129,23 @@ pub struct Want {
     pub detail: Option<f64>,
 }
 
+/// How far corners of a new surface of this area are apart.
+pub fn usual_step(area: f64, spacing: f64) -> f64 {
+    (STEP * spacing).max((area * EACH / MOST).sqrt())
+}
+
+/// What new corners get from the nearest ones there were, and how far away the old surface is.
+/// Those `step` or further from it are made up: seen 0 times, which nothing scanned is.
+pub fn looks(points: &[Vec3], triangles: &[[u32; 3]], new: &[Vec3], step: f64, look: impl Fn(u32) -> [f32; 4] + Sync) -> Vec<([f32; 4], f64)> {
+    let tree = Tree::new(points, triangles);
+    new.par_iter().map(|&p| {
+        let Some((far, _, t)) = tree.closest(p, f64::MAX.sqrt(), |_| true) else { return ([128.0, 128.0, 128.0, 0.0], f64::MAX) };
+        let c = triangles[t as usize].into_iter().min_by(|a, b| length(minus(points[*a as usize], p)).total_cmp(&length(minus(points[*b as usize], p)))).unwrap_or_default();
+        let [r, g, b, seen] = look(c);
+        ([r, g, b, if far < step { seen.max(1.0) } else { 0.0 }], far)
+    }).collect()
+}
+
 fn round(v: f64, by: f64) -> f64 {
     (v * by).round() / by
 }
@@ -145,7 +162,8 @@ impl Work {
         let own = |p: &[Vec3; 3]| length(cross(minus(p[1], p[0]), minus(p[2], p[0]))) / 2.0;
         if want.covered {
             let long = |n: &u32| { let p = w.points(*n); (0..3).any(|k| length(minus(p[k], p[(k + 1) % 3])) > COVER * w.spacing) };
-            let left: Vec<u32> = slots.par_iter().copied().filter(|n| !long(n)).collect();
+            let made_up = |n: &u32| w.triangles[*n as usize].iter().all(|&c| w.corners[c as usize][3] & 0xff == 0);
+            let left: Vec<u32> = slots.par_iter().copied().filter(|n| !long(n) && !made_up(n)).collect();
             // Otherwise it was made like that, and there is nothing else.
             if left.len() * 2 > slots.len() {
                 slots = left;
@@ -203,21 +221,14 @@ impl Work {
 
         // Finer than the mesh there is nothing to see, and corners have their places in steps of
         // its spacing: the smallest triangles would be no larger than those, and the surface rough.
-        let step = want.detail.unwrap_or(STEP * w.spacing).max(FINEST * w.spacing).max((area * EACH / MOST).sqrt());
-        let Some(made) = solid(&lifted, &triangles, step, foot, &mut |share| go(0.02 + 0.75 * share))? else { return Err(STOPPED.into()) };
+        let step = want.detail.map_or(0.0, |d| d.max(FINEST * w.spacing)).max(usual_step(area, if want.detail.is_some() { 0.0 } else { w.spacing }));
+        let Some(made) = solid(&lifted, &triangles, step, foot, None, &mut |share| go(0.02 + 0.75 * share))? else { return Err(STOPPED.into()) };
         if !go(0.8) {
             return Err(STOPPED.into());
         }
 
         // Colours from the nearest place there was.
-        let tree = Tree::new(&lifted, &triangles);
-        let looks: Vec<([f32; 4], f64)> = made.points.par_iter().map(|&p| {
-            let Some((far, _, t)) = tree.closest(p, f64::MAX.sqrt(), |_| true) else { return ([128.0, 128.0, 128.0, 1.0], f64::MAX) };
-            let c = triangles[t as usize].into_iter().min_by(|a, b| length(minus(lifted[*a as usize], p)).total_cmp(&length(minus(lifted[*b as usize], p)))).unwrap_or_default();
-            let c = w.corners[c as usize];
-            let seen = if far < step { c[3] & 0xff } else { 1 };
-            ([c[2] & 0xff, c[2] >> 8 & 0xff, c[2] >> 16 & 0xff, seen].map(|v| v as f32), far)
-        }).collect();
+        let looks = looks(&lifted, &triangles, &made.points, step, |c| { let c = w.corners[c as usize]; [c[2] & 0xff, c[2] >> 8 & 0xff, c[2] >> 16 & 0xff, c[3] & 0xff].map(|v| v as f32) });
         if !go(0.88) {
             return Err(STOPPED.into());
         }
@@ -607,6 +618,10 @@ mod tests {
             let p = w.points(n);
             let way = cross(minus(p[1], p[0]), minus(p[2], p[0]));
             let out = minus(std::array::from_fn(|k| (p[0][k] + p[1][k] + p[2][k]) / 3.0), [100.0; 3]);
+            // The cover of the hole is flat, and that is right.
+            if out[0] > 17.0 {
+                continue;
+            }
             all += length(way);
             if dot(way, out) < 15f64.to_radians().cos() * length(way) * length(out) {
                 off += length(way);
@@ -616,18 +631,43 @@ mod tests {
     }
 
     #[test]
+    fn what_was_seen_only_once_is_not_made_up() {
+        let mut mesh = Mesh::default();
+        ball(&mut mesh, [60.0; 3], 20.0, 60);
+        let p = mesh.positions(0.5);
+        mesh.corners.iter_mut().zip(&p).filter(|(_, p)| p[2] > 62.0).for_each(|(c, _)| c[3] = c[3] & !0xff | 1);
+        let mut w = work(mesh, None);
+        let told = w.make_printable(Want { foot: Foot::Open, covered: true, ..USUAL }, &mut |_| true).unwrap();
+        assert!(told["open_mm"] == 0.0 && told["made_up_share"] == 0.0, "{told}");
+    }
+
+    #[test]
+    fn a_watertight_one_gets_its_foot_too() {
+        let mut mesh = Mesh::default();
+        ball(&mut mesh, [100.0; 3], 20.0, 40);
+        let p = mesh.positions(0.5);
+        mesh.triangles.retain(|t| t.iter().all(|&c| p[c as usize][2] > 86.0));
+        let (shape, _, _, told) = crate::tight::tight(crate::make::shape_of(mesh, 0.5), 0.5, &mut |_| Ok(())).unwrap();
+        assert_eq!(told, None);
+        let mut w = work(crate::make::mesh_of(shape, 0.5), None);
+        let done = w.make_printable(Want { covered: true, ..USUAL }, &mut |_| true).unwrap();
+        let v = w.check_print(&Limits::of(&Value::Null), &mut |_| true).unwrap();
+        // 28 mm wide where it was cut.
+        assert!(!done["foot"].is_null() && ok(&v, "foot") == true && v["foot_mm2"].as_f64().unwrap() > 500.0, "{done} {v}");
+    }
+
+    #[test]
     fn asking_for_more_than_there_is_does_not_make_it_rough() {
         let mut w = open_ball(|p| p[0] < 118.0);
         let spacing = w.spacing;
         let done = w.make_printable(Want { detail: Some(0.1), ..USUAL }, &mut |_| true).unwrap();
         assert!((done["detail_mm"].as_f64().unwrap() - FINEST * spacing).abs() < 0.001, "{done}");
-        // A part of it is flat, where the hole was.
         let fine = rough(&w);
         w.go_to(0).unwrap();
         w.make_printable(USUAL, &mut |_| true).unwrap();
         let usual = rough(&w);
         println!("rough: {fine:.4} at the finest, {usual:.4} as usual");
-        assert!(fine < usual + 0.01, "{fine} and {usual}");
+        assert!(fine < 0.01 && usual < 0.01, "{fine} and {usual}");
     }
 
     #[test]

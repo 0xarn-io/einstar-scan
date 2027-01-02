@@ -74,6 +74,11 @@ pub struct Finish {
     kind: usize,
     /// The scan the ticks are for.
     of: Option<(u64, String)>,
+    /// Edits of its mesh could not be read when the ticks were set, which the list says.
+    unread: bool,
+    /// The mesh had edits, read or not, when the ticks were set: then making it anew is not ticked
+    /// until someone ticks it beside the words that the edits go.
+    edited: bool,
     run: Option<Run>,
 }
 
@@ -111,6 +116,7 @@ fn about(step: Step, s: &Status) -> String {
         Step::Table if !s.scan.table => "No table was found under this scan.".into(),
         Step::Table => "Leaves out the flat surface the object stands on.".into(),
         Step::Pieces => format!("What lies apart and is smaller than {SMALL} mm. Undo Cut brings it back."),
+        Step::Mesh if s.scan.unread.is_some() => "Your edits of the mesh could not be read. Opening the scan again may help. Making the mesh again loses them.".into(),
         Step::Mesh => match s.scan.edit.as_ref().map_or(0, |e| e.done) {
             0 => "One clean surface of all that was scanned.".into(),
             n => format!("You edited the mesh there is. Making it again loses {n} step{}.", if n == 1 { "" } else { "s" }),
@@ -278,14 +284,24 @@ impl Finish {
         if !self.runs() && !ended && self.of.as_ref().map(|o| &o.1) != of.as_ref().map(|o| &o.1) {
             (self.of, self.run) = (of, None);
             self.tick(status);
+        } else if self.run.is_none() && (self.unread != status.scan.unread.is_some() || self.edited != Self::edited(status)) {
+            // Edits made since the card was last looked at: the ticks of before would give them up.
+            self.tick(status);
         }
         ended
+    }
+
+    /// Whether the mesh of this scan has edits, also ones that could not be read.
+    fn edited(s: &Status) -> bool {
+        s.scan.unread.is_some() || s.scan.edit.as_ref().is_some_and(|e| e.done > 0)
     }
 
     /// What is safe and makes sense for this scan.
     fn tick(&mut self, s: &Status) {
         // Whatever changes the scan makes the mesh old, and the edits of it with it.
-        let edited = s.scan.edit.as_ref().is_some_and(|e| e.done > 0);
+        self.unread = s.scan.unread.is_some();
+        let edited = Self::edited(s);
+        self.edited = edited;
         for (k, (step, ..)) in STEPS.iter().enumerate() {
             self.ticks[k] = possible(*step, s)
                 && match step {
@@ -309,8 +325,10 @@ impl Finish {
         let steps = self.chosen(status);
         let Some((name, _)) = status.scan.saved.clone().filter(|_| !steps.is_empty() && !self.runs()) else { return };
         let mut settings = make.clone();
-        // Edits that could not be read are not given up here: the engine refuses then, and Make Mesh asks.
-        if status.scan.unread.is_none() && status.scan.edit.as_ref().is_some_and(|e| e.done > 0) {
+        // Making the mesh is not ticked then until someone does so, beside the words that the edits go.
+        // Only when the ticks were set knowing of the edits: otherwise the engine refuses, which loses nothing.
+        let told = self.edited && if status.scan.unread.is_some() { self.unread } else { status.scan.edit.as_ref().is_some_and(|e| e.done > 0) };
+        if told {
             settings.insert("lose_edits".into(), Value::Bool(true));
         }
         let (out, news) = channel();
@@ -374,7 +392,7 @@ impl Finish {
                 self.ticks[k] = on;
             }
             ui.indent(name, |ui| {
-                let careful = step == Step::Mesh && status.scan.edit.as_ref().is_some_and(|e| e.done > 0);
+                let careful = step == Step::Mesh && (status.scan.unread.is_some() || status.scan.edit.as_ref().is_some_and(|e| e.done > 0));
                 themes::status_line(ui, &about(step, status), if careful { StatusTone::Warning } else { StatusTone::Dim });
                 if step == Step::Mesh && on && let Some(mut kind) = make::kind(make).or(Some(3)) {
                     if ui_kit::segmented(ui, &mut kind, &["Open", "Cleaned", "Watertight"], Segments::default()) && kind < 3 {
@@ -554,5 +572,22 @@ pub mod tests {
         // The mesh there is no longer fits after that, so there is nothing to check.
         f.ticks[2] = true;
         assert_eq!(f.chosen(&edited), [Step::Pieces]);
+    }
+
+    #[test]
+    fn edits_that_cannot_be_read_go_only_when_someone_ticks_it() {
+        let mut f = Finish::default();
+        let mut v = state("two", false);
+        f.follow(&Status::read(&v));
+        // It can be known a moment after the scan is there.
+        v["scan"]["unread"] = json!("Its edits are damaged");
+        let unread = Status::read(&v);
+        f.follow(&unread);
+        assert!(!f.chosen(&unread).contains(&Step::Mesh) && !f.chosen(&unread).contains(&Step::Refine));
+        assert!(about(Step::Mesh, &unread).contains("could not be read"));
+        // A tick stays as it is.
+        f.ticks[3] = true;
+        f.follow(&unread);
+        assert!(f.chosen(&unread).contains(&Step::Mesh));
     }
 }

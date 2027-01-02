@@ -498,7 +498,7 @@ impl Window {
                 Err(why) => (why, now + 10.0, true),
             });
         }
-        let held = self.asking.is_some() || self.tree.asks() || self.packs.asks() || self.prefs.open() || self.about || self.versions.is_some() || self.search.asks();
+        let held = self.asking.is_some() || self.tree.asks() || self.packs.asks() || self.brief.asks() || self.prefs.open() || self.about || self.versions.is_some() || self.search.asks();
         if held {
             self.search.open = false;
         } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {

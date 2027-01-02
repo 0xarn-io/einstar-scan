@@ -14,7 +14,7 @@ use crate::planes::cross;
 pub const NONE: u32 = u32::MAX;
 /// Pieces with less surface than this share of the largest are left out: nothing would hold
 /// them in a print.
-const LOOSE: f64 = 0.02;
+pub const LOOSE: f64 = 0.02;
 /// How far corners that only touched are pulled apart for printing, as a share of the way to
 /// those around.
 const APART: f64 = 0.2;
@@ -198,18 +198,25 @@ pub fn sums(shape: &Shape, piece: &[u32], of: impl Fn([Vec3; 3]) -> f64) -> Hash
     sums
 }
 
-/// A watertight mesh of this one. Small loose pieces are left out; also returns how many of
-/// those were more than crumbs, and the share of the surface all of them had. `go` can stop it.
+/// Leaves out small loose pieces. Returns how many of those were more than crumbs, and the share
+/// of the surface all of them had.
+pub fn without_loose(shape: &mut Shape) -> (usize, f64) {
+    let piece = pieces(shape);
+    let area = sums(shape, &piece, |[a, b, c]| length(cross(minus(b, a), minus(c, a))) / 2.0);
+    let largest = area.values().copied().fold(0.0, f64::max);
+    shape.triangles.retain(|t| area[&piece[t[0] as usize]] >= LOOSE * largest);
+    let out = || area.values().filter(|a| **a < LOOSE * largest);
+    (out().filter(|a| **a > WORTH).count(), out().sum::<f64>() / area.values().sum::<f64>().max(1e-12))
+}
+
+/// A watertight mesh of this one, with a flat cover on every hole. Small loose pieces are left
+/// out, as `without_loose` tells. `go` can stop it.
 pub fn closed(shape: Shape, go: &mut dyn FnMut(f64) -> Result<(), String>) -> Result<(Shape, usize, f64), String> {
     go(0.0)?;
     let mut shape = untangled(shape, APART);
     go(0.5)?;
+    let (pieces_out, left_out) = without_loose(&mut shape);
     let piece = pieces(&shape);
-    let area = sums(&shape, &piece, |[a, b, c]| length(cross(minus(b, a), minus(c, a))) / 2.0);
-    let largest = area.values().copied().fold(0.0, f64::max);
-    shape.triangles.retain(|t| area[&piece[t[0] as usize]] >= LOOSE * largest);
-    let pieces_out = area.values().filter(|a| **a < LOOSE * largest && **a > WORTH).count();
-    let left_out = area.values().filter(|a| **a < LOOSE * largest).sum::<f64>() / area.values().sum::<f64>().max(1e-12);
 
     go(0.7)?;
     let mates = mates(&shape.points, &shape.triangles);

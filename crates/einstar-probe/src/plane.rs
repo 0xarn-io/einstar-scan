@@ -152,7 +152,7 @@ const ON: f64 = 0.15;
 const OFF: f64 = 0.1;
 /// Closer than this they are moved in any case: a corner has no place in between.
 const STEP: f64 = 1.0 / PARTS as f64;
-const ITSELF: &str = "the cut goes through a place where the mesh runs into itself. Repair that first, or cut without closing";
+const ITSELF: &str = "the cut goes through a place where the mesh runs into itself. Repair that first, or press Make Printable";
 
 /// What is at the cut afterwards.
 enum End {
@@ -329,7 +329,7 @@ impl Trial<'_> {
             *ways.entry(e.1).or_default() -= 1;
         }
         if matches!(end, End::Flat(_)) && ways.values().any(|n| *n != 0) {
-            return Err("the mesh has a hole where it would be cut, so it cannot be closed there. Fill that first, or cut without closing".into());
+            return Err("the mesh has a hole where it would be cut, so it cannot be closed there. Fill that first, or press Make Printable".into());
         }
         let first = self.w.corners.len() as u32;
         self.out(&cut.gone);

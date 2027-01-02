@@ -49,6 +49,25 @@ pub struct View {
     pub depth: Vec<f32>,
 }
 
+/// Whether what these frames saw lies behind a place, by more than `clear` mm.
+pub fn through(views: &[View], p: Vec3, clear: f64) -> bool {
+    let (mut through, mut there) = (0, 0);
+    for v in views {
+        let q = v.into.apply(p);
+        let [f, cx, cy] = v.lens;
+        let (x, y) = (q[0] / q[2] * f + cx, q[1] / q[2] * f + cy);
+        if q[2] < 50.0 || x < 0.0 || y < 0.0 || x >= v.size.0 as f64 || y >= v.size.1 as f64 {
+            continue;
+        }
+        let z = f64::from(v.depth[y as usize * v.size.0 + x as usize]);
+        if z > 0.0 {
+            through += usize::from(z > q[2] + clear);
+            there += usize::from((z - q[2]).abs() <= clear);
+        }
+    }
+    through > 1 && through > 2 * there
+}
+
 pub struct Thing {
     /// Its surface, in the space of the scan's places.
     pub spots: Vec<Spot>,
@@ -173,6 +192,13 @@ impl Thing {
     pub fn holds(&self, at: Vec3) -> bool {
         let (cuts, level) = &self.cuts;
         self.near.contains(&cube(at, 2.0 * FINE)) && self.table.is_none_or(|t| t.apply(at)[2] > FLOOR) && !cuts.iter().any(|c| c.hides(level.apply(at)))
+    }
+
+    /// Whether it was seen that there is nothing at a place.
+    pub fn nothing(&self, at: Vec3) -> bool {
+        /// A little in front of a surface can be noise.
+        const CLEAR: f64 = 3.0;
+        !self.near.contains(&cube(at, 2.0 * FINE)) && through(&self.views, at, CLEAR)
     }
 
     /// How far apart its `dots` are, in mm.

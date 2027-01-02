@@ -811,7 +811,14 @@ pub fn cut_flat(env: &Env, p: &Value) -> Answer {
     let p = p.clone();
     work(env, move |w| {
         let [from, way] = plane(w, &p)?;
-        w.cut_flat(from, way, p["close"] != false).map(|()| Value::Null).map_err(said)
+        w.cut_flat(from, way, p["close"] != false).map(|()| Value::Null).map_err(|e| {
+            let close = e.contains("Make Printable");
+            let mut no = said(e);
+            if close {
+                no.hint = "Or cut it with close: false, which leaves it open there".into();
+            }
+            no
+        })
     })
 }
 

@@ -1,5 +1,31 @@
 # Changes
 
+## 0.6.16 (2 January 2027)
+
+- Finish no longer gives up edits of the mesh that were made after its card was last open: making the mesh anew is
+  unticked then, until you tick it beside the words that the edits go.
+- In the tab DFM the question before saving, and what Check and Make Printable say, are no longer left under the card of
+  Cut Flat.
+- A mesh of the type Watertight goes smoothly across what was not scanned, where it often ran through itself until now.
+  Where only one side was scanned, or the thing is so large that detail would be lost, it is closed as before, and the
+  program says so.
+- What Make Printable makes is as smooth to look at as the scan, and has fewer triangles. Until now it had small pits.
+- The box of Keep Box, and the height of Cut Below, stay as you set them while you do something else: use another tool, look
+  at the mesh, refine, or open Finish. They come back after it, or when you press their button again. Until now they were
+  gone without a word. Only when the scan itself was moved the box is taken away, and the window says so.
+- The round handles of the box and of Look Inside no longer jump when they are pressed while the window draws slowly.
+- After Put in Place and Fit All Together, the message that all fits well no longer has the red dot of something that
+  went wrong.
+- Pack for an Agent asks what the part is for and which sizes have to fit something else, before it is made. The agent reads
+  that first. It can be left empty, and stays there for the next pack of the same scan.
+- Put in Place notices when an object was moved among its numbered tags or stickers between two scans, however far. It then asks
+  whether the object is to lie on itself or the tags on each other, and says what each way is right for. Until now a far move
+  went unnoticed and the object stood there twice.
+- Ways to choose from that slide into one another are shown only once.
+- Finish says when the edits of the mesh could not be read, and leaves Mesh unticked then. Ticked all the same, it makes
+  the mesh anew.
+- Bringing a scan into a project gives way to whatever button is pressed next. Until now that button seemed to do nothing.
+
 ## 0.6.15 (2 January 2027)
 
 - Closing with Enter keeps the program running when the disk has not taken the last part of the scan, so that it is not lost.
