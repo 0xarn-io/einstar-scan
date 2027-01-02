@@ -106,6 +106,18 @@ const MASTERS: &[(&str, &str)] = &[
     // A surface that closes over a place.
     ("fill", "<path d='M6 36C18 22 46 22 58 36L58 54L6 54Z' fill='A'/><path d='M20 29C27 25 37 25 44 29L44 54L20 54Z' fill='Y'/>"),
     ("bridge", "<path d='M6 12L22 12L22 52L6 52Z' fill='B'/><path d='M42 12L58 12L58 52L42 52Z' fill='B'/><path d='M22 25L42 25L42 39L22 39Z' fill='Y'/>"),
+    // One side of a body each, and what stands behind it.
+    ("top", "<path d='M8 20L32 32L32 59L8 46Z' fill='A'/><path d='M56 20L32 32L32 59L56 46Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='Y'/>"),
+    ("front", "<path d='M8 20L32 32L32 59L8 46Z' fill='Y'/><path d='M56 20L32 32L32 59L56 46Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='A'/>"),
+    ("side", "<path d='M8 20L32 32L32 59L8 46Z' fill='B'/><path d='M56 20L32 32L32 59L56 46Z' fill='Y'/><path d='M32 6L56 20L32 32L8 20Z' fill='A'/>"),
+    ("plain", "<path d='M8 20L32 32L32 59L8 46Z' fill='B'/><path d='M56 20L32 32L32 59L56 46Z' fill='C'/><path d='M32 6L56 20L32 32L8 20Z' fill='A'/>"),
+    ("grid", "<path d='M8 8L56 8L56 56L8 56ZM24 8L24 56M40 8L40 56M8 24L56 24M8 40L56 40' stroke='L' stroke-width='4'/>"),
+    ("backdrop", "<circle cx='32' cy='32' r='24' %/><path d='M32 8A24 24 0 0 1 32 56Z' fill='L'/>"),
+    // From the scanner to what it sees.
+    ("reach", "<path d='M4 16L16 16L16 48L4 48Z' fill='A'/><path d='M52 6L60 6L60 58L52 58Z' fill='B'/><path d='M24 32L44 32' stroke='Y' stroke-width='5'/><path d='M28 22L18 32L28 42ZM40 22L50 32L40 42Z' fill='Y'/>"),
+    ("print", "<path d='M16 6L48 6L48 22L16 22Z' fill='A'/><path d='M6 22L58 22L58 46L6 46Z' fill='B'/><path d='M16 38L48 38L48 58L16 58Z' fill='Y'/>"),
+    // The sheet with the dots to calibrate with.
+    ("board", "<path d='M8 8L56 8L56 56L8 56Z' fill='A'/><circle cx='20' cy='20' r='4' fill='I'/><circle cx='32' cy='20' r='4' fill='I'/><circle cx='44' cy='20' r='4' fill='I'/><circle cx='20' cy='32' r='4' fill='I'/><circle cx='32' cy='32' r='6' fill='Y'/><circle cx='44' cy='32' r='4' fill='I'/><circle cx='20' cy='44' r='4' fill='I'/><circle cx='32' cy='44' r='4' fill='I'/><circle cx='44' cy='44' r='4' fill='I'/>"),
     ("zoom", "<circle cx='27' cy='27' r='17' %/><path d='M40 40L57 57' stroke='L' stroke-width='7'/>"),
     ("turn_around", "<path d='M14 20A22 22 0 1 1 10 36' %/><path d='M8 6L14 24L30 18Z' fill='L'/>"),
     ("delete", "<path d='M10 16L54 16M24 16L24 8L40 8L40 16' $/><path d='M14 20L50 20L46 58L18 58Z' fill='B'/>"),

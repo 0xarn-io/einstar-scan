@@ -753,7 +753,7 @@ pub const COMMANDS: &[Command] = &[
                 "advice": typed("string", "What to do, for the person who scans; also that too little was scanned so far, or that no gaps were found"),
                 "version": typed("integer", "The model it is about"),
                 "spots": { "type": "array", "items": at_least(json!({
-                    "at": numbers(3, "x, y, z in mm"), "facing": numbers(3, "Away from the surface, to where the scanner should be"), "radius_mm": typed("number", "About how far it reaches"),
+                    "at": numbers(3, "x, y, z in mm"), "facing": numbers(3, "Away from the surface, to where the scanner should be"), "radius_mm": typed("number", "About how far it reaches"), "large": typed("boolean", "It reaches over much of the object"),
                     "edge": typed("array", "Points on the surface all round it, x, y, z in mm"), "side": typed("string", "Of the object, as seen from where the scanner was last: near side, far side, left side, right side, top or underside"),
                 })) },
             }))

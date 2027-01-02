@@ -20,6 +20,16 @@ use crate::refine::between;
 /// Longest text sent along with a request: an outline of `Cut::MOST_POINTS` points.
 pub const LONGEST: usize = 64 * 1024;
 
+/// The gaps, for the window. They were looked for in the scan, and count as well for the mesh made
+/// of it, which lies in the same place: the window shows them on what it draws.
+fn thin_json(j: &crate::live::Joining, thin: &crate::thin::Thin) -> Value {
+    let mut out = thin.json();
+    if let (Some(mesh), true) = (j.the_mesh(), j.model.as_ref().is_some_and(|m| m.version == thin.version)) {
+        out["version"] = json!(mesh.version);
+    }
+    out
+}
+
 pub fn state_json(s: &State) -> Value {
     let j = &s.joining;
     let round = |v: f64| (v * 1000.0).round() / 1000.0;
@@ -49,7 +59,7 @@ pub fn state_json(s: &State) -> Value {
             "resting": j.resting(),
             "hint": j.hint.map(Hint::json),
             "checking": j.checking,
-            "thin": j.thin.as_ref().filter(|_| j.checking).map(|t| t.json()),
+            "thin": j.thin.as_ref().filter(|_| j.checking).map(|t| thin_json(j, t)),
             "spacing_mm": j.spacing,
             "next_spacing_mm": j.next_spacing,
             "range_mm": j.range,

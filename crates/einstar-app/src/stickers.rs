@@ -127,6 +127,11 @@ pub fn list(ui: &mut Ui, kinds: &[Marker], ticked: &[String], sheet: &mut Option
     asked
 }
 
+/// The tags there are: their id, how large they are in words, and in mm.
+pub fn tags(kinds: &[Marker]) -> impl Iterator<Item = (&str, &str, f64)> {
+    kinds.iter().filter_map(|k| look(&k.id).filter(|l| l.0).map(|l| (k.id.as_str(), caption(&k.name).0, f64::from(l.1))))
+}
+
 /// The kinds to tick. One that was pressed, and whether to look for it.
 pub fn tiles(ui: &mut Ui, kinds: &[Marker], ticked: &[String]) -> Option<(String, bool)> {
     let mut tick = None;

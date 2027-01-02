@@ -325,7 +325,8 @@ fn compass(ui: &mut Ui, set: &Settings, a: &Axes, centre: Pos2, hover: Option<Po
     })
 }
 
-fn menu(set: &Settings) -> Vec<Item> {
+/// What a right click on it offers, and the button for it.
+pub fn menu(set: &Settings) -> Vec<Item> {
     let corners = CORNERS.iter().map(|(c, id, name)| Item::action(id, name, "").checked(*c == set.corner)).collect();
     vec![
         Item::action("axes", "Axes", "").checked(!set.solid),
@@ -338,7 +339,7 @@ fn menu(set: &Settings) -> Vec<Item> {
     ]
 }
 
-fn chosen(id: &str) -> Option<Act> {
+pub fn chosen(id: &str) -> Option<Act> {
     Some(match id {
         "axes" | "solid" => Act::Solid(id == "solid"),
         "use" => Act::UseScan,

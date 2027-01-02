@@ -26,6 +26,8 @@ pub struct Spot {
     pub radius: f64,
     /// Its edge on the surface, all the way round.
     pub edge: Vec<Vec3>,
+    /// It reaches over much of the object.
+    pub large: bool,
     /// Which side of the object it is on, seen from where the scanner was last.
     pub side: &'static str,
 }
@@ -68,16 +70,22 @@ const PATCH: usize = 14;
 /// to lie this much higher.
 const TABLE: f64 = 8.0;
 const SLOPE: f64 = 25.0;
-/// Distance around a hole, in mm. Smaller ones close by themselves or can be filled, and what
-/// is larger is the edge of what was scanned.
-const HOLE: [f64; 2] = [40.0, 500.0];
+/// Smaller gaps than this close by themselves or can be filled: the distance around, in mm.
+const SMALL: f64 = 40.0;
+/// Without a table, the edge of a larger one is mostly where the object or the scan ends.
+const ROUND_ALL: f64 = 500.0;
+/// Where an edge comes up from the table, or from a cut, and goes back to it, what it goes round
+/// is a gap when the edge is this long and goes this far away from there, in mm.
+const OPEN_EDGE: [f64; 2] = [60.0, 15.0];
+/// A gap that reaches over this much of the object is called large.
+const LARGE: f64 = 0.4;
 /// A slit this small, in square mm, is where two surfaces touch.
 const SLIT: f64 = 50.0;
 /// Looked into by so many frames, a gap would be closed if it could be: about two seconds. In
 /// the scans this was tried with, every opening of the object itself had more.
 const TRIED: usize = 30;
 /// An edge is told with no more points than this.
-const POINTS: usize = 80;
+const POINTS: usize = 160;
 
 impl Thin {
     /// What to do, in one line.
@@ -86,9 +94,16 @@ impl Thin {
             return text.into();
         }
         if let Some(side) = self.unseen {
-            return format!("Seen from where you stopped, the {side} was not scanned. Go round to it");
+            return format!("The {side} was not scanned. Go round to it");
         }
-        // Where they are is marked on the model.
+        // Where they are is marked on the model. A large one is worth going round for.
+        if let Some(Spot { large: true, side, .. }) = self.spots.first() {
+            return match self.spots.len() - 1 {
+                0 => format!("Large gap on the {side}. Go over that side again"),
+                1 => format!("Large gap on the {side}, and 1 smaller. Go over that side first"),
+                n => format!("Large gap on the {side}, and {n} smaller. Go over that side first"),
+            };
+        }
         match self.spots.len() {
             0 => WELL.into(),
             1 => "1 gap found. Point the scanner straight into it".into(),
@@ -100,7 +115,7 @@ impl Thin {
         let round = |v: Vec3| v.map(|v| (v * 100.0).round() / 100.0);
         json!({
             "version": self.version, "advice": self.advice(),
-            "spots": self.spots.iter().map(|s| json!({ "at": round(s.at), "facing": round(s.facing), "radius_mm": s.radius.round(), "edge": s.edge.iter().map(|p| round(*p)).collect::<Vec<_>>(), "side": s.side })).collect::<Vec<_>>(),
+            "spots": self.spots.iter().map(|s| json!({ "at": round(s.at), "facing": round(s.facing), "radius_mm": s.radius.round(), "large": s.large, "edge": s.edge.iter().map(|p| round(*p)).collect::<Vec<_>>(), "side": s.side })).collect::<Vec<_>>(),
         })
     }
 }
@@ -147,6 +162,32 @@ fn pieces(mesh: &Mesh) -> Vec<u32> {
         }
     }
     (0..piece.len() as u32).map(|i| root(&mut piece, i)).collect()
+}
+
+/// How long an edge is, in mm; also back to its beginning if it is closed.
+fn walk(points: &[Vec3], closed: bool) -> f64 {
+    let back = if closed { length(minus(points[0], points[points.len() - 1])) } else { 0.0 };
+    points.windows(2).map(|w| length(minus(w[1], w[0]))).sum::<f64>() + back
+}
+
+/// How far an open edge goes away from the straight line between its ends, in mm.
+fn off(points: &[Vec3]) -> f64 {
+    let (first, last) = (points[0], points[points.len() - 1]);
+    let way = unit(minus(last, first));
+    let far = |p: &Vec3| {
+        let v = minus(*p, first);
+        length(std::array::from_fn(|k| v[k] - dot(v, way) * way[k]))
+    };
+    points.iter().map(far).fold(0.0, f64::max)
+}
+
+/// The parts of a closed walk between places that are marked. A few marked ones in a row are as
+/// good as one.
+fn between(marked: &[bool]) -> Vec<Vec<usize>> {
+    let n = marked.len();
+    let Some(from) = marked.iter().position(|m| *m) else { return vec![(0..n).collect()] };
+    let round: Vec<usize> = (1..=n).map(|i| (from + i) % n).collect();
+    round.split(|i| marked[*i]).filter(|part| !part.is_empty()).map(<[usize]>::to_vec).collect()
 }
 
 /// The area a rim goes round, as a direction out of it that is as long as the area is large.
@@ -213,7 +254,9 @@ pub fn find(cover: &Cover, model: &Model) -> Thin {
     let seen = ROUND.map(|name| cells.values().filter(|(p, c)| inside(*p) && side(mul(&level.r, facing(c)), ahead) == name).count() + gone.iter().filter(|g| **g == name).count());
     let unseen = unseen(seen).filter(|_| model.table);
 
-    let mesh = Finish { points: false, holes: Holes::Keep, ..model.finish.clone() }.build(model.mesh().corners.clone(), model.spacing, &level, model.table);
+    // Without the table, also when the person sees it: with it everything around is one piece, and
+    // what stands on it has no edges.
+    let mesh = Finish { points: false, holes: Holes::Keep, no_table: true, ..model.finish.clone() }.build(model.mesh().corners.clone(), model.spacing, &level, model.table);
     let (spots, cut, open) = gaps(cover, &mesh, model, ahead);
     if spots.is_empty() && unseen.is_none() {
         if share(|c| c.well >= ENOUGH) < BEGUN {
@@ -230,6 +273,11 @@ pub fn find(cover: &Cover, model: &Model) -> Thin {
         }
     }
     Thin { version: model.version, spots, instead: None, unseen: unseen.map(|k| ROUND[k]) }
+}
+
+/// The cell of `Cover` a place is in.
+fn place(p: Vec3) -> [i32; 3] {
+    p.map(|v| (v / CELL).floor() as i32)
 }
 
 /// Whether this place on an edge is where something was cut away: a step further on, a cut hides
@@ -249,42 +297,74 @@ fn gaps(cover: &Cover, mesh: &Mesh, model: &Model, ahead: Vec3) -> (Vec<Spot>, b
     let (spacing, level, table) = (model.spacing, model.level, model.table);
     let above = |p: Vec3| !table || p[2] > TABLE;
     let point = |i: u32| level.apply(position(&mesh.corners[i as usize], spacing));
-    // The object is the largest piece; the others are mostly the room, or scraps.
+    // The object is the piece the scanner was pointed at; the others are the room, or scraps.
+    let stays = |p: Vec3| above(p) && !model.finish.cuts.iter().any(|cut| cut.hides(p));
+    let aimed: HashMap<[i32; 3], u16> = cover.cells().filter(|(p, _)| stays(level.apply(*p))).map(|(p, c)| (place(p), c.aimed)).collect();
+    let often = aimed.values().max().unwrap_or(&0) / 4;
     let piece = pieces(mesh);
-    let mut sizes: HashMap<u32, usize> = HashMap::new();
-    (0..).zip(&piece).filter(|(i, _)| above(point(*i))).for_each(|(_, p)| *sizes.entry(*p).or_default() += 1);
+    let mut sizes: HashMap<u32, (usize, usize)> = HashMap::new();
+    for (corner, p) in mesh.corners.iter().zip(&piece) {
+        let at = position(corner, spacing);
+        if above(level.apply(at)) {
+            let size = sizes.entry(*p).or_default();
+            size.0 += usize::from(aimed.get(&place(at)).is_some_and(|a| *a >= often.max(1)));
+            size.1 += 1;
+        }
+    }
     let object = sizes.into_iter().max_by_key(|(p, n)| (*n, *p)).map(|(p, _)| p);
     let back = level.inverse();
     let (mut spots, mut cut, mut open): (Vec<(f64, Spot)>, bool, bool) = (Vec::new(), false, false);
+    let mut extent = [[f64::MAX; 3], [f64::MIN; 3]];
+    for p in (0..).zip(&piece).filter(|(_, p)| Some(**p) == object).map(|(i, _)| point(i)) {
+        (0..3).for_each(|k| (extent[0][k], extent[1][k]) = (extent[0][k].min(p[k]), extent[1][k].max(p[k])));
+    }
+    let across = length(minus(extent[1], extent[0]));
     for rim in rims(&open_edges(mesh)).into_iter().filter(|r| Some(piece[r[0] as usize]) == object) {
-        let points: Vec<Vec3> = rim.iter().map(|&i| point(i)).collect();
-        let around: f64 = (0..points.len()).map(|i| length(minus(points[i], points[(i + 1) % points.len()]))).sum();
-        let at = points.iter().copied().fold([0.0; 3], add).map(|v| v / points.len() as f64);
-        let size = length(area(&points));
-        if !(HOLE[0]..=HOLE[1]).contains(&around) || size < SLIT || !above(at) {
+        let all: Vec<Vec3> = rim.iter().map(|&i| point(i)).collect();
+        if walk(&all, true) < SMALL {
             continue;
         }
-        let normals: Vec<Vec3> = rim.iter().map(|&i| mul(&level.r, direction(&mesh.corners[i as usize]).map(f64::from))).collect();
-        let Some(facing) = out_of(&points, &normals) else { continue };
-        if table && at[2] < SLOPE && facing[2] > 0.9 {
-            continue;
+        // Where it stands on the table, and where something was cut away, nothing is missing.
+        let along: Vec<bool> = all.iter().map(|p| cut_here(&model.finish.cuts, *p, spacing)).collect();
+        let ends: Vec<bool> = all.iter().zip(&along).map(|(p, a)| *a || !above(*p)).collect();
+        let whole = ends.iter().filter(|e| **e).count() as f64 <= ALONG * all.len() as f64;
+        let parts = if whole { vec![(0..all.len()).collect()] } else { between(&ends) };
+        for part in parts {
+            let points: Vec<Vec3> = part.iter().map(|&i| all[i]).collect();
+            let around = walk(&points, whole);
+            let size = length(area(&points));
+            if around < SMALL || size < SLIT || !table && around > ROUND_ALL || !whole && (around < OPEN_EDGE[0] || off(&points) < OPEN_EDGE[1]) {
+                continue;
+            }
+            let at = points.iter().copied().fold([0.0; 3], add).map(|v| v / points.len() as f64);
+            let normals: Vec<Vec3> = part.iter().map(|&i| mul(&level.r, direction(&mesh.corners[rim[i] as usize]).map(f64::from))).collect();
+            // What stands on a table has no outer edge. A sheet has, such as a wall or a relief:
+            // there the edge goes round the surface and not round something that is missing.
+            let facing = match out_of(&points, &normals) {
+                Some(facing) => facing,
+                None if table => unit(area(&points)),
+                None => continue,
+            };
+            // The table itself, which seems to lie higher farther away.
+            if table && at[2] < SLOPE && facing[2].abs() > 0.9 {
+                continue;
+            }
+            // Its middle, and places half way to the edge all round.
+            let half = (0..12).map(|i| points[i * points.len() / 12]).map(|p| std::array::from_fn(|k| at[k] + 0.45 * (p[k] - at[k])));
+            let places: Vec<Vec3> = std::iter::once(at).chain(half).map(|p| back.apply(p)).collect();
+            if cover.looked_into(&places, mul(&back.r, facing), TRIED) >= TRIED {
+                open = true;
+                continue;
+            }
+            let radius = points.iter().map(|p| length(minus(*p, at))).sum::<f64>() / points.len() as f64;
+            let reach = length(std::array::from_fn(|k| {
+                let of = || points.iter().map(|p| p[k]);
+                of().fold(f64::MIN, f64::max) - of().fold(f64::MAX, f64::min)
+            }));
+            let edge = points.iter().step_by(points.len().div_ceil(POINTS)).copied().collect();
+            spots.push((size, Spot { at, facing, radius, edge, large: reach > LARGE * across, side: side(facing, ahead) }));
         }
-        // Its middle, and places half way to the edge all round.
-        let half = (0..6).map(|i| points[i * points.len() / 6]).map(|p| std::array::from_fn(|k| at[k] + 0.45 * (p[k] - at[k])));
-        let places: Vec<Vec3> = std::iter::once(at).chain(half).map(|p| back.apply(p)).collect();
-        let tried = cover.looked_into(&places, mul(&back.r, facing), TRIED) >= TRIED;
-        let along = points.iter().filter(|p| cut_here(&model.finish.cuts, **p, spacing)).count();
-        if along as f64 > ALONG * points.len() as f64 {
-            cut |= !tried;
-            continue;
-        }
-        if tried {
-            open = true;
-            continue;
-        }
-        let radius = points.iter().map(|p| length(minus(*p, at))).sum::<f64>() / points.len() as f64;
-        let edge = points.iter().step_by(points.len().div_ceil(POINTS)).copied().collect();
-        spots.push((size, Spot { at, facing, radius, edge, side: side(facing, ahead) }));
+        cut |= !whole && along.contains(&true);
     }
     spots.sort_by(|a, b| b.0.total_cmp(&a.0));
     (spots.into_iter().take(MOST).map(|s| s.1).collect(), cut, open)
@@ -343,7 +423,44 @@ pub mod tests {
     use crate::track::{Pose, Surface};
 
     pub fn example() -> Thin {
-        Thin { version: 1, spots: vec![Spot { at: [1.0, 2.0, 30.0], facing: [0.0, 0.0, 1.0], radius: 20.0, edge: vec![[21.0, 2.0, 30.0], [1.0, 22.0, 30.0], [-19.0, 2.0, 30.0]], side: "top" }], ..Thin::default() }
+        Thin { version: 1, spots: vec![Spot { at: [1.0, 2.0, 30.0], facing: [0.0, 0.0, 1.0], radius: 20.0, edge: vec![[21.0, 2.0, 30.0], [1.0, 22.0, 30.0], [-19.0, 2.0, 30.0]], large: false, side: "top" }], ..Thin::default() }
+    }
+
+    /// A wall that stands up, with a slit from the top down to the floor in it or not.
+    #[test]
+    fn a_gap_may_reach_down_to_the_table() {
+        let step = 4.0;
+        let mut mesh = Mesh { corners: Vec::new(), triangles: Vec::new() };
+        let (wide, high) = (200u32, 50u32);
+        let n = crate::mesh::folded([0.0, -1.0, 0.0]) << 16;
+        (0..high).flat_map(|b| (0..wide).map(move |a| (a, b))).for_each(|(a, b)| mesh.corners.push([(a + 10) * 32 | (75 * 32) << 16, b * 32 | n, 0x808080, 40]));
+        for (a, b) in (0..high - 1).flat_map(|b| (0..wide - 1).map(move |a| (a, b))).filter(|(a, b)| !((90..100).contains(a) && *b < 40)) {
+            let c = |a: u32, b: u32| b * wide + a;
+            mesh.triangles.extend([[c(a, b), c(a + 1, b), c(a, b + 1)], [c(a + 1, b), c(a + 1, b + 1), c(a, b + 1)]]);
+        }
+        let mut model = Model::finished(Mesh { corners: Vec::new(), triangles: Vec::new() }, step, Pose::default(), 1);
+        let look = |model: &Model| gaps(&Cover::default(), &mesh, model, [0.0, 1.0, 0.0]).0;
+        // A sheet that hangs somewhere ends where it ends.
+        assert!(look(&model).is_empty());
+        model.table = true;
+        let found = look(&model);
+        // On a table the way behind it is missing, and then the slit, seen from the front.
+        assert_eq!(found.iter().map(|s| (s.side, s.large)).collect::<Vec<_>>(), [(ROUND[2], true), (ROUND[0], false)]);
+        let slit = &found[1];
+        assert!(slit.edge.iter().all(|p| (399.0..441.0).contains(&p[0]) && p[2] > TABLE && p[2] < 161.0), "{slit:?}");
+        // Cut off just above the floor, nothing changes but where it ends.
+        let (view, y) = ([0.001, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], 0.0205);
+        model.finish.cuts = vec![Cut::new(&view, &[-1.0, -1.0, 1.0, -1.0, 1.0, y, -1.0, y]).unwrap()];
+        assert!(look(&model).iter().all(|s| s.edge.iter().all(|p| p[2] > 20.0)) && look(&model).len() == 2);
+    }
+
+    #[test]
+    fn an_edge_falls_into_parts_between_marks() {
+        let t = true;
+        let f = false;
+        assert_eq!(between(&[f, f, t, f, f, f, t, t, f]), [vec![3, 4, 5], vec![8, 0, 1]]);
+        assert_eq!(between(&[f, f, f]), [vec![0, 1, 2]]);
+        assert!(between(&[t, t]).is_empty());
     }
 
     #[test]
@@ -391,7 +508,7 @@ pub mod tests {
         let thin = |n| Thin { spots: vec![Spot { side: ROUND[3], ..example().spots.remove(0) }; n], ..Thin::default() };
         assert_eq!(thin(1).advice(), "1 gap found. Point the scanner straight into it");
         assert_eq!(thin(3).advice(), "3 gaps found. Point the scanner straight into each of them");
-        assert_eq!(Thin { unseen: Some(ROUND[2]), ..thin(2) }.advice(), "Seen from where you stopped, the far side was not scanned. Go round to it");
+        assert_eq!(Thin { unseen: Some(ROUND[2]), ..thin(2) }.advice(), "The far side was not scanned. Go round to it");
         assert_eq!(Thin::default().advice(), WELL);
     }
 

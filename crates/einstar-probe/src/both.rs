@@ -146,9 +146,6 @@ pub struct Placed {
     pub apart: f64,
     /// To choose between places against several scans: the higher, the surer.
     pub rank: f64,
-    /// How many tags and plain stickers both have, as far as those were looked for.
-    pub tags: usize,
-    pub stickers: usize,
     /// How well it fits, in a sentence or two for whoever asked.
     pub say: String,
 }
@@ -567,6 +564,23 @@ pub mod tests {
             frames::write(folder, ["part one", "part two"][k], 18, make, |_| Ok(notes), &mut |_| true).unwrap()
         });
         (dirs, (spaces[0].after(&spaces[1].inverse()), spaces[1]))
+    }
+
+    /// Scans of something long that stays as it is, one next to the other, each this far along
+    /// from the one before, and the space each of them is in.
+    pub fn row(folder: &Path, shape: Shape, count: usize, along: f64) -> (Vec<PathBuf>, Vec<Pose>) {
+        let camera = Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
+        (0..count).map(|k| {
+            let space = Pose { r: rotation([0.3 * k as f64, 0.2 - 0.5 * k as f64, -1.0]), t: [4100.0 - 300.0 * k as f64, 2040.0 + 90.0 * k as f64, 3000.0] };
+            let make = |i: usize| {
+                let at = place(i as f64 * 30.0);
+                let at = Pose { t: [at.t[0] + k as f64 * along, at.t[1], at.t[2]], ..at };
+                let depth = look(&at, 100.0, (k * 100 + i) as u32, |p| (-p[1]).min(shape(p)));
+                Ok(Some(Frame { id: i as u32, run: 0, pose: Some(space.after(&at)), lens: LENS, camera: camera.clone(), size: Live::SIZE, depth, color: None }))
+            };
+            let notes = Notes { spacing: Some(1.0), markers: Some(Ticked::all()), ..Notes::default() };
+            (frames::write(folder, &format!("part {k}"), 12, make, |_| Ok(notes), &mut |_| true).unwrap(), space)
+        }).unzip()
     }
 
     fn folder(name: &str) -> PathBuf {

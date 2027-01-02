@@ -163,6 +163,7 @@ mod section;
 mod select;
 mod smooth;
 mod server;
+mod settle;
 mod shape;
 mod sheet;
 mod solidcraft;

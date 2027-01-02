@@ -859,6 +859,23 @@ impl Prefs {
         if self.now.wheel_back { -1.0 } else { 1.0 }
     }
 
+    pub fn flip_grid(&mut self) {
+        self.now.grid = !self.now.grid;
+    }
+
+    /// Behind the model: as the theme, dark, or light.
+    pub fn background(&mut self) -> &mut usize {
+        &mut self.now.view
+    }
+
+    pub fn background_now(&self) -> usize {
+        self.now.view
+    }
+
+    pub fn navigator_now(&self) -> &navigator::Settings {
+        &self.now.navigator
+    }
+
     pub fn navigator(&mut self) -> &mut navigator::Settings {
         &mut self.now.navigator
     }

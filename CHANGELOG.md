@@ -1,5 +1,17 @@
 # Changes
 
+## 0.6.4 (2 January 2027)
+
+- The tab View looks at the model from the top, the front or the side with one press, shows or hides the lines on the
+  table, and changes the background and the navigator right there. What is about the scanner stands there only in Scanning.
+- The tab Setup opens with the list of stickers and tags. The sheets to print, with numbered tags or with the dots to
+  calibrate, have buttons of their own.
+- Find Gaps finds large gaps, such as a side of the object that was not scanned, also where they reach down to the table.
+  The largest comes first: "Large gap on the far side. Go over that side again".
+- It looks only at the object you pointed the scanner at most, and no longer at the table around it.
+- The gaps are also shown on a finished mesh. Until now nothing appeared there.
+- For agents: each gap of `scan.advice` says whether it is `large`.
+
 ## 0.6.3 (2 January 2027)
 
 - Every card is a panel now: drag it by its header, dock it left or right, let it float, join several as tabs, fold

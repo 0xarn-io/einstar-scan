@@ -39,7 +39,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `exstar.show` *b* | changes | Shows the finished model EXStar made of a project, to look at, measure and export |
 | `exstar.save` *b* | files | Saves the scan, or with `whole_project` all scans in place, as a new EXStar project in a new folder; then wait for ready |
 | `scan.match` | reads | How two saved scans lie to each other, by numbered tags both saw |
-| `scan.advice` | reads | Gaps nobody looked into yet, the largest first, and what to do about them; while paused |
+| `scan.advice` | reads | Gaps nobody looked into yet, the largest first, and what to do about them; `large` is one over much of the object; while paused |
 | `scan.check` *b* | changes | Shows that to the person on the model, or puts it away. Only when they ask |
 | `scan.fit` | reads | How two scans of one object lie on each other, also when it was turned over; takes some seconds |
 | `scan.join` *b* | files | Makes one new scan of two and opens it, without the table; then wait for ready |

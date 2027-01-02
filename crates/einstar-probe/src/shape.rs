@@ -32,6 +32,10 @@ const NEAR: f64 = 1.0;
 const LOOSE: f64 = 0.005;
 /// How much the table an object lay on counts then, compared with all of its surface.
 const TABLE: f64 = 0.01;
+/// An object was moved if this much of it is where the other scan saw nothing, and that is more
+/// than `RATHER` of what can be compared. At edges some always is.
+const MOVED: f64 = 0.15;
+const RATHER: f64 = 0.35;
 /// Turns about a direction that are told apart.
 const ROUND: usize = 36;
 
@@ -44,7 +48,7 @@ enum Cell {
 }
 
 /// An object in little cubes, each knowing whether the surface is near or there is nothing.
-struct Room {
+pub struct Room {
     low: Vec3,
     side: f64,
     count: [usize; 3],
@@ -80,7 +84,7 @@ fn mixed(mut all: Vec<Spot>) -> Vec<Spot> {
 }
 
 impl Room {
-    fn new(thing: &Thing) -> Self {
+    pub fn new(thing: &Thing) -> Self {
         let bounds: [[f64; 2]; 3] = std::array::from_fn(|k| thing.spots.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |m, s| [m[0].min(s.at[k]), m[1].max(s.at[k])]));
         let long = bounds.iter().map(|b| b[1] - b[0]).fold(0.0, f64::max);
         let side = (long / ACROSS).max(1.5);
@@ -265,21 +269,26 @@ fn settle(a: &Room, b: &Room, mut pose: Pose, gates: &[f64], step: usize) -> Pos
 }
 
 /// The surface of an object for close comparisons.
-struct Skin {
+pub struct Skin {
     side: f64,
     spots: Vec<Spot>,
     cells: HashMap<[i32; 3], Vec<u32>>,
-    samples: Vec<Spot>,
+    pub samples: Vec<Spot>,
     table: Option<Pose>,
 }
 
 impl Skin {
     fn new(thing: &Thing, side: f64) -> Self {
-        let spots = if side > FINE { coarse(&thing.spots, side) } else { thing.spots.clone() };
+        Skin::of(&thing.spots, thing.table, side, 2 * SAMPLES)
+    }
+
+    /// With so many samples of it.
+    pub fn of(spots: &[Spot], table: Option<Pose>, side: f64, most: usize) -> Self {
+        let spots = if side > FINE { coarse(spots, side) } else { spots.to_vec() };
         let mut cells: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
         spots.iter().enumerate().for_each(|(i, s)| cells.entry(cube(s.at, side)).or_default().push(i as u32));
-        let samples = some(&mixed(spots.clone()), 2 * SAMPLES);
-        Skin { side, spots, cells, samples, table: thing.table }
+        let samples = some(&mixed(spots.clone()), most);
+        Skin { side, spots, cells, samples, table }
     }
 
     /// The lowest spots of the other one when it lies at `pose` on the table of this one: where
@@ -300,7 +309,7 @@ impl Skin {
 
     /// The closest spot that faces about the same way, as far as its neighbouring cubes reach:
     /// how far the surface is there, and which way it faces.
-    fn meets(&self, at: Vec3, facing: Vec3) -> Option<(f64, Vec3)> {
+    pub fn meets(&self, at: Vec3, facing: Vec3) -> Option<(f64, Vec3)> {
         let c = cube(at, self.side);
         let mut best = (f64::INFINITY, 0);
         for k in 0..27 {
@@ -316,6 +325,17 @@ impl Skin {
         let s = &self.spots[best.1 as usize];
         best.0.is_finite().then(|| (dot(minus(s.at, at), s.facing), s.facing))
     }
+}
+
+/// Where one of two objects touches the table of the other, in the space of `a`: where, which way
+/// is up and how far `b` has to go along that.
+///
+/// The side it stood on in one scan is the upper one in the other, so that one has to touch the
+/// table. Where only its walls are in both, nothing else tells the height.
+pub fn rests(a: &Skin, b: &Skin, pose: &Pose) -> Vec<(Vec3, Vec3, f64)> {
+    let on_a = a.touching(b, pose).into_iter().map(|(at, up, high)| (at, up, -high));
+    let on_b = b.touching(a, &pose.inverse()).into_iter().map(|(at, up, high)| (pose.apply(at), mul(&pose.r, up), high));
+    on_a.chain(on_b).collect()
 }
 
 /// The same as `settle` for close comparisons. Also tells how firmly they are held there.
@@ -336,13 +356,8 @@ fn adjust(a: &Skin, b: &Skin, pivot: Vec3, reach: f64, mut pose: Pose, gates: &[
                 pull.add(s.at, mul(&pose.r, n).map(|v| -v), off);
             }
         }
-        // The side it stood on in one scan is the upper one in the other, so that one has to
-        // touch the table. Where only its walls are in both, nothing else tells the height.
-        if pull.hold() < LOOSE {
-            let (on_a, on_b) = (a.touching(b, &pose), b.touching(a, &back));
-            let share = TABLE * pull.weight / (on_a.len() + on_b.len()).max(1) as f64;
-            on_a.into_iter().for_each(|(at, up, high)| pull.push(at, up, -high, share));
-            on_b.into_iter().for_each(|(at, up, high)| pull.push(pose.apply(at), mul(&pose.r, up), high, share));
+        if pull.loose() {
+            pull.rest(rests(a, b, &pose));
         }
         hold = pull.hold();
         match pull.step() {
@@ -365,26 +380,27 @@ fn closeness(a: &Skin, b: &Skin, pose: &Pose, scale: f64) -> (f64, f64, f64) {
 }
 
 /// What pulls an object to its place.
-struct Pull {
+pub struct Pull {
     pivot: Vec3,
     reach: f64,
     gate: f64,
-    m: [[f64; 6]; 6],
-    r: [f64; 6],
+    /// Only what is left of the diagonal and on it.
+    pub m: [[f64; 6]; 6],
+    pub r: [f64; 6],
     weight: f64,
 }
 
 impl Pull {
-    fn new(pivot: Vec3, reach: f64, gate: f64) -> Self {
+    pub fn new(pivot: Vec3, reach: f64, gate: f64) -> Self {
         Pull { pivot, reach, gate, m: [[0.0; 6]; 6], r: [0.0; 6], weight: 0.0 }
     }
 
-    fn add(&mut self, at: Vec3, n: Vec3, off: f64) {
+    pub fn add(&mut self, at: Vec3, n: Vec3, off: f64) {
         let soft = (1.0 - (off / self.gate).powi(2)).max(0.0);
         self.push(at, n, off, soft * soft);
     }
 
-    fn push(&mut self, at: Vec3, n: Vec3, off: f64, weight: f64) {
+    pub fn push(&mut self, at: Vec3, n: Vec3, off: f64, weight: f64) {
         self.weight += weight;
         let turn = cross(minus(at, self.pivot).map(|v| v / self.reach), n);
         let row = [turn[0], turn[1], turn[2], n[0], n[1], n[2]];
@@ -392,6 +408,17 @@ impl Pull {
             (0..=i).for_each(|j| self.m[i][j] += weight * row[i] * row[j]);
             self.r[i] += weight * row[i] * off;
         }
+    }
+
+    /// Nothing holds it along some way.
+    pub fn loose(&self) -> bool {
+        self.hold() < LOOSE
+    }
+
+    /// Lets the table count, too.
+    pub fn rest(&mut self, on: Vec<(Vec3, Vec3, f64)>) {
+        let share = TABLE * self.weight / on.len().max(1) as f64;
+        on.into_iter().for_each(|(at, up, off)| self.push(at, up, off, share));
     }
 
     /// How firmly the least firm way to move is held, 0 to 1.
@@ -496,6 +523,21 @@ fn shift(b: &Room, p: &Pose, q: &Pose) -> f64 {
     few.iter().map(|s| { let d = minus(p.apply(s.at), q.apply(s.at)); dot(d, d).sqrt() }).sum::<f64>() / few.len().max(1) as f64
 }
 
+/// The share of what one of them shows that the other one saw to be empty there, whichever is
+/// more.
+fn clash(a: &Room, b: &Room, pose: &Pose) -> f64 {
+    let share = |from: &Room, to: &Room, pose: &Pose| {
+        let empty = from.samples.iter().filter(|s| matches!(to.meets(pose.apply(s.at), mul(&pose.r, s.facing)), Meets::Nothing)).count();
+        empty as f64 / from.samples.len().max(1) as f64
+    };
+    share(b, a, pose).max(share(a, b, &pose.inverse()))
+}
+
+/// Whether much of what both scans saw is elsewhere when they lie like this.
+pub fn moved(a: &Room, b: &Room, pose: &Pose) -> bool {
+    clash(a, b, pose) > MOVED && compare(a, b, pose, 1).against > RATHER
+}
+
 /// Two objects to be laid together.
 pub struct Pair<'a> {
     things: [&'a Thing; 2],
@@ -542,15 +584,9 @@ impl<'a> Pair<'a> {
         self.closely(self.different(fits, 60), a.side.max(b.side) / 2.0)
     }
 
-    /// The share of what one of them shows that the other one saw to be empty there, whichever
-    /// is more.
-    pub fn clash(&self, pose: &Pose) -> f64 {
-        let ([a, b], back) = (&self.rooms, pose.inverse());
-        let share = |from: &Room, to: &Room, pose: &Pose| {
-            let empty = from.samples.iter().filter(|s| matches!(to.meets(pose.apply(s.at), mul(&pose.r, s.facing)), Meets::Nothing)).count();
-            empty as f64 / from.samples.len().max(1) as f64
-        };
-        share(b, a, pose).max(share(a, b, &back))
+    /// Whether the object itself is elsewhere when all around it lies like this.
+    pub fn moved(&self, pose: &Pose) -> bool {
+        moved(&self.rooms[0], &self.rooms[1], pose)
     }
 
     /// How they lie together just there, without moving anything.

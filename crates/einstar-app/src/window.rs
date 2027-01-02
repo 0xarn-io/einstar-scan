@@ -422,8 +422,10 @@ impl Window {
                     self.view.pick_up(Some(Tool::Measure).filter(|_| status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) != "compare"));
                     self.adding = None;
                 }
-                (self.chooser, self.ticking, self.big) = (None, false, None);
                 self.calibrating &= news.desk.busy();
+                // Setup shows its card again when one comes back to it.
+                let list = status.scanning() && self.tabs.now(Workspace::Scanning) == "setup" && !self.calibrating && !self.markers.is_empty();
+                (self.chooser, self.ticking, self.big) = (None, list, None);
             } else if other && asked.is_none() && status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) != "compare" {
                 self.view.pick_up(Some(Tool::Measure));
             }
@@ -683,6 +685,12 @@ impl Window {
     }
 
     /// Saves a sheet of tags for printing.
+    fn print_board(&mut self, ctx: &egui::Context) {
+        let host = self.host.clone();
+        let failed = |path: &Path, e| format!("Could not save {}: {e}", path.display());
+        self.store(ctx, "calibration sheet".into(), "pdf", ". Print it at 100 % and lay it flat", move |path| write(path, &host.board_sheet()).map_err(|e| failed(path, e)));
+    }
+
     fn save_tags(&mut self, ctx: &egui::Context, id: &str, size: f64) {
         let (host, first) = (self.host.clone(), self.first_tag);
         let more = if self.status.scan.markers.iter().any(|m| m == id) { ". Print it at 100 %" } else { ". Print it at 100 %, and tick this kind here so that it is looked for" };
@@ -795,7 +803,8 @@ impl Window {
             "table" => self.send(now, "/table", if self.status.scan.no_table { "keep" } else { "remove" }),
             "ticks" => {
                 (self.chooser, self.calibrating, self.adding) = (None, self.calibrating && self.desk.busy(), None);
-                self.ticking = !self.ticking;
+                self.ticking = true;
+                self.tabs.open(Workspace::Scanning, "setup");
             }
             "across x" | "across y" | "across z" => self.measure.across(what),
             "save cut" => self.save_cut(ctx),
@@ -818,6 +827,28 @@ impl Window {
             "view home" | "view fit" => {
                 self.big = None;
                 if what == "view fit" { self.view.fit(now) } else { self.view.home(now) }
+            }
+            "view top" | "view front" | "view side" => {
+                self.big = None;
+                let from = match what {
+                    "view top" => [0.0, 0.0, 1.0],
+                    "view front" => [0.0, -1.0, 0.0],
+                    _ => [1.0, 0.0, 0.0],
+                };
+                self.view.snap(from, true, now);
+            }
+            "grid" => self.prefs.flip_grid(),
+            _ if what.starts_with("background ") => {
+                if let Ok(k) = what["background ".len()..].parse::<usize>() {
+                    *self.prefs.background() = k.min(2);
+                }
+            }
+            "print board" => self.print_board(ctx),
+            _ if what.starts_with("print ") => {
+                let found = stickers::tags(&self.markers).find(|t| what["print ".len()..] == *t.0).map(|t| (t.0.to_string(), t.2));
+                if let Some((id, size)) = found {
+                    self.save_tags(ctx, &id, size);
+                }
             }
             "view held" if self.matching() => {}
             "view held" => {
@@ -885,7 +916,8 @@ impl Window {
             "calibrate" => {
                 self.stop_looking(now);
                 self.calibrating = !self.calibrating;
-                (self.big, self.chooser, self.ticking, self.adding) = (None, None, false, None);
+                self.tabs.open(Workspace::Scanning, "setup");
+                (self.big, self.chooser, self.ticking, self.adding) = (None, None, !self.calibrating && !self.markers.is_empty(), None);
                 if !self.calibrating && self.desk.busy() {
                     self.send(now, "/calibrate/stop", "");
                 }
@@ -1009,6 +1041,13 @@ impl Window {
             "view home" => (true, "Back to the first view"),
             "view fit" => (true, "Everything there is, as large as it fits"),
             "view held" => (!self.matching(), "From where the scanner is"),
+            "view top" => (true, "From above, everything in view"),
+            "view front" => (true, "From the front, everything in view"),
+            "view side" => (true, "From the right, everything in view"),
+            "grid" => (true, "The lines on the table. How far they are apart stands at the bottom right"),
+            "background" => (true, "Dark or light behind the model"),
+            "print tags" => when(!self.saving && stickers::tags(&self.markers).next().is_some(), "A sheet of numbered tags to print and lay around the object, as a PDF"),
+            "print board" => when(!self.saving, "The sheet with dots to calibrate the scanner with, as a PDF"),
             "colour plain" => (true, "Grey, so that the shape is seen best"),
             "colour camera" => (true, "The colours the scanner's camera saw"),
             "colour quality" => (true, "How well each place was seen: red is little, green is well"),
@@ -1064,6 +1103,15 @@ impl Window {
     }
 
     /// The entries of a menu for that.
+    /// What a button with a menu offers.
+    fn offers(&self, button: &str, before: &str) -> Vec<Item> {
+        match button {
+            "background" => ["As the theme", "Dark", "Light"].iter().enumerate().map(|(k, name)| Item::action(&format!("background {k}"), &format!("{before}{name}"), "").checked(k == self.prefs.background_now())).collect(),
+            "print tags" => stickers::tags(&self.markers).map(|(id, name, _)| Item::action(&format!("print {id}"), &format!("{before}{name}"), "").on_if(!self.saving)).collect(),
+            _ => self.save_items(before),
+        }
+    }
+
     fn save_items(&self, before: &str) -> Vec<Item> {
         let preferred = self.save_kind();
         let entry = |(id, label): (&str, &str)| {
@@ -1220,6 +1268,11 @@ impl Window {
         if id != "compare" && self.status.scan.adding.is_none() && self.view.tool == Some(Tool::Match) {
             self.view.pick_up(None);
         }
+        if self.status.scanning() && !self.desk.busy() {
+            // Setting up begins with what is looked for.
+            self.ticking = id == "setup" && !self.markers.is_empty();
+            self.calibrating = false;
+        }
         match id {
             "edit" if !self.editing && self.command("edit").0 => self.act(ctx, "edit"),
             "compare" if self.view.tool == Some(Tool::Measure) => self.view.pick_up(None),
@@ -1280,8 +1333,9 @@ impl Window {
                 group("File", "export", vec![button("new", "New Scan", "fresh", false), open]),
             ],
             "setup" => vec![
-                group("Markers", "markers", vec![button("ticks", "Stickers and Tags", "markers", self.ticking)]),
+                group("Look For", "markers", vec![button("ticks", "Stickers and Tags", "markers", self.ticking)]),
                 group("Scanner", "target", vec![button("calibrate", "Calibrate", "target", self.calibrating)]),
+                group("Print", "print", vec![button("print tags", "Tag Sheet", "print", false), button("print board", "Dot Sheet", "board", false)]),
             ],
             "points" => vec![
                 group(
@@ -1318,9 +1372,24 @@ impl Window {
                 group("File", "export", vec![open, save()]),
             ],
             _ => vec![
-                group("Look", "eye", vec![button("view home", "Home", "home", false), button("view fit", "Show All", "fit", false), button("view held", "From Scanner", "handheld", self.view.held)]),
-                group("Colours", "colours", vec![colour(0, "Plain", "box"), colour(1, "Camera", "camera"), colour(2, "Quality", "eye"), colour(3, "Distance", "measure")]),
-                group("Corner", "axes", vec![button("navigator", "Navigator", "axes", false)]),
+                // What is about the scanner only where that is used.
+                group(
+                    "Look From",
+                    "eye",
+                    [button("view fit", "Show All", "fit", false), button("view top", "Top", "top", false), button("view front", "Front", "front", false), button("view side", "Side", "side", false)]
+                        .into_iter()
+                        .chain((s.scanning() || self.view.held).then(|| button("view held", "From Scanner", "handheld", self.view.held)))
+                        .collect(),
+                ),
+                group(
+                    "Colours",
+                    "colours",
+                    [colour(0, "Plain", "plain"), colour(1, "Camera", "camera"), colour(2, "Quality", "colours")]
+                        .into_iter()
+                        .chain((s.scanning() || self.view.colours == Colours::Distance).then(|| colour(3, "Distance", "reach")))
+                        .collect(),
+                ),
+                group("Show", "grid", vec![button("grid", "Grid", "grid", self.prefs.grid()), button("background", "Background", "backdrop", false), button("navigator", "Navigator", "axes", false)]),
                 group(
                     "Panels",
                     "sliders",
@@ -1332,10 +1401,13 @@ impl Window {
                 ),
             ],
         };
-        // In a narrow window the kinds stand in the menu of the group themselves.
-        for file in groups.iter_mut().filter(|g| g.more.iter().any(|i| i.id == "save as")) {
-            file.more.retain(|i| !["save as", "solidcraft"].contains(&&*i.id));
-            file.more.extend(self.save_items("Save as "));
+        // In a narrow window what these buttons offer stands in the menu of the group itself.
+        for (id, before) in [("save as", "Save as "), ("background", "Background: "), ("print tags", "Tags of ")] {
+            for group in groups.iter_mut().filter(|g| g.more.iter().any(|i| i.id == id)) {
+                // That menu ends with what is a button beside it.
+                group.more.retain(|i| i.id != id && (id, &*i.id) != ("save as", "solidcraft"));
+                group.more.extend(self.offers(id, before));
+            }
         }
         let row = ribbon::Row {
             groups,
@@ -1379,7 +1451,7 @@ impl Window {
         let (upper, lower) = rect.split_top_bottom_at_y(rect.top() + ribbon::TAB_ROW_HEIGHT);
         let (opened, out) = card(ui, "ribbon", rect, Surface::Chrome, |ui| (ribbon::tabs(ui, &tabs, upper).actions, ribbon::show(ui, &row, lower.shrink(ribbon::CARD_INSET), &mut |_| None)));
         let opened = opened.into_iter().find_map(|a| if let ribbon::TabAction::Select { index, already: false } = a { Some(place.tabs[index].0) } else { None });
-        let mut kind = None;
+        let (mut kind, mut corner) = (None, None);
         for drawn in out.buttons {
             if let Some(id) = row.groups.get(drawn.group).and_then(|g| g.buttons.get(drawn.index)).map(|b| b.id) {
                 let tip = match (id, &self.status.scan.unavailable) {
@@ -1387,15 +1459,20 @@ impl Window {
                     _ => self.command(id).1.to_string(),
                 };
                 let response = drawn.response.backing_on_hover_text(tip.clone()).backing_on_disabled_hover_text(tip);
-                if id == "save as" {
-                    let items = self.save_items("");
-                    kind = Menu::button_items(&response, &items).map(|i| i.id);
+                if matches!(id, "save as" | "background" | "print tags") {
+                    kind = Menu::button_items(&response, &self.offers(id, "")).map(|i| i.id).or(kind);
+                }
+                if id == "navigator" {
+                    corner = Menu::button_items(&response, &navigator::menu(self.prefs.navigator_now())).and_then(|i| navigator::chosen(&i.id));
                 }
             }
         }
         drop(row);
         if let Some(kind) = kind {
             self.act(&ui.ctx().clone(), &kind);
+        }
+        if let Some(act) = corner {
+            self.navigate(act, ui.input(|i| i.time));
         }
         for action in out.actions {
             if let ribbon::Action::Run { id, .. } = action {
@@ -1441,7 +1518,8 @@ impl Window {
             if !self.markers.is_empty() {
                 section(ui, "Stickers and tags");
                 if ui_kit::row(ui, "Look for", |ui| stickers::chosen(ui, &self.markers, &s.scan.markers)).clicked() {
-                    self.ticking = !self.ticking;
+                    self.ticking = true;
+                    self.tabs.open(Workspace::Scanning, "setup");
                 }
             }
             section(ui, "Light");
@@ -1638,11 +1716,12 @@ impl Window {
             Some(Press::Send(what, query)) => self.send(now, &format!("/calibrate/{what}"), query),
             Some(Press::Use(n)) => self.send(now, "/calibrate/use", &n.to_string()),
             Some(Press::Sheet) => {
-                let host = self.host.clone();
-                let failed = |path: &Path, e| format!("Could not save {}: {e}", path.display());
-                self.store(ui.ctx(), "calibration sheet".into(), "pdf", ". Print it at 100 % and lay it flat", move |path| write(path, &host.board_sheet()).map_err(|e| failed(path, e)));
+                self.print_board(ui.ctx());
             }
-            Some(Press::Leave) => self.calibrating = false,
+            Some(Press::Leave) => {
+                self.calibrating = false;
+                self.tabs.open(Workspace::Scanning, "scan");
+            }
             None => {}
         }
     }
@@ -2118,20 +2197,27 @@ impl Window {
     }
 
     /// What stands in the corner of the 3D view, and what is pressed on it.
+    /// What was pressed or chosen for the view's corner.
+    fn navigate(&mut self, act: Act, now: f64) {
+        let fit = self.prefs.navigator().fit;
+        match act {
+            Act::Drag(dx, dy) => self.view.turn(dx, dy, now),
+            Act::Axis(direction) => self.view.snap(direction, fit, now),
+            Act::Side(direction) => self.view.face(direction, fit, now),
+            Act::Turn(turn) => self.view.turn_by(turn, fit, now),
+            Act::Home => self.view.home(now),
+            Act::Solid(solid) => self.prefs.navigator().solid = solid,
+            Act::Corner(corner) => self.prefs.navigator().corner = corner,
+            Act::UseScan => self.use_scan(now),
+            Act::Preferences => self.prefs.open_page(&self.status, "prefs:page:Navigation"),
+        }
+    }
+
     fn compass(&mut self, ui: &mut Ui, centre: Pos2, now: f64) {
         let (set, axes) = (self.prefs.navigator().clone(), self.view.camera.axes());
         let free = !Menu::any_open(ui.ctx());
-        match self.navigator.show(ui, &set, axes, centre, free) {
-            Some(Act::Drag(dx, dy)) => self.view.turn(dx, dy, now),
-            Some(Act::Axis(direction)) => self.view.snap(direction, set.fit, now),
-            Some(Act::Side(direction)) => self.view.face(direction, set.fit, now),
-            Some(Act::Turn(turn)) => self.view.turn_by(turn, set.fit, now),
-            Some(Act::Home) => self.view.home(now),
-            Some(Act::Solid(solid)) => self.prefs.navigator().solid = solid,
-            Some(Act::Corner(corner)) => self.prefs.navigator().corner = corner,
-            Some(Act::UseScan) => self.use_scan(now),
-            Some(Act::Preferences) => self.prefs.open_page(&self.status, "prefs:page:Navigation"),
-            None => {}
+        if let Some(act) = self.navigator.show(ui, &set, axes, centre, free) {
+            self.navigate(act, now);
         }
     }
 
@@ -2518,6 +2604,9 @@ impl Window {
             self.save_tags(ui.ctx(), &id, size);
         }
         self.ticking = !back;
+        if back {
+            self.tabs.open(Workspace::Scanning, "scan");
+        }
     }
 
     /// The page one begins with, in the place of everything else.
@@ -3451,7 +3540,7 @@ mod tests {
         fn save_photos(&self, _: &Path) -> Result<(), String> { Err(String::new()) }
         fn calibration(&self) -> Value { Value::Null }
         fn board_sheet(&self) -> Vec<u8> { Vec::new() }
-        fn markers(&self) -> Vec<Marker> { Vec::new() }
+        fn markers(&self) -> Vec<Marker> { vec![Marker { id: "tags-20".into(), name: "20 mm tags".into(), about: String::new(), usual: true }] }
         fn tag_sheet(&self, _: f64, _: u64, _: &Path) -> Result<(), String> { Err(String::new()) }
         fn window_opened(&self) {}
         fn closing(&self, _: Option<&str>) {}
@@ -3502,9 +3591,23 @@ mod tests {
             assert_eq!((host.0.lock().unwrap().1.as_str(), window.status.workspace as usize), (place.id, k));
             for (id, name) in place.tabs {
                 press(&mut window, name);
-                assert_eq!((window.tabs.now(window.status.workspace), window.editing), (*id, *id == "edit"), "{name}");
+                assert_eq!((window.tabs.now(window.status.workspace), window.editing, window.ticking), (*id, *id == "edit", *id == "setup"), "{name}");
             }
         }
+        // Now the tab View of Scanning is open.
+        assert!(window.prefs.grid() && window.prefs.background_now() == 0 && !window.prefs.navigator_now().solid);
+        press(&mut window, "Grid");
+        press(&mut window, "Background");
+        press(&mut window, "Dark");
+        press(&mut window, "Navigator");
+        press(&mut window, "Solid");
+        assert!(!window.prefs.grid() && window.prefs.background_now() == 1 && window.prefs.navigator_now().solid);
+        // Setup opens with its list, and calibrating takes its place.
+        press(&mut window, "Setup");
+        press(&mut window, "Calibrate");
+        assert!(window.calibrating && !window.ticking);
+        press(&mut window, "Scan");
+        assert!(!window.calibrating && !window.ticking);
     }
 
     #[test]
