@@ -465,7 +465,7 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
             let id = commands::COMMANDS.iter().map(|c| c.id).find(|id| id.strip_prefix("compare.") == path.strip_prefix("/compare/"))?;
             (id, sent)
         }
-        "/shape/fit" | "/shape/list" | "/shape/rename" | "/shape/delete" | "/dimension/add" | "/dimension/change" | "/dimension/delete" => {
+        "/shape/fit" | "/shape/list" | "/shape/find" | "/shape/to_design" | "/shape/rename" | "/shape/delete" | "/dimension/add" | "/dimension/change" | "/dimension/delete" => {
             let Ok(sent @ Value::Object(_)) = serde_json::from_slice(if body.is_empty() { b"{}" } else { body }) else { return Some(Answer::no("400 Bad Request", "this takes a JSON object")) };
             let id = commands::COMMANDS.iter().map(|c| c.id).find(|id| path.strip_prefix('/').is_some_and(|p| p.replace('/', ".") == *id))?;
             (id, sent)

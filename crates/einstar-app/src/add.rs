@@ -56,7 +56,11 @@ pub fn choose(ui: &mut Ui, scans: &[(String, u64)], this: Option<&str>) -> Optio
     ui.spacing_mut().item_spacing.y = 2.0;
     let mut press = None;
     for (name, bytes) in others {
-        let (title, about) = scan_title(name);
+        let (title, mut about) = scan_title(name);
+        // A project has copies, which are called like the scans they were made of.
+        if let (true, Some((project, _))) = (about.is_empty(), name.rsplit_once('/')) {
+            about = format!("In {project}");
+        }
         if list_row(ui, &title, &about, &size(*bytes as f64)).clicked() {
             press = Some(Press::Scan(name.clone()));
         }

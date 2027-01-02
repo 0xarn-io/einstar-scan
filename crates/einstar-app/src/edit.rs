@@ -539,6 +539,7 @@ pub fn panel(ui: &mut Ui, tools: &mut Tools, edit: &Edit, tool: &mut Option<Tool
         press = Some(Press::Rework(ask));
     }
     ui.add_space(t.space_6);
+    let repair = ui.cursor().top();
     ui_kit::section_heading(ui, "Repair");
     let tip = "Where a hole is closed: on with the curve of the surface around it, on with its slope, or straight across";
     ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Fill along", |ui| ui_kit::segmented(ui, &mut tools.follow, &FOLLOW.map(|f| f.1), Segments::default())));
@@ -565,6 +566,12 @@ pub fn panel(ui: &mut Ui, tools: &mut Tools, edit: &Edit, tool: &mut Option<Tool
     if bridging {
         ui_kit::status_line(ui, if tools.begun.is_some() { "Now press the edge on the other side of the hole." } else { "Press the mesh at the edge of a hole." }, StatusTone::Dim);
         ui_kit::row(ui, "Width", |ui| ui_kit::number_field(ui, &mut tools.wide, 0.2..=200.0, 0.5, " mm"));
+    }
+    // Both begin in the ribbon, too. What is said of them stands far down, so it is brought into sight.
+    let (now, key) = ([edit.problems.is_some(), bridging], ui.scope_id().with("repair"));
+    let before = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(key, now), now));
+    if (0..2).any(|k| now[k] && !before[k]) {
+        ui.scroll_to_rect(ui.min_rect().with_min_y(repair), None);
     }
     ui.add_space(t.space_6);
     ui_kit::section_heading(ui, "Edits");

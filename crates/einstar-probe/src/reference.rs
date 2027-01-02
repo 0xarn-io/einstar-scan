@@ -23,7 +23,6 @@ pub struct Reference {
     /// How long a unit of its file was taken to be, in mm.
     pub unit: f64,
     /// What its faces were designed as. Empty for files that hold only triangles.
-    #[allow(dead_code)] // Until fitted shapes are checked against them.
     pub faces: Vec<cad::Face>,
 }
 

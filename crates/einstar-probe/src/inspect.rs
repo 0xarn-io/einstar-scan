@@ -11,10 +11,12 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::calibration::Vec3;
+use crate::designed::{self, Should};
 use crate::dims::{self, Wanted, What};
 use crate::live::Joining;
 use crate::parts::Model;
 use crate::project;
+use crate::reference::Reference;
 use crate::shapes::{self, Ask, Dot, Fitted, Form, Kind};
 use crate::track::Pose;
 
@@ -38,6 +40,8 @@ pub struct Shape {
     within: Option<f64>,
     /// What was found last, or why it is not there any more.
     pub found: Result<Fitted, String>,
+    /// The face of a design it was made from, if it was compared with one.
+    pub should: Option<Should>,
 }
 
 /// A dimension somebody asked for.
@@ -81,7 +85,13 @@ impl Shape {
 
     pub fn json(&self, level: &Pose) -> Value {
         let mut v = match self.fitted(level) {
-            Ok(f) => f.json(),
+            Ok(f) => {
+                let mut v = f.json();
+                if let Some(s) = &self.should {
+                    v["design"] = s.moved_by(level).json(&f);
+                }
+                v
+            }
             Err(why) => json!({ "kind": self.kind.name(), "lost": why }),
         };
         (v["id"], v["name"]) = (json!(self.id), json!(self.name));
@@ -96,7 +106,7 @@ impl Shape {
                 "at": f.form.at, "way": f.form.way, "radius": f.form.radius, "slope": f.form.slope, "hollow": f.form.hollow, "points": f.points, "scatter": f.scatter,
                 "uneven": f.uneven, "most": f.most, "size": f.size, "along": f.along, "seen": f.seen, "sure": f.sure, "sure_way": f.sure_way,
             })),
-            "lost": self.found.as_ref().err(),
+            "lost": self.found.as_ref().err(), "design": self.should.as_ref().map(Should::kept),
         })
     }
 
@@ -119,6 +129,7 @@ impl Shape {
         Some(Shape {
             id: v["id"].as_u64()?, name: v["name"].as_str()?.into(), kind, places: v["places"].as_array()?.iter().map(place).collect::<Option<_>>()?,
             near: v["near_mm"].as_f64(), grow: v["grow"] != false, within: v["within_mm"].as_f64(), found,
+            should: if v["design"].is_object() { Some(Should::read(&v["design"], kind)?) } else { None },
         })
     }
 }
@@ -148,10 +159,39 @@ impl Kept {
         dims::measure(d.what, &of.iter().collect::<Vec<_>>(), d.wanted.map(|w| w.nominal))
     }
 
+    /// The same between the faces of the design, which is what it should be. None for a form,
+    /// and where one of the shapes was not found on a design.
+    pub fn designed(&self, what: What, of: &[u64], level: &Pose) -> Option<f64> {
+        if what.form() {
+            return None;
+        }
+        let ideal: Vec<Fitted> = of.iter().map(|id| {
+            let s = self.shapes.iter().find(|s| s.id == *id)?;
+            Some(s.should.as_ref()?.moved_by(level).ideal(&s.fitted(level).ok()?))
+        }).collect::<Option<_>>()?;
+        dims::measure(what, &ideal.iter().collect::<Vec<_>>(), None).ok().map(|v| (v.value * 1000.0).round() / 1000.0)
+    }
+
+    /// Looks for the face of this design each of these shapes was made from. `place` is how the
+    /// design lies in the levelled space. Returns the shapes without one, with why.
+    pub fn to_design(&mut self, ids: &[u64], r: &Reference, place: &Pose, file: &str, level: &Pose) -> Vec<(u64, String)> {
+        let back = level.inverse();
+        let mut without = Vec::new();
+        for s in self.shapes.iter_mut().filter(|s| ids.contains(&s.id)) {
+            let found = s.fitted(level).map_err(str::to_string).and_then(|f| designed::find(&f, r, place, file));
+            s.should = found.map(|d| d.moved_by(&back)).map_err(|why| without.push((s.id, why))).ok();
+        }
+        self.version += 1;
+        without
+    }
+
     pub fn told_of(&self, d: &Dimension, level: &Pose) -> Value {
         let mut v = json!({ "id": d.id, "name": d.name, "what": d.what.name(), "of": d.of, "unit": d.what.unit() });
         if let Some(w) = d.wanted {
             (v["nominal"], v["limits"]) = (json!(w.nominal), json!(w.limits));
+        }
+        if let Some(v0) = self.designed(d.what, &d.of, level) {
+            v["design"] = json!(v0);
         }
         let mm = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
         match self.measure(d, level) {
@@ -194,12 +234,13 @@ impl Kept {
             ];
             out += &(row.join(",") + "\r\n");
         }
-        out += "\r\nName,Kind,Points,Scatter mm,Diameter mm,Give or take mm,Seen degrees,Hole\r\n";
+        out += "\r\nName,Kind,Points,Scatter mm,Diameter mm,Give or take mm,Seen degrees,Hole,Design face,Design diameter mm,Off mm,Aside mm,Leaning degrees\r\n";
         for s in &self.shapes {
             let v = s.json(level);
             let row = [
                 cell(&s.name), cell(s.kind.name()), number(&v["points"]), number(&v["scatter_mm"]), number(&v["diameter_mm"]), number(&v["give_or_take_mm"]), number(&v["seen_degrees"]),
                 if v["hollow"] == true { "yes".into() } else { v["lost"].as_str().map(cell).unwrap_or_default() },
+                v["design"]["face"].as_str().map(cell).unwrap_or_default(), number(&v["design"]["diameter_mm"]), number(&v["design"]["off_mm"]), number(&v["design"]["aside_mm"]), number(&v["design"]["leaning_degrees"]),
             ];
             out += &(row.join(",") + "\r\n");
         }
@@ -253,6 +294,8 @@ impl Kept {
             });
         }
         if !self.shapes.is_empty() {
+            // Only where there was a design to check them with.
+            let design = self.shapes.iter().any(|s| s.should.is_some());
             let rows = self.shapes.iter().map(|s| {
                 let mut row = vec![s.name.clone(), first(s.kind.name())];
                 match s.fitted(level) {
@@ -266,11 +309,21 @@ impl Kept {
                         row.extend([size, f.points.to_string(), format!("{:.2} mm", f.scatter), seen]);
                     }
                 }
+                if design {
+                    let v = s.fitted(level).ok().zip(s.should.as_ref()).map(|(f, d)| d.moved_by(level).json(&f)).unwrap_or_default();
+                    let told = |k: &str, how: fn(f64) -> String| v[k].as_f64().map_or("-".to_string(), how);
+                    row.extend([told("diameter_mm", |v| format!("Ø {v:.2} mm")), told("off_mm", |v| format!("{:+.2} mm", v + 0.0)), told("aside_mm", |v| format!("{v:.2} mm"))]);
+                }
                 (row, None)
             }).collect();
+            let mut head = heads(&["Name", "Kind", "Size", "Points", "Scatter", "Seen"]);
+            let mut note = "Scatter: how far the points lie from the shape, as a mean square. Seen: the share of the way round, or of the whole ball, that was scanned.".to_string();
+            if design {
+                head.extend(heads(&["Design", "Off", "Aside"]));
+                note += " Design: the diameter of that face in the design. Aside: how far the shape lies from there, which also depends on how the scan and the design were laid together.";
+            }
             out.push(Table {
-                title: "Shapes".into(), head: heads(&["Name", "Kind", "Size", "Points", "Scatter", "Seen"]), rows,
-                note: "Scatter: how far the points lie from the shape, as a mean square. Seen: the share of the way round, or of the whole ball, that was scanned.".into(),
+                title: "Shapes".into(), head, rows, note,
             });
         }
         out
@@ -325,6 +378,10 @@ impl Kept {
             };
             if !same {
                 s.found = found;
+                // Where it lay on the design was told of what it was before.
+                if let Some(d) = &mut s.should {
+                    d.aside = None;
+                }
                 changed = true;
             }
         }
@@ -336,6 +393,11 @@ impl Kept {
     /// Lays another shape through the scan and keeps it. Returns its number.
     pub fn add(&mut self, model: &Model, dots: &[Dot], ask: Ask, name: Option<String>) -> Result<u64, String> {
         let found = shapes::fit(dots, model.spacing, &ask)?;
+        self.keep(model, ask, found, name);
+        Ok(self.next)
+    }
+
+    fn keep(&mut self, model: &Model, ask: Ask, found: Fitted, name: Option<String>) {
         let back = model.level.inverse();
         self.next += 1;
         let name = name.unwrap_or_else(|| {
@@ -344,17 +406,43 @@ impl Kept {
         });
         self.shapes.push(Shape {
             id: self.next, name, kind: ask.kind, places: ask.at.iter().map(|p| back.apply(*p)).collect(), near: ask.near, grow: ask.grow, within: ask.within,
-            found: Ok(moved(&found, &back)),
+            found: Ok(moved(&found, &back)), should: None,
         });
         (self.of, self.version) = (Some(model.version), self.version + 1);
-        Ok(self.next)
+    }
+
+    /// Finds flat faces, holes and round posts by itself and keeps those that are not there yet.
+    /// Returns their numbers, the largest first.
+    pub fn find(&mut self, model: &Model, dots: &[Dot], most: usize, off: &(dyn Fn() -> bool + Sync)) -> Vec<u64> {
+        let mut ids = Vec::new();
+        // Those that are there already would be found first.
+        for f in shapes::propose(dots, model.spacing, most + self.shapes.len(), off) {
+            if ids.len() >= most || self.shapes.len() >= MOST || self.shapes.iter().filter_map(|s| s.fitted(&model.level).ok()).any(|s| shapes::same(&s, &f) || shapes::same(&f, &s)) {
+                continue;
+            }
+            // As if it had been pressed there, to find it again when the scan has changed.
+            let apart = |d: &Dot| (0..3).map(|k| (f64::from(d.at[k]) - f.form.at[k]).powi(2)).sum::<f64>();
+            let Some(at) = dots.iter().filter(|d| f.form.off(d.at.map(f64::from)).0.abs() <= f.scatter).min_by(|a, b| apart(a).total_cmp(&apart(b))) else { continue };
+            let at = at.at.map(f64::from);
+            self.keep(model, Ask { kind: f.form.kind, at: vec![at], near: None, grow: true, within: None }, f, None);
+            ids.push(self.next);
+        }
+        ids
     }
 
     /// For the window and the page, in the space the model is shown in. Null while there is
     /// nothing, or no model yet to say how that lies.
     pub fn json(kept: &Arc<Kept>, j: &Joining) -> Value {
         match &j.model {
-            Some(m) if !kept.shapes.is_empty() || !kept.dimensions.is_empty() => kept.told(m),
+            Some(m) if !kept.shapes.is_empty() || !kept.dimensions.is_empty() => {
+                let mut v = kept.told(m);
+                // There is a design on the scan now whose faces are known: a number that is another
+                // one when it lies otherwise, so that the window asks anew.
+                v["design"] = json!(j.comparing.as_ref().filter(|c| c.current(j)).and_then(|c| c.laid()).filter(|(r, _)| !r.faces.is_empty()).map(|(_, place)| {
+                    place.r.iter().flatten().chain(&place.t).fold(7u64, |n, v| n.rotate_left(5) ^ v.to_bits()) >> 12
+                }));
+                v
+            }
             _ => Value::Null,
         }
     }

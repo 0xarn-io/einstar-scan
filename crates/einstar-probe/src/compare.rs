@@ -493,6 +493,11 @@ impl Comparing {
         self.found.is_some()
     }
 
+    /// The reference and how it lies in the levelled space, once that is sure.
+    pub fn laid(&self) -> Option<(&Reference, &Pose)> {
+        self.found.as_ref().map(|_| (&self.sides.reference, &self.ways[0].place))
+    }
+
     pub fn current(&self, j: &Joining) -> bool {
         !self.turned && self.basis == Basis::of(j)
     }
@@ -1113,6 +1118,14 @@ pub mod tests {
         let c = Comparing::begin(m, thing, &file, None, 0.1, nothing(), &mut |_, _| true).unwrap();
         std::fs::remove_file(file).unwrap();
         Comparing { basis, ..c }
+    }
+
+    /// One that is sure, with this reference lying so, for what only reads where it lies.
+    pub fn exchanged(reference: Reference, place: Pose, basis: Basis) -> Comparing {
+        let mut c = compared(32, basis);
+        Arc::get_mut(&mut c.sides).unwrap().reference = reference;
+        c.ways[0].place = place;
+        c
     }
 
     fn nothing() -> Basis {

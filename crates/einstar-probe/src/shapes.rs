@@ -16,6 +16,9 @@ use crate::parts::Model;
 use crate::planes::{cross, normalize};
 use crate::track::{dot, Pose};
 
+mod seek;
+pub use seek::{propose, same};
+
 /// Fewer points than this say nothing about a shape.
 const FEWEST: usize = 40;
 /// The scanner is not better than about this, however many points there are.
@@ -986,5 +989,92 @@ pub mod tests {
                 println!("{} at {:?} in {:.2} s: {told}", kind.name(), at.map(|v| v.round()), began.elapsed().as_secs_f64());
             }
         }
+    }
+
+    /// A block of 60 by 40 by 20 with a hole of 10 through it, a round post of 16 on top and
+    /// edges rounded by 2, as rough as a scan.
+    fn part(chance: &mut Chance) -> Vec<Dot> {
+        let mut all: Vec<Dot> = Vec::new();
+        let mut put = |p: Vec3, way: Vec3| all.push(Dot { at: std::array::from_fn(|k| (p[k] + chance.error(0.04)) as f32), facing: normalize(std::array::from_fn(|k| way[k] + chance.error(0.05))).map(|v| v as f32) });
+        let steps = |from: f64, to: f64| { let n = ((to - from) / 0.5).round().max(1.0) as usize; (0..=n).map(move |i| from + (to - from) * i as f64 / n as f64) };
+        let apart = |x: f64, y: f64, at: [f64; 2]| (x - at[0]).hypot(y - at[1]);
+        for (x, y) in steps(2.0, 58.0).flat_map(|x| steps(2.0, 38.0).map(move |y| (x, y))) {
+            if apart(x, y, [15.0, 20.0]) > 5.0 {
+                put([x, y, 0.0], [0.0, 0.0, -1.0]);
+                if apart(x, y, [42.0, 20.0]) > 8.0 {
+                    put([x, y, 20.0], [0.0, 0.0, 1.0]);
+                }
+            }
+        }
+        for z in steps(2.0, 18.0) {
+            for x in steps(2.0, 58.0) {
+                put([x, 0.0, z], [0.0, -1.0, 0.0]);
+                put([x, 40.0, z], [0.0, 1.0, 0.0]);
+            }
+            for y in steps(2.0, 38.0) {
+                put([0.0, y, z], [-1.0, 0.0, 0.0]);
+                put([60.0, y, z], [1.0, 0.0, 0.0]);
+            }
+        }
+        // The long edges on top, each a quarter round.
+        for (x, a) in steps(2.0, 58.0).flat_map(|x| (0..=6).map(move |a| (x, (f64::from(a) * 15.0).to_radians()))) {
+            put([x, 2.0 - 2.0 * a.cos(), 18.0 + 2.0 * a.sin()], [0.0, -a.cos(), a.sin()]);
+            put([x, 38.0 + 2.0 * a.cos(), 18.0 + 2.0 * a.sin()], [0.0, a.cos(), a.sin()]);
+        }
+        for (r, at, low, high, side, n) in [(5.0, [15.0, 20.0], 0.0, 20.0, -1.0, 63), (8.0, [42.0, 20.0], 20.0, 45.0, 1.0, 100)] {
+            for (z, a) in steps(low, high).flat_map(|z| (0..n).map(move |k| (z, f64::from(k) / f64::from(n) * TAU))) {
+                put([at[0] + r * a.cos(), at[1] + r * a.sin(), z], [side * a.cos(), side * a.sin(), 0.0]);
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn faces_and_holes_are_found_by_themselves() {
+        let all = part(&mut Chance(11));
+        let found = propose(&all, 0.5, 20, &|| false);
+        for f in &found {
+            println!("{}", f.json());
+        }
+        let of = |kind: Kind| found.iter().filter(|f| f.form.kind == kind).collect::<Vec<_>>();
+        let (flat, round) = (of(Kind::Plane), of(Kind::Cylinder));
+        assert_eq!((flat.len(), round.len(), found.len()), (6, 2, 8));
+        assert!(found[..6].iter().all(|f| f.form.kind == Kind::Plane) && flat[0].form.way[2].abs() > 0.999 && flat[1].form.way[2].abs() > 0.999);
+        assert!(!round[0].form.hollow && (round[0].form.radius - 8.0).abs() < 0.05 && round[1].form.hollow && (round[1].form.radius - 5.0).abs() < 0.05);
+        assert!((round[1].form.at[0] - 15.0).abs() < 0.05 && (round[1].form.at[1] - 20.0).abs() < 0.05);
+        // The same again, but for the last digits: the threads add up in another order each time.
+        let again = propose(&all, 0.5, 20, &|| false);
+        assert!(again.len() == found.len() && again.iter().zip(&found).all(|(a, b)| a.form.kind == b.form.kind && a.points == b.points && length(minus(a.form.at, b.form.at)) < 1e-6 && (a.form.radius - b.form.radius).abs() < 1e-6), "{again:?}");
+        // The holes do not fall behind the faces.
+        let few = propose(&all, 0.5, 3, &|| false);
+        assert!(few.len() == 3 && few.iter().filter(|f| f.form.kind == Kind::Cylinder).count() == 1, "{few:?}");
+        assert!(propose(&all, 0.5, 20, &|| true).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_proposed_where_nothing_is_sure() {
+        let mut chance = Chance(5);
+        // A ball, a bowed shell, and hardly anything.
+        let ball = surface(&form(Kind::Sphere, 20.0, 0.0, false), [-20.0, 20.0], [0.0, 1.0], 0.04);
+        let found = propose(&ball, 0.5, 20, &|| false);
+        assert!(found.is_empty(), "{found:?}");
+        let waves: Vec<Dot> = (0..120).flat_map(|i| (0..120).map(move |j| (f64::from(i) / 2.0, f64::from(j) / 2.0))).map(|(x, y)| {
+            let (z, dx, dy) = (3.0 * (x / 8.0).sin() * (y / 9.0).cos(), 3.0 / 8.0 * (x / 8.0).cos() * (y / 9.0).cos(), -3.0 / 9.0 * (x / 8.0).sin() * (y / 9.0).sin());
+            Dot { at: [x, y, z + chance.error(0.04)].map(|v| v as f32), facing: normalize([-dx, -dy, 1.0]).map(|v| v as f32) }
+        }).collect();
+        let found = propose(&waves, 0.5, 20, &|| false);
+        assert!(found.is_empty(), "{found:?}");
+        assert!(propose(&waves[..20], 0.5, 20, &|| false).is_empty() && propose(&[], 0.5, 20, &|| false).is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs a copy of a real scan"]
+    fn by_themselves_on_a_real_scan() {
+        let dir = std::path::PathBuf::from(std::env::var("EINSTAR_SHAPES_SCAN").expect("EINSTAR_SHAPES_SCAN names the folder"));
+        let made = crate::make::Made::load(&dir, Vec::new()).unwrap().expect("it has a mesh");
+        let (all, began) = (dots(&made.model), std::time::Instant::now());
+        let found = propose(&all, made.model.spacing, 20, &|| false);
+        println!("{} points, {} shapes in {:.2} s", all.len(), found.len(), began.elapsed().as_secs_f64());
+        found.iter().for_each(|f| println!("{}", f.json()));
     }
 }

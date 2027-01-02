@@ -1348,6 +1348,24 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(inspecting::list_shapes),
     },
     Command {
+        id: "shape.find",
+        label: "Find shapes",
+        doc: "Finds the largest flat faces, holes and round posts of the scan by itself and fits a shape to each, as shape.fit does where you say. Leaves out what is not sure, and what is there already. Takes up to a minute on a large scan.",
+        mark: Mark::Changes,
+        takes: || object(json!({ "most": whole(1, 50, "So many at most. 12 unless given") }), &[]),
+        gives: inspecting::list_schema,
+        run: Run::Slow(inspecting::find),
+    },
+    Command {
+        id: "shape.to_design",
+        label: "Check shapes with the design",
+        doc: "Finds for each fitted shape the face of the design it was made from, while the scan is compared with a STEP file or a SolidCraft design, and tells the size it should have and how far it is off. This stays with the scan. New shapes are checked by themselves meanwhile.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: inspecting::design_gives,
+        run: Run::Slow(inspecting::to_design),
+    },
+    Command {
         id: "shape.rename",
         label: "Rename a shape",
         doc: "Gives a fitted shape another name, such as the one it has on a drawing.",
@@ -3051,6 +3069,8 @@ mod tests {
             ("model.save_section", json!({ "axis": "x", "at_mm": 110 }), vec![json!({ "axis": "x" }), json!({ "axis": "x", "at_mm": 110, "path": "a.dxf" })]),
             ("shape.fit", json!({ "kind": "plane", "points": [[120, 120, 10]] }), vec![json!({}), json!({ "kind": "cube", "points": [[0, 0, 0]] }), json!({ "kind": "plane" }), json!({ "kind": "plane", "points": [[120, 120, 10]], "grow": false }), json!({ "kind": "plane", "points": [[120, 120, 10]], "name": " " })]),
             ("shape.list", json!({}), vec![json!({ "x": 1 })]),
+            ("shape.find", json!({ "most": 5 }), vec![json!({ "most": 0 }), json!({ "most": 51 })]),
+            ("shape.to_design", json!({}), vec![json!({ "x": 1 })]),
             ("shape.rename", json!({ "id": 1, "name": "Top" }), vec![json!({ "id": 1 }), json!({ "id": 1, "name": "" })]),
             ("dimension.add", json!({ "what": "flatness", "of": [1], "plus": 0.1 }), vec![json!({ "what": "flatness" }), json!({ "what": "weight", "of": [1] }), json!({ "what": "flatness", "of": [] }), json!({ "what": "flatness", "of": [1], "plus": -1 })]),
             ("dimension.list", json!({}), vec![json!({ "x": 1 })]),
@@ -3314,6 +3334,14 @@ mod tests {
                 let mut s = rig.shared.lock();
                 s.joining.tasks.clear();
                 s.joining.frames = 50;
+            }
+            if id == "shape.find" {
+                rig.shared.lock().joining.inspect = Default::default();
+            }
+            if id == "shape.to_design" {
+                let mut s = rig.shared.lock();
+                let basis = compare::Basis::of(&s.joining);
+                s.joining.comparing = Some(compare::tests::exchanged(crate::designed::tests::table(10.0), Pose::default(), basis));
             }
             if matches!(id, "compare.result" | "compare.place" | "compare.open") {
                 let mut s = rig.shared.lock();

@@ -57,6 +57,19 @@ fn work(env: &Env, what: impl FnOnce(&mut Kept, &Model, &[Dot]) -> Answer + Send
     if left { no(Kind::Conflict, "Another scan was opened meanwhile", "") } else { Ok(answer) }
 }
 
+/// The comparison with a design whose faces are known, if there is one on the scan now.
+fn design(env: &Env) -> Option<Comparing> {
+    let s = env.shared.lock();
+    s.joining.comparing.clone().filter(|c| c.current(&s.joining) && c.laid().is_some_and(|(r, _)| !r.faces.is_empty()))
+}
+
+/// Looks for these shapes on the design, and returns those that are not there with why.
+fn look(kept: &mut Kept, ids: &[u64], c: &Comparing, model: &Model) -> Vec<(u64, String)> {
+    let Some((r, place)) = c.laid() else { return Vec::new() };
+    let file = c.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    kept.to_design(ids, r, place, &file, &model.level)
+}
+
 fn title(p: &Value) -> Result<Option<String>, Refusal> {
     let Some(text) = p["name"].as_str().map(str::trim) else { return Ok(None) };
     if text.is_empty() || text.chars().count() > 60 || text.chars().any(char::is_control) {
@@ -68,7 +81,7 @@ fn title(p: &Value) -> Result<Option<String>, Refusal> {
 fn shape_schema() -> Value {
     at_least(json!({
         "id": typed("integer", "Its number, which stays"), "name": { "type": "string" },
-        "kind": choice(&shapes::Kind::ALL.map(shapes::Kind::name), "at, in mm in the levelled space, is the middle of a plane or a sphere, and the middle of the axis as far as it was seen. lost, instead of numbers: why it is not found any more since the scan has changed. Otherwise points it rests on, scatter_mm (root mean square of their distances from it), most_mm (95 % are closer). plane: facing, along, size_mm. cylinder and cone: axis, diameter_mm (at the middle), length_mm, seen_degrees of 360, hollow for a hole; cone also tip and angle_degrees in all. sphere: diameter_mm, seen_share. give_or_take_mm is an estimate for the diameter, never under 0.1, as the scanner is not better"),
+        "kind": choice(&shapes::Kind::ALL.map(shapes::Kind::name), "at, in mm in the levelled space, is the middle of a plane or a sphere, and the middle of the axis as far as it was seen. lost, instead of numbers: why it is not found any more since the scan has changed. Otherwise points it rests on, scatter_mm (root mean square of their distances from it), most_mm (95 % are closer). plane: facing, along, size_mm. cylinder and cone: axis, diameter_mm (at the middle), length_mm, seen_degrees of 360, hollow for a hole; cone also tip and angle_degrees in all. sphere: diameter_mm, seen_share. give_or_take_mm is an estimate for the diameter, never under 0.1, as the scanner is not better. design, if it was checked with one: file, body and face, the diameter_mm it should have and how far it is off_mm (above 0: larger), for a cone also angle_degrees and angle_off_degrees, and how far it lies aside_mm from that face (of a plane above 0: outside) and is leaning_degrees. Those two also depend on how the scan and the design were laid together, and are missing once the scan has changed"),
     }))
 }
 
@@ -104,17 +117,62 @@ pub fn fit(env: &Env, p: &Value) -> Answer {
         return no(Kind::Bad, "Without growing it has to be said how far around the place the shape goes", "Give radius_mm");
     }
     let at = editing::places(env, p)?;
+    let design = design(env);
     work(env, |kept, model, dots| {
         if kept.shapes.len() >= MOST {
             return no(Kind::Conflict, format!("There are {MOST} shapes already. Delete some first"), "shape.delete");
         }
         let id = kept.add(model, dots, Ask { kind, at, near, grow, within: p["within_mm"].as_f64() }, name).or_else(|e| no(Kind::Conflict, e, "Try another place, or radius_mm"))?;
+        if let Some(c) = &design {
+            look(kept, &[id], c, model);
+        }
         Ok(kept.shapes.iter().find(|s| s.id == id).map_or(Value::Null, |s| s.json(&model.level)))
     })
 }
 
 pub fn list_shapes(env: &Env, _: &Value) -> Answer {
     work(env, |kept, model, _| Ok(kept.told(model)))
+}
+
+pub fn find(env: &Env, p: &Value) -> Answer {
+    let most = p["most"].as_u64().unwrap_or(12) as usize;
+    let design = design(env);
+    work(env, |kept, model, dots| {
+        let ids = kept.find(model, dots, most, env.off);
+        if let Some(c) = design.as_ref().filter(|_| !ids.is_empty()) {
+            look(kept, &ids, c, model);
+        }
+        if ids.is_empty() {
+            return no(Kind::Conflict, "No other flat face, hole or round post was found that is sure enough", "shape.fit lays one where you say");
+        }
+        Ok(json!({ "shapes": kept.shapes.iter().filter(|s| ids.contains(&s.id)).map(|s| s.json(&model.level)).collect::<Vec<_>>() }))
+    })
+}
+
+pub fn design_gives() -> Value {
+    at_least(json!({
+        "shapes": { "type": "array", "items": shape_schema() },
+        "without": { "type": "array", "items": at_least(json!({ "id": typed("integer", "A shape that is not on the design"), "why": { "type": "string" } })) },
+    }))
+}
+
+pub fn to_design(env: &Env, _: &Value) -> Answer {
+    let Some(c) = design(env) else {
+        let s = env.shared.lock();
+        return match &s.joining.comparing {
+            Some(c) if c.current(&s.joining) && c.laid().is_some() => no(Kind::Conflict, "This file holds only triangles, which do not say what its faces are", "Compare with a STEP file or a SolidCraft design"),
+            Some(c) if c.current(&s.joining) => no(Kind::Conflict, "It is not clear yet how the design lies on the scan", "compare.place"),
+            _ => no(Kind::Conflict, "Compare the scan with its design first: a STEP file or a SolidCraft design", "compare.open"),
+        };
+    };
+    work(env, |kept, model, _| {
+        let ids: Vec<u64> = kept.shapes.iter().map(|s| s.id).collect();
+        if ids.is_empty() {
+            return no(Kind::Conflict, "No shape is fitted to this scan yet", "shape.fit");
+        }
+        let without = look(kept, &ids, &c, model);
+        Ok(json!({ "shapes": kept.shapes.iter().map(|s| s.json(&model.level)).collect::<Vec<_>>(), "without": without.iter().map(|(id, why)| json!({ "id": id, "why": why })).collect::<Vec<_>>() }))
+    })
 }
 
 pub fn rename(env: &Env, p: &Value) -> Answer {
@@ -145,7 +203,7 @@ pub fn delete(env: &Env, p: &Value) -> Answer {
 fn dimension_schema() -> Value {
     at_least(json!({
         "id": typed("integer", "Its number, which stays"), "name": { "type": "string" },
-        "what": choice(&What::ALL.map(What::name), "value is in the unit that unit tells, with give_or_take, an estimate never under 0.1 mm. off is how far it is from nominal. verdict: right, wrong, or too close to tell, when it is nearer to a limit than the scan can tell. lost, instead of value: why it cannot be measured any more. ends: from where to where it goes"),
+        "what": choice(&What::ALL.map(What::name), "value is in the unit that unit tells, with give_or_take, an estimate never under 0.1 mm. off is how far it is from nominal. verdict: right, wrong, or too close to tell, when it is nearer to a limit than the scan can tell. design: what it is between those faces of the design the shapes were found on. lost, instead of value: why it cannot be measured any more. ends: from where to where it goes"),
         "of": { "type": "array", "items": { "type": "integer" } },
     }))
 }
@@ -160,7 +218,7 @@ pub fn dimension_gives() -> Value {
 
 fn tolerances() -> Value {
     json!({
-        "nominal": named("The size it should have", number(0.0, 10_000.0, "What the drawing says. Left out for a form, which should be 0")),
+        "nominal": named("The size it should have", number(0.0, 10_000.0, "What the drawing says. Left out for a form, which should be 0. Left out with plus given, it is taken from the design, if the shapes were found on one")),
         "plus": named("The upper tolerance", number(-1000.0, 1000.0, "How much larger it may be; what a form may be at most. 0.1 larger is 0.1")),
         "minus": named("The lower tolerance", number(-1000.0, 1000.0, "How much smaller it may be, as a positive number. As plus unless given")),
     })
@@ -206,7 +264,9 @@ const NO_DIMENSION: &str = "There is no such dimension";
 
 pub fn add_dimension(env: &Env, p: &Value) -> Answer {
     let Some(what) = p["what"].as_str().and_then(What::named) else { return no(Kind::Bad, "This does not say what to measure", "") };
-    let (name, wanted) = (title(p)?, wanted(what, p)?);
+    let name = title(p)?;
+    let from_design = !what.form() && p["nominal"].is_null() && !p["plus"].is_null();
+    let mut asked = if from_design { None } else { wanted(what, p)? };
     let of: Vec<u64> = p["of"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     work(env, |kept, model, _| {
         if of.iter().any(|id| kept.shapes.iter().all(|s| s.id != *id)) {
@@ -218,7 +278,15 @@ pub fn add_dimension(env: &Env, p: &Value) -> Answer {
         if of.len() == 2 && of[0] == of[1] {
             return no(Kind::Bad, "Choose two different shapes", "");
         }
-        let id = kept.dimension(what, of, wanted, name, &model.level).or_else(|e| no(Kind::Conflict, e, ""))?;
+        if from_design {
+            let Some(size) = kept.designed(what, &of, &model.level) else {
+                return no(Kind::Bad, "A tolerance needs the size it should have, too, as these shapes were not found on a design", "Give nominal, or shape.to_design first");
+            };
+            let mut p = p.clone();
+            p["nominal"] = json!(size);
+            asked = wanted(what, &p)?;
+        }
+        let id = kept.dimension(what, of, asked, name, &model.level).or_else(|e| no(Kind::Conflict, e, ""))?;
         Ok(kept.dimensions.iter().find(|d| d.id == id).map_or(Value::Null, |d| kept.told_of(d, &model.level)))
     })
 }
@@ -432,5 +500,68 @@ mod tests {
         assert_eq!(run("dimension.delete", json!({ "ids": [3, 4] })).unwrap()["left"], 0);
         run("shape.delete", json!({ "ids": [1, 2] })).unwrap();
         assert!(rig.seen()["scan"]["inspect"].is_null());
+    }
+
+    #[test]
+    fn a_design_says_what_it_should_be() {
+        let rig = Rig::new("designed");
+        let run = |id: &str, p: Value| rig.run(id, p, false);
+        let compare = |high: f64, plain: bool| {
+            let mut r = crate::designed::tests::table(high);
+            if plain {
+                r.faces.clear();
+            }
+            let mut s = rig.shared.lock();
+            let basis = compare::Basis::of(&s.joining);
+            s.joining.comparing = Some(compare::tests::exchanged(r, Pose::default(), basis));
+        };
+        let first = run("shape.fit", json!({ "kind": "plane", "points": [[105, 120, 10]] })).unwrap();
+        assert!(first["design"].is_null() && rig.seen()["scan"]["inspect"]["design"].is_null(), "{first}");
+        // Nothing to check it with, then a file that does not know its faces.
+        assert_eq!(run("shape.to_design", json!({})).unwrap_err().hint, "compare.open");
+        compare(9.6, true);
+        assert!(run("shape.to_design", json!({})).unwrap_err().why.contains("only triangles"));
+        let no_size = run("dimension.add", json!({ "what": "angle", "of": [1, 1], "plus": 1 })).unwrap_err();
+        assert_eq!(no_size.kind, Kind::Bad);
+
+        compare(9.6, false);
+        assert!(rig.seen()["scan"]["inspect"]["design"].is_u64());
+        let all = run("shape.to_design", json!({})).unwrap();
+        let of = &all["shapes"][0]["design"];
+        assert!(all["without"] == json!([]) && of["face"] == "top" && of["body"] == "Part" && of["aside_mm"] == 0.4 && of["leaning_degrees"] == 0.0, "{all}");
+        // A new one is checked by itself.
+        let second = run("shape.fit", json!({ "kind": "plane", "points": [[135, 120, 10]] })).unwrap();
+        assert_eq!(second["design"]["face"], "top");
+        // The size comes from there.
+        let gap = run("dimension.add", json!({ "what": "distance", "of": [1, 2], "plus": 0.3 })).unwrap();
+        assert!(gap["nominal"] == 0.0 && gap["limits"] == json!([-0.3, 0.3]) && gap["design"] == 0.0 && gap["verdict"] == "right", "{gap}");
+
+        // It stays with the scan, also without the comparison.
+        rig.shared.lock().joining.comparing = None;
+        rig.shared.lock().joining.inspect = Arc::new(Kept::load(&rig.folder.join("scans/one")).unwrap());
+        assert_eq!(run("shape.list", json!({})).unwrap()["shapes"][0]["design"], *of);
+        let level = rig.shared.lock().joining.model.as_ref().unwrap().level;
+        let table = rig.shared.lock().joining.inspect.tables(&level).pop().unwrap();
+        assert!(table.head[6..] == ["Design", "Off", "Aside"] && table.rows[0].0[6..] == ["-", "-", "0.40 mm"], "{table:?}");
+
+        // A design that is elsewhere takes it away again, and says why.
+        compare(30.0, false);
+        let all = run("shape.to_design", json!({})).unwrap();
+        assert!(all["shapes"][0]["design"].is_null() && all["without"][0]["why"].as_str().unwrap().contains("no plane there"), "{all}");
+        assert!(run("dimension.add", json!({ "what": "distance", "of": [1, 2], "plus": 0.3 })).unwrap_err().hint.contains("shape.to_design"));
+    }
+
+    #[test]
+    fn finds_shapes_by_itself_once() {
+        let rig = Rig::new("found");
+        let run = |id: &str, p: Value| rig.run(id, p, false);
+        let found = run("shape.find", json!({})).unwrap();
+        assert!(found["shapes"].as_array().unwrap().len() == 1 && found["shapes"][0]["name"] == "Plane 1" && found["shapes"][0]["size_mm"] == json!([40.0, 40.0]), "{found}");
+        // It is there already now, also after it was measured again.
+        assert_eq!(run("shape.find", json!({})).unwrap_err().kind, Kind::Conflict);
+        rig.shared.lock().joining.inspect = Arc::new(Kept::load(&rig.folder.join("scans/one")).unwrap());
+        assert_eq!(run("shape.list", json!({})).unwrap()["shapes"], found["shapes"]);
+        run("shape.delete", json!({ "ids": [1] })).unwrap();
+        assert_eq!(run("shape.find", json!({ "most": 3 })).unwrap()["shapes"][0]["id"], 2);
     }
 }

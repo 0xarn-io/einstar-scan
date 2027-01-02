@@ -201,6 +201,8 @@ struct Window {
     /// pressed on both.
     adding: Option<Vec<(String, u64)>>,
     places: Places,
+    /// Places are to be pressed on the model, as when the last picture was drawn.
+    marking: bool,
     make: make::Settings,
     measure: Measure,
     compare: Compare,
@@ -339,6 +341,7 @@ impl Window {
             calibrating: false,
             adding: None,
             places: Places::default(),
+            marking: false,
             make: make::Settings::new(),
             measure: Measure::default(),
             compare: Compare::default(),
@@ -901,7 +904,13 @@ impl Window {
                 self.features.kind = kind;
                 self.view.pick_up(Some(Tool::Fit).filter(|_| !same));
                 // What is found is told there.
-                if let Some(panels) = self.panels.as_mut().filter(|_| !same) {
+                if !same {
+                    self.bring_up(Which::Measure);
+                }
+            }
+            "find shapes" => {
+                self.features.find();
+                if let Some(panels) = &mut self.panels {
                     panels.set_open(Which::Measure, true);
                     panels.unfold(Which::Measure);
                 }
@@ -1046,6 +1055,9 @@ impl Window {
                 self.big = None;
                 if what == "measure" {
                     self.tabs.open(Workspace::Inspection, "measure");
+                    if self.view.tool != Some(tool) {
+                        self.bring_up(Which::Measure);
+                    }
                 }
                 self.view.pick_up(if self.view.tool == Some(tool) { None } else { Some(tool) });
             }
@@ -1057,7 +1069,10 @@ impl Window {
                     self.send(now, "/workspace", "inspection");
                 }
             }
-            "compare model" => self.choose_model(ctx),
+            "compare model" => {
+                self.bring_up(Which::Measure);
+                self.choose_model(ctx);
+            }
             "compare colours" => {
                 let on = self.status.scan.comparing.as_ref().is_some_and(|c| c.shown);
                 self.against(ctx, Against::Look(json!({ "at": if on { "nothing" } else { "distance" } })));
@@ -1172,6 +1187,8 @@ impl Window {
             "fit cylinder" => when(can(Do::Measure) && !s.on, "For a hole or a round post: its diameter and its axis"),
             "fit sphere" => when(can(Do::Measure) && !s.on, "For a ball: its diameter and its middle"),
             "fit cone" => when(can(Do::Measure) && !s.on, "For a cone or a countersink: its angle, its diameter and its axis"),
+            "find shapes" if self.features.busy() => (false, "Still measuring"),
+            "find shapes" => when(can(Do::Measure) && !s.on, "Finds the largest flat faces, holes and round posts by itself. Takes up to a minute"),
             "save table" | "save table pdf" if !s.inspect.as_ref().is_some_and(features::Inspect::some) => (false, "Lay a shape through the scan first"),
             "save table" => when(can(Do::Measure) && !s.on && !self.saving, "Saves the shapes and dimensions as a table (CSV) for a spreadsheet"),
             "save table pdf" => when(can(Do::Measure) && !s.on && !self.saving, "Saves the shapes and dimensions as pages to print (PDF)"),
@@ -1439,9 +1456,9 @@ impl Window {
         let s = &self.status;
         let running = s.running();
         let uncut = if s.scan.cuts > 1 { format!("Undo Cut ({})", s.scan.cuts) } else { "Undo Cut".to_string() };
-        // A name of one word is not cut in a narrow window; two words go on two lines.
+        // No word of a name is cut in a narrow window; two words go on two lines.
         let painter = ui.painter().clone();
-        let least = |label: &str| if label.contains(' ') { ribbon::BUTTON_MIN_WIDTH } else { ribbon::button_width(&painter, label) };
+        let least = |label: &str| label.split(' ').map(|word| ribbon::button_width(&painter, word)).fold(ribbon::BUTTON_MIN_WIDTH, f32::max);
         let button = |id, label, icon, pressed| ribbon::Button {
             id,
             run: id,
@@ -1528,7 +1545,7 @@ impl Window {
                 group("File", "export", vec![open, save()]),
             ],
             "features" => vec![
-                group("Lay a Shape", "plane", vec![shape(0, "fit plane"), shape(1, "fit cylinder"), shape(2, "fit sphere"), shape(3, "fit cone")]),
+                group("Lay a Shape", "plane", vec![shape(0, "fit plane"), shape(1, "fit cylinder"), shape(2, "fit sphere"), shape(3, "fit cone"), button("find shapes", "Find All", "zoom", false)]),
                 group("Table", "export", vec![button("save table", "Save CSV", "export", false), button("save table pdf", "Save PDF", "export", false)]),
                 group("File", "export", vec![open, save()]),
             ],
@@ -1961,20 +1978,7 @@ impl Window {
 
     /// The card that compares the scan with a model.
     fn comparison(&mut self, ui: &mut Ui) {
-        let (placing, shown) = (self.placing().map(Comparing::side), self.up_to_date());
-        // In hand only as long as it is asked for, whatever was done in between.
-        if placing.is_some() != (self.view.tool == Some(Tool::Match)) {
-            self.view.pick_up(placing.map(|_| Tool::Match));
-        }
-        if let (Some(at), Some(side), true) = (self.view.pressed.take(), placing, shown) {
-            let places = &mut self.compare.places[side];
-            // A double click is one place, also when it meets two dots next to each other.
-            let again = places.last().is_some_and(|p| crate::camera::length(crate::camera::add(*p, at, -1.0)) < 3.0);
-            if self.status.scan.job.is_none() && !again && places.len() < add::MOST {
-                places.push(at);
-                ui.ctx().request_repaint();
-            }
-        }
+        let shown = self.up_to_date();
         let (now, ready, some) = (self.status.scan.comparing.clone(), self.compares(), self.status.some());
         let mut press = None;
         ui.scope(|ui| {
@@ -2012,16 +2016,6 @@ impl Window {
         let now = ui.input(|i| i.time);
         let (mut back, mut press) = (false, None);
         let (asked, job) = (self.status.scan.adding.clone(), self.status.scan.job.is_some());
-        if let (Some(at), Some(k)) = (self.view.pressed.take(), self.marked()) {
-            let places = &mut self.places[k];
-            // A double click is one place, also when it meets two dots next to each other.
-            let again = places.last().is_some_and(|p| crate::camera::length(crate::camera::add(*p, at, -1.0)) < 3.0);
-            if !job && !again && places.len() < add::MOST {
-                places.push(at);
-                // The marks were drawn before this card.
-                ui.ctx().request_repaint();
-            }
-        }
         let shown = self.up_to_date();
         let ready = !job && (asked.is_some() || self.status.can(Do::Add));
         let this = self.status.scan.saved.as_ref().map(|s| s.0.as_str());
@@ -2139,6 +2133,45 @@ impl Window {
         }
         if self.view.tool == Some(Tool::Fit) && let Some(at) = self.view.pressed.take() && version.is_some() && self.task().is_none() {
             self.features.press(at);
+        }
+    }
+
+    /// The places pressed on the model while a scan is added or compared. Not with their panels,
+    /// which may be folded or closed.
+    fn attend_places(&mut self, ctx: &egui::Context) {
+        let adding = self.status.scan.adding.as_ref().map(|a| a.points);
+        let placing = self.placing().map(Comparing::side);
+        let (asked, which) = if adding.is_some() { (adding == Some(true), Which::Task) } else { (placing.is_some(), Which::Measure) };
+        // In hand only as long as it is asked for, whatever was done in between.
+        if asked != (self.view.tool == Some(Tool::Match)) {
+            self.view.pick_up(asked.then_some(Tool::Match));
+        }
+        // What to press is told there. Folded again after that, it stays so.
+        if asked && !std::mem::replace(&mut self.marking, asked) {
+            self.bring_up(which);
+        }
+        self.marking = asked;
+        if !asked || self.view.pressed.is_none() {
+            return;
+        }
+        let side = if adding.is_some() { self.marked() } else { placing.filter(|_| self.up_to_date()) };
+        let (at, free) = (self.view.pressed.take(), self.status.scan.job.is_none());
+        let (Some(at), Some(side)) = (at, side) else { return };
+        let places = if adding.is_some() { &mut self.places[side] } else { &mut self.compare.places[side] };
+        // A double click is one place, also when it meets two dots next to each other.
+        let again = places.last().is_some_and(|p| crate::camera::length(crate::camera::add(*p, at, -1.0)) < 3.0);
+        if free && !again && places.len() < add::MOST {
+            places.push(at);
+            // The marks were drawn before this.
+            ctx.request_repaint();
+        }
+    }
+
+    /// Opens a panel, also when it is folded.
+    fn bring_up(&mut self, which: Which) {
+        if let Some(panels) = &mut self.panels {
+            panels.set_open(which, true);
+            panels.unfold(which);
         }
     }
 
@@ -2462,6 +2495,8 @@ impl Window {
         let inset = ui_kit::NAV_BORDER + ui_kit::NAV_PADDING;
         let total = buttons.iter().map(|b| wide(b.4) + ui_kit::NAV_GAP).sum::<f32>() - ui_kit::NAV_GAP + 2.0 * inset;
         let rect = Rect::from_min_size(bottom - vec2((total / 2.0).round(), metrics.height()), vec2(total, metrics.height()));
+        // Under a panel there is nothing to press. All of it is in the tab View, too.
+        let Some(rect) = self.panels.as_ref().map_or(Some(rect), |p| p.beside(rect, self.view.free)) else { return };
         let mut pressed = None;
         egui::Area::new(Id::unique("navigation")).order(egui::Order::Middle).movable(false).fixed_pos(rect.min).show(ui.ctx(), |ui| {
             ui.allocate_rect(rect, Sense::click());
@@ -2526,9 +2561,21 @@ impl Window {
                 Some(Tool::Fit) => "Press the surface the shape belongs to. Drag still turns, Esc ends",
                 None => "Drag to turn, wheel to zoom, middle-drag to move",
             };
+            let lost = self.status.lost();
+            let (text, color) = match self.status.progress() {
+                text if text.is_empty() => (if self.desk.busy() { "Calibrating" } else { "Ready" }.to_string(), t.text_dim),
+                text => (text, if lost { readable(t.error, t.panel, 4.5) } else { t.text }),
+            };
+            let face = ui_kit::type_face::medium(t.font_label);
             let mut right = hint.to_string();
             if self.view.joining || self.view.empty() {
-                right = format!("{right}   ·   {} mm grid", grid_step(self.view.camera.distance));
+                let grid = format!("{} mm grid", grid_step(self.view.camera.distance));
+                let wide = |text: &str, font: &FontId| ui.painter().layout_no_wrap(text.to_string(), font.clone(), color).size().x;
+                right = format!("{right}   ·   {grid}");
+                // How to turn the view is said again and again; what was scanned is not cut off for it.
+                if self.view.tool.is_none() && job.is_none() && 18.0 + wide(&text, &face) + t.space_16 + wide(&right, &font) > rect.width() {
+                    right = grid;
+                }
             }
             if let Some(times) = &self.times {
                 let mean = times.iter().sum::<f32>() / times.len().max(1) as f32;
@@ -2542,14 +2589,12 @@ impl Window {
                 });
                 return;
             }
-            let lost = self.status.lost();
-            let (text, color) = match self.status.progress() {
-                text if text.is_empty() => (if self.desk.busy() { "Calibrating" } else { "Ready" }.to_string(), t.text_dim),
-                text => (text, if lost { readable(t.error, t.panel, 4.5) } else { t.text }),
-            };
             let dot = if lost { readable(t.error, t.panel, 3.0) } else if self.status.scan.on && !self.status.scan.resting { readable(t.agent_ok, t.panel, 3.0) } else { t.icon.gamma_multiply(0.5) };
             ui.painter().circle_filled(room.left_center() + vec2(5.0, 0.0), 4.0, dot);
-            ui.painter().with_clip_rect(room).text(room.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, text, ui_kit::type_face::medium(t.font_label), color);
+            let mut line = egui::text::LayoutJob::simple_singleline(text, face, color);
+            line.wrap = egui::text::TextWrapping::truncate_at_width((room.width() - 18.0).max(0.0));
+            let line = ui.painter().layout_job(line);
+            ui.painter().galley(pos2(room.left() + 18.0, room.center().y - line.size().y / 2.0), line, color);
         });
         if cancel {
             self.send(now, "/cancel", "");
@@ -3430,6 +3475,7 @@ impl Window {
             _ => "Drag to draw. Drag with the right button to turn the view".into(),
         };
         let rect = Rect::from_min_size(pos2((top.x - across / 2.0).round(), top.y), vec2(across, high));
+        let rect = self.panels.as_ref().and_then(|p| p.beside(rect, self.view.free)).unwrap_or(rect);
         let mut pressed = None;
         egui::Area::new(Id::unique("shapes")).order(egui::Order::Middle).movable(false).fixed_pos(rect.min).show(ui.ctx(), |ui| {
             ui.allocate_rect(rect, Sense::click());
@@ -3907,6 +3953,7 @@ impl Window {
             self.view.pressed = None;
         }
         self.attend_features(ui.ctx());
+        self.attend_places(ui.ctx());
         self.show_panels(ui);
         if !guided {
             self.navigation(ui, free.center_bottom());
@@ -4111,6 +4158,28 @@ mod tests {
         assert!(window.calibrating && !window.ticking);
         press(&mut window, "Scan");
         assert!(!window.calibrating && !window.ticking);
+    }
+
+    /// Folded or closed, the panel that says what to press would leave the tool without a word.
+    #[test]
+    fn what_is_begun_opens_its_panel_once() {
+        let ctx = egui::Context::default();
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "inspection".into(), false)))), ctx.clone(), None);
+        window.first.open = false;
+        window.tabs.open(Workspace::Inspection, "compare");
+        let fold = |window: &mut Window, which| window.panels.as_mut().unwrap().fold(which);
+        let folded = |window: &Window, which| window.panels.as_ref().unwrap().is_folded(which);
+        window.panels.as_mut().unwrap().set_open(Which::Measure, false);
+        window.status = Status::read(&json!({ "phase": "off", "workspace": "inspection", "scan": { "frames": 9, "compare": { "id": 1, "current": true, "shown": true, "look": "scan" } } }));
+        window.attend_places(&ctx);
+        assert!(window.panels.as_ref().unwrap().is_open(Which::Measure) && window.view.tool == Some(Tool::Match));
+        fold(&mut window, Which::Measure);
+        window.attend_places(&ctx);
+        assert!(folded(&window, Which::Measure), "folded again, it stays so");
+        // Without the places there is nothing to press.
+        window.status.scan.comparing = None;
+        window.attend_places(&ctx);
+        assert_eq!(window.view.tool, None);
     }
 
     #[test]

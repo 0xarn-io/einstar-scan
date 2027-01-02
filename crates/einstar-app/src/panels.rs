@@ -278,6 +278,18 @@ impl Panels {
         self.unfold(Which::Task);
     }
 
+    #[cfg(test)]
+    pub fn fold(&mut self, which: Which) {
+        let section = self.runtime.layout().layout().containing(&which.instance()).unwrap().id.clone();
+        let result = self.apply(Mutation::Collapse { section, collapsed: true });
+        self.tell(result);
+    }
+
+    #[cfg(test)]
+    pub fn is_folded(&self, which: Which) -> bool {
+        self.runtime.layout().layout().containing(&which.instance()).unwrap().collapsed
+    }
+
     pub fn unfold(&mut self, which: Which) {
         let layout = self.runtime.layout().layout();
         let folded = layout.containing(&which.instance()).ok().filter(|s| s.collapsed).map(|s| s.id.clone());
@@ -310,6 +322,17 @@ impl Panels {
     pub fn place(&self, which: Which) -> Option<Rect> {
         let frame = self.host.frame()?;
         frame.layout.sections.iter().find(|s| s.instance == which.instance()).map(|s| egui_rect(s.outer))
+    }
+
+    /// Moves a bar that lies over the view sideways, off the panels that float there. None when
+    /// there is no room for it in `free`.
+    pub fn beside(&self, bar: Rect, free: Rect) -> Option<Rect> {
+        let in_way: Vec<_> = self.floating().into_iter().filter(|r| r.intersects(bar.with_min_x(free.left()).with_max_x(free.right()))).collect();
+        let sides = in_way.iter().flat_map(|r| [r.left() - SHELL_GAP - bar.width(), r.right() + SHELL_GAP]);
+        let places = std::iter::once(bar.left()).chain(sides).map(|x| bar.translate(egui::vec2(x - bar.left(), 0.0)));
+        let fits = |b: &Rect| *b == bar || b.left() >= free.left() && b.right() <= free.right();
+        let places = places.filter(|b| fits(b) && !in_way.iter().any(|r| r.intersects(*b)));
+        places.min_by(|a, b| (a.left() - bar.left()).abs().total_cmp(&(b.left() - bar.left()).abs()))
     }
 
     /// Where those are that float over the view.
@@ -680,6 +703,8 @@ impl FramePanelContent for Content<'_> {
         let top = ui.cursor().top();
         // Another task begins at its top.
         let salt = self.shared.borrow().task.filter(|_| which == Which::Task);
+        // There is more than one sees: the bar is there before the pointer is over the panel.
+        ui.spacing_mut().scroll.dormant_handle_opacity = 0.5;
         let shown = egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, true]).show(ui, |ui| {
             egui::Frame::NONE.inner_margin(margin).show(ui, |ui| (self.draw)(which, ui));
         });
@@ -965,6 +990,30 @@ mod tests {
         assert!((heights[0] - heights[1]).abs() < 2.0 && heights[0] + heights[1] > 750.0, "{heights:?}");
     }
 
+    /// The border between two follows the pointer from the first step on.
+    #[test]
+    fn the_border_between_two_does_not_jump() {
+        let insides: [fn(Which) -> f32; 3] = [|w| if w == Which::Project { 60.0 } else { 600.0 }, |_| 600.0, |w| if w == Which::Project { 600.0 } else { 60.0 }];
+        for inside in insides {
+            let mut b = Bench::new(None);
+            b.offered = &[Which::Project, Which::Settings];
+            b.inside = inside;
+            b.rest();
+            let heights = |b: &Bench| b.panels.host.frame().unwrap().layout.sections.iter().map(|s| s.outer.size.height).collect::<Vec<_>>();
+            let from = b.control(|t| matches!(t, HostPointerTarget::Sash { .. }));
+            let before = heights(&b);
+            b.run(vec![Event::PointerMoved(from)]);
+            b.press(from, true);
+            for k in 1..=10 {
+                b.run(vec![Event::PointerMoved(from + vec2(0.0, 4.0 * k as f32))]);
+            }
+            b.press(from + vec2(0.0, 40.0), false);
+            b.rest();
+            let now = heights(&b);
+            assert!((now[0] - before[0] - 40.0).abs() < 0.1 && (before[1] - now[1] - 40.0).abs() < 0.1, "{before:?} {now:?}");
+        }
+    }
+
     #[test]
     fn the_view_behind_gets_only_what_is_beside_the_panels() {
         for leaves in [false, true] {
@@ -1103,6 +1152,11 @@ mod tests {
         assert!(zone == Zone::Floating && (at.height() - docked.height()).abs() < 1.0, "{at} {docked}");
         let section = |b: &Bench| b.panels.host.frame().unwrap().layout.sections[0].clone();
         assert!(section(&b).header.size.height < 40.0 && section(&b).body.is_some_and(|r| r.size.height > 30.0), "{:?}", section(&b));
+        // A bar that lies there makes room for it, if there is any.
+        let bar = Rect::from_center_size(at.center(), vec2(200.0, 30.0));
+        let aside = b.panels.beside(bar, b.free).unwrap();
+        assert!(!aside.intersects(at) && b.free.contains_rect(aside) && aside.y_range() == bar.y_range(), "{aside}");
+        assert_eq!((b.panels.beside(bar, at), b.panels.beside(aside, b.free)), (None, Some(aside)));
         // It grows with what is in it, also after the next start.
         b.inside = |_| 300.0;
         b.rest();

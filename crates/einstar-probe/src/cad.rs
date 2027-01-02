@@ -25,7 +25,6 @@ const LONGEST: Duration = Duration::from_secs(600);
 
 /// A face as it was designed.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // Until fitted shapes are checked against them.
 pub struct Face {
     pub body: String,
     pub name: String,

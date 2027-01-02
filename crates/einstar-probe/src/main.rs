@@ -136,6 +136,7 @@ mod commands;
 mod compare;
 mod cover;
 mod depth;
+mod designed;
 mod dims;
 mod edit;
 mod even;

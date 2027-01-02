@@ -89,6 +89,8 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.save_section` | files | Saves that outline as a DXF drawing for CAD. Needs a confirmation only to replace a file |
 | `shape.fit` | changes | Lays a `kind` (plane, cylinder, sphere, cone) through the scan at `points`, or `pixels` of a `picture`: diameter, place, direction, how well it fits. One place is enough; kept with the scan |
 | `shape.list` | reads | The fitted shapes, measured again if the scan has changed |
+| `shape.find` | changes | Finds the largest flat faces, holes and round posts by itself, `most` at most; what is not sure is left out |
+| `shape.to_design` | changes | While the scan is compared with a STEP file or a SolidCraft design: which face of it each shape is, the size that should have, and how far it is off |
 | `shape.rename` | changes | Another name for the shape `id` |
 | `shape.delete` | changes | Forgets the shapes `ids` |
 | `dimension.add` | changes | A `distance` or `angle` between two shapes, or `diameter`, `flatness`, `roundness`, `cylindricity` of one, with `nominal`, `plus` and `minus` if there are any |

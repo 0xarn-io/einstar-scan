@@ -215,11 +215,19 @@ hundreds of points or more, where `model.measure` rests on two.
    handheld scanner, good to about 0.1 mm at best, and no certified measurement: an even error of the scan, as from
    spray or a shiny surface, is not in that number.
 
+To see what there is, `shape.find {}` fits the largest flat faces, holes and round posts by itself. An empty answer does
+not mean there are none: it leaves out what is not sure, and never gives a ball or a cone.
+
 For what a drawing asks: `dimension.add {"what": "distance", "of": [1, 2], "nominal": 40, "plus": 0.2}` between shapes 1
 and 2. `verdict` is right, wrong, or too close to tell: then the value is nearer to a limit than the scanner can
 tell, so say that it needs a better measuring tool, never that it is right. Flatness, roundness and cylindricity come
 out a little too large, as some of the scanner's own scatter counts as form. `dimension.export {}` writes the
 table, with `"format": "pdf"` as pages to print. `compare.report` has it in it, too.
+
+With a design there is no need to type sizes: open it with `compare.open` (a STEP file or a SolidCraft design, not an STL),
+then `shape.to_design {}`. `design` of each shape tells `diameter_mm` as designed and `off_mm`, and `dimension.add` with
+`plus` alone takes the size from there. `without` lists shapes that are on no face of it, and why. `aside_mm` also holds
+how well the scan and the design were laid together, so do not tell it as the error of the part alone.
 
 The shapes stay with the scan. `shape.list` gives them and measures them again when the scan has changed.
 

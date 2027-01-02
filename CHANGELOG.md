@@ -1,5 +1,22 @@
 # Changes
 
+## 0.6.10 (2 January 2027)
+
+- A panel with more in it than fits shows its scroll bar all the time, not only under the pointer.
+- The buttons over the 3D view, at its foot and those of Cut, step aside for a floating panel. Where there is no room
+  beside it, those at the foot go; the tab View and the navigator have them as well.
+- Comparing with a model and adding a scan take your presses on the model also while their panel is folded or closed.
+  The panel opens by itself when it is time to press.
+- Find Problems brings what it found into sight in the Edit panel, and Bridge does so with its settings.
+- No word is cut in the names of the buttons in the tab Edit, and the line at the bottom leaves out its hint on the
+  mouse before what it says of the scan has no room.
+- The list under Add Scan says in which project a scan is, as copies of a scan have the same name.
+- Find All in Features looks for the flat faces, holes and round posts of a scan by itself, the largest first. What it is
+  not sure of it leaves out. For agents: `shape.find`.
+- Features knows the design: while a scan is compared with a STEP file or a SolidCraft design, each shape tells the size it
+  should have and how far it is off. A dimension takes its size from there if you type only the tolerance.
+- The names and sizes on the model in Features no longer cover each other where many shapes lie close together.
+
 ## 0.6.9 (2 January 2027)
 
 - Project files (`.escan`) are in the window now: File > Save project as… and Open a project file…, the tile Project file
