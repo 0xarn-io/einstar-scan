@@ -53,6 +53,13 @@ pub struct History {
     end: u64,
 }
 
+/// What a history had when it was put aside; see `History::aside`.
+pub struct Aside {
+    pub from: usize,
+    undone: Vec<Change>,
+    file: Option<PathBuf>,
+}
+
 /// A number that tells one piece of data from others.
 fn sum(data: &[u8], from: u64) -> u64 {
     let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
@@ -168,9 +175,9 @@ impl History {
         History { file: Some(dir.join(FILE)), mesh, ..History::default() }
     }
 
-    /// Whether there are edits of some mesh in this folder.
+    /// Whether there are edits of some mesh in this folder, also when that cannot be told now.
     pub fn there(dir: &Path) -> bool {
-        dir.join(FILE).exists()
+        !matches!(dir.join(FILE).try_exists(), Ok(false))
     }
 
     /// Forgets them for good, as the mesh they were of is no longer there.
@@ -226,6 +233,19 @@ impl History {
         }
         history.end = at as u64;
         Ok((history, holds))
+    }
+
+    /// Keeps nothing in the file from here on, until `back`: several edits are tried that
+    /// are to become one, or none.
+    pub fn aside(&mut self) -> Aside {
+        Aside { from: self.holds, undone: self.edits.split_off(self.holds), file: self.file.take() }
+    }
+
+    /// As it was before that. The edits since then must have been taken back.
+    pub fn back(&mut self, kept: Aside) {
+        self.edits.truncate(kept.from);
+        self.edits.extend(kept.undone);
+        self.file = kept.file;
     }
 
     /// Adds an edit that is about to be done, and forgets those that were taken back. Nothing

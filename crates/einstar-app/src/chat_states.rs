@@ -15,6 +15,12 @@ struct Stage {
     sent: Vec<(String, Value)>,
     /// Each text that is drawn, and where.
     texts: Vec<(String, Rect)>,
+    /// Those of them that are seen to their end.
+    whole: Vec<String>,
+    /// What has a line around it.
+    framed: Vec<Rect>,
+    /// Round marks: where, how large and in which colour.
+    discs: Vec<egui::epaint::CircleShape>,
 }
 
 fn base() -> Value {
@@ -51,7 +57,7 @@ impl Stage {
         let ctx = egui::Context::default();
         crate::look::install();
         crate::look::fonts(&ctx);
-        let mut stage = Stage { ctx, chat: Chat::default(), wishes: Wishes::default(), page: false, size: vec2(320.0, 820.0), time: 0.0, sent: Vec::new(), texts: Vec::new() };
+        let mut stage = Stage { ctx, chat: Chat::default(), wishes: Wishes::default(), page: false, size: vec2(320.0, 820.0), time: 0.0, sent: Vec::new(), texts: Vec::new(), whole: Vec::new(), framed: Vec::new(), discs: Vec::new() };
         stage.take(state);
         stage
     }
@@ -85,9 +91,21 @@ impl Stage {
             }
         });
         self.texts.clear();
+        self.whole.clear();
+        self.framed.clear();
+        self.discs.clear();
         for shape in &out.shapes {
+            if let egui::Shape::Rect(r) = &shape.shape
+                && r.stroke.width > 0.0
+            {
+                self.framed.push(r.rect);
+            }
+            if let egui::Shape::Circle(c) = &shape.shape {
+                self.discs.push(*c);
+            }
             let mut here = Vec::new();
             texts(&shape.shape, &mut here);
+            self.whole.extend(here.iter().filter(|t| shape.clip_rect.contains_rect(t.1)).map(|t| t.0.clone()));
             // What is scrolled away is not there.
             self.texts.extend(here.into_iter().filter(|t| shape.clip_rect.intersects(t.1)));
         }
@@ -173,6 +191,8 @@ fn says_where_things_go_before_anything_is_sent() {
     let mut s = Stage::new(&base());
     assert!(s.shows("This conversation goes to Claude Code") && s.shows("Not connected"), "{}", s.all());
     assert!(s.sent().is_empty(), "opening the card starts nobody");
+    assert!(!s.shows("Claude with an API key"));
+    s.press("Other agents");
     s.press("Claude with an API key");
     assert_eq!(s.sent(), one("agent", json!({ "id": "api" })));
     s.press("Connect");
@@ -522,6 +542,41 @@ fn good_first_questions_fit_what_is_open() {
 }
 
 #[test]
+fn what_to_begin_with_is_in_sight_in_a_low_window() {
+    let size = json!({ "version": 1, "corners": 9, "triangles": 0 });
+    let mut s = Stage::new(&base());
+    // The card in a window of 1280 x 720.
+    s.size = vec2(288.0, 440.0);
+    s.chat.follow(&open(json!({ "start": 1, "frames": 9, "model": size }), "processing"));
+    s.settle();
+    for start in s.chat.starts {
+        assert!(s.whole.iter().any(|w| w == start.0), "{}: {:?}", start.0, s.whole);
+    }
+    // While there is something to decide, the list stands open.
+    for other in [json!({ "agent": null }), json!({ "agent": "api" }), json!({ "state": "failed", "why": "It did not start" })] {
+        s.take(&with(other));
+        assert!(s.shows("Agent") && s.shows("Refresh") && !s.shows("Other agents"), "{}", s.all());
+    }
+}
+
+#[test]
+fn what_one_said_stands_out_in_every_theme() {
+    for id in ["1-bit", "1-bit-dark"] {
+        let mut s = Stage::new(&talking("ready", json!([HELLO()])));
+        crate::themes::wear(id, &[], None);
+        s.settle();
+        let (_, at) = s.texts.iter().find(|t| t.0 == "Scan the cup").unwrap().clone();
+        assert!(s.framed.iter().any(|f| f.contains_rect(at) && f.height() < 80.0), "{id}: {:?}", s.framed);
+        // And so does the mark above the introduction, which covers the kit's own.
+        s.take(&base());
+        let t = Tokens::get();
+        let large: Vec<_> = s.discs.iter().filter(|d| d.radius > 15.0).collect();
+        assert!(large.len() == 2 && large[0].center == large[1].center && large[0].radius == large[1].radius, "{id}: {large:?}");
+        assert!(contrast_ratio(large[1].fill, t.panel) > 3.0, "{id}: {large:?}");
+    }
+}
+
+#[test]
 fn a_place_in_an_answer_can_be_pressed() {
     let text = "There is a gap at [the left foot](view:1, 2, 3.5, 40, 90, -10), and [no place](view:1,x).";
     let mut s = Stage::new(&base());
@@ -572,9 +627,9 @@ fn a_step_can_be_taken_back() {
 #[test]
 fn the_introduction_begins_at_its_top() {
     let mut s = Stage::new(&base());
-    s.size.y = 330.0;
+    s.size.y = 250.0;
     s.settle();
-    assert!(s.shows("Agent") && !s.shows("What shall we scan?"), "the agents come first: {}", s.all());
+    assert!(s.shows("Other agents") && !s.shows("This conversation goes to"), "the agents come first: {}", s.all());
     // What is said after that stands at its end.
     let long: String = (0..80).map(|n| format!("Line {n}\n\n")).collect();
     s.take(&talking("busy", json!([HELLO(), { "n": 1, "kind": "agent", "text": long }])));

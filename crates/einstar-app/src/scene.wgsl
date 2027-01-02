@@ -19,6 +19,8 @@ struct All {
     fine: vec4f,        // colours of the grid; w: how high it lies
     coarse: vec4f,
     cut: vec4f,         // the half left out to look inside: along xyz farther than w
+    box_middle: vec4f,  // a box along its own sides; w: cosine of how it is turned
+    box_half: vec4f,    // half of its size, 0 without one; w: sine
 }
 @group(0) @binding(0) var<uniform> scene: All;
 
@@ -51,6 +53,13 @@ struct Corner {
     @location(0) normal: vec3f,
     @location(1) color: vec3f,
     @location(2) world: vec3f,
+}
+// What lies outside of the box would be cut away.
+fn outside(p: vec3f) -> bool {
+    let c = scene.box_middle.w;
+    let s = scene.box_half.w;
+    let own = vec3f(c * p.x + s * p.y, c * p.y - s * p.x, p.z);
+    return scene.box_half.x > 0 && any(abs(own - scene.box_middle.xyz) > scene.box_half.xyz);
 }
 fn left_out(p: vec3f) -> bool { return dot(scene.cut.xyz, p) > scene.cut.w; }
 // While one looks inside, what is seen from behind has another colour.
@@ -96,7 +105,7 @@ fn unpacked(corner: vec4u) -> Corner {
 @fragment fn mesh_color(in: Corner) -> @location(0) vec4f {
     if (left_out(in.world)) { discard; }
     if (i32(scene.back.w) == 5) { return vec4f(in.color * min(0.6 + 0.45 * abs(dot(normalize(in.normal), scene.back.xyz)), 1.0), 1); }
-    return lit(seen(in), normalize(in.normal));
+    return lit(select(seen(in), mix(seen(in), vec3f(0.86, 0.2, 0.18), 0.75), outside(in.world)), normalize(in.normal));
 }
 
 // What is chosen: the same surface in another colour, a little nearer to the eye than what it

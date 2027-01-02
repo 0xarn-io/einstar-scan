@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 
 use crate::calibration::Vec3;
+use crate::crop::Block;
 use crate::depth::cores;
 use crate::mesh::{direction, position, Mesh};
 use crate::picture::{base64, from_base64};
@@ -27,6 +28,8 @@ pub enum Cut {
     Pieces(Arc<Places>),
     /// What a round brush went over.
     Strokes(Vec<Stroke>),
+    /// All that is outside of a box.
+    Box(Block),
 }
 
 /// All that is near a line, in the levelled space.
@@ -246,6 +249,7 @@ impl Cut {
             Cut::Outline(cut) => cut.hides(p),
             Cut::Pieces(places) => places.hides(p),
             Cut::Strokes(all) => all.iter().any(|s| s.hides(p)),
+            Cut::Box(block) => block.hides(p),
         }
     }
 
@@ -257,6 +261,7 @@ impl Cut {
             },
             Cut::Pieces(places) => json!({ "pieces": places.json() }),
             Cut::Strokes(all) => json!({ "strokes": all.iter().map(|s| json!({ "radius": s.radius, "line": s.line })).collect::<Vec<_>>() }),
+            Cut::Box(block) => json!({ "box": block.json() }),
         }
     }
 }
@@ -363,7 +368,7 @@ impl Finish {
             no_table: v["no_table"] == true,
             holes: v["holes"].as_str().and_then(Holes::named).unwrap_or_default(),
             points: v["points"] == true,
-            cuts: v["cuts"].as_array().into_iter().flatten().filter_map(|c| if c["strokes"].is_array() { strokes(&c["strokes"]) } else if c["pieces"].is_object() { Places::from_json(&c["pieces"]).map(|p| Cut::Pieces(Arc::new(p))) } else { outline(c) }).collect(),
+            cuts: v["cuts"].as_array().into_iter().flatten().filter_map(|c| if c["strokes"].is_array() { strokes(&c["strokes"]) } else if c["pieces"].is_object() { Places::from_json(&c["pieces"]).map(|p| Cut::Pieces(Arc::new(p))) } else if c["box"].is_object() { Block::from_json(&c["box"]).map(Cut::Box) } else { outline(c) }).collect(),
             placing: Placing::from_json(&v["placing"]),
         }
     }

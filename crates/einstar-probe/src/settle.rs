@@ -26,6 +26,9 @@ const RIGHT: f64 = 0.25;
 const NEAR: f64 = 2.0;
 /// From coarse to fine: how far apart spots are, in mm, and how often everything moves.
 const LEVELS: [(f64, usize); 3] = [(4.0 * FINE, 8), (2.0 * FINE, 8), (FINE, 12)];
+/// How often it is looked anew which scans share something. Round a big ring the last one comes
+/// near the first only once all of them have moved.
+const ROUNDS: usize = 8;
 /// How much each step is held back, so that a scan does not slide where nothing else holds it.
 /// Not pulled back to where it was: that would bend a long row, which hangs together loosely.
 const SLOW: f64 = 1e-4;
@@ -51,6 +54,7 @@ fn ball(spots: &[Spot]) -> (Vec3, f64) {
 
 impl Part {
     fn read(dir: &Path, progress: Progress) -> Result<Self, String> {
+        crate::frames::whole(dir)?;
         let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
         let Split { whole, object, .. } = Thing::split(&recording, &notes, progress)?;
         let all = same::learn(&recording, &notes, None, progress)?.known();
@@ -165,22 +169,32 @@ pub fn together(scans: &[(&Path, Pose)], progress: Progress) -> Result<Settled, 
     }
     let old: Vec<Pose> = scans.iter().map(|s| s.1).collect();
     let fine = skins(&parts, FINE);
-    let links = links(&parts, &old);
-    let fixed = fixed(parts.len(), &links);
+    let coarse = LEVELS.map(|(side, _)| (side > FINE).then(|| skins(&parts, side)));
+    let skins = |level: usize| coarse[level].as_ref().unwrap_or(&fine);
+    let mut links = meeting(&parts, skins(0), &old);
     let mut poses = old.clone();
-    let rounds: usize = LEVELS.iter().map(|l| l.1).sum();
-    let mut done = 0;
-    for (side, times) in LEVELS {
-        let own;
-        let skins = if side > FINE { own = skins(&parts, side); &own } else { &fine };
-        for k in 0..times {
-            if !progress("Settling the scans", 0.7 + 0.3 * done as f64 / rounds as f64) {
-                return Err(STOPPED.into());
+    let steps: usize = LEVELS.iter().map(|l| l.1).sum();
+    for round in 0..ROUNDS {
+        let fixed = fixed(parts.len(), &links);
+        let mut done = 0;
+        for (level, (side, times)) in LEVELS.into_iter().enumerate() {
+            for k in 0..times {
+                // Mostly one round is enough, so each has half of what is left.
+                let left = 0.3 * 0.5f64.powi(round as i32);
+                if !progress("Settling the scans", 1.0 - left + left / 2.0 * done as f64 / steps as f64) {
+                    return Err(STOPPED.into());
+                }
+                done += 1;
+                // Close ones count ever more.
+                let gate = side * (1.5 - 0.8 * k as f64 / times as f64);
+                step(&parts, skins(level), &links, &fixed, gate, &mut poses);
             }
-            done += 1;
-            // Close ones count ever more.
-            let gate = side * (1.5 - 0.8 * k as f64 / times as f64);
-            step(&parts, skins, &links, &fixed, gate, &mut poses);
+        }
+        let now = meeting(&parts, skins(0), &poses);
+        let same = now.len() == links.len() && now.iter().zip(&links).all(|(a, b)| (a.of, a.object, a.marks.len()) == (b.of, b.object, b.marks.len()));
+        links = now;
+        if same {
+            break;
         }
     }
     let (first, last) = (judge(&fine, &links, &old), judge(&fine, &links, &poses));
@@ -204,9 +218,9 @@ fn skins(parts: &[Part], side: f64) -> Vec<[Option<Skin>; 2]> {
     parts.par_iter().map(|p| [Some(Skin::of(&p.whole, None, side, SAMPLES)), p.object.as_ref().map(|o| Skin::of(&o.0, o.1, side, SAMPLES))]).collect()
 }
 
-fn links(parts: &[Part], poses: &[Pose]) -> Vec<Link> {
-    // Coarse enough to reach each other when they lie only about right.
-    let rough = skins(parts, LEVELS[0].0);
+/// Which scans share something where they lie now. `rough` reaches from one to the other when
+/// they lie only about right.
+fn meeting(parts: &[Part], rough: &[[Option<Skin>; 2]], poses: &[Pose]) -> Vec<Link> {
     let pairs: Vec<[usize; 2]> = (0..parts.len()).flat_map(|j| (0..j).map(move |i| [i, j])).collect();
     pairs.into_par_iter().filter_map(|of| {
         let [a, b] = of.map(|i| &parts[i]);
@@ -217,7 +231,7 @@ fn links(parts: &[Part], poses: &[Pose]) -> Vec<Link> {
         let object = a.object.is_some() && b.object.is_some() && moved(&a.room, &b.room, &pose);
         let marks = common(&a.marks[usize::from(object)], &b.marks[usize::from(object)], &pose);
         let link = Link { of, object, marks };
-        let met = meet(&rough, &link, &pose, 1.5 * LEVELS[0].0, |_, _, _| {});
+        let met = meet(rough, &link, &pose, 1.5 * LEVELS[0].0, |_, _, _| {});
         // Corners of two tags hold without surfaces, too.
         (met >= LEAST || link.marks.len() >= 8).then_some(link)
     }).collect()
@@ -373,7 +387,7 @@ fn judge(skins: &[[Option<Skin>; 2]], links: &[Link], poses: &[Pose]) -> Vec<Met
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::both::tests::{block, off, row, two};
+    use crate::both::tests::{block, off, round, row, two};
     use crate::depth::rotation;
 
     /// Blocks of different sizes in a long row.
@@ -413,6 +427,37 @@ mod tests {
         assert!(shares.is_sorted() && stopped.as_deref() == Some(STOPPED));
     }
 
+    /// Round a ring each scan is laid on the one before, and the last one has to meet the first.
+    #[test]
+    fn a_ring_closes() {
+        const COUNT: usize = 16;
+        let ring = |p: Vec3| -> f64 {
+            (0..40).map(|i| {
+                let (turn, k) = (f64::from(i) * 9f64.to_radians(), f64::from(i * 7 % 5));
+                block(p, [400.0 * turn.cos(), -8.0 - 4.0 * k, 400.0 * turn.sin()], [10.0 + 3.0 * k, 8.0 + 4.0 * k, 24.0 - 3.0 * k])
+            }).fold(f64::INFINITY, f64::min)
+        };
+        let middle = |k: usize| { let turn = k as f64 * std::f64::consts::TAU / COUNT as f64; [400.0 * turn.cos(), 0.0, 400.0 * turn.sin()] };
+        let scans = std::env::temp_dir().join(format!("einstar-settle-ring-{}", std::process::id()));
+        let (dirs, spaces) = round(&scans, ring, &(0..COUNT).map(middle).collect::<Vec<_>>());
+        let (mut lies, mut drift) = (Vec::new(), Pose::default());
+        for (k, space) in spaces.iter().enumerate() {
+            lies.push(drift.after(&space.inverse()));
+            drift = drift.moved(&[0.4, 0.6, -0.5, 0.5, -0.4, 0.6], drift.apply(middle(k)), 100.0);
+        }
+        let given: Vec<(&Path, Pose)> = dirs.iter().map(|d| d.as_path()).zip(lies.iter().copied()).collect();
+        let began = std::time::Instant::now();
+        let mut shares = Vec::new();
+        let all = together(&given, &mut |_, share| { shares.push(share); true }).unwrap();
+        let took = began.elapsed();
+        std::fs::remove_dir_all(&scans).unwrap();
+        // How far each is from where it belongs, as the first one has it.
+        let far = |poses: &[Pose]| (0..COUNT).map(|k| distance(poses[0].after(&spaces[0]).apply(middle(k)), poses[k].after(&spaces[k]).apply(middle(k)))).fold(0.0, f64::max);
+        let names: Vec<String> = (1..=COUNT).map(|i| format!("Part {i}")).collect();
+        println!("{:.2} mm off before, {:.2} after, in {took:.1?}. {}", far(&lies), far(&all.poses), all.say(&names));
+        assert!(far(&lies) > 20.0 && far(&all.poses) < 0.4 && all.scans[0].with.contains(&(COUNT - 1)) && shares.is_sorted());
+    }
+
     /// An object that was turned over, and a scan of something else far away.
     #[test]
     fn a_turned_object_counts_without_its_table() {
@@ -430,7 +475,7 @@ mod tests {
         let bent = Pose { t: std::array::from_fn(|k| bent.t[k] + was[k] - is[k] + [0.8, -0.6, 0.7][k]), ..bent };
         let away = Pose { t: [9000.0, 0.0, 0.0], ..Pose::default() };
         let parts = [&a, &b].map(|d| Part::read(d, &mut |_, _| true).unwrap());
-        let link = links(&parts, &[Pose::default(), bent]);
+        let link = meeting(&parts, &skins(&parts, LEVELS[0].0), &[Pose::default(), bent]);
         assert!(link.len() == 1 && link[0].object, "{}", link.len());
         let all = together(&[(&a, Pose::default()), (&b, bent), (&c[0], away)], &mut |_, _| true).unwrap();
         std::fs::remove_dir_all(&scans).unwrap();

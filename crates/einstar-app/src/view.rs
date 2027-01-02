@@ -7,6 +7,7 @@ use std::sync::Arc;
 use egui::{Key, PointerButton, Pos2, Rect, Response};
 
 use crate::camera::{add, along_axis, length, place, turn, Camera, Move, Sight, HOME, HOME_LIVE, M4, UPRIGHT, V3, TOP};
+use crate::crop::{self, Crop};
 use crate::pictures::Depth;
 use crate::scene::{both, Colours, Look, Model, Scene, WHOLE};
 use crate::status::Ask;
@@ -137,6 +138,8 @@ pub struct View {
     pub flat: bool,
     /// Half of the model is left out, to look inside.
     pub slice: Option<Slice>,
+    /// The box that is being laid round what is to stay.
+    pub crop: Option<Crop>,
     /// Which way the wheel zooms, 1 or −1.
     pub wheel: f64,
     rect: Rect,
@@ -190,6 +193,7 @@ impl View {
             glide: 0.35,
             flat: false,
             slice: None,
+            crop: None,
             wheel: 1.0,
             rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
             free: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
@@ -211,7 +215,7 @@ impl View {
     }
 
     /// The box round all models that are shown.
-    fn bounds(&self) -> Option<[V3; 2]> {
+    pub fn bounds(&self) -> Option<[V3; 2]> {
         let all = [self.model.as_ref().and_then(|m| m.bounds), self.beside.filter(|_| !self.tinted)];
         all.into_iter().flatten().reduce(both).filter(|_| self.joining)
     }
@@ -643,7 +647,7 @@ impl View {
     pub fn forget(&mut self) {
         self.ends.clear();
         self.pick_up(None);
-        self.slice = None;
+        (self.slice, self.crop) = (None, None);
         self.place = None;
         self.dirty = true;
     }
@@ -917,6 +921,9 @@ impl View {
                 self.dirty = true;
             }
         }
+        if pressed(Key::Escape) && self.crop.take().is_some() {
+            self.dirty = true;
+        }
         if pressed(Key::Escape) && self.tool.is_some_and(|t| t != Tool::Match && !t.chooses()) {
             self.pick_up(None);
         }
@@ -965,6 +972,7 @@ impl View {
             let marking = self.joining && self.model.is_some();
             scene.alone = self.tinted || !self.joining;
             scene.cut = self.open().unwrap_or(WHOLE);
+            scene.crop = self.crop.as_ref().map_or(crop::NOTHING, Crop::numbers);
             let live = if self.joining { self.place.filter(|_| self.following) } else { Some(UPRIGHT) };
             scene.draw(&Look {
                 camera: &self.camera,

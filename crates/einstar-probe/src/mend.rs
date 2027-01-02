@@ -40,7 +40,7 @@ pub struct Mended {
     pub failed: Vec<(u64, String)>,
 }
 
-enum Step {
+pub enum Step {
     Out(u32),
     /// A triangle and a corner at the end.
     Triangle,
@@ -48,8 +48,8 @@ enum Step {
 }
 
 /// An edit that is being tried.
-struct Trial<'a> {
-    w: &'a mut Work,
+pub struct Trial<'a> {
+    pub w: &'a mut Work,
     steps: Vec<Step>,
     /// How many corners and triangles there were.
     corners: usize,
@@ -59,12 +59,12 @@ struct Trial<'a> {
 }
 
 impl<'a> Trial<'a> {
-    fn new(w: &'a mut Work) -> Self {
+    pub fn new(w: &'a mut Work) -> Self {
         let places = w.corners.iter().map(steps).collect();
         Trial { steps: Vec::new(), corners: w.corners.len(), triangles: w.triangles.len(), places, w }
     }
 
-    fn out(&mut self, slots: &[u32]) {
+    pub fn out(&mut self, slots: &[u32]) {
         for &n in slots {
             if !self.w.gone[n as usize] {
                 self.w.out(n);
@@ -74,7 +74,7 @@ impl<'a> Trial<'a> {
     }
 
     /// Takes back what was tried since there were so many steps.
-    fn back(&mut self, to: usize) {
+    pub fn back(&mut self, to: usize) {
         for step in self.steps.drain(to..).rev() {
             match step {
                 Step::Out(n) => self.w.back_in(n),
@@ -89,7 +89,7 @@ impl<'a> Trial<'a> {
 
     /// Puts in what was tried, and chooses the new triangles. Nothing happens if nothing came
     /// of it.
-    fn keep(mut self, name: &str) -> Result<(), String> {
+    pub fn keep(mut self, name: &str) -> Result<(), String> {
         let mut gone: Vec<u32> = self.steps.iter().filter_map(|s| if let Step::Out(n) = s { Some(*n) } else { None }).filter(|&n| (n as usize) < self.triangles).collect();
         gone.sort_unstable();
         let (corners, triangles) = (self.corners as u32, self.triangles);
@@ -122,7 +122,7 @@ impl<'a> Trial<'a> {
     }
 
     /// Puts a filling into a hole. The corners of its place are these ones of the mesh.
-    fn put(&mut self, numbers: &[u32], patch: &Patch) -> Result<Vec<u32>, String> {
+    pub fn put(&mut self, numbers: &[u32], patch: &Patch) -> Result<Vec<u32>, String> {
         let old = numbers.len();
         let all = |i: u32| if (i as usize) < old { self.w.point(numbers[i as usize]) } else { patch.points[i as usize - old] };
         let mut ways = vec![[0.0; 3]; patch.points.len()];
@@ -381,7 +381,7 @@ impl<'a> Trial<'a> {
     }
 
     /// The step nearest to a place that no corner has.
-    fn free(&self, p: Vec3) -> Option<[u32; 3]> {
+    pub fn free(&self, p: Vec3) -> Option<[u32; 3]> {
         let at = p.map(|v| (v * PARTS as f64 / self.w.spacing).round());
         if at.iter().any(|v| !(3.0..=(GRID * PARTS - 4) as f64).contains(v)) {
             return None;
@@ -390,7 +390,12 @@ impl<'a> Trial<'a> {
         (0..125).map(|i| [at[0] + by(i), at[1] + by(i / 5), at[2] + by(i / 25)].map(|v| v as u32)).find(|p| !self.places.contains(p))
     }
 
-    fn corner(&mut self, corner: Corner, at: [u32; 3]) -> u32 {
+    pub fn triangle(&mut self, t: [u32; 3]) {
+        self.steps.push(Step::Triangle);
+        self.w.add_triangle(t);
+    }
+
+    pub fn corner(&mut self, corner: Corner, at: [u32; 3]) -> u32 {
         self.places.insert(at);
         self.steps.push(Step::Corner(at));
         self.w.add_corner(corner)

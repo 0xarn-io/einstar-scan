@@ -8,6 +8,8 @@ mod camera;
 mod chat;
 mod compare;
 mod compass;
+mod crop;
+mod dfm;
 mod edit;
 mod follow;
 #[cfg(windows)]
@@ -34,6 +36,7 @@ mod scene;
 mod sign;
 mod sketch;
 mod spacemouse;
+mod split;
 mod status;
 mod start;
 mod stickers;
@@ -196,6 +199,15 @@ pub trait Host: Send + Sync {
     /// Keeps it for the next start. The error says why not.
     fn keep(&self, _settings: &Value) -> Result<(), String> {
         Ok(())
+    }
+    /// Whether Windows opens project files with this program since now. True only once, for the
+    /// person to be told.
+    fn opens_files(&self) -> bool {
+        false
+    }
+    /// Why Windows is not told to open project files with this program, if it is not.
+    fn no_files(&self) -> Option<&'static str> {
+        None
     }
     /// The small picture of a saved scan, if it has one.
     fn picture(&self, _scan: &str) -> Option<ColorImage> {

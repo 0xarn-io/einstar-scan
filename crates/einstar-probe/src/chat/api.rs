@@ -93,7 +93,9 @@ pub struct Api(UnboundedSender<Do>);
 impl Api {
     /// `place` is another address than Anthropic's, for tests.
     pub fn start(key: String, place: Option<String>, note: String, viewer: Arc<dyn Viewer + Send>, told: impl Fn(Told) + Send + 'static) -> Result<Api, String> {
-        let client = Client::builder().api_key(key).base_url(place.unwrap_or_else(|| WHERE.into())).max_redirects(0).build().map_err(|e| e.to_string())?;
+        // A test must not fail because this computer had no connection to spare for a second.
+        let tries = if place.is_some() { 6 } else { Client::DEFAULT_MAX_RETRIES };
+        let client = Client::builder().api_key(key).base_url(place.unwrap_or_else(|| WHERE.into())).max_redirects(0).max_retries(tries).build().map_err(|e| e.to_string())?;
         // Waiting for the net costs nothing: one thread is enough.
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
         let (to, tasks) = unbounded_channel();
@@ -161,6 +163,10 @@ fn first(note: &str) -> MessageCreateParams {
 /// What went wrong, for a person; true when the key is the reason.
 fn said(e: &Error) -> (String, bool) {
     let Error::Api(api) = e else {
+        // Names the computer that was asked and what the system said, and nothing of the conversation or the key.
+        if matches!(e, Error::Timeout(_) | Error::Connection(_)) {
+            crate::log::note(&format!("the assistant has no connection: {e}"));
+        }
         let net = match e {
             Error::Timeout(_) => "Anthropic did not answer in time. Try again",
             Error::Connection(_) => "Anthropic cannot be reached. Check the internet connection",

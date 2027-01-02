@@ -15,7 +15,7 @@ const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
 /// Numbers in the shader's `All`.
-const NUMBERS: usize = 4 * 16 + 13 * 4;
+const NUMBERS: usize = 4 * 16 + 15 * 4;
 /// How far around the pointer a point is looked for, in pixels.
 const AROUND: u32 = 4;
 /// So many bytes are copied to the card at once, so that drawing gets its turn.
@@ -287,6 +287,8 @@ pub struct Scene {
     /// The half of the models that is left out, to look inside: what lies farther along the first
     /// three than the last.
     pub cut: [f64; 4],
+    /// The box outside of which all is red, as `Crop::numbers` gives it.
+    pub crop: [[f64; 4]; 2],
     /// How it was last seen.
     camera: Option<Camera>,
     pub hidden: Hidden,
@@ -410,6 +412,7 @@ impl Scene {
             layout: all_layout,
             alone: false,
             cut: WHOLE,
+            crop: crate::crop::NOTHING,
             live_layout,
             shade_layout,
             finish_layout,
@@ -626,12 +629,18 @@ impl Scene {
 
     /// Another picture of the same, aside from the one that is shown.
     pub fn snap(&mut self, look: &Look) -> Option<egui::ColorImage> {
-        let shown = (self.targets.take(), self.camera.take());
         // This scan only, not those beside it.
         let alone = std::mem::replace(&mut self.alone, true);
         let cut = std::mem::replace(&mut self.cut, WHOLE);
+        let crop = std::mem::replace(&mut self.crop, crate::crop::NOTHING);
+        let taken = self.aside(look);
+        (self.alone, self.cut, self.crop) = (alone, cut, crop);
+        taken
+    }
+
+    fn aside(&mut self, look: &Look) -> Option<egui::ColorImage> {
+        let shown = (self.targets.take(), self.camera.take());
         self.draw(look);
-        (self.alone, self.cut) = (alone, cut);
         let (aside, _) = (self.targets.take(), self.camera.take());
         (self.targets, self.camera) = shown;
         let [wide, high] = look.size;
@@ -680,7 +689,7 @@ impl Scene {
         let line = self.paper[if lost { 4 } else { 3 }].map(f64::from);
         let reach = if c.held.is_some() { c.distance } else { 60.0 };
         let [fine, coarse] = [1, 2].map(|k| self.paper[k].map(f64::from));
-        let vectors: [[f64; 4]; 13] = [
+        let vectors: [[f64; 4]; 15] = [
             [back[0], back[1], back[2], f64::from(mode as i32)],
             [c.target[0], c.target[1], c.target[2], c.distance * 2.5],
             [g.f, g.cx, g.cy, grid_step(c.distance)],
@@ -694,6 +703,8 @@ impl Scene {
             [fine[0], fine[1], fine[2], look.floor],
             [coarse[0], coarse[1], coarse[2], 1.0],
             self.cut,
+            self.crop[0],
+            self.crop[1],
         ];
         [c.view(aspect), level, *place, to_color].iter().flatten().chain(vectors.iter().flatten()).map(|&v| v as f32).collect()
     }
@@ -954,6 +965,15 @@ mod tests {
         let aside = scene.snap(&Look { camera: &camera, colours: Colours::Plain, size: [150, 100], live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 }).unwrap();
         assert_eq!((aside.size, scene.picture().unwrap().1), ([150, 100], size));
         assert!(aside[(75, 50)] != aside[(0, 0)], "the plate is in the middle");
+        // What is outside of the box is red, which is half of the plate here.
+        let whole = Look { camera: &flat, colours: Colours::Plain, size: [150, 100], live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 };
+        let red = |scene: &mut Scene| { let c = scene.aside(&whole).unwrap()[(75, 50)]; c.r() > c.g() + 40 };
+        for (at, outside) in [(middle[0] + 10.0, true), (middle[0] - 10.0, false)] {
+            scene.crop = [[at + 500.0, 0.0, 0.0, 1.0], [500.0, 1e5, 1e5, 0.0]];
+            assert_eq!(red(&mut scene), outside, "{at}");
+        }
+        scene.crop = crate::crop::NOTHING;
+        assert!(!red(&mut scene));
         // Close up the points are far apart; the nearest one still counts.
         camera = Camera::framed((0.3, 0.9), middle, 40.0, 1.6);
         scene.draw(&Look { camera: &camera, colours: Colours::Plain, size, live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 });

@@ -19,6 +19,8 @@ use solidcraft_window_gpu::runner::{self, App, Frame, RunOptions};
 use crate::calibrate::{self, Desk, Press, Room, Step};
 use crate::camera::{dot, M4, UPRIGHT, V3};
 use crate::chat::{Chat, Place as Named};
+use crate::crop::{self, Crop};
+use crate::dfm;
 use crate::edit;
 use crate::features::{self, Features};
 use crate::follow::{follow, loader, others, News};
@@ -40,6 +42,7 @@ use crate::prefs::{self, Prefs};
 use crate::finish::{self, Finish};
 use crate::report::{self, Report};
 use crate::rework;
+use crate::split;
 use crate::start::{self, StartPage};
 use crate::tabs::{Tabs, PLACES};
 use crate::body::Body;
@@ -138,6 +141,8 @@ enum Leave {
     Close,
     /// To look for the scanner again.
     Again,
+    /// Only the scan, for a new one, though the disk does not take all of it.
+    Scan,
 }
 
 struct Window {
@@ -161,6 +166,8 @@ struct Window {
     view: View,
     /// Where that handle was last.
     handle: Option<Pos2>,
+    /// And those that move the sides of a box.
+    grips: Vec<Pos2>,
     images: [Option<TextureHandle>; 4],
     /// A picture shown big in place of the 3D view.
     big: Option<usize>,
@@ -170,6 +177,8 @@ struct Window {
     pointed: Option<[f64; 2]>,
     /// News of the last press, until when it is shown, and whether it is bad.
     notice: Option<(String, f64, bool)>,
+    /// Said once as soon as there is nothing else to say; until when, once it is seen.
+    hint: Option<(String, Option<f64>)>,
     /// The program was to end, and the question whether that is meant is open.
     asking: Option<Leave>,
     /// The answer was yes.
@@ -241,6 +250,9 @@ struct Window {
     tools: edit::Tools,
     /// The mesh is to be made again and would lose its edits; the question is open.
     losing: bool,
+    print: dfm::Settings,
+    /// Was to be saved for printing as this kind of file, but may not be fit for it; the question is open.
+    unfit: Option<&'static str>,
     /// Brings what is chosen to the graphics card.
     ask_chosen: Option<Sender<()>>,
     chosen: Receiver<edit::Loaded>,
@@ -251,6 +263,8 @@ struct Window {
     /// A place the assistant shows, and until when it has a ring around it.
     pointed_out: Option<([f64; 3], f64)>,
     choosing: bool,
+    /// The note about an edit that was shown last.
+    noted: u64,
     /// When to ask for it again after that failed.
     choose_again: f64,
     desk: Desk,
@@ -278,6 +292,7 @@ impl Window {
         opened.read(&prefs.tabs);
         prefs.facts.markers = host.markers();
         prefs.facts.folder = host.scans().0.display().to_string();
+        prefs.facts.no_files = host.no_files();
         prefs.wear(&ctx);
         let mut first = StartPage::default();
         let packs = Packs::new(host.clone());
@@ -319,10 +334,13 @@ impl Window {
             strays: (0, Vec::new()),
             pointed_out: None,
             losing: false,
+            print: dfm::Settings::default(),
+            unfit: None,
             ask_chosen,
             chosen,
             choosing: false,
             choose_again: 0.0,
+            noted: 0,
             news: follow(host.clone(), ctx),
             markers: host.markers(),
             tree: Tree::new(host.clone()),
@@ -343,11 +361,13 @@ impl Window {
             start: None,
             view: View::new(),
             handle: None,
+            grips: Vec::new(),
             images: [const { None }; 4],
             big: None,
             found: None,
             pointed: None,
             notice: None,
+            hint: None,
             asking: None,
             ending: false,
             away: None,
@@ -473,6 +493,7 @@ impl Window {
             if status.workspace != self.status.workspace {
                 self.reporting = false;
                 self.leave_placing();
+                self.unfit = None;
                 if self.editing {
                     self.leave_editing();
                 }
@@ -529,7 +550,7 @@ impl Window {
                 self.marks = marks;
                 self.spots = (news.spots, news.place);
             }
-            if !status.shows(COLOR) {
+            if !status.running() {
                 self.marks.clear();
                 self.spots.0.clear();
             }
@@ -639,6 +660,10 @@ impl Window {
             // That one was asked for.
             let bad = !why.starts_with(edit::STOPPED);
             self.notice = Some((why, now + 5.0, bad));
+        }
+        let note = self.status.scan.edit.as_ref().and_then(|e| e.note.clone());
+        if let Some((version, text)) = note && version != self.noted {
+            (self.noted, self.notice) = (version, Some((text, now + 12.0, false)));
         }
         while let Ok(result) = self.chosen.try_recv() {
             self.choosing = false;
@@ -800,10 +825,17 @@ impl Window {
 
     /// Asks where to, then has the file written there. `more` is said when that is done.
     fn store(&mut self, ctx: &egui::Context, name: String, kind: &'static str, more: &'static str, work: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
+        self.store_as(ctx, name, &[kind], more, work);
+    }
+
+    /// The same where one of several kinds of files can be chosen.
+    fn store_as(&mut self, ctx: &egui::Context, name: String, kinds: &[&'static str], more: &'static str, work: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
+        let kinds = kinds.to_vec();
         self.saving = true;
         let (out, ctx) = (self.files.0.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let ask = rfd::FileDialog::new().set_file_name(format!("{name}.{kind}")).add_filter(kind.to_uppercase(), &[kind]);
+            let ask = rfd::FileDialog::new().set_file_name(format!("{name}.{}", kinds[0]));
+            let ask = kinds.iter().fold(ask, |ask, kind| ask.add_filter(kind.to_uppercase(), &[kind]));
             let result = match ask.save_file() {
                 Some(path) => {
                     let _writing = WRITING.lock();
@@ -919,7 +951,7 @@ impl Window {
         if matches!(what, "scan" | "open" | "add" | "calibrate" | "show points") {
             self.leave_editing();
         }
-        if matches!(what, "scan" | "open" | "new" | "fresh" | "add" | "place" | "calibrate" | "ticks" | "edit" | "make mesh" | "refine" | "finish" | "report") {
+        if matches!(what, "scan" | "open" | "new" | "fresh" | "add" | "place" | "calibrate" | "ticks" | "edit" | "make mesh" | "refine" | "finish" | "report" | "box" | "below") {
             self.leave_placing();
         }
         match what {
@@ -944,6 +976,8 @@ impl Window {
                     self.leave_editing();
                 }
                 (self.finishing, self.reporting) = (false, false);
+                // The card of a box would be under this one.
+                self.view.dirty |= self.view.crop.take().is_some();
                 self.placing = true;
             }
             "start" if !self.status.scanner => match self.stake().is_empty() {
@@ -956,6 +990,7 @@ impl Window {
                 (self.chooser, self.ticking, self.adding) = (None, false, None);
                 self.send(now, "/scan", if self.status.scan.on { "off" } else { "on" });
             }
+            "new" | "fresh" if self.status.scan.unwritten.is_some() => self.asking = Some(Leave::Scan),
             "new" => self.send(now, "/scan", "new"),
             "gaps" => self.send(now, "/check", if self.status.scan.checking { "off" } else { "on" }),
             "back" => self.send(now, "/back", &TAKE_BACK.to_string()),
@@ -992,17 +1027,36 @@ impl Window {
                 self.send(now, "/workspace", "processing");
             }
             "finish" => {
+                // The card of a box would be under this one.
+                self.view.dirty |= self.view.crop.take().is_some();
                 (self.finishing, self.reporting) = (!self.finishing, false);
                 (self.big, self.chooser, self.ticking, self.calibrating, self.adding) = (None, None, false, false, None);
                 self.leave_editing();
             }
             "report" => {
+                self.view.dirty |= self.view.crop.take().is_some();
                 (self.reporting, self.finishing) = (!self.reporting, false);
                 (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
             }
             "stray" | "noise" if self.status.scan.stray.as_ref().is_some_and(|f| f.noise == (what == "noise")) => self.tools.hide_stray(),
             "stray" => self.tools.find_stray(),
             "noise" => self.tools.find_noise(self.status.scan.spacing / 2.0),
+            "box" | "below" => {
+                let below = what == "below";
+                if self.view.crop.take().is_none_or(|c| c.below != below) {
+                    self.view.pick_up(None);
+                    // Its card has the button that cuts: nothing may lie over it, and its panel must be there.
+                    (self.big, self.chooser, self.ticking, self.calibrating, self.adding) = (None, None, false, false, None);
+                    (self.finishing, self.reporting) = (false, false);
+                    self.bring_up(Which::Process);
+                    self.tabs.open(Workspace::Processing, "points");
+                    match Crop::begin(&*self.host, below) {
+                        Ok(crop) => self.view.crop = Some(crop),
+                        Err(why) => self.notice = Some((why, now + 8.0, true)),
+                    }
+                }
+                self.view.dirty = true;
+            }
             "table" => self.send(now, "/table", if self.status.scan.no_table { "keep" } else { "remove" }),
             "ticks" => {
                 (self.chooser, self.calibrating, self.adding) = (None, self.calibrating && self.desk.busy(), None);
@@ -1138,6 +1192,21 @@ impl Window {
             "mesh undo" => self.tools.send(edit::Press::Undo),
             "mesh redo" => self.tools.send(edit::Press::Redo),
             "mesh delete" => self.tools.send(edit::Press::Delete),
+            "dfm make" | "dfm check" => {
+                self.unfit = None;
+                self.print(if what == "dfm make" { dfm::Press::Make } else { dfm::Press::Check });
+            }
+            "dfm 3mf" | "dfm stl" => {
+                let kind = if what == "dfm 3mf" { "3mf" } else { "stl" };
+                match self.before_printing() {
+                    None => self.save(ctx, kind),
+                    Some(_) => {
+                        (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
+                        (self.finishing, self.reporting) = (false, false);
+                        self.unfit = Some(kind);
+                    }
+                }
+            }
             _ if rework::tip(what).is_some() => {
                 if let Some(ask) = self.tools.rework.ask(what) {
                     self.tools.send(edit::Press::Rework(ask));
@@ -1237,7 +1306,7 @@ impl Window {
         let s = &self.status.scan;
         let why = match () {
             () if s.adding.is_some() => Some("Finish or leave adding the other scan first"),
-            () if s.job.is_some() => Some("Wait until the work on the scan is done, or cancel it"),
+            () if self.status.job().is_some() => Some("Wait until the work on the scan is done, or cancel it"),
             () if self.saving => Some("Another file is being saved"),
             () if s.on => Some("Pause the scan first"),
             () if !self.status.some() => Some("Open a scan first, or make one"),
@@ -1249,7 +1318,7 @@ impl Window {
             "start" if !self.status.scanner => (can(Do::Connect) && !self.saving, "Looks for the scanner again; the program starts anew for that"),
             "start" if self.desk.step == Step::Work => (false, "The calibration is being worked out"),
             "scan" | "new" | "refine" | "open" | "open file" | "from exstar" | "show exstar" | "to exstar" | "processing" | "inspection" | "measure" | "make mesh" | "edit" | "add" | "place" | "settle" | "ticks" if self.desk.busy() => (false, "Finish or stop the calibration first"),
-            "calibrate" if self.status.scan.adding.is_some() => (false, "Finish or leave adding the other scan first"),
+            "calibrate" | "finish" if self.status.scan.adding.is_some() => (false, "Finish or leave adding the other scan first"),
             "measure" if self.matching() => (false, "Mark the places on both first"),
             "add" if self.status.scan.on => (false, "Pause the scan first"),
             "add" => when(can(Do::Add) || self.adding.is_some(), "Makes one model of this scan and another one of the same object, such as of its other side"),
@@ -1289,7 +1358,7 @@ impl Window {
             // The points alone have a kind of their own.
             "ply" | "obj" | "glb" if can(Do::Save) && !surface => (false, "This needs a surface; make the mesh first"),
             "cut" if self.status.finished() && !self.status.shown() => (false, "Show the points first: this cuts the scan, not the mesh"),
-            "stray" | "noise" if self.status.finished() && !self.status.shown() => (false, "Show the points first: this cleans the points. The mesh has Find Problems, under Edit"),
+            "stray" | "noise" | "box" | "below" if self.status.finished() && !self.status.shown() => (false, "Show the points first: this cleans the points. The mesh has Find Problems, under Edit"),
             "finish" if self.status.scan.on => (false, "Pause the scan first"),
             "finish" => when(self.finishing || self.finish.runs() || s.frames > 0 && s.job.is_none(), "From the scan to a finished mesh in one press: a list of steps to tick, done one after the other"),
             "report" => when(self.reporting || self.status.some() && !s.on && s.job.is_none(), "Says in a few lines how good the scan is, and what would make it better"),
@@ -1301,6 +1370,8 @@ impl Window {
             "position reset" => when(can(Do::Position), "Puts the scan back to how the program levelled it"),
             "stray" => when(can(Do::Stray), "Marks all small pieces of the points that lie apart, to look at before you delete them. Press again to hide the marks"),
             "noise" => when(can(Do::Stray), "Marks points that stick out of the surface around them and were seen little, to look at before you delete them. Press again to hide the marks"),
+            "box" => when(can(Do::Stray), "Lays a box round the object. What is outside is red, and goes when you press Cut outside"),
+            "below" => when(can(Do::Stray), "Cuts away all that lies below a height, which you drag in the view"),
             "table" if !s.table && s.frames > 0 && !self.status.shown() => (s.no_table, "No table was found under this scan, so there is nothing to leave out"),
             "table" => when(can(Do::Table), if s.no_table { "Shows the flat surface the object stands on again" } else { "Leaves out the flat surface the object stands on" }),
             "ticks" => (true, "Which stickers and numbered tags are looked for, and sheets of tags to print"),
@@ -1346,6 +1417,11 @@ impl Window {
             "colour distance" => (true, "How far the scanner is from what it sees now"),
             "edit" if !self.editing && !can(Do::Edit) => (false, if s.on { "Pause the scan first" } else { "Make the mesh first: this works on the mesh" }),
             "edit" => (true, "Choose parts of the mesh and take them away"),
+            "dfm make" | "dfm check" | "dfm 3mf" | "dfm stl" if !s.on && s.job.is_none() && !s.mesh.as_ref().is_some_and(|m| m.current) => (false, "Make the mesh first: this works on the mesh"),
+            "dfm make" => when(can(Do::Edit), "Makes one closed body of the mesh that can be printed, and checks it. Undo brings the mesh back as it was"),
+            "dfm check" => when(can(Do::Edit), "Looks whether the mesh can be printed as it is, and changes nothing"),
+            "dfm 3mf" => when(can(Do::Edit) && can(Do::SaveStl) && !self.saving, "Saves the mesh for the programs of 3D printers, with its size in mm"),
+            "dfm stl" => when(can(Do::Edit) && can(Do::SaveStl) && !self.saving, "Saves the mesh for 3D printing. This kind of file does not say that it is in mm"),
             "mesh undo" | "mesh redo" if self.status.workspace != Workspace::Processing => (false, "The mesh is edited in Processing"),
             "mesh undo" => when(can(Do::Edit) && s.edit.as_ref().is_some_and(|e| e.done > 0), "Takes back the last edit of the mesh (Ctrl+Z)"),
             "mesh redo" => when(can(Do::Edit) && s.edit.as_ref().is_some_and(|e| e.undone > 0), "Does it again (Ctrl+Y)"),
@@ -1415,7 +1491,12 @@ impl Window {
         let preferred = self.save_kind();
         let entry = |(id, label): (&str, &str)| {
             let (can, why) = self.command(id);
-            let item = Item::action(id, &format!("{before}{label}"), "save").on_if(can).off_because(Some(why.to_string()).filter(|w| !can && !w.is_empty()));
+            // "Save as" goes before a kind of file; these three say what is saved.
+            let name = match label.split_at(1) {
+                (first, rest) if !before.is_empty() && ["points", "asc", "to exstar"].contains(&id) => format!("Save {}{rest}", first.to_lowercase()),
+                _ => format!("{before}{label}"),
+            };
+            let item = Item::action(id, &name, "save").on_if(can).off_because(Some(why.to_string()).filter(|w| !can && !w.is_empty()));
             if id == preferred { item.key("Ctrl+S") } else { item }
         };
         let [mesh, points] = self.kinds();
@@ -1446,7 +1527,7 @@ impl Window {
         let mut turn = None;
         let mut chosen = None;
         let action = TitleBar { caption_buttons: true, ..Default::default() }.show(ui, bar, |ui, content| {
-            let mut x = app_bar::paint_brand(ui.painter(), content, &|p, at| look::mark(p, at, 17.0, readable(t.form_primary, t.app_bar, 3.0)), Some(NAME)) + t.space_12;
+            let mut x = app_bar::paint_brand(ui.painter(), content, &|p, at| look::mark(p, at, 17.0, readable(t.form_primary, t.app_bar, 3.0)), Some(NAME).filter(|_| bar.width() >= 800.0)) + t.space_12;
             let item = |ui: &mut Ui, x: &mut f32, id: &str, control: Control, tip: &str| {
                 let size = app_bar::control_size(ui.ctx(), control);
                 let rect = Rect::from_min_size(pos2(*x, bar.center().y - size.y / 2.0), size);
@@ -1509,7 +1590,8 @@ impl Window {
             let dot = at.left_center() - vec2(t.space_10, 0.0);
             ui.painter().circle_filled(dot, 4.0, readable(color, t.app_bar, 3.0));
             let mut end = dot.x - t.space_16;
-            if !self.status.version.is_empty() {
+            // In a narrow window the tabs need its room; About says it as well.
+            if !self.status.version.is_empty() && end - x > 240.0 {
                 end = ui.painter().text(pos2(end, dot.y), Align2::RIGHT_CENTER, format!("v{}", self.status.version), FontId::proportional(t.font_small), readable(t.text_dim, t.app_bar, 4.5)).left() - t.space_16;
             }
             if end - x > 60.0 {
@@ -1568,6 +1650,7 @@ impl Window {
     fn open_tab(&mut self, ctx: &egui::Context, id: &str) {
         self.tabs.open(self.status.workspace, id);
         (self.reporting, self.finishing, self.bound) = (false, false, None);
+        self.unfit = None;
         if self.editing && id != "edit" {
             self.leave_editing();
         }
@@ -1584,7 +1667,7 @@ impl Window {
             "edit" if !self.editing && self.command("edit").0 => self.act(ctx, "edit"),
             "compare" if self.view.tool == Some(Tool::Measure) => self.view.pick_up(None),
             "points" if self.status.finished() => self.act(ctx, "show points"),
-            "mesh" if !self.status.finished() && self.status.scan.mesh.as_ref().is_some_and(|m| m.current) => self.act(ctx, "show mesh"),
+            "mesh" | "dfm" if !self.status.finished() && self.status.scan.mesh.as_ref().is_some_and(|m| m.current) => self.act(ctx, "show mesh"),
             _ => {}
         }
     }
@@ -1651,7 +1734,7 @@ impl Window {
                 group("Print", "print", vec![button("print tags", "Tag Sheet", "print", false), button("print board", "Dot Sheet", "board", false)]),
             ],
             "points" => vec![
-                group("All at Once", "finish", vec![button("finish", "Finish", "finish", self.finishing)]),
+                group("Quick", "finish", vec![button("finish", "Finish", "finish", self.finishing)]),
                 group(
                     "Improve",
                     "refine",
@@ -1667,7 +1750,7 @@ impl Window {
                     "move",
                     vec![button("centre", "Centre", "centre", false), button("position", "Move and Turn", "move", self.placing), button("axes", "Axes", "axes", self.view.tool == Some(Tool::Zero) && self.place.press == Placing::Axes), button("square", "Square It", "square", false), button("position reset", "Reset Position", "reset", false)],
                 ),
-                group("Clean Up", "cut", vec![button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)), button("stray", "Small Pieces", "piece", s.scan.stray.as_ref().is_some_and(|f| !f.noise)), button("noise", "Noise", "smooth", s.scan.stray.as_ref().is_some_and(|f| f.noise)), button("uncut", uncut, "undo", false), button("table", "Hide Table", "table", s.scan.no_table)]),
+                group("Clean Up", "cut", vec![button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)), button("stray", "Small Pieces", "piece", s.scan.stray.as_ref().is_some_and(|f| !f.noise)), button("noise", "Noise", "smooth", s.scan.stray.as_ref().is_some_and(|f| f.noise)), button("box", "Keep Box", "inside", self.view.crop.as_ref().is_some_and(|c| !c.below)), button("below", "Cut Below", "section", self.view.crop.as_ref().is_some_and(|c| c.below)), button("uncut", uncut, "undo", false), button("table", "Hide Table", "table", s.scan.no_table)]),
                 group("File", "export", vec![open, save(), cad(), pack()]),
             ],
             "edit" => vec![
@@ -1677,6 +1760,12 @@ impl Window {
                 group("Surface", "smooth", rework::TOOLS.iter().filter(|t| !rework::BODY.contains(&t.id)).map(|t| button(t.id, t.name, t.icon, false)).collect()),
                 group("Steps", "undo", vec![button("mesh undo", "Undo", "undo", false), button("mesh redo", "Redo", "redo", false)]),
                 group("File", "export", vec![save(), cad(), pack()]),
+            ],
+            "dfm" => vec![
+                group("Prepare", "dfm", vec![button("dfm make", "Make Printable", "dfm", false)]),
+                group("Check", "dfm_check", vec![button("dfm check", "Check", "dfm_check", false)]),
+                group("Steps", "undo", vec![button("mesh undo", "Undo", "undo", false), button("mesh redo", "Redo", "redo", false)]),
+                group("Save for Printing", "export", vec![button("dfm 3mf", "Save 3MF", "export", self.unfit == Some("3mf")), button("dfm stl", "Save STL", "export", self.unfit == Some("stl")), cad()]),
             ],
             "mesh" => vec![
                 group("Mesh", "mesh", vec![button("make mesh", if s.scan.mesh.is_some() { "Make Again" } else { "Make Mesh" }, "mesh", false)]),
@@ -1907,11 +1996,16 @@ impl Window {
     /// Its title and icon: two of them show one thing or another.
     fn own_face(&self) -> [&'static str; 2] {
         match self.own() {
+            Which::Process if self.to_print() => ["3D printing", "dfm"],
             Which::Process if self.to_mesh() => ["Mesh", "mesh"],
             Which::Measure if self.to_compare() => ["Compare", "colours"],
             Which::Measure if self.to_features() => ["Features", "plane"],
             own => [own.title(), own.icon()],
         }
+    }
+
+    fn to_print(&self) -> bool {
+        self.tabs.now(Workspace::Processing) == "dfm" && !self.losing
     }
 
     fn to_compare(&self) -> bool {
@@ -1934,7 +2028,7 @@ impl Window {
             () if self.finishing => Some(Task::Finish),
             () if self.reporting => Some(Task::Report),
             () if self.editing && self.status.workspace != Workspace::Inspection => Some(Task::Edit),
-            () if self.placing && self.status.workspace == Workspace::Processing && !self.to_mesh() => Some(Task::Position),
+            () if self.placing && self.status.workspace == Workspace::Processing && !self.to_mesh() && !self.to_print() => Some(Task::Position),
             () => None,
         }
     }
@@ -2019,6 +2113,7 @@ impl Window {
         panels.show(ui, &mut |which, ui| match which {
             Which::Project => self.project(ui),
             Which::Settings => self.settings(ui),
+            Which::Process if self.to_print() => self.printable(ui),
             Which::Process => self.process(ui),
             Which::Measure if self.to_compare() => self.comparison(ui),
             Which::Measure if self.to_features() => self.features(ui),
@@ -2235,6 +2330,7 @@ impl Window {
     fn process(&mut self, ui: &mut Ui) {
         let now = ui.input(|i| i.time);
         let (mut pressed, mut sent, mut answer) = (false, Vec::new(), None);
+        let (shown, mut boxed) = (self.shown_version(), None);
         let edits = self.status.scan.edit.as_ref().map_or(0, |e| e.done);
         self.losing &= edits > 0 && self.status.can(Do::Mesh);
         let status = &self.status;
@@ -2244,7 +2340,11 @@ impl Window {
         let mesh = self.to_mesh();
         ui.scope(|ui| {
             if theirs || !some {
-                let why = if theirs { "This is the finished model of an EXStar project. It stays as it is; you can measure and save it." } else { "Open a saved scan, or scan something first. Then make its mesh here." };
+                let why = match () {
+                    () if theirs => "This is the finished model of an EXStar project. It stays as it is; you can measure and save it.",
+                    () if s.job.is_some() => "The scan is on its way. How far it is stands at the bottom of the window.",
+                    () => "Open a saved scan, or scan something first. Then make its mesh here.",
+                };
                 ui_kit::status_line(ui, why, StatusTone::Dim);
                 return;
             }
@@ -2267,6 +2367,12 @@ impl Window {
             if let Some(k) = segments(ui, "Refine to, mm", DETAILS.iter().position(|d| *d == s.next_spacing), &["0.5", "1", "2"], "How fine the points are after the next Refine, and in the next new scan") {
                 sent.push(("/detail", DETAILS[k].to_string()));
             }
+            if let Some(crop) = &mut self.view.crop {
+                boxed = crop::panel(ui, crop, shown, &*self.host);
+                // As it was turned or typed.
+                self.view.dirty = true;
+                return;
+            }
             ui.add_enabled_ui(status.can(Do::Stray), |ui| edit::clean(ui, &mut self.tools, s.stray.as_ref()));
             // Of the quick surface; the mesh has its own.
             if at == 1 {
@@ -2279,6 +2385,13 @@ impl Window {
         });
         for (path, query) in sent {
             self.send(now, path, &query);
+        }
+        if let Some(cuts) = boxed {
+            let crop = self.view.crop.take().filter(|_| cuts);
+            self.view.dirty = true;
+            if let Some(crop) = crop {
+                self.send_with(now, "/cut", "", crop.cut().to_string().as_bytes());
+            }
         }
         self.losing &= answer != Some(false);
         if pressed || answer == Some(true) {
@@ -2475,11 +2588,65 @@ impl Window {
         if tool != self.view.tool {
             self.view.pick_up(tool);
         }
-        if let Some(press) = press {
-            self.tools.send(press);
+        match press {
+            Some(edit::Press::SavePart) => {
+                let host = self.host.clone();
+                self.store_as(&ui.ctx().clone(), format!("{} part", self.scan_name()), &split::KINDS, "", move |path| split::save(&*host, path));
+            }
+            Some(press) => self.tools.send(press),
+            None => {}
         }
         if back {
             self.leave_editing();
+        }
+    }
+
+    /// What to ask before the mesh is saved for printing, if it is not known to be fit for it.
+    fn before_printing(&self) -> Option<(String, [&'static str; 2], Option<dfm::Press>)> {
+        dfm::before_saving(&self.print, self.ways(), self.status.scan.edit.as_ref().and_then(|e| e.print.as_ref()))
+    }
+
+    fn ways(&self) -> &[dfm::Process] {
+        self.status.scan.edit.as_ref().map_or(&[], |e| &e.processes)
+    }
+
+    fn print(&self, press: dfm::Press) {
+        let (path, body) = self.print.ask(press, self.ways());
+        self.tools.ask(path, body, 0);
+    }
+
+    /// The card for getting the mesh ready to be printed.
+    fn printable(&mut self, ui: &mut Ui) {
+        let (ready, made) = (self.status.can(Do::Edit), self.status.scan.mesh.as_ref().is_some_and(|m| m.current));
+        let question = self.unfit.and_then(|kind| Some((kind, self.before_printing()?)));
+        let (print, ways) = (self.status.scan.edit.as_ref().and_then(|e| e.print.clone()), self.ways().to_vec());
+        let (mut press, mut save, mut looks) = (None, None, false);
+        ui.scope(|ui| {
+            if !made {
+                ui_kit::status_line(ui, "Make the mesh first. Then get it ready for the printer here.", StatusTone::Dim);
+                return;
+            }
+            ui.add_enabled_ui(ready, |ui| match &question {
+                Some((kind, (text, [first, all_the_same], then))) => {
+                    crate::themes::status_line(ui, text, StatusTone::Warning);
+                    ui.add_space(Tokens::get().space_6);
+                    match edit::pair(ui, [("fit first", *first, true, ui_kit::Button::Primary, ""), ("save unfit", *all_the_same, true, ui_kit::Button::Normal, "")]) {
+                        Some(0) => (press, looks) = (*then, true),
+                        Some(_) => save = Some(*kind),
+                        None => {}
+                    }
+                }
+                None => press = dfm::panel(ui, &mut self.print, &ways, print.as_ref()),
+            });
+        });
+        if looks || press.is_some() || save.is_some() || question.is_none() {
+            self.unfit = None;
+        }
+        if let Some(press) = press {
+            self.print(press);
+        }
+        if let Some(kind) = save {
+            self.save(&ui.ctx().clone(), kind);
         }
     }
 
@@ -2581,7 +2748,8 @@ impl Window {
         match &self.images[k] {
             Some(image) => {
                 egui::Image::new(image).corner_radius(t.radius_sm).paint_at(ui, rect);
-                if k == COLOR {
+                // With the colour light off they are found in the left infrared picture.
+                if k == if self.status.color { COLOR } else { LEFT } {
                     self.seen(&p.with_clip_rect(rect), rect);
                 }
                 // Where the calibration board was found.
@@ -2616,7 +2784,7 @@ impl Window {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
-    /// Rings the stickers and tags on the colour picture; brighter those the scan knows.
+    /// Rings the stickers and tags on the picture they were found in; brighter those the scan knows.
     fn seen(&self, p: &egui::Painter, rect: Rect) {
         let on = |a: [f64; 2]| rect.min + vec2(a[0] as f32, a[1] as f32) * rect.size();
         for mark in &self.marks {
@@ -3136,27 +3304,45 @@ impl Window {
         }
     }
 
+    /// What is said once and must not be missed: it waits until nothing else is said, and then stays a while.
+    fn hint(&mut self, ui: &Ui, free: Rect, now: f64) {
+        const SECONDS: f64 = 30.0;
+        if self.host.opens_files() {
+            self.hint = Some((format!("Windows now opens .{} files with this program. Preferences > Files changes that", packs::ENDING), None));
+        }
+        let Some((text, until)) = &mut self.hint else { return };
+        let left = *until.get_or_insert(now + SECONDS) - now;
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left.max(0.05)));
+        let extras = toast::Extras { close: Some("hint"), ..Default::default() };
+        if left <= 0.0 || toast::show(ui, free, toast::Place::Corner, text.clone(), toast::Lead::Dot(false), &[], extras).is_some_and(|s| s.closed) {
+            self.hint = None;
+        }
+    }
+
     /// The program's message, or why the last press did nothing.
     fn messages(&mut self, ui: &Ui, free: Rect, now: f64) {
         self.notice.take_if(|n| now >= n.1);
-        let own = self.status.message.clone();
+        // That a scan is not saved comes before what merely went well, and is not replaced by other news.
+        let unwritten = self.status.scan.unwritten.clone();
+        let own = unwritten.clone().or(self.status.message.clone());
         if own.is_none() {
             self.closed = None;
         }
-        let (text, bad) = match (&self.notice, own.filter(|m| self.closed.as_ref() != Some(m))) {
+        let urgent = unwritten.is_some() && self.closed != unwritten;
+        let (text, bad) = match (self.notice.as_ref().filter(|n| n.2 || !urgent), own.clone().filter(|m| self.closed.as_ref() != Some(m))) {
             (Some((text, until, bad)), _) => {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.05)));
                 (text.clone(), *bad)
             }
             (None, Some(message)) => {
-                let bad = is_bad(&message);
+                let bad = urgent || is_bad(&message);
                 (message, bad)
             }
-            (None, None) => return,
+            (None, None) => return self.hint(ui, free, now),
         };
         let extras = toast::Extras { close: Some("message"), ..Default::default() };
-        if toast::show(ui, free, toast::Place::Corner, text, toast::Lead::Dot(bad), &[], extras).is_some_and(|s| s.closed) && self.notice.take().is_none() {
-            self.closed.clone_from(&self.status.message);
+        if toast::show(ui, free, toast::Place::Corner, text, toast::Lead::Dot(bad), &[], extras).is_some_and(|s| s.closed) && self.notice.take().is_none_or(|n| urgent && !n.2) {
+            self.closed = own;
         }
     }
 
@@ -3189,7 +3375,8 @@ impl Window {
         }
         // Only what went wrong, and was not closed yet.
         let (scan, notice) = (self.scan_name(), self.notice.as_ref().filter(|n| n.2).map(|n| n.0.clone()));
-        let message = self.status.message.as_deref().filter(|m| self.closed.as_deref() != Some(*m) && is_bad(m));
+        let unwritten = self.status.scan.unwritten.as_deref();
+        let message = unwritten.or(self.status.message.as_deref().filter(|m| is_bad(m))).filter(|m| self.closed.as_deref() != Some(*m));
         let can = |id: &str| self.command(id).0;
         let facts = start::Facts {
             scan: Some(scan.as_str()).filter(|_| self.status.some()),
@@ -3202,6 +3389,7 @@ impl Window {
         let host = self.host.clone();
         let pressed = ui.scope_builder(egui::UiBuilder::new().max_rect(space), |ui| page.draw(ui, &facts, |name| host.picture(name), |name| self.tree.title(name))).inner;
         self.first = page;
+        self.hint(ui, space, now);
         let Some(pressed) = pressed else { return };
         // What only shows something over the page leaves it there.
         // For a file it stays until that is being opened.
@@ -3287,13 +3475,19 @@ impl Window {
         // Nobody sees the pictures then, so the lights go off by themselves.
         self.host.away(down || self.away.is_some());
         let Some(leave) = self.asking else { return };
-        let stake = self.stake();
-        let ask = ui_kit::Confirm::new(Id::unique("leaving"), "stop", if leave == Leave::Close { "End the program?" } else { "Start the program again?" })
+        let stake = if leave == Leave::Scan { vec!["The last part of this scan is not saved yet, as the disk does not take it. It will be lost.".into()] } else { self.stake() };
+        let title = match leave {
+            Leave::Close => "End the program?",
+            Leave::Again => "Start the program again?",
+            Leave::Scan => "Leave this scan?",
+        };
+        let ask = ui_kit::Confirm::new(Id::unique("leaving"), "stop", title)
             .tone(ui_kit::Tone::Warning)
             .secondary_left();
         let ask = match leave {
             Leave::Close => ask.actions("End", "Cancel", Some("Keep Running")).selected(ui_kit::Action::Apply),
             Leave::Again => ask.actions("Start Again", "Cancel", None).selected(ui_kit::Action::Cancel),
+            Leave::Scan => ask.actions("Leave It", "Cancel", None).selected(ui_kit::Action::Cancel),
         };
         let (closed, action) = ask.show(ctx, true, |ui| {
             let t = Tokens::get();
@@ -3301,13 +3495,21 @@ impl Window {
             for one in &stake {
                 text(ui, one, t.form_ink);
             }
-            let what = if leave == Leave::Close { "Keep Running turns the lights off and puts the window down to the taskbar." } else { "The program looks for the scanner when it starts." };
+            let what = match leave {
+                Leave::Close => "Keep Running turns the lights off and puts the window down to the taskbar.",
+                Leave::Again => "The program looks for the scanner when it starts.",
+                Leave::Scan => "Once there is space on the disk again, it is saved by itself within seconds.",
+            };
             text(ui, what, t.text_dim);
         });
         match action {
             ui_kit::Action::Ok if leave == Leave::Again => {
                 self.asking = None;
                 self.host.again();
+            }
+            ui_kit::Action::Ok if leave == Leave::Scan => {
+                self.asking = None;
+                self.send(now, "/scan", "leave");
             }
             ui_kit::Action::Ok => {
                 (self.asking, self.ending) = (None, true);
@@ -3464,7 +3666,7 @@ impl Window {
         let pointer = p.ctx().input(|i| i.pointer.hover_pos()).filter(|at| p.clip_rect().contains(*at));
         if let Some((line, stage)) = self.view.outline(pointer) {
             for stroke in [beside, Stroke::new(2.0, blue)] {
-                p.add(if stage == Stage::Open { Shape::line(line.clone(), stroke) } else { Shape::closed_line(line.clone(), stroke) });
+                p.add(if stage == Stage::Open { Shape::line(line.clone(), stroke) } else { around(line.clone(), stroke) });
             }
             if self.view.shape() == sketch::Shape::Polygon {
                 for at in &line[..line.len() - usize::from(stage == Stage::Open && pointer.is_some())] {
@@ -3568,26 +3770,59 @@ impl Window {
     fn slice_handle(&mut self, ui: &mut Ui) {
         self.handle = None;
         let Some((corners, s)) = self.view.divided().zip(self.view.slice) else { return };
-        let (t, blue, camera) = (Tokens::get(), in_view(Color32::from_rgb(110, 172, 235)), &self.view.camera);
+        let blue = in_view(Color32::from_rgb(110, 172, 235));
         let edge: Vec<_> = corners.iter().filter_map(|c| self.view.on_screen(*c)).collect();
         if edge.len() == 4 {
-            ui.painter().add(Shape::closed_line(edge, Stroke::new(1.0, blue.gamma_multiply(0.7))));
+            ui.painter().add(around(edge, Stroke::new(1.0, blue.gamma_multiply(0.7))));
         }
         let middle: V3 = std::array::from_fn(|k| (corners[0][k] + corners[2][k]) / 2.0);
-        let Some(there) = self.view.on_screen(middle) else { return };
+        let along = std::array::from_fn(|k| if k == s.axis { 1.0 } else { 0.0 });
+        let Some((at, moved)) = self.grip(ui, Id::unique("slice"), middle, along, &format!("{} {:.1} mm", ["X", "Y", "Z"][s.axis], s.at)) else { return };
+        self.handle = Some(at);
+        if let Some(mm) = moved {
+            self.view.slide(mm);
+        }
+    }
+
+    /// The box that is laid round what is to stay, and the handles on its faces.
+    fn box_handles(&mut self, ui: &mut Ui) {
+        self.grips.clear();
+        // Not over something else, nor with another tool.
+        if self.view.tool.is_some() || !self.status.can(Do::Stray) || self.status.finished() || self.status.workspace != Workspace::Processing {
+            self.view.dirty |= self.view.crop.take().is_some();
+        }
+        let Some((bounds, crop)) = self.view.bounds().zip(self.view.crop.as_ref()) else { return };
+        let red = in_view(Color32::from_rgb(235, 120, 110));
+        for [a, b] in crop.edges(bounds) {
+            if let Some((a, b)) = self.view.on_screen(a).zip(self.view.on_screen(b)) {
+                ui.painter().line_segment([a, b], Stroke::new(1.0, red));
+            }
+        }
+        for (which, middle, along, says) in crop.faces(bounds) {
+            let Some((at, moved)) = self.grip(ui, Id::unique(("box", which)), middle, along, &says) else { continue };
+            self.grips.push(at);
+            if let (Some(mm), Some(crop)) = (moved, &mut self.view.crop) {
+                crop.slide(which, mm);
+                self.view.dirty = true;
+            }
+        }
+    }
+
+    /// A round handle at a place of the model that is dragged along a line, and what is said beside
+    /// it then. Where it is, and how many mm it was dragged.
+    fn grip(&self, ui: &mut Ui, id: Id, middle: V3, line: V3, says: &str) -> Option<(Pos2, Option<f64>)> {
+        let (t, blue, camera) = (Tokens::get(), in_view(Color32::from_rgb(110, 172, 235)), &self.view.camera);
+        let there = self.view.on_screen(middle)?;
         // Which way it goes in the picture, in pixels for each mm.
-        let (mut on, step) = (middle, camera.distance * 0.01);
-        on[s.axis] += step;
+        let step = camera.distance * 0.01;
+        let on: V3 = std::array::from_fn(|k| middle[k] + line[k] * step);
         let way = self.view.on_screen(on).map_or(egui::Vec2::ZERO, |p| (p - there) / step as f32);
         let full = self.view.on_screen(std::array::from_fn(|k| middle[k] + camera.axes().right[k] * step)).map_or(1.0, |p| p.distance(there) / step as f32).max(1e-6);
         // Looking along the axis, up in the picture is towards the eye.
-        let way = if way.length() > full * 0.15 { way } else { vec2(0.0, -full * camera.axes().back[s.axis].signum() as f32) };
+        let way = if way.length() > full * 0.15 { way } else { vec2(0.0, -full * dot(camera.axes().back, line).signum() as f32) };
         let at = self.view.free.shrink(HANDLE).clamp(there);
-        self.handle = Some(at);
-        let grip = ui.interact(Rect::from_center_size(at, vec2(2.0, 2.0) * HANDLE), Id::unique("slice"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
-        if grip.dragged() {
-            self.view.slide(f64::from(grip.drag_delta().dot(way) / way.length_sq()));
-        }
+        let grip = ui.interact(Rect::from_center_size(at, vec2(2.0, 2.0) * HANDLE), id, Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+        let moved = grip.dragged().then(|| f64::from(grip.drag_delta().dot(way) / way.length_sq()));
         let (lit, along) = (grip.hovered() || grip.dragged(), way.normalized());
         ui.painter().circle(at, HANDLE - 3.0, if lit { blue } else { t.overlay }, Stroke::new(1.5, blue));
         for end in [along, -along] {
@@ -3595,10 +3830,38 @@ impl Window {
             ui.painter().add(Shape::convex_polygon(vec![tip, tip - end * 5.0 + side, tip - end * 5.0 - side], if lit { Color32::WHITE } else { blue }, Stroke::NONE));
         }
         if lit {
-            let laid = ui.painter().layout_no_wrap(format!("{} {:.1} mm", ["X", "Y", "Z"][s.axis], s.at), FontId::proportional(t.font_label), t.text);
+            let laid = ui.painter().layout_no_wrap(says.into(), FontId::proportional(t.font_label), t.text);
             let place = Rect::from_min_size(at + vec2(HANDLE + 4.0, -laid.size().y / 2.0 - 4.0), laid.size() + vec2(16.0, 8.0));
             ui.painter().rect(place, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
             ui.painter().galley(place.min + vec2(8.0, 4.0), laid, t.text);
+        }
+        Some((at, moved))
+    }
+
+    /// Rings where the mesh is too thin to print, while the card says so.
+    fn mark_thin(&self, ui: &Ui) {
+        let (Some(print), Some(scene)) = (self.status.scan.edit.as_ref().and_then(|e| e.print.as_ref()), self.drawing.as_ref().map(|d| &d.scene)) else { return };
+        if !self.to_print() || self.status.workspace != Workspace::Processing || !self.status.scan.mesh.as_ref().is_some_and(|m| m.shown) {
+            return;
+        }
+        let (axes, color) = (self.view.camera.axes(), Color32::from_rgb(240, 176, 64));
+        let away = |p: [f64; 3]| -dot(std::array::from_fn(|k| p[k] - self.view.camera.target[k]), axes.back);
+        for thin in &print.thin {
+            let Some(at) = self.view.on_screen(thin.at) else { continue };
+            let wide = (thin.mm2 / std::f64::consts::PI).sqrt();
+            let edge = self.view.on_screen(std::array::from_fn(|k| thin.at[k] + axes.right[k] * wide));
+            let radius = edge.map_or(7.0, |e| e.distance(at)).max(7.0);
+            // Behind the surface it is fainter.
+            if self.view.pick(at, scene).is_some_and(|p| away(p) < away(thin.at) - wide.max(2.0)) {
+                ui.painter().circle_stroke(at, radius, Stroke::new(1.0, color.gamma_multiply(0.35)));
+                continue;
+            }
+            ui.painter().circle_stroke(at, radius, Stroke::new(3.0, Color32::from_black_alpha(70)));
+            ui.painter().circle_stroke(at, radius, Stroke::new(1.5, color));
+            let place = Rect::from_center_size(at, vec2(2.0, 2.0) * radius.min(12.0));
+            if ui.rect_contains_pointer(place) {
+                ui.painter().text(at + vec2(radius + 6.0, 0.0), Align2::LEFT_CENTER, format!("{:.2} mm thick", thin.mm), FontId::proportional(Tokens::get().font_label), color);
+            }
         }
     }
 
@@ -3667,7 +3930,8 @@ impl Window {
         };
         let on_panel = self.panels.as_ref().is_some_and(|p| p.under_pointer(ui.ctx()));
         let on_compass = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| self.prefs.navigator().covers(compass, p));
-        let on_handle = self.handle.zip(ui.input(|i| i.pointer.latest_pos())).is_some_and(|(at, p)| at.distance(p) < HANDLE);
+        let on_handle = self.handle.zip(ui.input(|i| i.pointer.latest_pos())).is_some_and(|(at, p)| at.distance(p) < HANDLE)
+            || ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| self.grips.iter().any(|at| at.distance(p) < HANDLE));
         self.view.radius = self.tools.radius;
         let drawn = self.view.handle(&response, rect, &d.scene, on_compass || on_panel || on_handle || Menu::any_open(ui.ctx()));
         if self.view.tool.is_some() {
@@ -3701,7 +3965,9 @@ impl Window {
         }
         self.marks(ui);
         self.slice_handle(ui);
+        self.box_handles(ui);
         self.mark_flaws(ui);
+        self.mark_thin(ui);
         if self.view.tool.is_some_and(Tool::chooses) {
             self.choose();
         } else {
@@ -3957,10 +4223,22 @@ fn segments(ui: &mut Ui, label: &str, now: Option<usize>, names: &[&str], tip: &
     (Some(at) != now && at < names.len()).then_some(at)
 }
 
+/// A line around something on the model, which may be drawn or seen so flat that it turns straight back.
+/// There a closed line sticks out over the whole window; a line with ends has such corners cut. Its
+/// ends meet in the middle of a side, where they do not show.
+fn around(mut points: Vec<Pos2>, stroke: Stroke) -> Shape {
+    let (Some(first), Some(last)) = (points.first().copied(), points.last().copied()) else { return Shape::Noop };
+    let middle = first.lerp(last, 0.5);
+    points.insert(0, middle);
+    points.push(middle);
+    points.dedup();
+    Shape::line(points, stroke)
+}
+
 /// A line that stays soft: a wide faint shade under a thin line, readable on black and white.
 fn soft_line(p: &egui::Painter, points: Vec<Pos2>, color: Color32, shade: f32) {
-    p.add(Shape::closed_line(points.clone(), Stroke::new(3.0, Color32::from_black_alpha((50.0 * shade) as u8))));
-    p.add(Shape::closed_line(points, Stroke::new(1.25, color)));
+    p.add(around(points.clone(), Stroke::new(3.0, Color32::from_black_alpha((50.0 * shade) as u8))));
+    p.add(around(points, Stroke::new(1.25, color)));
 }
 
 /// What the scanner sees now, where it is in the space shown. On a model, those the scan knows are
@@ -4005,8 +4283,8 @@ fn gap(p: &egui::Painter, middle: Pos2, edge: Vec<Pos2>) {
         return;
     }
     let pointed = p.ctx().pointer_hover_pos().is_some_and(|at| at.distance(middle) < radius.max(10.0));
-    p.add(Shape::closed_line(edge.clone(), Stroke::new(4.0, Color32::from_black_alpha(70))));
-    p.add(Shape::closed_line(edge, Stroke::new(if pointed { 2.5 } else { 1.75 }, amber)));
+    p.add(around(edge.clone(), Stroke::new(4.0, Color32::from_black_alpha(70))));
+    p.add(around(edge, Stroke::new(if pointed { 2.5 } else { 1.75 }, amber)));
     if pointed {
         let t = Tokens::get();
         let text = p.layout_no_wrap("Not scanned yet".into(), FontId::proportional(t.font_small), t.text);
@@ -4153,7 +4431,7 @@ fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 /// Whether what the program says is about something that went wrong.
 fn is_bad(message: &str) -> bool {
-    !["Saved for EXStar", "Made one scan of"].iter().any(|good| message.starts_with(good))
+    !["Saved for EXStar", "Made one scan of", "Everything is saved"].iter().any(|good| message.starts_with(good))
 }
 
 impl App for Window {
@@ -4367,6 +4645,7 @@ mod tests {
             match path {
                 "/workspace" => now.1 = query.into(),
                 "/result" => now.2 = query == "mesh",
+                "/scan" if query == "leave" => now.1 = query.into(),
                 _ => {}
             }
             now.0 += 1;
@@ -4385,6 +4664,14 @@ mod tests {
             }
         }
         fn model(&self) -> Option<Arc<dyn crate::Mesh>> { None }
+        fn opens_files(&self) -> bool {
+            let mut now = self.0.lock().unwrap();
+            let new = now.1 == "new kind";
+            if new {
+                now.1 = "scanning".into();
+            }
+            new
+        }
         fn chosen(&self) -> Option<Arc<dyn crate::Chosen>> { None }
         fn problems(&self) -> Value { Value::Null }
         fn scans(&self) -> (PathBuf, Vec<(String, u64)>) { Default::default() }
@@ -4399,7 +4686,14 @@ mod tests {
         fn shared(&self) -> bool { false }
         fn away(&self, _: bool) {}
         fn again(&self) {}
-        fn ask(&self, id: &str, _: &Value) -> Result<Value, String> { if id == "model.report" { Ok(report::tests::told()) } else { Err(String::new()) } }
+        fn ask(&self, id: &str, _: &Value) -> Result<Value, String> {
+            let around = json!({ "low_mm": [10, 10, 5], "high_mm": [90, 70, 45], "turn_deg": 0 });
+            match id {
+                "model.report" => Ok(report::tests::told()),
+                "model.box" => Ok(json!({ "box": around, "points": 9, "outside": 2, "version": 1 })),
+                _ => Err(String::new()),
+            }
+        }
         fn found(&self, all: &[Value], words: &str) -> Vec<String> {
             let has = |c: &&Value| c["label"].as_str().is_some_and(|l| l.to_lowercase().contains(words));
             all.iter().filter(has).filter_map(|c| c["id"].as_str().map(String::from)).collect()
@@ -4451,6 +4745,52 @@ mod tests {
             let moved = window.view.slice.unwrap().at - before;
             assert!((moved - 10.0).abs() < 1.5, "{axis}: {moved}");
         }
+    }
+
+    /// A lasso drawn straight to and fro once hid the model behind one colour.
+    #[test]
+    fn a_line_around_something_flat_stays_where_it_is() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| ());
+        for flat in [vec![[100.0, 100.0], [180.0, 160.0], [260.0, 220.0]], vec![[100.0, 100.0], [260.0, 220.0], [100.0, 100.0]], vec![[100.0, 100.0], [260.0, 220.0], [101.0, 100.0]], vec![[150.0, 150.0]; 3]] {
+            let shape = around(flat.iter().map(|a| Pos2::from(*a)).collect(), Stroke::new(5.0, Color32::WHITE));
+            let clip_rect = Rect::EVERYTHING;
+            for part in ctx.tessellate(vec![egui::epaint::ClippedShape { clip_rect, shape, transform_after_tessellation: Default::default() }], 1.0) {
+                let egui::epaint::Primitive::Mesh(mesh) = part.primitive else { continue };
+                assert!(mesh.vertices.iter().all(|v| Rect::from_min_max(pos2(90.0, 90.0), pos2(270.0, 230.0)).contains(v.pos)), "{flat:?}: {:?}", mesh.calc_bounds());
+            }
+        }
+    }
+
+    #[test]
+    fn a_side_of_the_box_is_dragged() {
+        look::install();
+        let ctx = egui::Context::default();
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::default())), ctx.clone(), None);
+        window.view = View::of_a_box();
+        window.status = Status::read(&json!({ "workspace": "processing", "scan": { "frames": 5, "model": { "version": 1, "corners": 9 } } }));
+        assert!(window.status.can(Do::Stray));
+        window.view.crop = Crop::begin(&*window.host, false).ok();
+        let mut time = 0.0;
+        let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
+            time += 0.1;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), events, ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| window.box_handles(ui));
+        };
+        frame(&mut window, Vec::new());
+        assert_eq!(window.grips.len(), 6);
+        // The upper face is the last.
+        let from = window.grips[5];
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for events in [vec![egui::Event::PointerMoved(from)], vec![button(from, true)], vec![egui::Event::PointerMoved(from + vec2(0.0, -20.0))], vec![egui::Event::PointerMoved(from + vec2(0.0, -40.0))], vec![button(from + vec2(0.0, -40.0), false)]] {
+            frame(&mut window, events);
+        }
+        let cut = window.view.crop.as_ref().unwrap().cut();
+        assert!(cut["box"]["high_mm"][2].as_f64().unwrap() > 45.0 && cut["box"]["low_mm"] == json!([10.0, 10.0, 5.0]), "{cut}");
+        // With another tool in hand it goes.
+        window.view.pick_up(Some(Tool::Cut));
+        frame(&mut window, Vec::new());
+        assert!(window.view.crop.is_none() && window.grips.is_empty());
     }
 
     #[test]
@@ -4599,6 +4939,38 @@ mod tests {
         assert_eq!(window.view.tool, None);
     }
 
+    /// Each has a card of its own in the same place, and a box without its card could not be cut.
+    #[test]
+    fn the_box_and_moving_the_scan_take_turns() {
+        look::install();
+        let ctx = egui::Context::default();
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "processing".into(), false)), Mutex::default())), ctx.clone(), None);
+        window.first.open = false;
+        window.view = View::of_a_box();
+        window.status = Status::read(&json!({ "workspace": "processing", "scan": { "frames": 5, "model": { "version": 1, "corners": 9 } } }));
+        window.act(&ctx, "position");
+        assert!(matches!(window.task(), Some(Task::Position)));
+        window.act(&ctx, "box");
+        assert!(window.task().is_none() && window.view.crop.is_some());
+        window.act(&ctx, "position");
+        assert!(matches!(window.task(), Some(Task::Position)) && window.view.crop.is_none());
+        // Getting the mesh ready for printing has its own card as well.
+        window.tabs.open(Workspace::Processing, "dfm");
+        assert!(window.task().is_none());
+    }
+
+    /// The names of these presses once ran into those of the sheets with tags.
+    #[test]
+    fn saving_for_a_printer_asks_first_when_it_is_not_checked() {
+        let ctx = egui::Context::default();
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "processing".into(), true)), Mutex::default())), ctx.clone(), None);
+        window.first.open = false;
+        for (press, kind) in [("dfm 3mf", "3mf"), ("dfm stl", "stl")] {
+            window.act(&ctx, press);
+            assert!(window.unfit == Some(kind) && !window.saving, "{press}");
+        }
+    }
+
     #[test]
     fn what_is_found_is_pressed_in_its_tab() {
         look::install();
@@ -4662,6 +5034,82 @@ mod tests {
     }
 
     #[test]
+    fn what_windows_opens_now_is_said_once() {
+        look::install();
+        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::default()));
+        let ctx = egui::Context::default();
+        let mut window = Window::new(host.clone(), ctx.clone(), None);
+        let mut time = 0.0;
+        let mut said = |window: &mut Window, first: bool, seconds: f64| {
+            time += seconds;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(time), ..Default::default() };
+            let mut seen = Vec::new();
+            let space = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0));
+            let out = ctx.run_ui(raw, |ui| if first { window.first_page(ui, space, time) } else { window.messages(ui, space, time) });
+            out.shapes.iter().for_each(|s| words(&s.shape, &mut seen));
+            seen.iter().any(|w| w.0.contains("Windows now opens .escan files"))
+        };
+        for first in [true, false] {
+            assert!(!said(&mut window, first, 1.0));
+            host.0.lock().unwrap().1 = "new kind".into();
+            // What was just pressed is told before it, and does not take its time.
+            window.notice = Some(("Saved".into(), 1.0e6, false));
+            assert_eq!(said(&mut window, false, 40.0), false);
+            window.notice = None;
+            assert!(said(&mut window, first, 40.0) && said(&mut window, first, 20.0));
+            assert!(!said(&mut window, first, 20.0) && !said(&mut window, first, 1.0));
+        }
+    }
+
+    #[test]
+    fn a_scan_the_disk_does_not_take_is_left_after_a_question() {
+        look::install();
+        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::default()));
+        let ctx = egui::Context::default();
+        let mut window = Window::new(host.clone(), ctx.clone(), None);
+        let mut time = 0.0;
+        // Shows the question, and presses this on it.
+        let mut press = |window: &mut Window, text: &str| {
+            let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
+                time += 0.1;
+                let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(time), events, ..Default::default() };
+                let mut seen = Vec::new();
+                ctx.run_ui(raw, |ui| window.leaving(&ui.ctx().clone(), time)).shapes.iter().for_each(|s| words(&s.shape, &mut seen));
+                seen
+            };
+            let seen = (0..4).map(|_| frame(window, Vec::new())).last().unwrap();
+            assert!(seen.iter().any(|w| w.0.contains("Leave this scan?")) && seen.iter().any(|w| w.0.contains("It will be lost")), "{seen:?}");
+            let at = seen.iter().find(|w| w.0 == text).unwrap_or_else(|| panic!("no {text} in {seen:?}")).1;
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+                frame(window, events);
+            }
+        };
+        window.status.scan.unwritten = Some("The disk is full".into());
+        // That is seen at once, also right after something went well, until it is closed.
+        let shows = |window: &mut Window, text: &str| {
+            let (mut seen, space) = (Vec::new(), Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0)));
+            let raw = egui::RawInput { screen_rect: Some(space), time: Some(0.0), ..Default::default() };
+            ctx.run_ui(raw, |ui| window.messages(ui, space, 0.0)).shapes.iter().for_each(|s| words(&s.shape, &mut seen));
+            seen.iter().any(|w| w.0.contains(text))
+        };
+        (window.notice, window.status.message) = (Some(("Opened a scan".into(), 9.0, false)), Some("The mesh is ready".into()));
+        assert!(shows(&mut window, "The disk is full"));
+        window.notice = Some(("This is not possible now".into(), 9.0, true));
+        assert!(shows(&mut window, "This is not possible now"));
+        window.notice = None;
+        window.closed.clone_from(&window.status.scan.unwritten);
+        assert!(!shows(&mut window, "The disk is full"));
+        (window.closed, window.status.message) = (None, None);
+        for (answer, left) in [("Cancel", false), ("Leave It", true)] {
+            window.act(&ctx, "new");
+            assert!(window.asking == Some(Leave::Scan) && host.0.lock().unwrap().1 == "scanning");
+            press(&mut window, answer);
+            assert!(window.asking.is_none() && (host.0.lock().unwrap().1 == "leave") == left, "{answer}");
+        }
+    }
+
+    #[test]
     fn a_dropped_project_is_opened_after_a_question() {
         #[derive(Debug)]
         struct Dropped(PathBuf);
@@ -4689,6 +5137,13 @@ mod tests {
         assert!(!window.saving && !window.packs.asks());
         let file = format!("C:/a/Bike.{}", packs::ENDING);
         frame(&mut window, Vec::new(), Some(&file));
+        // What is asked and what came out is found beside the window, which takes its time on a busy computer.
+        for _ in 0..1000 {
+            if window.packs.asks() {
+                break;
+            }
+            frame(&mut window, Vec::new(), None);
+        }
         let seen = (0..8).map(|_| frame(&mut window, Vec::new(), None)).last().unwrap();
         assert!(window.packs.asks() && !window.saving, "{seen:?}");
         assert!(seen.iter().any(|w| w.0.contains("is here already")), "{seen:?}");
@@ -4697,7 +5152,12 @@ mod tests {
         for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
             frame(&mut window, events, None);
         }
-        (0..4).for_each(|_| drop(frame(&mut window, Vec::new(), None)));
+        for _ in 0..1000 {
+            if window.notice.as_ref().is_some_and(|n| n.0.starts_with("Opened")) {
+                break;
+            }
+            frame(&mut window, Vec::new(), None);
+        }
         assert!(!window.packs.asks());
         assert_eq!(serde_json::from_str::<Value>(&host.0.lock().unwrap().1).unwrap(), json!({ "path": file, "again": true }));
         assert!(window.notice.as_ref().is_some_and(|n| n.0.starts_with("Opened") && !n.2), "{:?}", window.notice);

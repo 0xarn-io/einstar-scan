@@ -55,11 +55,15 @@ fn anthropic(replies: Vec<(u16, String)>) -> Heard {
                 };
                 let (mut out, hangs) = (stream, text.ends_with("HANG"));
                 let text = text.trim_end_matches("HANG");
-                write!(out, "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nx-should-retry: false\r\nConnection: close\r\n\r\n{text}").unwrap();
-                out.flush().unwrap();
+                let long = if hangs { String::new() } else { format!("Content-Length: {}\r\n", text.len()) };
+                out.write_all(format!("HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\n{long}x-should-retry: false\r\nConnection: close\r\n\r\n{text}").as_bytes()).unwrap();
                 if hangs {
                     std::thread::sleep(Duration::from_secs(600));
                 }
+                // Whoever asked hangs up first, so that nothing on its way to them is lost.
+                out.shutdown(std::net::Shutdown::Write).ok();
+                out.set_read_timeout(Some(Duration::from_secs(10))).ok();
+                while out.read(&mut [0; 256]).is_ok_and(|n| n > 0) {}
             });
         }
     });

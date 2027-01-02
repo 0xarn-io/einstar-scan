@@ -20,8 +20,21 @@ const NARROW: f64 = 4.0;
 const TURNS: f64 = 2.5;
 /// Points of a flat face lie closer to it than this, as the root of the mean square, in mm.
 const ROUGH: f64 = 0.15;
+/// A large face may be bent a little, as a sheet of paper is: up to so many degrees from one end
+/// to the other, and points as far off as this part of its length. A strip of a pipe is narrower
+/// than this, in mm, or turns more.
+const BOWED: f64 = 10.0;
+const BOW: f64 = 0.005;
+const WIDE: f64 = 30.0;
 /// So much of the way round has to be seen. A rounded edge is a quarter at most.
 const ROUND: f64 = 0.4;
+/// Points of something round lie closer to it than this part of its radius. Where a thing is only
+/// roughly round, such as a bent finger, they do not.
+const BENT: f64 = 0.05;
+/// Nor does all of its surface lie between two such, this part of its radius apart.
+const UNEVEN: f64 = 0.12;
+/// So much of what was seen of it has to have points.
+const COVERED: f64 = 0.6;
 /// So many places are tried for something round.
 const TRIES: usize = 60;
 
@@ -185,7 +198,7 @@ pub fn same(a: &Fitted, b: &Fitted) -> bool {
     let z = dot(apart, p.way);
     if p.kind == Kind::Plane {
         let across = cross(p.way, a.along);
-        straight && dot(p.way, q.way) > 0.0 && z.abs() < 0.3 && dot(apart, a.along).abs() < a.size[0] / 2.0 && dot(apart, across).abs() < a.size[1] / 2.0
+        straight && dot(p.way, q.way) > 0.0 && z.abs() < a.most.max(0.3) && dot(apart, a.along).abs() < a.size[0] / 2.0 && dot(apart, across).abs() < a.size[1] / 2.0
     } else {
         straight && length(std::array::from_fn(|k| apart[k] - p.way[k] * z)) < 0.3 && z.abs() < (a.size[0] + b.size[0]) / 2.0
     }
@@ -195,11 +208,19 @@ pub fn same(a: &Fitted, b: &Fitted) -> bool {
 /// many in all, each laid through all the points like one that was pressed. Empty when there is
 /// none it is sure of. Ends with what it has when `off` says so.
 pub fn propose(dots: &[Dot], spacing: f64, most: usize, off: &(dyn Fn() -> bool + Sync)) -> Vec<Fitted> {
+    seek(dots, spacing, most, off).into_iter().map(|(f, _)| f).collect()
+}
+
+/// The same, each with how far off a point of it may lie where that is more than usual: for a
+/// face that is bent a little.
+pub fn seek(dots: &[Dot], spacing: f64, most: usize, off: &(dyn Fn() -> bool + Sync)) -> Vec<(Fitted, Option<f64>)> {
     let (some, apart) = thinned(dots, spacing);
     let least = (6.0 * spacing).max(3.0);
     let ask = |kind, d: &Dot, near| Ask { kind, at: vec![d.place()], near, grow: true, within: None };
+    let flat = |d: &Dot, near, within| Ask { within, ..ask(Kind::Plane, d, Some(near)) };
     let mut free = vec![true; some.len()];
-    let (mut planes, mut rounds): (Vec<(f64, Fitted)>, Vec<(f64, Fitted)>) = (Vec::new(), Vec::new());
+    type Found = Vec<(f64, (Fitted, Option<f64>))>;
+    let (mut planes, mut rounds): (Found, Found) = (Vec::new(), Vec::new());
 
     for (seed, near) in flats(&some, (4.0 * apart).max(3.0), apart).into_iter().take(3 * most) {
         if off() || planes.len() >= most {
@@ -212,17 +233,38 @@ pub fn propose(dots: &[Dot], spacing: f64, most: usize, off: &(dyn Fn() -> bool 
         let good = |f: &Fitted| {
             let on: Vec<usize> = of(f, &some, apart).collect();
             let large = area(f, on.len(), apart);
-            let good = f.scatter <= ROUGH && f.size[1] >= NARROW && large >= LEAST && turns(f, &some, &on) <= TURNS && !planes.iter().any(|(_, p)| same(p, f));
-            good.then_some((large, on))
+            if f.size[1] < NARROW || large < LEAST || planes.iter().any(|(_, (p, _))| same(p, f)) {
+                return None;
+            }
+            let turns = turns(f, &some, &on);
+            let even = f.scatter <= ROUGH && turns <= TURNS;
+            (even || f.size[1] >= WIDE && f.scatter <= BOW * f.size[0] && turns <= BOWED).then_some((large, on, even))
         };
         let near = (6.0 * apart).max(least);
-        if fit(&some, apart, &ask(Kind::Plane, &some[seed], Some(near))).ok().and_then(|f| good(&f)).is_none() {
+        let Ok(first) = fit(&some, apart, &flat(&some[seed], near, None)) else { continue };
+        let Some((_, _, even)) = good(&first) else { continue };
+        // What is bent is taken whole, not only the middle of it.
+        let mut within = (!even).then(|| (0.01 * first.size[1]).clamp(0.5, 1.0));
+        let Ok(mut f) = fit(dots, spacing, &flat(&some[seed], if even { least } else { near }, within)) else { continue };
+        // It may go on. Something round does so until it turns too much, and is refused.
+        if let Some(more) = within.map(|mm| 2.0 * mm)
+            && let Ok(next) = fit(dots, spacing, &flat(&some[seed], near, Some(more)))
+            && next.points * 20 > f.points * 21
+        {
+            (f, within) = (next, Some(more));
+        }
+        let Some((large, on, _)) = good(&f) else { continue };
+        // The rest of a face that is there already.
+        if on.iter().filter(|i| free[**i]).count() * 2 < on.len() {
             continue;
         }
-        let Ok(f) = fit(dots, spacing, &ask(Kind::Plane, &some[seed], Some(least))) else { continue };
-        let Some((large, on)) = good(&f) else { continue };
         on.iter().for_each(|i| free[*i] = false);
-        planes.push((large, f));
+        if let Some(mm) = within {
+            // Its rim may be bent more, and is no face of its own.
+            let rim = some.iter().enumerate().filter(|(_, d)| length(minus(d.place(), f.form.at)) < 0.75 * f.size[0] && super::on(&f.form, d, 3.0 * mm));
+            rim.for_each(|(i, _)| free[i] = false);
+        }
+        planes.push((large, (f, within)));
     }
 
     // What is round is among the rest.
@@ -251,12 +293,16 @@ pub fn propose(dots: &[Dot], spacing: f64, most: usize, off: &(dyn Fn() -> bool 
             continue;
         }
         let Ok(f) = fit(dots, spacing, &ask(Kind::Cylinder, &d, Some(reach))) else { continue };
-        if f.seen < ROUND || f.size[0] < 1.5 || area(&f, 0, apart) < LEAST / 2.0 || f.scatter > 0.1 * f.form.radius || f.sure > 0.05 * f.form.radius + 0.15 || rounds.iter().any(|(_, r)| same(r, &f)) {
+        if f.seen < ROUND || f.size[0] < 1.5 || area(&f, 0, apart) < LEAST / 2.0 || f.scatter > (BENT * f.form.radius).min(0.3) || f.uneven[0].is_some_and(|mm| mm > UNEVEN * f.form.radius + 0.1) || f.sure > 0.05 * f.form.radius + 0.15 || rounds.iter().any(|(_, (r, _))| same(r, &f)) {
             continue;
         }
         let on: HashSet<usize> = of(&f, &rest, apart).collect();
+        // A groove between two things is there only here and there.
+        if (on.len() as f64) * apart * apart < COVERED * area(&f, 0, apart) {
+            continue;
+        }
         without(&mut rest, &on);
-        rounds.push((area(&f, 0, apart), f));
+        rounds.push((area(&f, 0, apart), (f, None)));
     }
 
     for all in [&mut planes, &mut rounds] {

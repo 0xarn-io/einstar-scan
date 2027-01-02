@@ -66,7 +66,7 @@ fn short(p: Vec3) -> Vec3 {
     p.map(|v| (v * 100.0).round() / 100.0)
 }
 
-/// Where those in view are from the scanner, in mm, and in the picture of the colour camera, in
+/// Where those in view are from the scanner, in mm, and in the picture of the camera, in
 /// parts of its width and height.
 pub fn in_view(all: &[(Sticker, bool)], camera: &Camera) -> Value {
     let part = |v: f64| (v * 1e5).round() / 1e5;

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::dfm::{Foot, Limits, Want};
 use crate::edit::{About, Chosen, How, Work};
 use crate::fill::Follow;
 use crate::mend::Go;
@@ -31,9 +32,14 @@ pub struct Editing {
     pub chosen: Option<Arc<Chosen>>,
     /// What is wrong with the mesh, while somebody wants to know.
     found: Option<Arc<Found>>,
+    /// What was found when the mesh was last checked for printing, with what was done to make it
+    /// printable if that came just before, and the mesh that was.
+    print: Option<(std::sync::Weak<crate::parts::Model>, Arc<Value>)>,
     /// The mesh could not be saved with the scan. What is there belongs to the one before, so
     /// its edits stay as they are and those of this mesh are not kept.
     unsaved: bool,
+    /// What one should know about the last edit, and a number that tells it from others.
+    note: Option<(u64, String)>,
     /// Why the edits there are could not be read.
     pub trouble: Option<String>,
 }
@@ -79,6 +85,13 @@ impl Editing {
         }
     }
 
+    /// For a scan whose mesh could not be opened. Edits of one that cannot be read just now must not
+    /// go without a word when another is made; those of a damaged one are of no use any more.
+    pub fn without(why: &std::io::Error, dir: &Path) -> Self {
+        let lost = why.kind() != std::io::ErrorKind::InvalidData && crate::history::History::there(dir);
+        Editing { trouble: lost.then(|| format!("The mesh of this scan was edited and could not be read: {why}")), ..Editing::default() }
+    }
+
     /// For a mesh that was just made.
     pub fn of_new(saved: bool) -> Self {
         Editing { unsaved: !saved, ..Editing::default() }
@@ -119,6 +132,7 @@ impl Editing {
         v["busy"] = json!(self.busy());
         v["long"] = self.long.map_or(Value::Null, |(what, share)| json!({ "what": what, "share": share }));
         v["problems"] = self.found.as_ref().map_or(Value::Null, |f| f.count());
+        v["note"] = self.note.as_ref().map_or(Value::Null, |(version, text)| json!({ "version": version, "text": text }));
         v
     }
 
@@ -133,6 +147,17 @@ impl Editing {
             one
         }).collect();
         v
+    }
+
+    /// How much larger the mesh was made than what was scanned.
+    pub fn scaled(&self) -> Option<crate::edit::Scaled> {
+        self.about.scaled
+    }
+
+    /// What the last check for printing found, as long as the mesh is still that one.
+    pub fn print(&self, made: Option<&Arc<crate::make::Made>>) -> Value {
+        let same = |p: &&(std::sync::Weak<crate::parts::Model>, Arc<Value>)| made.is_some_and(|m| std::ptr::eq(p.0.as_ptr(), Arc::as_ptr(&m.model)));
+        self.print.as_ref().filter(same).map_or(Value::Null, |p| (*p.1).clone())
     }
 
     /// How many edits would be lost with this mesh.
@@ -307,6 +332,12 @@ pub(super) fn long_work(env: &Env, doing: &'static str, what: impl FnOnce(&mut W
         }
         // It may have been moved meanwhile.
         let found = found.map(|f| j.made.as_ref().map_or(f.clone(), |m| f.moved(&work.level, &m.model.level)));
+        // It stays until the mesh is another one.
+        if let Some(note) = answer.as_ref().ok().and_then(|a| a["note"].as_str()) {
+            j.editing.note = Some((next_version(), note.into()));
+        } else if (j.editing.about.done, j.editing.about.undone) != (about.done, about.undone) {
+            j.editing.note = None;
+        }
         (j.editing.about, j.editing.chosen, j.editing.found, j.editing.trouble) = (about, Some(work.shown().clone()), found, None);
         j.editing.long = None;
         j.show_mesh |= answer.is_ok();
@@ -742,6 +773,144 @@ pub fn bridge(env: &Env, p: &Value) -> Answer {
     })
 }
 
+pub fn plane_takes(closes: bool) -> Value {
+    let mut all = json!({
+        "at": numbers(3, "A place the plane goes through, in the levelled space"),
+        "keep": numbers(3, "Which way from there is the side that stays; the plane stands across it. [0, 0, 1] keeps what is above"),
+    });
+    if closes {
+        all["close"] = typed("boolean", "Puts a flat end there. true unless given");
+    }
+    object(all, &["at", "keep"])
+}
+
+/// The plane asked for, in grid space: a place and the way to the side that stays.
+fn plane(w: &Work, p: &Value) -> Result<[Vec3; 2], Refusal> {
+    let (Some(at), Some(keep)) = (point::<3>(&p["at"]), point::<3>(&p["keep"]).filter(|k| crate::finish::length(*k) > 1e-6)) else {
+        return no(Kind::Bad, "This does not say where to cut", "Give at, and keep as a direction that is not 0");
+    };
+    let back = w.level.inverse();
+    let from = back.apply(at);
+    Ok([from, crate::finish::minus(back.apply(std::array::from_fn(|k| at[k] + keep[k])), from)])
+}
+
+pub fn cut_flat(env: &Env, p: &Value) -> Answer {
+    let p = p.clone();
+    work(env, move |w| {
+        let [from, way] = plane(w, &p)?;
+        w.cut_flat(from, way, p["close"] != false).map(|()| Value::Null).map_err(said)
+    })
+}
+
+pub fn mirror(env: &Env, p: &Value) -> Answer {
+    let p = p.clone();
+    work(env, move |w| {
+        let [from, way] = plane(w, &p)?;
+        w.mirror(from, way).map(|()| Value::Null).map_err(said)
+    })
+}
+
+/// With these, what a mesh is held against.
+fn held_against(mut entries: Value) -> Value {
+    entries["for"] = named("Printed from", choice(&["filament", "resin", "powder"], "Takes the numbers usual for it where none are given below, and looks at what only it needs. They are guides: ask what the printer and the material can do"));
+    entries["wall_mm"] = named("Thinnest wall", number(0.05, 50.0, "Unless given 0.8 for filament and powder, 0.4 for resin, and 0.8 without `for`"));
+    entries["gap_mm"] = named("Narrowest gap", number(0.05, 50.0, "Gaps and holes narrower than this may close up. Unless given 2 for filament, 0.5 for resin, 1 for powder; not looked at without `for`"));
+    entries["opening_mm"] = named("Opening of a hollow", number(0.1, 50.0, "How wide the openings of a hollow have to be. Unless given 2.5 for resin, 3.5 for powder"));
+    object(entries, &[])
+}
+
+pub fn printable_takes() -> Value {
+    held_against(
+        json!({
+            "foot": named("Foot", choice(&["auto", "flat", "none"], "flat: closes it below with a level face, at the height of the table when that was taken away; none: closes it round like any other hole; auto: flat when the scan is open below. auto unless given")),
+            "detail_mm": named("Detail", number(0.1, 10.0, "How far corners are apart; 1.5 times the detail of the mesh unless given, as there are corners between as well. Never finer than the mesh is")),
+        }),
+    )
+}
+
+pub fn printable_gives() -> Value {
+    let mut all = gives();
+    all["properties"]["printable"] = at_least(json!({
+        "triangles_before": { "type": "integer" }, "triangles": { "type": "integer" }, "detail_mm": { "type": "number" },
+        "open_mm": typed("number", "How much open edge there was"),
+        "foot": { "type": ["number", "null"], "description": "Height of the flat foot in mm, where 0 is the table unless the scan was moved; null without one" },
+        "made_up_share": typed("number", "Share of the new surface that was not scanned, from 0 to 1"),
+        "moved_mm": numbers(2, "How far the scanned surface is from the new one: half of it less than the first, 95 % less than the second"),
+        "lost_share": typed("number", "Share of the scanned surface that is not in the new one, as thin sheets and loose parts"),
+        "others": typed("integer", "Separate parts that were left out"), "others_mm3": { "type": "array" },
+        "hollows": typed("integer", "Hollows inside that were filled"), "hollows_mm3": { "type": "array" },
+        "volume_mm3": { "type": "number" },
+    }));
+    all["properties"]["check"] = json!({ "type": "object", "description": "What mesh.check_print says about it" });
+    all
+}
+
+/// Whether its holes were covered with large triangles while all others are small.
+fn covered(make: &crate::make::Make) -> bool {
+    use crate::make::Kind;
+    matches!(make.kind, Kind::Watertight | Kind::Filled) && make.triangles.is_none() && make.within.is_none()
+}
+
+pub fn make_printable(env: &Env, p: &Value) -> Answer {
+    let foot = match p["foot"].as_str() {
+        Some("flat") => Foot::Flat,
+        Some("none") => Foot::Open,
+        _ => Foot::Auto,
+    };
+    let made = env.shared.lock().joining.made.clone();
+    let (table, covered) = made.map_or((false, false), |m| (m.no_table, covered(&m.make)));
+    let detail = p["detail_mm"].as_f64();
+    let limits = Limits::of(p);
+    let mut of = None;
+    let of_in = &mut of;
+    let told = long_work(env, "Making it printable", move |w, go| {
+        // The mesh stands where a person put it, and so does the foot.
+        let want = Want { foot, table: packing::height(table, &w.model().place), covered, detail };
+        let done = w.make_printable(want, &mut |share| go(0.8 * share)).map_err(said)?;
+        let mut told = json!({ "printable": done });
+        // When it is stopped now, the body is there all the same.
+        if let Ok(found) = w.check_print(&limits, &mut |share| go(0.8 + 0.2 * share)) {
+            *of_in = Some((Arc::downgrade(w.model()), Arc::new(json!({ "check": found, "done": done }))));
+            told["check"] = found;
+        }
+        Ok(told)
+    })?;
+    env.shared.update(|s| s.joining.editing.print = of);
+    Ok(told)
+}
+
+pub fn check_takes() -> Value {
+    held_against(json!({}))
+}
+
+pub fn check_gives() -> Value {
+    at_least(json!({ "check": at_least(json!({
+        "ready": typed("boolean", "It can be printed"),
+        "list": list(at_least(json!({
+            "id": choice(&["closed", "one", "through", "walls", "hollow", "gaps", "foot", "overhang"], "What was looked at"),
+            "ok": { "type": ["boolean", "null"], "description": "null: not known, or not needed but good to know" },
+            "say": typed("string", "The same for a person"),
+        })), 4, 8, "What a print needs"),
+        "for": { "type": ["string", "null"] }, "wall_mm": { "type": "number" }, "gap_mm": { "type": ["number", "null"] }, "opening_mm": { "type": ["number", "null"] }, "size_mm": numbers(3, "In the levelled space"),
+        "volume_cm3": { "type": ["number", "null"], "description": "null while it is open" },
+        "foot_mm2": typed("number", "The flat face it stands on"), "thin_mm2": typed("number", "Surface where it is too thin"), "triangles": { "type": "integer" },
+        "spots": list(at_least(json!({ "at": numbers(3, "Where, in the levelled space"), "mm": typed("number", "How thick it is there"), "mm2": typed("number", "How large the place is") })), 0, 50, "Where it is too thin, the largest first"),
+    })) }))
+}
+
+pub fn check_print(env: &Env, p: &Value) -> Answer {
+    let limits = Limits::of(p);
+    let mut of = None;
+    let of_in = &mut of;
+    let told = long_work(env, "Checking for printing", move |w, go| {
+        let found = w.check_print(&limits, go).map_err(said)?;
+        *of_in = Some((Arc::downgrade(w.model()), Arc::new(json!({ "check": found }))));
+        Ok(json!({ "check": found }))
+    })?;
+    env.shared.update(|s| s.joining.editing.print = of);
+    Ok(told)
+}
+
 /// Edits go with the mesh they were made on.
 pub fn losing(s: &State, p: &Value) -> Result<(), Refusal> {
     if let Some(why) = s.joining.editing.trouble.as_ref().filter(|_| p["lose_edits"] != true) {
@@ -953,6 +1122,38 @@ pub mod tests {
     }
 
     #[test]
+    fn nothing_is_deleted_or_begun_while_an_edit_runs() {
+        let rig = rig("deleting");
+        let env = Env { shared: &rig.shared, scans: &rig.folder.join("scans"), off: &never };
+        let one = rig.folder.join("scans/one");
+        let calls = [("scan.delete", json!({ "name": "one", "bytes": 1 })), ("project.new", json!({ "title": "Bike" }))];
+        long_work(&env, "Testing", |_, _| {
+            for (id, p) in &calls {
+                assert_eq!(rig.run(id, p.clone(), true).unwrap_err().why, BUSY, "{id}");
+            }
+            Ok(Value::Null)
+        }).unwrap();
+        assert!(one.join("mesh.bin").exists());
+        assert!(!rig.shared.lock().joining.editing.busy());
+    }
+
+    #[test]
+    fn a_mesh_is_made_printable_and_what_the_check_said_goes_with_it() {
+        let rig = rig("printable");
+        let seen = |rig: &Rig| { let s = rig.shared.lock(); s.joining.editing.print(s.joining.made.as_ref()) };
+        let first = rig.run("mesh.check_print", json!({}), false).unwrap();
+        assert!(first["check"]["ready"] == false && seen(&rig)["check"]["ready"] == false, "{first}");
+        let v = rig.run("mesh.make_printable", json!({ "foot": "flat" }), false).unwrap();
+        assert!(v["undo"] == "Make printable" && v["printable"]["lost_share"].as_f64().unwrap() < 0.01, "{v}");
+        // It is looked at right away.
+        assert!(seen(&rig)["check"] == v["check"] && seen(&rig)["done"] == v["printable"] && !v["check"].is_null());
+        let v = rig.run("mesh.check_print", json!({ "wall_mm": 0.4 }), false).unwrap();
+        assert!(v["check"]["ready"] == true && seen(&rig)["check"] == v["check"], "{v}");
+        rig.run("mesh.undo", json!({}), false).unwrap();
+        assert!(seen(&rig).is_null());
+    }
+
+    #[test]
     fn a_long_edit_tells_how_far_it_is_and_can_be_stopped() {
         let rig = rig("stopping");
         assert_eq!(rig.run("scan.cancel", json!({}), false).unwrap()["cancelling"], false);
@@ -1023,6 +1224,29 @@ pub mod tests {
         show(&rig, made, editing);
         assert!(rig.run("model.mesh", json!({}), false).unwrap_err().why.contains("could not be read"));
         rig.run("model.mesh", json!({ "lose_edits": true }), true).unwrap();
+    }
+
+    #[test]
+    fn edits_of_a_mesh_that_cannot_be_read_are_not_lost_silently() {
+        let rig = rig("unread mesh");
+        let (dir, file) = (rig.folder.join("scans/one"), crate::make::FILE);
+        let open = || {
+            let without = Editing::without(&Made::open(&dir, Vec::new()).err().unwrap(), &dir);
+            rig.shared.update(|s| {
+                s.joining.tasks.clear();
+                (s.joining.made, s.joining.editing) = (None, without);
+            });
+            rig.run("model.mesh", json!({}), false)
+        };
+        // A damaged one can be made again, edited or not.
+        std::fs::write(dir.join(crate::history::FILE), b"edits").unwrap();
+        std::fs::write(dir.join(file), b"half").unwrap();
+        open().unwrap();
+        std::fs::remove_file(dir.join(file)).unwrap();
+        std::fs::create_dir(dir.join(file)).unwrap();
+        assert!(open().unwrap_err().why.contains("could not be read"));
+        std::fs::remove_file(dir.join(crate::history::FILE)).unwrap();
+        open().unwrap();
     }
 
     #[test]

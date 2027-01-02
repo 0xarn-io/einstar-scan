@@ -29,6 +29,8 @@ struct Part {
 
 impl Part {
     fn open(dir: &Path, lies: Pose) -> Result<Self, String> {
+        // As every job that reads a scan from its folder: what the disk refused must not go missing silently.
+        crate::frames::whole(dir)?;
         let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
         let finish = Finish::from_json(&notes.finish);
         let low = finish.floor(notes.spacing.unwrap_or(1.0), notes.level.is_some_and(|l| l.1));

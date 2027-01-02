@@ -237,6 +237,8 @@ pub struct Facts {
     pub calibration: String,
     /// The detail of the scan that is open.
     pub spacing: f64,
+    /// Why Windows does not open project files with this program, if something is in the way.
+    pub no_files: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -570,6 +572,9 @@ fn files(ui: &mut Ui, p: &mut Prefs) {
         });
         ui_kit::settings_section(ui, "files", "Project files", |ui| {
             ui_kit::checkbox(ui, &format!("Open .{ENDING} files with this program"), &mut p.now.open_files).backing_on_hover_text("A double click on such a file in Windows opens it here. For your user account only");
+            if let Some(why) = p.facts.no_files {
+                ui.add(egui::Label::new(why).wrap());
+            }
         });
         ui_kit::settings_section(ui, "save", "Saving the model", |ui| {
             ui_kit::settings_form(ui, LABELS, |ui| {
@@ -1071,7 +1076,7 @@ mod tests {
         crate::look::install();
         let ctx = egui::Context::default();
         crate::look::fonts(&ctx);
-        let mut p = Prefs { facts: Facts { markers: kinds(), folder: "D:/scans".into(), calibration: "The scanner's own".into(), spacing: 1.0 }, ..Default::default() };
+        let mut p = Prefs { facts: Facts { markers: kinds(), folder: "D:/scans".into(), calibration: "The scanner's own".into(), spacing: 1.0, no_files: Some("Not from here") }, ..Default::default() };
         p.read(Value::Null);
         p.follow(&fresh());
         p.toggle(&fresh());

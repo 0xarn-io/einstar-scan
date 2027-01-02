@@ -132,7 +132,7 @@
     <div><dt>Distance</dt><dd id="distance">–</dd></div>
     <div><dt>Depth found</dt><dd id="found">–</dd></div>
     <div title="Set by itself. The outer buttons on the scanner make the images darker and brighter"><dt>Exposure</dt><dd id="exposure">–</dd></div>
-    <div title="Stickers and numbered tags the colour camera sees now"><dt>In view</dt><dd id="seen">–</dd></div>
+    <div title="Stickers and numbered tags the scanner sees now"><dt>In view</dt><dd id="seen">–</dd></div>
     <div><dt>Depth on</dt><dd id="engine">–</dd></div>
   </dl>
 </header>
@@ -1367,7 +1367,7 @@ function showState(s) {
   if (!s.color) colors.length = 0;
   views.color.el.classList.toggle("off", !s.color);
   const count = (n, one) => n + " " + one + (n === 1 ? "" : "s"), { seen } = s;
-  $("seen").textContent = seen ? count(seen.stickers, "sticker") + ", " + count(seen.tags, "tag") : phase !== "on" ? "–" : !s.color ? "colour light is off" : !s.scan.markers.length ? "none ticked" : "–";
+  $("seen").textContent = seen ? count(seen.stickers, "sticker") + ", " + count(seen.tags, "tag") : phase !== "on" ? "–" : !s.scan.markers.length ? "none ticked" : "–";
   for (const box of $("kinds").querySelectorAll("input")) follow1(box.id, s.scan.markers.includes(box.value), "checked");
   $("exposure").textContent = phase === "on" ? (s.ir_exposure_us / 1000).toFixed(1) + " ms" + (s.brightness ? ` (${s.brightness > 0 ? "+" : "−"}${Math.abs(s.brightness)})` : "") : "–";
   $("engine").textContent = s.depth_on.replace(/^NVIDIA GeForce |^AMD Radeon |^Intel\(R\) /, "").replace(/ \(.*/, "");

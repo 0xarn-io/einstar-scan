@@ -86,7 +86,7 @@ down for other programs.
 
 ![The assistant: told to make the scan watertight, an agent does it and says what came out](docs/pictures/assistant.png)
 
-What the buttons do, an AI agent can do too, while you hold the scanner and watch: there are 126 commands for it. Write to
+What the buttons do, an AI agent can do too, while you hold the scanner and watch: there are 135 commands for it. Write to
 one in the Assistant panel (Claude Code or another agent, under your own sign-in, or an API key of your own), or connect
 one over MCP or from a script. In the panel, its commands here ask you before the lights go on, before a file is written and
 before anything is replaced, unless you choose otherwise. [docs/agents.md](docs/agents.md) says how to set one up, what it

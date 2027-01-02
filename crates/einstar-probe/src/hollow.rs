@@ -186,8 +186,9 @@ pub fn further(shape: &Shape, mm: f64) -> Vec<Vec3> {
 
 /// Gives a surface a second side `mm` behind it, or before it when that is less than nothing,
 /// and a rim between the two. Only what comes new: its corners follow those of the surface.
-/// Nothing of a closed surface gets a rim, so it becomes hollow or grows a skin.
-pub fn second_side(shape: &Shape, mm: f64) -> Shape {
+/// Nothing of a closed surface gets a rim, so it becomes hollow or grows a skin. Also says from
+/// where on the surface each of them comes.
+pub fn second_side(shape: &Shape, mm: f64) -> (Shape, Vec<Vec3>) {
     let count = shape.points.len();
     // Where the surface only touches itself in a corner, each side of it gets one of its own.
     let mates = mates(&shape.points, &shape.triangles);
@@ -226,7 +227,7 @@ pub fn second_side(shape: &Shape, mm: f64) -> Shape {
     let free: Vec<bool> = (0..all.len()).map(|i| i >= count).collect();
     together(&all, &mut triangles, &free, (0.05 * mm.abs()).min(0.1));
     // Without those that went into others.
-    let (mut number, mut new) = (vec![NONE; all.len()], Shape::default());
+    let (mut number, mut new, mut feet) = (vec![NONE; all.len()], Shape::default(), Vec::new());
     new.triangles = triangles.into_iter().map(|t| t.map(|c| {
         if (c as usize) < count {
             return c;
@@ -235,12 +236,13 @@ pub fn second_side(shape: &Shape, mm: f64) -> Shape {
         if *n == NONE {
             *n = other(new.points.len() as u32);
             new.points.push(all[c as usize]);
+            feet.push(apart.points[c as usize - count]);
             let l = apart.looks[c as usize - count];
             new.looks.push([l[0], l[1], l[2], 1.0]);
         }
         *n
     })).collect();
-    new
+    (new, feet)
 }
 
 /// Makes one of corners closer than `near` to each other, as they come together in a narrow
@@ -347,7 +349,7 @@ mod tests {
     fn surfaces_that_touch_in_a_corner_get_walls_of_their_own() {
         let points = vec![[10.0, 10.0, 9.0], [20.0, 10.0, 9.0], [15.0, 20.0, 9.0], [10.0, 30.0, 9.0], [20.0, 30.0, 9.0]];
         let mut all = Shape { looks: vec![[1.0; 4]; 5], points, triangles: vec![[0, 1, 2], [2, 4, 3]] };
-        let new = second_side(&all, 1.0);
+        let new = second_side(&all, 1.0).0;
         assert_eq!((new.points.len(), new.triangles.len()), (6, 2 + 12));
         (all.points.extend(new.points), all.looks.extend(new.looks), all.triangles.extend(new.triangles));
         assert_eq!(flaws(&all.triangles), 0);
@@ -358,7 +360,7 @@ mod tests {
         let mut bowl = ball(20.0);
         bowl.triangles.retain(|t| t.iter().all(|&c| bowl.points[c as usize][2] < 40.0 + 1e-6));
         for mm in [2.0, -2.0] {
-            let new = second_side(&bowl, mm);
+            let new = second_side(&bowl, mm).0;
             let mut all = bowl.clone();
             (all.points.extend(new.points), all.looks.extend(new.looks), all.triangles.extend(new.triangles));
             assert_eq!(flaws(&all.triangles), 0);

@@ -496,6 +496,9 @@ pub mod tests {
                             let mut finish = crate::finish::Finish::default();
                             finish.follow(&scan);
                             finish.panel(ui, &scan, &mut kind);
+                            let print = json!({ "check": { "ready": false, "list": [{ "id": "closed", "ok": false, "say": "Open" }, { "id": "one", "ok": true, "say": "One piece" }], "size_mm": [1, 2, 3] } });
+                            let ways = crate::dfm::Process::list(&json!([{ "id": "resin", "name": "Resin", "wall_mm": 0.4, "gap_mm": 0.5, "opening_mm": 2.5 }]));
+                            crate::dfm::panel(ui, &mut Default::default(), &ways, crate::dfm::Print::read(&print).as_ref());
                             crate::stickers::chosen(ui, &kinds, &[]);
                             crate::stickers::tiles(ui, &kinds, &["dot-3".into()]);
                         });

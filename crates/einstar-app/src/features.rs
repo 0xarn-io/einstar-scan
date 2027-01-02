@@ -43,6 +43,8 @@ struct Shape {
     hollow: bool,
     points: u64,
     scatter: f64,
+    /// How far apart the two planes are between which all of a flat face lies.
+    flat: Option<f64>,
     sure: f64,
     seen: Option<f64>,
     design: Option<Design>,
@@ -129,6 +131,7 @@ impl Shape {
             hollow: v["hollow"] == true,
             points: v["points"].as_u64().unwrap_or(0),
             scatter: number("scatter_mm"),
+            flat: v["flatness_mm"].as_f64(),
             sure: number("give_or_take_mm"),
             seen: v["seen_degrees"].as_f64(),
             design: v["design"]["face"].as_str().map(|face| Design {
@@ -158,7 +161,7 @@ impl Shape {
         match self.seen.filter(|s| *s < 180.0) {
             _ if self.kind == 0 => match design {
                 Some((_, Some(mm))) => format!("{:+.2} mm to design", mm + 0.0),
-                _ => format!("scatter {:.2} mm", self.scatter),
+                _ => self.flat.map_or_else(|| format!("scatter {:.2} mm", self.scatter), |mm| format!("flat to {mm:.2} mm")),
             },
             None if let Some((Some([d, off]), _)) = design => format!("Design {d:.2}, {:+.2}", off + 0.0),
             Some(s) => format!("±{:.2} mm, {s:.0}° seen", self.sure),
@@ -174,7 +177,8 @@ impl Shape {
         let hole = if self.hollow { "Hole, " } else { "" };
         let seen = self.seen.filter(|s| *s < 180.0).map_or(String::new(), |s| format!(", only {s:.0}° of it seen"));
         let sure = if self.kind == 0 { String::new() } else { format!("±{:.2} mm, ", self.sure) };
-        let mut all = format!("{hole}{sure}points scatter {:.2} mm{seen}. {} points", self.scatter, self.points);
+        let flat = self.flat.map_or(String::new(), |mm| format!("Flat to {mm:.2} mm, "));
+        let mut all = format!("{hole}{flat}{sure}points scatter {:.2} mm{seen}. {} points", self.scatter, self.points);
         if let Some(d) = &self.design {
             if let Some([should, off]) = d.diameter {
                 all += &format!(". Ø {should:.2} mm in the design, {:+.2} mm off", off + 0.0);
@@ -640,7 +644,7 @@ pub mod tests {
     /// As the program tells it: a hole in a plate, and the plate.
     pub fn told() -> Value {
         json!({ "version": 3, "current": true, "shapes": [
-            { "id": 1, "name": "Top", "kind": "plane", "at": [0, 0, 5], "facing": [0, 0, 1], "along": [1, 0, 0], "size_mm": [60, 40], "points": 900, "scatter_mm": 0.04, "most_mm": 0.08 },
+            { "id": 1, "name": "Top", "kind": "plane", "at": [0, 0, 5], "facing": [0, 0, 1], "along": [1, 0, 0], "size_mm": [60, 40], "points": 900, "scatter_mm": 0.04, "flatness_mm": 0.3, "most_mm": 0.08 },
             { "id": 2, "name": "Bore", "kind": "cylinder", "at": [10, 0, 2], "axis": [0, 0, 1], "diameter_mm": 8.02, "length_mm": 6, "give_or_take_mm": 0.1, "seen_degrees": 120, "hollow": true, "points": 300, "scatter_mm": 0.05, "most_mm": 0.1 },
             { "id": 4, "name": "Gone", "kind": "sphere", "lost": "Nothing like it is there any more" },
         ], "dimensions": [
@@ -653,7 +657,7 @@ pub mod tests {
         let now = Inspect::read(&told()).unwrap();
         assert_eq!((now.shapes.len(), now.dimensions.len(), now.current), (3, 1, true));
         assert_eq!((now.shapes[0].said(), now.shapes[1].said(), now.shapes[2].said()), ("60 × 40 mm".into(), "Ø 8.02 mm".into(), "not found".into()));
-        assert_eq!((now.shapes[0].about(), now.shapes[1].about()), ("scatter 0.04 mm".into(), "±0.10 mm, 120° seen".into()));
+        assert_eq!((now.shapes[0].about(), now.shapes[1].about()), ("flat to 0.30 mm".into(), "±0.10 mm, 120° seen".into()));
         assert_eq!(now.shapes[1].full(), "Hole, ±0.10 mm, points scatter 0.05 mm, only 120° of it seen. 300 points");
         assert_eq!(now.dimensions[0].full(), "Within the tolerance, 8.00 ±0.30. Measured 8.02 ±0.10 mm");
         assert_eq!((now.dimensions[0].said(), now.dimensions[0].about()), ("8.02 mm".into(), "Right: 8.00 ±0.30".into()));

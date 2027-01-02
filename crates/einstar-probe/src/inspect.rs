@@ -424,7 +424,7 @@ impl Kept {
     pub fn find(&mut self, model: &Model, dots: &[Dot], most: usize, off: &(dyn Fn() -> bool + Sync)) -> Vec<u64> {
         let mut ids = Vec::new();
         // Those that are there already would be found first.
-        for f in shapes::propose(dots, model.spacing, most + self.shapes.len(), off) {
+        for (f, within) in shapes::seek(dots, model.spacing, most + self.shapes.len(), off) {
             if ids.len() >= most || self.shapes.len() >= MOST || self.shapes.iter().filter_map(|s| s.fitted(&model.level).ok()).any(|s| shapes::same(&s, &f) || shapes::same(&f, &s)) {
                 continue;
             }
@@ -432,7 +432,7 @@ impl Kept {
             let apart = |d: &Dot| (0..3).map(|k| (f64::from(d.at[k]) - f.form.at[k]).powi(2)).sum::<f64>();
             let Some(at) = dots.iter().filter(|d| f.form.off(d.at.map(f64::from)).0.abs() <= f.scatter).min_by(|a, b| apart(a).total_cmp(&apart(b))) else { continue };
             let at = at.at.map(f64::from);
-            self.keep(model, Ask { kind: f.form.kind, at: vec![at], near: None, grow: true, within: None }, f, None);
+            self.keep(model, Ask { kind: f.form.kind, at: vec![at], near: None, grow: true, within }, f, None);
             ids.push(self.next);
         }
         ids

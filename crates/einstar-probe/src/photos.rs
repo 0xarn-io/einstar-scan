@@ -189,7 +189,7 @@ mod tests {
                 }
             }
             let size = crate::depth::Live::SIZE;
-            recorder.keep(Frame { id: i, run: 0, pose: Some(of_color.after(&to_color)), lens: [500.0, 320.0, 200.0], camera: camera.clone(), size, depth: vec![0; size.0 * size.1], color: Some(rgb) }).unwrap();
+            recorder.keep(Frame { id: i, run: 0, pose: Some(of_color.after(&to_color)), lens: [500.0, 320.0, 200.0], camera: camera.clone(), size, depth: vec![0; size.0 * size.1], color: Some(rgb), stickers: Vec::new() }).unwrap();
         }
         recorder.settle();
         let recording = Recording::open(&recorder.dir).unwrap();

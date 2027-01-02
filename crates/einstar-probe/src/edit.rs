@@ -8,15 +8,15 @@ use std::sync::Arc;
 use rayon::prelude::*;
 use serde_json::{json, Value};
 
-use crate::calibration::Vec3;
+use crate::calibration::{matmul, mul, Mat3, Vec3};
 use crate::finish::{length, minus};
-use crate::history::{self, Change, History};
+use crate::history::{self, Aside, Change, History};
 use crate::make::Made;
 use crate::mesh::{position, Mesh};
 use crate::parts::{cut_up, next_version, Model, Part};
 use crate::planes::cross;
 use crate::problems::Problem;
-use crate::track::Pose;
+use crate::track::{dot, Pose};
 use crate::volume::{cube, tile_of, Corner, PARTS};
 
 pub const NONE: u32 = u32::MAX;
@@ -60,6 +60,8 @@ pub struct Work {
     pub watched: bool,
     /// Problems that could not be repaired.
     pub failed: HashSet<u64>,
+    /// The edits that hold and made it larger or smaller, by number.
+    scales: Vec<(usize, Scaled)>,
 }
 
 /// Triangles that lie together.
@@ -109,6 +111,8 @@ pub struct About {
     pub undone: usize,
     pub undo: Option<String>,
     pub redo: Option<String>,
+    /// How much larger it was made.
+    pub scaled: Option<Scaled>,
 }
 
 impl About {
@@ -118,6 +122,68 @@ impl About {
             "done": self.done, "undone": self.undone, "undo": self.undo, "redo": self.redo,
         })
     }
+}
+
+/// What the edit is called that leaves only what is chosen.
+pub const KEEP: &str = "Keep only this";
+/// What the edit is called that repairs all of the mesh.
+pub const REPAIR_ALL: &str = "Repair all";
+/// What the edit is called that makes the mesh larger or smaller.
+pub const SCALE: &str = "Scale";
+
+/// Made larger by this and moved by so much after that, in grid space: there it stays right when
+/// the scan is moved or turned afterwards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scaled {
+    by: Mat3,
+    to: Vec3,
+}
+
+impl Scaled {
+    /// From places before and after it, which are at whole steps and so a little off.
+    fn between(pairs: impl Iterator<Item = [Vec3; 2]>) -> Self {
+        let pairs: Vec<[Vec3; 2]> = pairs.collect();
+        let n = pairs.len().max(1) as f64;
+        let middle = |k: usize| pairs.iter().fold([0.0; 3], |m: Vec3, p| std::array::from_fn(|i| m[i] + p[k][i] / n));
+        let (a, b) = (middle(0), middle(1));
+        let (mut left, mut right) = ([[0.0; 3]; 3], [[0.0; 3]; 3]);
+        for [p, q] in &pairs {
+            for i in 0..3 {
+                for k in 0..3 {
+                    left[i][k] += (p[i] - a[i]) * (p[k] - a[k]);
+                    right[i][k] += (q[i] - b[i]) * (p[k] - a[k]);
+                }
+            }
+        }
+        // Where the mesh is flat nothing tells how much larger it is across: then it is as it was.
+        let little = 1e-7 * (left[0][0] + left[1][1] + left[2][2]) + 1e-9;
+        (0..3).for_each(|k| (left[k][k], right[k][k]) = (left[k][k] + little, right[k][k] + little));
+        let by = inverse(&left).map_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], |l| matmul(&right, &l));
+        Scaled { by, to: minus(b, mul(&by, a)) }
+    }
+
+    fn then(&self, next: &Scaled) -> Scaled {
+        let to = mul(&next.by, self.to);
+        Scaled { by: matmul(&next.by, &self.by), to: std::array::from_fn(|k| to[k] + next.to[k]) }
+    }
+
+    /// Where places in grid space were before.
+    pub fn undone(&self, places: &[Vec3]) -> Vec<Vec3> {
+        let back = inverse(&self.by);
+        places.iter().map(|p| back.map_or(*p, |b| mul(&b, minus(*p, self.to)))).collect()
+    }
+}
+
+fn inverse(m: &Mat3) -> Option<Mat3> {
+    let rows = [cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])];
+    let size = dot(m[0], rows[0]);
+    (size.abs() > f64::MIN_POSITIVE).then(|| std::array::from_fn(|i| std::array::from_fn(|k| rows[k][i] / size)))
+}
+
+/// What there was before several edits that are to become one.
+pub struct Several {
+    chosen: Vec<u32>,
+    aside: Aside,
 }
 
 /// How what is picked goes with what is chosen already.
@@ -162,6 +228,7 @@ impl Work {
             problems: None,
             watched: false,
             failed: HashSet::new(),
+            scales: Vec::new(),
             model,
             corners,
             triangles,
@@ -343,6 +410,55 @@ impl Work {
         Ok(())
     }
 
+    /// What is done from here on becomes one edit with `as_one`, or none with `not_done`.
+    pub fn several(&mut self) -> Several {
+        Several { chosen: self.all_chosen(), aside: self.history.aside() }
+    }
+
+    /// Takes all back that was done since then.
+    pub fn not_done(&mut self, kept: Several) -> Result<(), String> {
+        self.go_to(kept.aside.from)?;
+        self.history.back(kept.aside);
+        self.take(&kept.chosen, How::Replace);
+        Ok(())
+    }
+
+    /// Makes one edit of all that was done since then. What is chosen now stays chosen. When it
+    /// cannot be kept, nothing was done.
+    pub fn as_one(&mut self, kept: Several, name: &str) -> Result<(), String> {
+        let edits = &self.history.edits[kept.aside.from..self.history.holds];
+        let corners = self.corners.len() - edits.iter().map(|e| e.corners.len()).sum::<usize>();
+        let triangles = self.triangles.len() - edits.iter().map(|e| e.triangles.len()).sum::<usize>();
+        let mut gone: Vec<u32> = edits.iter().flat_map(|e| &e.gone).copied().filter(|&n| (n as usize) < triangles).collect();
+        gone.sort_unstable();
+        let mut moved: Vec<u32> = edits.iter().flat_map(|e| &e.moved).map(|m| m.0).filter(|&c| (c as usize) < corners && self.uses[c as usize] > 0).collect();
+        moved.sort_unstable();
+        moved.dedup();
+        let mut moved: Vec<(u32, Corner)> = moved.into_iter().map(|c| (c, self.corners[c as usize])).collect();
+        let (mut number, mut place) = (HashMap::new(), HashMap::new());
+        let mut change = Change { name: name.into(), gone, ..Change::default() };
+        for n in (triangles..self.triangles.len()).filter(|&n| !self.gone[n]) {
+            place.insert(n as u32, (triangles + change.triangles.len()) as u32);
+            let t = self.triangles[n].map(|c| {
+                if (c as usize) < corners {
+                    return c;
+                }
+                *number.entry(c).or_insert_with(|| {
+                    change.corners.push(self.corners[c as usize]);
+                    (corners + change.corners.len()) as u32 - 1
+                })
+            });
+            change.triangles.push(t);
+        }
+        let chosen: Vec<u32> = self.all_chosen().into_iter().filter_map(|n| if (n as usize) < triangles { Some(n) } else { place.get(&n).copied() }).collect();
+        self.not_done(kept)?;
+        moved.retain(|m| self.corners[m.0 as usize] != m.1);
+        change.moved = moved;
+        self.edit(change)?;
+        self.take(&chosen, How::Replace);
+        Ok(())
+    }
+
     /// Takes edits back or does them again until so many hold. What came back is chosen.
     pub fn go_to(&mut self, count: usize) -> Result<(), String> {
         let (count, now) = (count.min(self.history.edits.len()), self.history.holds);
@@ -355,7 +471,19 @@ impl Work {
             let chosen = self.all_chosen();
             (count..now).rev().for_each(|n| self.swap(n, false));
             let only_moved = self.history.edits[count..now].iter().all(|e| e.gone.is_empty() && e.triangles.is_empty());
-            let back: Vec<u32> = if only_moved { chosen } else {
+            // What was only mended here and there, with the rest of it moved, stays chosen or not.
+            let one = &self.history.edits[now - 1];
+            let mended = count + 1 == now && !one.moved.is_empty() && !one.gone.is_empty() && (chosen.is_empty() || (chosen[0] as usize) < self.triangles.len());
+            let back: Vec<u32> = if only_moved { chosen } else if count + 1 == now && one.name == KEEP {
+                // That was chosen which stayed.
+                self.slots().filter(|n| one.gone.binary_search(n).is_err()).collect()
+            } else if count + 1 == now && one.name == REPAIR_ALL {
+                // Crumbs all over the mesh, which nobody wants chosen.
+                Vec::new()
+            } else if mended {
+                let gone: &[u32] = if chosen.is_empty() { &[] } else { &one.gone };
+                chosen.iter().chain(gone).copied().filter(|&n| self.gone.get(n as usize) == Some(&false)).collect()
+            } else {
                 // What the first of them took away, but for what a later one had put there.
                 let first = self.history.edits[count..now].iter().map(|e| &e.gone).find(|g| !g.is_empty());
                 // Where things only came, what was chosen of the rest stays.
@@ -373,7 +501,11 @@ impl Work {
                 // What it was done to was chosen, and now what came of it is.
                 let same = !chosen.is_empty() && edits[0].gone == chosen;
                 let new = edits[edits.len() - 1].triangles.len();
-                chosen = if edits.iter().all(|e| e.gone.is_empty()) { chosen } else if same { (self.triangles.len() - new..self.triangles.len()).map(|n| n as u32).filter(|&n| !self.gone[n as usize]).collect() } else { Vec::new() };
+                let mended = edits.len() == 1 && !edits[0].moved.is_empty() && !same && !chosen.is_empty() && edits[0].gone.iter().all(|n| chosen.binary_search(n).is_ok());
+                chosen = if edits.iter().all(|e| e.gone.is_empty()) { chosen } else if same || mended {
+                    let new = (self.triangles.len() - new..self.triangles.len()).map(|n| n as u32);
+                    chosen.into_iter().chain(new).filter(|&n| !self.gone[n as usize]).collect()
+                } else { Vec::new() };
             }
             self.renew();
             self.take(&chosen, How::Replace);
@@ -418,6 +550,12 @@ impl Work {
             std::mem::swap(&mut self.corners[*i as usize], c);
             let homes: Vec<u32> = self.around(*i).map(|n| self.home[n as usize]).collect();
             homes.into_iter().for_each(|t| self.tiles[t as usize].stale = true);
+        }
+        if edit.name == SCALE && forth {
+            // While it holds, it has the corners as they were.
+            self.scales.push((number, Scaled::between(edit.moved.iter().map(|(i, old)| [old, &self.corners[*i as usize]].map(|c| position(c, self.spacing))))));
+        } else if !forth {
+            self.scales.retain(|s| s.0 < number);
         }
         self.history.edits[number] = edit;
     }
@@ -623,6 +761,7 @@ impl Work {
             undone: edits.len() - holds,
             undo: name(edits[..holds].last()),
             redo: name(edits.get(holds)),
+            scaled: self.scales.iter().fold(None, |all: Option<Scaled>, s| Some(all.map_or(s.1, |a| a.then(&s.1)))),
         }
     }
 }

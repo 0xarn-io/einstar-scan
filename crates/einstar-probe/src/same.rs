@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use crate::depth::cores;
 use crate::frames::{Notes, Recording};
+use crate::infrared::chosen;
 use crate::markers::Ticked;
 use crate::scan::{Scan, RANGE};
 use crate::stickers::Board;
@@ -19,6 +20,7 @@ const FRAMES: usize = 400;
 
 /// The stickers and tags of a saved scan, in its own space, and how its files are levelled.
 fn board(dir: &Path) -> Result<(Board, Option<Pose>), String> {
+    crate::frames::whole(dir)?;
     let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
     Ok((learn(&recording, &notes, None, &mut |_, _| true)?, notes.level.is_some().then(|| notes.stands())))
 }
@@ -42,7 +44,9 @@ pub fn learn(recording: &Recording, notes: &Notes, only: Option<&Thing>, progres
                 let depth: Vec<u16> = frame.depth.iter().zip(own).map(|(z, own)| z * u16::from(own)).collect();
                 surface = Surface::new(&depth, frame.size, frame.lens, range, 1);
             }
-            Ok::<_, String>(Scan::stickers(frame.color.as_deref(), &frame.camera, &surface, &markers))
+            // What infrared pictures showed is only known for the whole scan, not for one thing in it.
+            let lit = if only.is_none() { chosen(&frame.stickers, &markers) } else { Vec::new() };
+            Ok::<_, String>([Scan::stickers(frame.color.as_deref(), &frame.camera, &surface, &markers), lit].concat())
         });
         for (seen, (_, pose)) in seen.into_iter().zip(part) {
             board.learn(pose, &seen?);
@@ -220,7 +224,7 @@ pub mod tests {
         for (i, at) in truth.iter().enumerate() {
             let pose = Pose { r: Pose::default().r, t: [if i < 8 { 0.0 } else { 25.0 }, 0.0, 0.0] }.after(at);
             let color = Some(picture(at, &four(), i as u32));
-            recorder.keep(Frame { id: i as u32, run: 0, pose: Some(pose), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(at, false, i as u32), color }).unwrap();
+            recorder.keep(Frame { id: i as u32, run: 0, pose: Some(pose), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(at, false, i as u32), color, stickers: Vec::new() }).unwrap();
         }
         let dir = recorder.dir.clone();
         drop(recorder);
@@ -292,7 +296,7 @@ pub mod tests {
         let recorder = Recorder::create(scans).unwrap();
         for i in 0..8 {
             let at = from(f64::from(i) * 4.0, 0.0, turn + f64::from(i) * 3.0);
-            let frame = Frame { id: i, run: 0, pose: Some(space.after(&at)), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(&at, false, i), color: Some(picture(&at, tags, i)) };
+            let frame = Frame { id: i, run: 0, pose: Some(space.after(&at)), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(&at, false, i), color: Some(picture(&at, tags, i)), stickers: Vec::new() };
             recorder.keep(frame).unwrap();
         }
         Notes { level: level.map(|l| (l, true)), markers: Some(Ticked::all()), ..Notes::default() }.save(&recorder.dir).unwrap();

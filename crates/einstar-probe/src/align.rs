@@ -22,6 +22,8 @@ const AGAINST: f64 = 0.15;
 const SOME: f64 = 0.01;
 /// The surfaces may move what the markers say by this much, in mm.
 const SETTLE: f64 = 3.0;
+/// Two ways that end this close to each other, in mm, are the same.
+const SAME: f64 = 1.0;
 
 /// A saved scan with all it shows, all but the table, and the object in it alone.
 struct Scan {
@@ -33,6 +35,7 @@ struct Scan {
 
 impl Scan {
     fn open(dir: &Path, markers: bool, progress: Progress) -> Result<Self, String> {
+        crate::frames::whole(dir)?;
         let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
         let Split { whole: thing, above, object } = Thing::split(&recording, &notes, progress)?;
         let board = markers.then(|| same::learn(&recording, &notes, None, progress)).transpose()?;
@@ -70,6 +73,19 @@ struct Found {
     stickers: usize,
 }
 
+/// What is compared of two scans: all they show, and the object in each alone.
+struct Pairs<'a> {
+    whole: Pair<'a>,
+    object: Option<Pair<'a>>,
+}
+
+impl<'a> Pairs<'a> {
+    fn new(one: &'a Scan, other: &'a Scan) -> Self {
+        let object = one.thing(true).zip(other.thing(true)).map(|(a, b)| Pair::new(a, b));
+        Pairs { whole: Pair::new(&one.whole.thing, &other.whole.thing), object }
+    }
+}
+
 pub fn place(first: &Path, second: &Path, told: Option<&(Place, [Pose; 2])>, progress: Progress) -> Result<Laid, String> {
     let (place, levels) = told.map_or((&Place::Found, [Pose::default(); 2]), |t| (&t.0, t.1));
     let markers = matches!(place, Place::Found | Place::Tags | Place::Stickers | Place::Shape);
@@ -78,14 +94,15 @@ pub fn place(first: &Path, second: &Path, told: Option<&(Place, [Pose; 2])>, pro
         return Err(STOPPED.into());
     }
     let [a, b] = levels.map(|l| l.inverse());
+    let pairs = Pairs::new(&one, &other);
     let found = match place {
-        Place::At(pose) => told_to(&one, &other, a.after(pose).after(&levels[1]), 2.0, false)?,
-        Place::Own(pose) => told_to(&one, &other, *pose, 2.0, true)?,
+        Place::At(pose) => told_to(&pairs, a.after(pose).after(&levels[1]), 2.0, false)?,
+        Place::Own(pose) => told_to(&pairs, *pose, 2.0, true)?,
         Place::Points(points) => {
             let points: Vec<(Vec3, Vec3)> = points.iter().map(|p| (a.apply(p.0), b.apply(p.1))).collect();
-            told_to(&one, &other, by_points(&points)?, 6.0, true)?
+            told_to(&pairs, by_points(&points)?, 6.0, true)?
         }
-        _ => search(&one, &other, place, progress)?,
+        _ => closer(&pairs, search(&one, &other, &pairs, place, progress)?),
     };
     if let Some(doubt) = found.ways.doubt {
         let (one, other) = (one.side(found.object), other.side(found.object));
@@ -99,7 +116,7 @@ pub fn place(first: &Path, second: &Path, told: Option<&(Place, [Pose; 2])>, pro
 /// making one of them.
 pub fn laid(first: &Path, second: &Path, pose: Pose, progress: Progress) -> Result<(Side, Side, Ways), String> {
     let (one, other) = (Scan::open(first, false, progress)?, Scan::open(second, false, progress)?);
-    let found = told_to(&one, &other, pose, 2.0, true)?;
+    let found = told_to(&Pairs::new(&one, &other), pose, 2.0, true)?;
     Ok((one.side(found.object), other.side(found.object), found.ways))
 }
 
@@ -138,12 +155,10 @@ fn say(found: &Found, fit: &Fit) -> String {
 
 /// What becomes of a place someone told, which is right to about `off` mm. A place they
 /// showed by hand counts also where the surfaces say nothing.
-fn told_to(one: &Scan, other: &Scan, pose: Pose, off: f64, by_hand: bool) -> Result<Found, String> {
-    let whole = Pair::new(&one.whole.thing, &other.whole.thing);
-    let object = one.thing(true).zip(other.thing(true)).map(|(a, b)| Pair::new(a, b));
+fn told_to(Pairs { whole, object }: &Pairs, pose: Pose, off: f64, by_hand: bool) -> Result<Found, String> {
     let settled = |pair: &Pair| pair.at(pose, off).filter(|f| f.tight > SOME && f.against < 0.3 && f.pose.distance(&pose).1 < 20.0 && pair.between(&f.pose, &pose) < 4.0 * off);
     // Where nothing was moved all of it counts, and the object only where it was.
-    let all = settled(&whole).filter(|f| object.as_ref().is_none_or(|o| !o.moved(&f.pose)));
+    let all = settled(whole).filter(|f| object.as_ref().is_none_or(|o| !o.moved(&f.pose)));
     if let Some(fit) = all.filter(|f| f.tight > 5.0 * SOME && f.hold > 0.0005) {
         return Ok(Found { ways: Ways { fits: vec![fit], how: "chosen", doubt: None }, object: false, tags: 0, stickers: 0 });
     }
@@ -157,14 +172,31 @@ fn told_to(one: &Scan, other: &Scan, pose: Pose, off: f64, by_hand: bool) -> Res
     Ok(Found { ways: Ways { fits: vec![fit], how: "chosen", doubt: None }, object, tags: 0, stickers: 0 })
 }
 
+/// Lays what the surfaces found as exactly as a place someone told: with all around the object
+/// where nothing was moved, which holds it better. Ways that end at the same place are one.
+fn closer(pairs: &Pairs, found: Found) -> Found {
+    if found.ways.how != "shape" {
+        return found;
+    }
+    let mut ends: Vec<Found> = Vec::new();
+    for fit in &found.ways.fits {
+        let end = told_to(pairs, fit.pose, 2.0, false).unwrap_or(Found { ways: Ways { fits: vec![*fit], ..found.ways }, ..found });
+        let same = |e: &Found| pairs.whole.between(&e.ways.fits[0].pose, &end.ways.fits[0].pose) < SAME;
+        if !ends.iter().any(same) {
+            ends.push(end);
+        }
+    }
+    let doubt = found.ways.doubt.filter(|_| ends.len() > 1 || found.ways.fits.len() < 2);
+    let object = ends.first().map_or(found.object, |e| e.object);
+    Found { ways: Ways { fits: ends.iter().map(|e| e.ways.fits[0]).collect(), how: "shape", doubt }, object, ..found }
+}
+
 /// The surest way there is, or only the one that was asked for.
-fn search(one: &Scan, other: &Scan, only: &Place, progress: Progress) -> Result<Found, String> {
+fn search(one: &Scan, other: &Scan, Pairs { whole, object: objects }: &Pairs, only: &Place, progress: Progress) -> Result<Found, String> {
     let wanted = |p: &Place| matches!(only, Place::Found) || std::mem::discriminant(only) == std::mem::discriminant(p);
-    let objects = one.thing(true).zip(other.thing(true)).map(|(a, b)| Pair::new(a, b));
     // All around an object can lie as before while the object itself was turned over.
     let stayed = |pose: &Pose| objects.as_ref().is_none_or(|pair| !pair.moved(pose));
-    let whole = Pair::new(&one.whole.thing, &other.whole.thing);
-    let scopes: Vec<(bool, &Pair, [Vec<Sticker>; 2])> = std::iter::once((false, &whole)).chain(objects.as_ref().map(|o| (true, o)))
+    let scopes: Vec<(bool, &Pair, [Vec<Sticker>; 2])> = std::iter::once((false, whole)).chain(objects.as_ref().map(|o| (true, o)))
         .map(|(object, pair)| (object, pair, [one.markers(object), other.markers(object)])).collect();
     // What the markers say, exactly as the surfaces then have it where they tell.
     let settled = |object: bool, pair: &Pair, pose: Pose, enough: bool| -> Option<Fit> {
@@ -224,7 +256,7 @@ fn search(one: &Scan, other: &Scan, only: &Place, progress: Progress) -> Result<
     let above = one.above.as_ref().zip(other.above.as_ref());
     let alone = one.thing(true).zip(other.thing(true)).zip(above).is_some_and(|((a, b), (p, q))| a.spots.len() == p.spots.len() && b.spots.len() == q.spots.len());
     if let Some((a, b)) = above.filter(|_| !alone) {
-        if let Some(fit) = unmoved(&Pair::new(a, b), &whole).filter(|f| stayed(&f.pose)) {
+        if let Some(fit) = unmoved(&Pair::new(a, b), whole).filter(|f| stayed(&f.pose)) {
             return Ok(Found { ways: Ways { fits: vec![fit], how: "shape", doubt: None }, object: false, tags, stickers });
         }
     }
@@ -240,7 +272,12 @@ fn search(one: &Scan, other: &Scan, only: &Place, progress: Progress) -> Result<
         let things = [one, other].map(|s| s.thing(*object).expect("there is a pair of them"));
         let mut ways = by_shape(pair, things, single[usize::from(*object)]);
         if !object {
+            let best = ways.fits.first().map(|f| f.pose.t);
             ways.fits.retain(|f| stayed(&f.pose));
+            // Only the best one is left.
+            if ways.fits.len() == 1 && ways.fits.first().map(|f| f.pose.t) == best {
+                ways.doubt = None;
+            }
         }
         if ways.doubt.is_none() && !ways.fits.is_empty() {
             return Ok(Found { ways, object: *object, tags, stickers });
@@ -401,11 +438,16 @@ mod tests {
         let scans = std::env::temp_dir().join(format!("einstar-align-turned-{}", std::process::id()));
         for shape in ["thing", "brick"] {
             let dirs = two(&scans.join(shape), shape);
-            let [one, other] = dirs.map(|d| Scan::open(&d, false, &mut |_, _| true).unwrap());
+            let [one, other] = dirs.each_ref().map(|d| Scan::open(d, false, &mut |_, _| true).unwrap());
             // Where the table, and tags on it, would have it.
             let around = one.whole.level().inverse().after(&other.whole.level());
             let pair = Pair::new(one.thing(true).unwrap(), other.thing(true).unwrap());
             assert!(pair.moved(&around), "{shape}");
+            if shape == "brick" {
+                // It fits both ways round, and only someone who saw it turned can tell.
+                let found = place(&dirs[0], &dirs[1], None, &mut |_, _| true).unwrap();
+                assert!(matches!(found, Laid::Unsure(ref a) if a.ways.len() > 1));
+            }
         }
         std::fs::remove_dir_all(&scans).unwrap();
     }
@@ -441,6 +483,13 @@ mod tests {
         let by = off(&placed.pose, &right.0, &corners);
         println!("{} {by:.2} mm off in {took:.1?}: {}", placed.how, placed.say);
         assert!(placed.how == "shape" && by < 0.5);
+        // Two ways that end there are one, and nobody has to choose.
+        let [one, other] = [&a, &b].map(|d| Scan::open(d, false, &mut |_, _| true).unwrap());
+        let pairs = Pairs::new(&one, &other);
+        let fits = [0.0, 3.0].map(|by| pairs.whole.there(Pose { t: [placed.pose.t[0] + by, placed.pose.t[1], placed.pose.t[2]], ..placed.pose })).to_vec();
+        let both = Found { ways: Ways { fits, how: "shape", doubt: Some("They fit in more than one way") }, object: false, tags: 0, stickers: 0 };
+        let end = closer(&pairs, both);
+        assert!(end.ways.fits.len() == 1 && end.ways.doubt.is_none() && off(&end.ways.fits[0].pose, &right.0, &corners) < 0.5);
         // What is not there cannot be chosen.
         let only = |p: Place| place(&a, &b, Some(&(p, [Pose::default(); 2])), &mut |_, _| true);
         for (p, word) in [(Place::Tags, "tags"), (Place::Stickers, "stickers")] {

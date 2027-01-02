@@ -140,9 +140,13 @@ It does not find a scan that lies in the wrong place; put that right with `scan.
 another scan. `project.undo` takes the last `scan.settle`, `scan.place` or `scan.unplace` back.
 
 `scan.unplace` takes a scan out of its place. Pictures, measures, meshes and files are still of the open scan alone: for one
-model of two scans use `scan.join`, which takes the place they already have.
+model of two scans use `scan.join`, which takes the place they already have. For one model of all that are in place,
+two or more, `scan.join_all {}`, then `wait {"for": "ready"}` and `model.mesh`: it makes a new scan, puts it into the project and
+opens it. What was cut away in one scan comes back where another one shows it, so look and cut again. It needs no refining.
 
 ## Finish a scan
+
+The person has steps 1 to 4 in one press: Finish, beside Scan. If it is running, wait for it and do not do the same beside it.
 
 1. Keep a copy, then refine the open scan, so that the person stays in the one they know:
    `scan.copy {"name": "...", "to": "... as scanned"}`, `scan.refine` with confirm, `wait {"for": "ready", "timeout_s": 600}`.
@@ -157,6 +161,9 @@ model of two scans use `scan.join`, which takes the place they already have.
    sides afterwards. To keep one thing and nothing else, draw around it and add `"keep": true`: one cut instead
    of four. Where something to keep lies behind, add `"only_seen": true`: only the front goes. `model.uncut` takes the
    last one back.
+   When much of the room round the object was scanned, begin with a box instead: `model.box {}` gives one round what was seen
+   best, and how many points lie outside. Change its numbers if need be, ask again with `{"box": {...}}`, take a
+   `screenshot` to see how the object lies, and then `model.cut {"box": {...}}`.
    For crumbs and lone points `model.stray {"mm": 5}` lists and marks all pieces under 5 mm that lie apart. See that
    nothing of the object is among them, then `model.delete_stray {}`; it counts as a cut. For a rough surface
    `model.stray {"what": "noise"}` does the same with points that stick out and were seen little. Do this after refining, which can
@@ -174,7 +181,11 @@ model of two scans use `scan.join`, which takes the place they already have.
    scan's own detail it goes through them, so that is 0. If there is none, `message` says why. After more
    scanning, cutting or refining `current` is false: make it again, and give every setting again: what is left
    out is as usual, not as last time. To measure something exactly, make it with `"smooth": "off"`.
-4. Check: `model.check`, which is of the mesh now, and a measure the person knows: `model.measure` with two
+4. Check: `model.report` is the card the person sees in the window: what was covered, how fine, frames without a place,
+   colours, the mesh, the size. Each line has a `mark` (good, look, bad, unknown), what to `say`, and the command that can `mend`
+   it, or null when only the person can, by scanning more. `at` is there when it is about one place. It can take 40 seconds.
+   Mend what is bad, tell what is left, and run nothing that needs a confirmation only because `mend` names it. The numbers
+   behind it are in `model.check`, which is of the mesh now. Also take a measure the person knows: `model.measure` with two
    pixels of a picture.
    To show the person a spot, `window.view {"centre": [x, y, z], "width_mm": 40, "from": "right"}` turns their own
    view there; without `centre` all of the model shows. Say what they are looking at. `watched: false` means that
@@ -227,7 +238,8 @@ hundreds of points or more, where `model.measure` rests on two.
    spray or a shiny surface, is not in that number.
 
 To see what there is, `shape.find {}` fits the largest flat faces, holes and round posts by itself. An empty answer does
-not mean there are none: it leaves out what is not sure, and never gives a ball or a cone.
+not mean there are none: it leaves out what is not sure, and never gives a ball or a cone. A large face that is bent a
+little, such as a sheet of paper, counts as flat: `flatness_mm` tells how far it is from that.
 
 For what a drawing asks: `dimension.add {"what": "distance", "of": [1, 2], "nominal": 40, "plus": 0.2}` between shapes 1
 and 2. `verdict` is right, wrong, or too close to tell: then the value is nearer to a limit than the scanner can
@@ -264,7 +276,15 @@ taken back with `mesh.undo`, also after the scan was closed.
 4. To work a place over, choose it and use `mesh.smooth {"mm": 3}` for noise and ripples, `mesh.fewer {"keep_percent": 50}`
    or `mesh.more {}` for its triangles. With nothing chosen these take the WHOLE mesh, so look at `chosen` first. Smoothing
    takes away measured detail under `mm`: say so when sizes matter.
-5. Take a `screenshot` after each edit, and `model.check` at the end.
+5. `mesh.cut_flat {"at": [x, y, z], "keep": [0, 0, 1]}` cuts along a plane, keeps the side `keep` points to and closes the
+   cut, as for a level foot. Where the plane meets a hole, fill that first. `mesh.mirror` with the same values puts the
+   kept side on the other side as well: only for things with two like halves, and say that one half was not measured.
+6. For 3D printing: `mesh.make_printable {}` makes one closed body of the mesh, on a flat foot where the scan is open
+   below, and checks it. Tell the person the `made_up_share`, which was never scanned, and what was left out. Places in
+   `check.spots` are thinner than `wall_mm`. Ask what it is printed from and give `"for"` filament, resin or powder:
+   the usual numbers are guides, and what the person knows of their printer goes before them.
+   `mesh.check_print` only looks, and changes nothing.
+7. Take a `screenshot` after each edit, and `model.check` at the end.
 
 Making the mesh anew loses all edits: `model.mesh` is refused then until the person agreed and you give
 `lose_edits: true`. So choose detail and smoothing first, and edit last.
@@ -286,17 +306,21 @@ Otherwise all sizes, cuts and checks in the pack are those of both together.
 1. Finish it as above: refined, the table hidden if it is one, everything cut away that is not the part.
 2. `model.mesh {"smooth": "off", "type": "open"}`, then `wait {"for": "ready"}`. Not closed: what is filled looks like a
    measured surface and is none.
-3. Lay shapes on what the part is made of, as under "Measure holes, faces and axes": the large flat faces first, both of each
-   pair, such as left and right, as a width needs two; then the faces of each step, then every hole, pin and round boss. Give names such as "Top" or "Bore left". This is the most useful thing you can do here: whoever
-   builds it takes the sizes from these numbers, not from triangles. Eight good shapes are better than thirty doubtful ones.
-   Add dimensions the person named, such as the distance between two holes.
+3. `shape.find {}` finds flat faces, holes and round posts by itself and keeps them with the scan; it can take a minute. Look at
+   what it found: a cylinder whose `scatter_mm` is above about a fortieth of its diameter is none, so delete it with
+   `shape.delete`. Then lay shapes on what is still missing of what the part is made of, as under "Measure holes, faces and
+   axes": the large flat faces first, both of each pair, such as left and right, as a width needs two; then the faces of each
+   step, then every hole, pin and round boss. Give names such as "Top" or "Bore left". This is the most useful thing you can do
+   here: whoever builds it takes the sizes from these numbers, not from triangles. Eight good shapes are better than thirty
+   doubtful ones. Add dimensions the person named, such as the distance between two holes.
 4. `model.pack {"for": "cad"}`. Its README also says how to build the part, in the words of SolidCraft.
 
 Before you pack, tell the person that up to 16 photos go along. They are cropped to the object, but what stood right behind it
 can still show; `"photos": "none"` leaves them out, and `"whole"` is only for a person who asks for it. Afterwards read `notes`
 in the answer and tell them: they say what was not scanned. If a side is missing that matters, scan it first. Pass nothing on
-yourself: give the person the `folder` or `file`, unless they told you who gets it. Whoever gets it also needs one sentence about what the
-thing is for and which sizes have to fit something else. If you build it yourself, read the pack's `README.md` and follow it.
+yourself: give the person the `folder` or `file`, unless they told you who gets it. Ask the person what the thing is for and
+which sizes have to fit something else, and give their answer as `"about": "..."`, with what touched the part and was cut away.
+If you build it yourself, read the pack's `README.md` and follow it.
 
 ## What these tools cannot do
 

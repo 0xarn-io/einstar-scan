@@ -177,7 +177,7 @@ pub struct Made {
     pub places: Vec<Option<Pose>>,
     /// What was left out of it.
     cuts: Vec<Cut>,
-    no_table: bool,
+    pub no_table: bool,
     pub apart: Apart,
     pub seconds: f64,
     /// What someone should know about it, right after it was made.
@@ -247,13 +247,17 @@ impl Made {
 
     /// The one beside the frames, if there is one. `stickers` are those of the scan.
     pub fn load(dir: &Path, stickers: Vec<Sticker>) -> Result<Option<Self>, String> {
-        let path = dir.join(FILE);
+        Self::open(dir, stickers).map_err(|e| format!("{}: {e}", dir.join(FILE).display()))
+    }
+
+    /// The same, and the error is `InvalidData` when it could be read and is damaged.
+    pub fn open(dir: &Path, stickers: Vec<Sticker>) -> std::io::Result<Option<Self>> {
         let mut data = Vec::new();
-        match std::fs::File::open(&path) {
+        match std::fs::File::open(dir.join(FILE)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            other => other.and_then(|mut f| f.read_to_end(&mut data)).map_err(|e| format!("{}: {e}", path.display()))?,
+            other => other.and_then(|mut f| f.read_to_end(&mut data))?,
         };
-        read(&data, stickers).map(Some).ok_or_else(|| format!("{} is damaged; make the mesh again", path.display()))
+        read(&data, stickers).map(Some).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "The mesh is damaged; make it again"))
     }
 }
 
@@ -424,7 +428,7 @@ pub fn shape_of(mesh: Mesh, spacing: f64) -> Shape {
 
 /// Puts corners at whole steps, as they are kept, each in a place of its own: programs would
 /// take those in the same place for one, and the mesh for one that is not watertight there.
-fn singled(points: &mut [Vec3], step: f64) {
+pub fn singled(points: &mut [Vec3], step: f64) {
     let mut taken: HashSet<[i32; 3]> = HashSet::with_capacity(points.len());
     for p in points {
         let at = p.map(|v| (v / step).round() as i32);
@@ -435,7 +439,7 @@ fn singled(points: &mut [Vec3], step: f64) {
 }
 
 /// Back into the form corners are kept in, each facing the way the triangles around it do.
-fn mesh_of(shape: Shape, spacing: f64) -> Mesh {
+pub fn mesh_of(shape: Shape, spacing: f64) -> Mesh {
     let mut ways = vec![[0.0; 3]; shape.points.len()];
     for t in &shape.triangles {
         let p = t.map(|i| shape.points[i as usize]);

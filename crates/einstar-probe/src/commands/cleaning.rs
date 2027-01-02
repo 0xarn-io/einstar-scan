@@ -158,6 +158,63 @@ pub mod tests {
     }
 
     #[test]
+    fn a_box_round_a_moved_scan_takes_what_lies_outside_of_it_there() {
+        let rig = Rig::new("box-moved");
+        rig.shared.lock().joining.model = Some(Arc::new(littered(next_version())));
+        // Askew in all directions, so that the box does not stand upright on the scan as it was.
+        rig.run("scan.turn", json!({ "about": "x", "degrees": 35, "around": "zero" }), false).unwrap();
+        rig.run("scan.turn", json!({ "about": "z", "degrees": 20, "around": "zero" }), false).unwrap();
+        rig.run("scan.move", json!({ "x": 300, "z": -40 }), false).unwrap();
+        let model = rig.shared.lock().joining.model.clone().unwrap();
+        let shown: Vec<Vec3> = model.mesh().corners.iter().map(|c| model.level.apply(position(c, model.spacing))).collect();
+        let middle: Vec3 = std::array::from_fn(|k| shown.iter().map(|p| p[k]).sum::<f64>() / shown.len() as f64);
+        // What is red in the window: all outside of the box as it stands there.
+        let inside = |p: &Vec3| (0..3).all(|k| (p[k] - middle[k]).abs() <= 9.0);
+        let around = json!({ "low_mm": middle.map(|v| v - 9.0), "high_mm": middle.map(|v| v + 9.0) });
+        let red = shown.iter().filter(|p| !inside(p)).count();
+        let told = rig.run("model.box", json!({ "box": around }), false).unwrap();
+        assert!(red > 100 && red < shown.len() && told["outside"] == red, "{told}");
+        // Drawn before the scan was moved again, it is refused.
+        rig.run("scan.move", json!({ "x": 1 }), false).unwrap();
+        assert!(rig.run("model.cut", json!({ "box": around, "version": told["version"] }), false).is_err());
+        rig.run("scan.position_undo", json!({}), false).unwrap();
+        rig.run("model.cut", json!({ "box": around }), false).unwrap();
+        let taken = |finish: &crate::finish::Finish| -> Vec<bool> { model.mesh().corners.iter().map(|c| finish.cuts[0].hides(model.base.apply(position(c, model.spacing)))).collect() };
+        let wanted: Vec<bool> = shown.iter().map(|p| !inside(p)).collect();
+        let finish = rig.shared.lock().joining.finish.clone();
+        assert!(taken(&finish) == wanted);
+        // It is read again as it was, and stays on the scan when that is put back.
+        let read = crate::finish::Finish::from_json(&finish.json());
+        assert!(read == finish && taken(&read) == wanted);
+        rig.run("scan.position_reset", json!({}), false).unwrap();
+        assert!(taken(&rig.shared.lock().joining.finish) == wanted);
+    }
+
+    #[test]
+    fn a_box_says_what_it_takes_and_is_brought_back() {
+        let rig = Rig::new("box");
+        rig.shared.lock().joining.model = Some(Arc::new(littered(7)));
+        let found = rig.run("model.box", json!({}), false).unwrap();
+        // The plate alone, and not the crumbs high above it.
+        assert_eq!((&found["outside"], &found["version"]), (&json!(5), &json!(7)), "{found}");
+        assert!(rig.shared.lock().joining.finish.cuts.is_empty());
+        let none = rig.run("model.box", json!({ "box": { "low_mm": [null, null, -1000], "high_mm": [null, null, null] } }), false).unwrap();
+        assert_eq!(none["outside"], 0);
+        // Put upright since version 3.
+        rig.shared.lock().joining.turned = 5;
+        let refused = rig.run("model.cut", json!({ "box": found["box"], "version": 3 }), false).unwrap_err();
+        assert_eq!(refused.hint, "It was put upright or is of another scan now; ask model.box for a new one");
+        assert_eq!(rig.run("model.cut", json!({ "box": found["box"], "version": 7 }), false).unwrap()["cuts"], 1);
+        // It is kept with the scan as it is.
+        let finish = rig.shared.lock().joining.finish.clone();
+        assert!(finish.cuts.len() == 1 && crate::finish::Finish::from_json(&finish.json()) == finish);
+        assert_eq!(rig.run("model.uncut", json!({}), false).unwrap()["cuts"], 0);
+        // What may be left out as nothing is not listed.
+        let wrong = rig.run("model.mesh", json!({ "type": "shut" }), false).unwrap_err();
+        assert!(wrong.why.ends_with("must be one of open, clean, watertight"), "{}", wrong.why);
+    }
+
+    #[test]
     fn small_pieces_are_marked_deleted_and_brought_back() {
         let rig = Rig::new("stray");
         rig.shared.lock().joining.model = Some(Arc::new(littered(7)));

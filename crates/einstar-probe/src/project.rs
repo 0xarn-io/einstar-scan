@@ -419,7 +419,7 @@ pub fn copy(from: &Path, into: &Path, go: &mut dyn FnMut(f64) -> bool) -> Result
     let part = free(into, &format!("{COPYING}{name}"))?;
     let failed = |e: std::io::Error| match e.kind() {
         ErrorKind::Interrupted => "Bringing in the scan was stopped, and nothing of it was kept".into(),
-        _ => format!("The scan could not be copied: {e}"),
+        _ => format!("The scan could not be copied: {}", frames::reason(&e)),
     };
     std::fs::create_dir(&part).map_err(failed)?;
     let mut work = || {
@@ -590,6 +590,7 @@ pub fn delete(dir: &Path, bytes: u64) -> Result<(), String> {
         return Err(back(&going, dir, &e));
     }
     throw(&going, dir)?;
+    frames::forget(dir);
     if let Some(project) = dir.parent().filter(|p| p.join(FILE).is_file()) {
         let gone = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if let Err(e) = change(project, |v| strike(v, &gone)) {
@@ -622,7 +623,7 @@ pub fn delete_all(dir: &Path, scans: usize, bytes: u64) -> Result<(), String> {
     let going = aside(dir)?;
     // Another one may have come in until it was out of reach.
     match only_scans(&going) {
-        Ok(all) if all.len() == scans && all.iter().map(|s| size(s)).sum::<u64>() == bytes => throw(&going, dir),
+        Ok(all) if all.len() == scans && all.iter().map(|s| size(s)).sum::<u64>() == bytes => throw(&going, dir).map(|()| frames::forget(dir)),
         Ok(_) => Err(back(&going, dir, CHANGED)),
         Err(e) => Err(back(&going, dir, &e)),
     }

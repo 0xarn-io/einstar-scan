@@ -12,7 +12,7 @@ use crate::{keys, themes};
 pub const KEY: &str = "Ctrl+K";
 
 /// Which command of the program a button stands for: what is said of that one counts as well.
-const SAME: [(&str, &str); 51] = [
+const SAME: [(&str, &str); 55] = [
     ("start", "scanner.start"),
     ("scan", "scan.start"),
     ("back", "scan.back"),
@@ -64,10 +64,14 @@ const SAME: [(&str, &str); 51] = [
     ("find shapes", "shape.find"),
     ("open file", "project.open_file"),
     ("save file", "project.save_file"),
+    ("box", "model.cut"),
+    ("below", "model.cut"),
+    ("dfm make", "mesh.make_printable"),
+    ("dfm check", "mesh.check_print"),
 ];
 
 /// Other words one may look for.
-const WORDS: [(&str, &str); 64] = [
+const WORDS: [(&str, &str); 68] = [
     ("start", "lights lamp on off connect"),
     ("scan", "record capture pause continue"),
     ("gaps", "holes missing coverage"),
@@ -128,6 +132,10 @@ const WORDS: [(&str, &str); 64] = [
     ("solidcraft", "step cad design export"),
     ("stl", "export 3d print printer slicer"),
     ("3mf", "export 3d print printer slicer"),
+    ("box", "crop trim inside outside room around"),
+    ("below", "crop trim height floor"),
+    ("dfm make", "3d print watertight closed solid fdm resin sls"),
+    ("dfm check", "3d print wall thickness fdm resin sls"),
     ("prefs:page:Appearance", "theme themes dark light colours colors background size scale accent"),
     ("prefs:page:Keys", "shortcuts keyboard mouse wheel"),
     ("prefs:page:Navigation", "axes cube solid corner view"),
@@ -312,7 +320,7 @@ impl Window {
         if let Some(mesh) = self.status.scan.mesh.as_mut().filter(|m| m.current) {
             match home.1 {
                 "points" => mesh.shown = false,
-                "mesh" | "edit" => mesh.shown = true,
+                "mesh" | "edit" | "dfm" => mesh.shown = true,
                 _ => {}
             }
         }

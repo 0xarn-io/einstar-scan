@@ -285,6 +285,7 @@ fn bring(parts: &[Part], scans: &Path, name: &str, whole: bool, markers: &Ticked
             size,
             depth,
             color,
+            stickers: Vec::new(),
         }))
     };
     let (mut used, mut moved) = (0, Pose::default());
@@ -562,6 +563,7 @@ pub fn export_each(scan: &mut Scan, scans: &[(PathBuf, String, Pose)], calib: &C
     // In EXStar's own projects these are the same for all scans. The finest keeps all detail.
     let (mut spacing, mut color, mut starts) = (f64::INFINITY, false, Vec::new());
     for (dir, title, _) in scans {
+        frames::whole(dir)?;
         let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
         let poses = recording.poses(&notes);
         spacing = spacing.min(notes.detail());
@@ -771,7 +773,7 @@ pub mod tests {
             let at = place(f64::from(i) * 4.0);
             let color = (color && i % 3 == 1).then(|| picture_of(&at, &STICKERS));
             let pose = (i != 2).then_some(at);
-            recorder.keep(Frame { id: 10 + i, run: 0, pose, lens: LENS, camera: camera.clone(), size: Live::SIZE, depth: photograph(&at, true, i), color }).unwrap();
+            recorder.keep(Frame { id: 10 + i, run: 0, pose, lens: LENS, camera: camera.clone(), size: Live::SIZE, depth: photograph(&at, true, i), color, stickers: Vec::new() }).unwrap();
         }
         recorder.settle();
         recorder.dir.clone()

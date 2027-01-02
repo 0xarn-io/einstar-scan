@@ -67,6 +67,7 @@ pub struct Side {
 
 impl Side {
     fn open(dir: &Path, progress: Progress) -> Result<Self, String> {
+        crate::frames::whole(dir)?;
         let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
         let thing = Thing::of(&recording, &notes, progress)?;
         Ok(Side { recording, notes, thing })
@@ -518,7 +519,7 @@ pub mod tests {
         let make = |i: usize| {
             let at = place(i as f64 * 360.0 / FRAMES as f64);
             let depth = look(&at, 100.0, i as u32, |p| (-p[1]).min(shape(back.apply(p))));
-            Ok(Some(Frame { id: i as u32, run: 0, pose: Some(space.after(&at)), lens: LENS, camera: camera.clone(), size: Live::SIZE, depth, color: (!tags.is_empty()).then(|| tagged(&at, lies, tags, i as u32)) }))
+            Ok(Some(Frame { id: i as u32, run: 0, pose: Some(space.after(&at)), lens: LENS, camera: camera.clone(), size: Live::SIZE, depth, color: (!tags.is_empty()).then(|| tagged(&at, lies, tags, i as u32)), stickers: Vec::new() }))
         };
         // Up is up there, and the table at height 0.
         let up = Pose { r: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], t: [0.0; 3] };
@@ -561,7 +562,7 @@ pub mod tests {
                 let at = place(k as f64 * 70.0 + i as f64 * 6.0);
                 let at = Pose { t: [at.t[0] + [-60.0, 60.0][k], at.t[1], at.t[2]], ..at };
                 let depth = look(&at, 100.0, (k * 100 + i) as u32, |p| (-p[1]).min(shape(p)));
-                Ok(Some(Frame { id: i as u32, run: 0, pose: Some(spaces[k].after(&at)), lens: LENS, camera: camera.clone(), size: Live::SIZE, depth, color: None }))
+                Ok(Some(Frame { id: i as u32, run: 0, pose: Some(spaces[k].after(&at)), lens: LENS, camera: camera.clone(), size: Live::SIZE, depth, color: None, stickers: Vec::new() }))
             };
             let up = Pose { r: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], t: [0.0; 3] };
             let level = levelled.then(|| (up.after(&spaces[k].inverse()), true));
@@ -574,14 +575,19 @@ pub mod tests {
     /// Scans of something long that stays as it is, one next to the other, each this far along
     /// from the one before, and the space each of them is in.
     pub fn row(folder: &Path, shape: Shape, count: usize, along: f64) -> (Vec<PathBuf>, Vec<Pose>) {
+        round(folder, shape, &(0..count).map(|k| [k as f64 * along, 0.0, 0.0]).collect::<Vec<_>>())
+    }
+
+    /// The same with scans about each of these places.
+    pub fn round(folder: &Path, shape: Shape, middles: &[Vec3]) -> (Vec<PathBuf>, Vec<Pose>) {
         let camera = Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
-        (0..count).map(|k| {
+        middles.iter().enumerate().map(|(k, about)| {
             let space = Pose { r: rotation([0.3 * k as f64, 0.2 - 0.5 * k as f64, -1.0]), t: [4100.0 - 300.0 * k as f64, 2040.0 + 90.0 * k as f64, 3000.0] };
             let make = |i: usize| {
                 let at = place(i as f64 * 30.0);
-                let at = Pose { t: [at.t[0] + k as f64 * along, at.t[1], at.t[2]], ..at };
+                let at = Pose { t: std::array::from_fn(|i| at.t[i] + about[i]), ..at };
                 let depth = look(&at, 100.0, (k * 100 + i) as u32, |p| (-p[1]).min(shape(p)));
-                Ok(Some(Frame { id: i as u32, run: 0, pose: Some(space.after(&at)), lens: LENS, camera: camera.clone(), size: Live::SIZE, depth, color: None }))
+                Ok(Some(Frame { id: i as u32, run: 0, pose: Some(space.after(&at)), lens: LENS, camera: camera.clone(), size: Live::SIZE, depth, color: None, stickers: Vec::new() }))
             };
             let notes = Notes { spacing: Some(1.0), markers: Some(Ticked::all()), ..Notes::default() };
             (frames::write(folder, &format!("part {k}"), 12, make, |_| Ok(notes), &mut |_| true).unwrap(), space)

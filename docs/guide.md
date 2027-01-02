@@ -334,6 +334,12 @@ program started and ended. Models saved without a file name, and those opened in
 Scans are deleted only when you remove one from a project or delete the project (or let an agent do it). The program asks
 first and puts them into the Recycle Bin. A scan that is in no project is deleted in Windows, with its folder.
 
+When the window starts, it tells Windows to open `.escan` files with this program, for your user account only, and says so
+once. To take that back, switch it off in Preferences > Files. Do so, or run `einstar-probe --file-type off`, before you
+delete the program. After you moved the program, start it once at its new place: the copy that was started last opens the files.
+From a temporary folder, such as the view into a ZIP, or a build folder (`target/release`) nothing is told to Windows, unless
+`shortcut.ps1` made the shortcut to what is built there.
+
 ## What it does to the scanner
 
 - It only changes settings that are gone when the scanner is unplugged: lights, exposure, cameras on

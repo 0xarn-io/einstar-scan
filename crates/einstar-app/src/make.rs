@@ -196,7 +196,7 @@ pub fn panel(ui: &mut Ui, s: &mut Settings, mesh: Option<&Mesh>, spacing: f64, r
         ui.add_space(t.space_6);
         ui_kit::section_heading(ui, "The mesh");
         if !m.current {
-            ui_kit::status_line(ui, "The scan has changed since this mesh was made. Make it again to take that in.", StatusTone::Warning);
+            crate::themes::status_line(ui, "The scan has changed since this mesh was made. Make it again to take that in.", StatusTone::Warning);
         }
         if let Some(k) = kind(&m.settings) {
             ui_kit::value_row(ui, "Type", TYPES[k].2);

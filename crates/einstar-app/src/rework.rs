@@ -16,7 +16,7 @@ pub struct Tool {
     pub tip: &'static str,
 }
 
-pub const TOOLS: [Tool; 10] = [
+pub const TOOLS: [Tool; 11] = [
     Tool { id: "smooth", name: "Smooth", icon: "smooth", tip: "Evens out ripples and noise on what is chosen, or on the whole mesh when nothing is" },
     Tool { id: "fewer", name: "Fewer Triangles", icon: "fewer", tip: "Few triangles on flat places, more where it is curved: on what is chosen, or on the whole mesh" },
     Tool { id: "more", name: "More Triangles", icon: "more", tip: "Divides each triangle into about four, and the surface stays where it is: on what is chosen, or on the whole mesh" },
@@ -27,6 +27,7 @@ pub const TOOLS: [Tool; 10] = [
     Tool { id: "hollow", name: "Hollow", icon: "hollow", tip: "Leaves only a wall of a closed mesh, as thick as set in the card" },
     Tool { id: "turn_over", name: "Turn Over", icon: "turn_over", tip: "Lets the surface face the other way, where it came out inside out" },
     Tool { id: "sharpen", name: "Sharpen Edge", icon: "sharpen", tip: "Makes a rounded edge sharp again: choose the rounding all along it first. The surfaces beside it go on until they meet" },
+    Tool { id: "repair_all", name: "Repair All", icon: "repair_all", tip: "Finds what is wrong with the mesh and mends it in one step: bad spots, tiny holes and small loose bits. Says what is left" },
 ];
 
 /// These make another body of the whole mesh. They are for a tab of their own, "Shape", and only
@@ -76,6 +77,7 @@ impl Rework {
             "push_out" => ("/edit/push", json!({ "mm": self.push })),
             "push_in" => ("/edit/push", json!({ "mm": -self.push })),
             "sharpen" => ("/edit/sharpen", json!({})),
+            "repair_all" => ("/edit/repair_all", json!({})),
             "turn_over" => ("/edit/turn_over", json!({})),
             "scale" => ("/edit/scale", json!({ "percent": self.scale })),
             _ => return None,
@@ -87,6 +89,9 @@ impl Rework {
         let mut pressed = None;
         ui_kit::section_heading(ui, "Surface");
         ui_kit::status_line(ui, if edit.chosen > 0 { "Works on what is chosen." } else { "Works on the whole mesh, as nothing is chosen." }, StatusTone::Dim);
+        if ui_kit::button(ui, "Repair all", Button::Normal).backing_on_hover_text(TOOLS[10].tip).clicked() {
+            pressed = Some("repair_all");
+        }
         let about = "What goes up and down within this width is evened out. What is larger stays";
         ui_kit::with_row_label_tooltip(ui, about, |ui| ui_kit::row(ui, "Ripples up to", |ui| ui_kit::number_field(ui, &mut self.ripples, 0.5..=50.0, 0.5, " mm")));
         ui_kit::checkbox(ui, "Keep edges sharp", &mut self.edges).backing_on_hover_text("Otherwise edges are rounded as well");

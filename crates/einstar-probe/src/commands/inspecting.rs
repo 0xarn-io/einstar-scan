@@ -139,12 +139,14 @@ pub fn find(env: &Env, p: &Value) -> Answer {
     let most = p["most"].as_u64().unwrap_or(12) as usize;
     let design = design(env);
     work(env, |kept, model, dots| {
+        let none = kept.shapes.is_empty();
         let ids = kept.find(model, dots, most, env.off);
         if let Some(c) = design.as_ref().filter(|_| !ids.is_empty()) {
             look(kept, &ids, c, model);
         }
         if ids.is_empty() {
-            return no(Kind::Conflict, "No other flat face, hole or round post was found that is sure enough", "shape.fit lays one where you say");
+            let what = if none { "No flat face, hole or round post was found that is sure enough" } else { "No flat face, hole or round post was found besides those that are there" };
+            return no(Kind::Conflict, what, "shape.fit lays one where you say");
         }
         Ok(json!({ "shapes": kept.shapes.iter().filter(|s| ids.contains(&s.id)).map(|s| s.json(&model.level)).collect::<Vec<_>>() }))
     })

@@ -1,6 +1,6 @@
 [package]
 name = "einstar-probe"
-version = "0.6.13"
+version = "0.6.14"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -19,6 +19,8 @@ rayon = "1.12.0"
 tokio = { version = "1.40", features = ["rt", "sync", "time", "macros", "net"] }
 # Cuts and places are compared after being read back.
 serde_json = { version = "1.0.158", features = ["float_roundtrip"] }
+# Closes the flat end of a cut, whatever the outline is.
+spade = "2.15.1"
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 zune-jpeg = "0.5"

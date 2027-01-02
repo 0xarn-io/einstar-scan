@@ -106,6 +106,8 @@ pub struct Joining {
     pub until: Option<usize>,
     /// Why the last frame was not added.
     pub problem: Option<String>,
+    /// What to say as long as the disk does not take all of the scan that is open.
+    pub unwritten: Option<String>,
     /// The scanner lies still; see `resting`.
     pub still: bool,
     /// What someone who scans should know now.
@@ -248,7 +250,7 @@ impl Joining {
         (self.still, self.hint) = (false, None);
         self.put_away();
         self.frames = 0;
-        self.problem = None;
+        (self.problem, self.unwritten) = (None, None);
         self.table = false;
         self.turned = 0;
         self.drop_model();
@@ -601,6 +603,7 @@ impl Shared {
                 spacing: DETAIL,
                 next_spacing: DETAIL,
                 left: None,
+                unwritten: None,
                 range: scan::RANGE,
                 reach: scan::RANGE[1],
                 markers: Ticked::default(),
@@ -788,6 +791,9 @@ impl Handle {
     }
 }
 
+/// Set to 1 it allows the infrared floodlight while scanning. Off until it was tried on a scanner.
+const FLOODLIGHT: &str = "EINSTAR_FLOODLIGHT";
+
 /// Runs the scanner until Stop, a closed page, or a fault. Returns why it ended, if it
 /// was not Stop.
 fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In>, handle: &mut Handle, shared: &Shared) -> Option<String> {
@@ -811,9 +817,14 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
     let mut last_frame = Instant::now();
     let mut lies: Option<Instant> = None;
     let mut held: [Option<Frame>; 2] = [None, None];
+    // The exposure follows the floodlight only once there are images.
+    let (mut floodlight, mut lit, mut images_came) = (!board && std::env::var(FLOODLIGHT).is_ok_and(|v| v == "1"), false, false);
+    // Whether the white light may be on: also when switching it off failed.
+    let mut white = color;
     capture::pump(images, |frame| {
         if let Some(frame) = frame {
             last_frame = Instant::now();
+            images_came = true;
             if let Some(next) = auto.update(&frame).filter(|_| !board) {
                 expose(link, shared, next);
             }
@@ -833,9 +844,9 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
             }
         }
         handle.tend(link, true, shared);
-        let (wanted, unwatched, color_wanted, brightness, resting) = {
+        let (wanted, unwatched, color_wanted, brightness, resting, find) = {
             let s = shared.lock();
-            (s.wanted && !s.desk.waiting(), s.unwatched(), s.color && !s.joining.resting(), s.brightness, s.joining.resting())
+            (s.wanted && !s.desk.waiting(), s.unwatched(), s.color && !s.joining.resting(), s.brightness, s.joining.resting(), !s.color && !s.joining.markers.none())
         };
         // Before anything else, so that no light goes on at the end.
         if !wanted || QUIT.load(Ordering::SeqCst) {
@@ -868,9 +879,29 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
         if let Some(next) = auto.want(wish(brightness)).filter(|_| !board) {
             expose(link, shared, next);
         }
-        if color != color_wanted {
+        // Instead of the white light, never with it, and only when there is something to find. It
+        // stays while the scanner lies still: a change of light could look like picking it up.
+        let light = floodlight && images_came && find && !white;
+        if lit != light {
+            match capture::set_floodlight(link, light) {
+                Ok(()) => lit = light,
+                // It was tried three times. The end of a session turns everything off and checks that.
+                Err(e) if !light => {
+                    reason = Some(format!("The infrared floodlight could not be switched off: {e}"));
+                    return false;
+                }
+                // Part of it may be on, so it is switched off next, and not tried again in this session.
+                Err(e) => {
+                    crate::log::note(&format!("infrared floodlight: {e}"));
+                    (floodlight, lit, last_frame) = (false, true, Instant::now());
+                }
+            }
+            auto.floodlit(lit);
+        }
+        if color != color_wanted && !lit {
             color = color_wanted;
             let result = capture::set_color(link, color);
+            white = color || result.is_err();
             // It switches by itself when the scanner is put down; that must not wipe a message
             // about something else.
             shared.update(|s| match result {

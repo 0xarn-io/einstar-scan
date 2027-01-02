@@ -6,7 +6,7 @@ use crate::frames::{Notes, Recording};
 use crate::refine::between;
 
 /// Finding gaps takes longer than one try of scan.advice on a large scan, in seconds.
-const LOOKING: Duration = Duration::from_secs(40);
+pub(super) const LOOKING: Duration = Duration::from_secs(40);
 /// Of ordinary scans up to this share of the points is seen too seldom. From the second on it is rough all over.
 const SELDOM: [f64; 2] = [0.38, 0.6];
 /// The same for the share of frames without a place.
@@ -132,7 +132,6 @@ pub fn report(env: &Env, _: &Value) -> Answer {
         return no(Kind::Conflict, "The scan is not finished while scanning goes on. Pause it first", "scan.pause");
     }
     catch_up(env)?;
-    let check = check_model(env, &json!({}))?;
     let begun = Instant::now();
     let gaps = loop {
         called_off(env)?;
@@ -141,6 +140,12 @@ pub fn report(env: &Env, _: &Value) -> Answer {
             other => break other,
         }
     };
+    card(env, &gaps)
+}
+
+/// The report, with the gaps that scan.advice found.
+pub(super) fn card(env: &Env, gaps: &Answer) -> Answer {
+    let check = check_model(env, &json!({}))?;
     let (name, made, told, (table, as_levelled), frames, spacing) = {
         let s = env.shared.lock();
         let j = &s.joining;

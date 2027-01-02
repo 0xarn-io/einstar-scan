@@ -115,7 +115,7 @@ fn about(step: Step, s: &Status) -> String {
             0 => "One clean surface of all that was scanned.".into(),
             n => format!("You edited the mesh there is. Making it again loses {n} step{}.", if n == 1 { "" } else { "s" }),
         },
-        Step::Check => "Looks for holes and bad spots that are left, and marks them.".into(),
+        Step::Check => "Looks for holes and bad spots that are left.".into(),
         Step::Save => "Into the folder exports.".into(),
     }
 }
@@ -176,11 +176,14 @@ impl Work {
         match step {
             Step::Refine => {
                 let copy = self.copy().map_err(|why| if why == STOPPED { why } else { format!("No copy could be kept, so it was left as it is. {why}") })?;
-                self.ask("scan.refine", json!({}))?;
-                let s = self.ready()?;
-                let Some(r) = s.scan.refined else { return Err(s.message.unwrap_or("It could not be refined. The scan is as it was".into())) };
+                let copy = scan_title(&copy).0;
+                // It takes room, so nobody should have to find it by chance.
+                let stays = |why| format!("{why}. The copy stays: \u{201c}{copy}\u{201d}");
+                self.ask("scan.refine", json!({})).map_err(stays)?;
+                let s = self.ready().map_err(stays)?;
+                let Some(r) = s.scan.refined else { return Err(stays(s.message.unwrap_or("It could not be refined. The scan is as it was".into()))) };
                 let found = if r.found > 0 { format!(", and {} lost frames found their place", r.found) } else { String::new() };
-                good(format!("What was seen from different places lies {:.2} mm apart, {:.2} mm before{found}. The scan as it was: \u{201c}{}\u{201d}", r.after, r.before, scan_title(&copy).0))
+                good(format!("What was seen from different places lies {:.2} mm apart, {:.2} mm before{found}. The scan as it was: \u{201c}{}\u{201d}", r.after, r.before, copy))
             }
             Step::Table => {
                 // A flat side of the object can be taken for the table. Nothing much is under a real one.
@@ -226,7 +229,7 @@ impl Work {
                 let all: Vec<String> = [some("holes", "hole", "holes"), some("bad", "bad spot", "bad spots"), some("loose", "loose bit", "loose bits")].into_iter().flatten().collect();
                 match all.is_empty() {
                     true => good("No holes and no bad spots".into()),
-                    false => Ok(End { mark: Mark::Look, say: format!("{} left. They are marked; Repair under Edit mends them", all.join(", ")), cut: None }),
+                    false => Ok(End { mark: Mark::Look, say: format!("{} left. The tab Edit marks them, and its Repair mends them", all.join(", ")), cut: None }),
                 }
             }
             Step::Save => {
@@ -242,8 +245,8 @@ impl Work {
             _ = out.send(News::Begun(step));
             seen();
             let end = self.step(step);
-            let ends = matches!(&end, Err(why) if [STOPPED, OTHER].contains(&why.as_str()) || step == Step::Mesh);
-            let end = end.unwrap_or_else(|why| End { mark: if why == STOPPED { Mark::Unknown } else { Mark::Bad }, say: why, cut: None });
+            let ends = matches!(&end, Err(why) if why.starts_with(STOPPED) || why.starts_with(OTHER) || step == Step::Mesh);
+            let end = end.unwrap_or_else(|why| End { mark: if why.starts_with(STOPPED) { Mark::Unknown } else { Mark::Bad }, say: why, cut: None });
             _ = out.send(News::Done(step, end));
             if ends {
                 break;
@@ -345,6 +348,24 @@ impl Finish {
             return None;
         }
         ui_kit::status_line(ui, "All the way to a finished mesh. Untick what you would rather do yourself.", StatusTone::Dim);
+        if status.running() {
+            ui_kit::status_line(ui, "The scanner's lights go off for this.", StatusTone::Dim);
+        }
+        // Above the list: under it nobody would see it in a low window.
+        let why = match () {
+            () if status.scan.on => Some("Pause the scan first"),
+            () if status.scan.job.is_some() => Some("Wait until the work on the scan is done"),
+            () if self.chosen(status).is_empty() => Some("Tick something first"),
+            () => None,
+        };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::hover());
+        let go = ui.add_enabled_ui(why.is_none(), |ui| ui_kit::button_at(ui, "finish it", rect, "Do it", Button::Primary)).inner;
+        let pressed = go.clicked();
+        if let Some(why) = why {
+            go.on_disabled_hover_text(why);
+        } else {
+            go.backing_on_hover_text("Does what is ticked, one after the other. You can stop it at any time");
+        }
         ui.add_space(t.space_6);
         for (k, (step, name, _)) in STEPS.into_iter().enumerate() {
             let can = possible(step, status);
@@ -365,23 +386,6 @@ impl Finish {
                 }
             });
             ui.add_space(t.space_4);
-        }
-        if status.running() {
-            ui_kit::status_line(ui, "The scanner's lights go off for this.", StatusTone::Dim);
-        }
-        let why = match () {
-            () if status.scan.on => Some("Pause the scan first"),
-            () if status.scan.job.is_some() => Some("Wait until the work on the scan is done"),
-            () if self.chosen(status).is_empty() => Some("Tick something first"),
-            () => None,
-        };
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::hover());
-        let go = ui.add_enabled_ui(why.is_none(), |ui| ui_kit::button_at(ui, "finish it", rect, "Do it", Button::Primary)).inner;
-        let pressed = go.clicked();
-        if let Some(why) = why {
-            go.on_disabled_hover_text(why);
-        } else {
-            go.backing_on_hover_text("Does what is ticked, one after the other. You can stop it at any time");
         }
         pressed.then_some(Press::Go)
     }

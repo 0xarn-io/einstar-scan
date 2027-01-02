@@ -39,8 +39,14 @@ pub struct Edit {
     pub busy: bool,
     /// What is being done, when it takes a while, and the share that is done.
     pub long: Option<(String, f64)>,
+    /// What one should know about the last edit, and a number that tells it from others.
+    pub note: Option<(u64, String)>,
     /// What is wrong with the mesh, when that was asked for.
     pub problems: Option<Problems>,
+    /// Whether it can be printed, when that was looked at.
+    pub print: Option<crate::dfm::Print>,
+    /// The ways of printing the program knows.
+    pub processes: Vec<crate::dfm::Process>,
 }
 
 /// How many holes, bad spots and loose bits there are.
@@ -185,7 +191,10 @@ impl Edit {
             undo: name("undo"),
             redo: name("redo"),
             busy: v["busy"] == true,
+            note: v["note"]["text"].as_str().map(|text| (v["note"]["version"].as_u64().unwrap_or(0), text.into())),
             long: v["long"]["what"].as_str().map(|what| (what.into(), v["long"]["share"].as_f64().unwrap_or(0.0))),
+            print: crate::dfm::Print::read(&v["print"]),
+            processes: crate::dfm::Process::list(&v["processes"]),
             problems: v["problems"].is_object().then(|| Problems { version: v["problems"]["version"].as_u64().unwrap_or(0), count: ["holes", "bad", "loose"].map(|k| v["problems"][k].as_u64().unwrap_or(0)) }),
         })
     }
@@ -243,6 +252,7 @@ pub struct Tools {
     wide: f64,
     pub begun: Option<V3>,
     pub rework: crate::rework::Rework,
+    split: crate::split::Split,
     /// What the brush does, as in `BRUSH`, and how far it pushes.
     pub brush: usize,
     push: f64,
@@ -266,6 +276,7 @@ const FOLLOW: [(&str, &str); 3] = [("curve", "Curve"), ("slope", "Slope"), ("fla
 
 impl Tools {
     pub fn new(host: Arc<dyn Host>, ctx: egui::Context) -> Self {
+        let split = crate::split::Split::new(host.clone(), ctx.clone());
         let (out, asked) = channel::<Ask>();
         let (back, refused) = channel();
         std::thread::spawn(move || {
@@ -293,7 +304,7 @@ impl Tools {
                 }
             }
         });
-        Tools { tool: Tool::Brush, radius: 5.0, through: false, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, noise: 0.0, asked: 0.0, follow: 0, most: 100.0, wide: 3.0, begun: None, rework: Default::default(), brush: 0, push: 0.5, went: Vec::new(), down: None, area: 0, bend: 8.0, colour: 10.0 }
+        Tools { tool: Tool::Brush, radius: 5.0, through: false, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, noise: 0.0, asked: 0.0, follow: 0, most: 100.0, wide: 3.0, begun: None, rework: Default::default(), split, brush: 0, push: 0.5, went: Vec::new(), down: None, area: 0, bend: 8.0, colour: 10.0 }
     }
 
     /// Marks small pieces of the points no longer.
@@ -315,7 +326,7 @@ impl Tools {
         self.ask("/stray", json!({ "what": "noise", "mm": self.noise }), 0);
     }
 
-    fn ask(&self, path: &'static str, body: Value, stroke: u64) {
+    pub(crate) fn ask(&self, path: &'static str, body: Value, stroke: u64) {
         let _unused = self.out.send(Ask { path, body, stroke });
     }
 
@@ -330,6 +341,8 @@ impl Tools {
             Press::Undo => self.ask("/edit/undo", json!({}), 0),
             Press::Redo => self.ask("/edit/redo", json!({}), 0),
             Press::Rework((path, body)) => self.ask(path, body, 0),
+            // The window does that.
+            Press::SavePart => {}
         }
     }
 
@@ -463,6 +476,8 @@ pub enum Press {
     Redo,
     /// One of the tools in `rework`.
     Rework(crate::rework::Ask),
+    /// Saves what is chosen as a file of its own, which the window asks the place of.
+    SavePart,
 }
 
 /// Two buttons beside each other: id, label, whether it can be pressed, its kind and its tip.
@@ -561,6 +576,13 @@ pub fn panel(ui: &mut Ui, tools: &mut Tools, edit: &Edit, tool: &mut Option<Tool
         press = Some(Press::Rework(ask));
     }
     ui.add_space(t.space_6);
+    press = match tools.split.panel(ui, edit) {
+        Some(crate::split::Press::Choose(at)) => Some(Press::Rework(("/edit/select", json!({ "by": "piece", "points": [at] })))),
+        Some(crate::split::Press::Save) => Some(Press::SavePart),
+        Some(crate::split::Press::Keep) => Some(Press::Rework(("/edit/keep", json!({})))),
+        None => press,
+    };
+    ui.add_space(t.space_6);
     let repair = ui.cursor().top();
     ui_kit::section_heading(ui, "Repair");
     let tip = "Where a hole is closed: on with the curve of the surface around it, on with its slope, or straight across";
@@ -571,7 +593,7 @@ pub fn panel(ui: &mut Ui, tools: &mut Tools, edit: &Edit, tool: &mut Option<Tool
             let tip = "Longer holes stay open, as they may be where the scan ends. Press the mark of one to fill it all the same";
             ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, "Holes up to", |ui| ui_kit::number_field(ui, &mut tools.most, 1.0..=10_000.0, 5.0, " mm")));
         }
-        match pair(ui, [("unfind", "Hide marks", true, Button::Normal, ""), ("repair", "Repair all", found.count != [0; 3], Button::Primary, "Fills the holes, makes bad spots anew and takes loose bits away, as one step")]) {
+        match pair(ui, [("unfind", "Hide marks", true, Button::Normal, ""), ("repair", "Repair marked", found.count != [0; 3], Button::Primary, "Fills the holes, makes bad spots anew and takes loose bits away, as one step")]) {
             Some(0) => press = Some(Press::Find(false)),
             Some(_) => press = Some(Press::Repair),
             None => {}
@@ -610,6 +632,9 @@ pub fn panel(ui: &mut Ui, tools: &mut Tools, edit: &Edit, tool: &mut Option<Tool
         n => format!("{n} edits, kept with the scan."),
     };
     ui_kit::status_line(ui, if edit.busy { "Working…" } else { &kept }, StatusTone::Dim);
+    if let Some((_, note)) = edit.note.as_ref().filter(|_| !edit.busy) {
+        ui_kit::status_line(ui, note, StatusTone::Dim);
+    }
     press
 }
 
@@ -629,7 +654,7 @@ impl Problems {
 /// Asks whether the edits may go. Some(true) if they may.
 pub fn losing(ui: &mut Ui, done: u64) -> Option<bool> {
     let many = if done == 1 { "that edit".into() } else { format!("those {done} edits") };
-    ui_kit::status_line(ui, &format!("You edited this mesh. If it is made again, {many} will be lost."), StatusTone::Warning);
+    crate::themes::status_line(ui, &format!("You edited this mesh. If it is made again, {many} will be lost."), StatusTone::Warning);
     ui.add_space(Tokens::get().space_6);
     pair(ui, [("keep edits", "Keep the edits", true, Button::Primary, ""), ("lose edits", "Make it again", true, Button::DangerOutlined, "")]).map(|k| k == 1)
 }

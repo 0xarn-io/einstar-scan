@@ -1,5 +1,71 @@
 # Changes
 
+## 0.6.14 (2 January 2027)
+
+- A lasso drawn as a straight stroke no longer fills the whole view with its colour.
+- In a very narrow window the title bar leaves out the version and the program's name; they lay over the open tabs.
+- The button that starts Finish stands above the list of steps, where it is seen without scrolling.
+- The menus to save say "Save points as PLY" and "Save a project for EXStar", no longer "Save as Points as PLY".
+- Finish is off while another scan is being added: pressing it then did nothing.
+- The Assistant's suggestions are in sight also in a low window: once an agent is chosen, the list of the others is folded.
+- In the 1-bit themes what you wrote to the Assistant has a frame around it.
+- In the 1-bit themes the round mark above the Assistant's introduction can be seen.
+- Repair All, among the mesh tools, finds what is wrong with the mesh and mends it in one step: bad spots, tiny holes and
+  small loose bits. It says what it did and marks what is left.
+- Pieces, in the card of the Edit tab, lists the loose pieces of the mesh with their size. Press one to choose it, then save
+  it as a file of its own or keep only that one. Any other chosen part can be saved by itself, too.
+- Thicken makes the wall thinner where a narrow bend has no room for it, and says by how much. Far fewer walls run through
+  themselves, and the places where one still does are marked.
+- 3MF files have the colours of the scan.
+- Colour photos lie right on a mesh that was made larger or smaller, also when the scan was moved or turned afterwards.
+- When the disk does not take a part of a scan, above all because it is full, scanning pauses at once, and the window says what
+  to do. Nothing is lost: what was refused stays in the memory and is written by itself as soon as there is space, and the
+  scan goes on in the same place. The same holds for cuts and settings. A disk that was unplugged and comes back is
+  written to again, too. New Scan and closing the program ask before they leave such a scan without its last part.
+- A project file, a copy, a joined scan or a save for EXStar is refused as long as a part of the scan is not on the disk. Until
+  now they could lack it. A scan with a damaged beginning is not packed into a file that could not be opened again.
+- The window says once that Windows opens `.escan` files with this program. Nothing is told to Windows from a temporary or a
+  build folder. After you moved the program, start it once at its new place, and the files open there.
+- Windows lists these files as `Escan.Project` now. The entry `EinstarScan.Project` of 0.6.9 and 0.6.10 is removed by itself
+  when this version starts.
+- Why a file could not be read or written is said in English first; what Windows says about it follows in brackets.
+- Find All in Features finds large faces that are bent a little, such as a sheet of paper on a stand, and is much faster
+  there. Each flat face tells how flat it is, such as "flat to 0.88 mm".
+- Find All no longer takes a thin thing that is bent for a round post, and says it plainly when it found nothing at all.
+- A tab DFM in Processing, for 3D printing. Make Printable makes one closed body of the mesh instead of covering its holes:
+  the new surface lies on the scanned one, goes smoothly across what was not scanned, never runs through itself, and stands
+  on a flat foot at the height of the table. It tells how much was made up, moved or left out, and Undo takes it back.
+- Check, in the same tab, tells whether the mesh can be printed: closed, one piece, nothing through itself, walls thick
+  enough, something flat to stand on, with the size, the volume and the places that are too thin. 3MF or STL is saved from
+  there, and it asks first when the mesh is not ready.
+- The tab knows the usual numbers for printing with filament, resin or powder: how thin a wall and how narrow a gap may
+  be, whether a hollow needs openings, and how much hangs over. They are guides, and each can be changed.
+- For agents: `mesh.cut_flat` cuts the mesh along a plane and closes the cut with a flat end, and `mesh.mirror` puts the
+  mirrored other half in place of what is behind a plane. Both can be undone. Their buttons come later.
+- Finish tells when it was stopped that the copy of the scan stays, and under which name.
+- Pack for an Agent finds the flat faces, holes and round posts by itself when you have laid no shapes, so that whoever gets it
+  has sizes to work with. Shapes you laid are taken as they are.
+- It also has the report card of the scan in it, and says which faces are bent instead of flat and on which sides
+  the surface is open, such as underneath.
+- The pack gives the size along the part's own sides, also when it stood at an angle, the flat faces along them, and evenly
+  spread points to check a rebuilt part with. Agents can pass on in your words what the part is for.
+- A pack says so when the mesh in it was made larger or smaller than what was scanned.
+- While the pack waits for gaps to be found, it shows in the window and can be cancelled.
+- When the Assistant cannot reach Anthropic, `program.log` has the reason.
+- Stickers and numbered tags are found with the colour light off, too: then the left infrared picture shows them. They
+  hold the scan, are shown, and are saved with it, as with the light on. The colour light still finds more of them, so
+  leave it on where you need every one. Scans made with the light off before this version have none.
+- Fit All Together closes a big ring. When many scans go round something, the last one could lie so far from the first
+  that the two were not seen to meet. A gap stayed there, and the message still said that all fits well.
+- Putting a scan in place asks less. Where all the ways that seem to fit lead to the same place, it goes there at once.
+  The place is also more exact, as all around the object counts where nothing was moved.
+- When the edited mesh of a scan cannot be read just then, the program says so and keeps the edits. Until now a new mesh
+  took their place without a word.
+- Keep Box, beside Cut, for a scan with much of the room round the object: a box lies round what was seen best, turned as
+  that lies. Drag the round handles on its sides, or turn it. What is outside is red, and goes with Cut outside. Cut Below
+  does the same with a height alone. Undo Cut brings it back. Versions before this one do not know these cuts, and show
+  what they took away.
+
 ## 0.6.13 (2 January 2027)
 
 - Search finds every button, tab, setting and command by a few words: press Ctrl+K or the field in the title bar, type

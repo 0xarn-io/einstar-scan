@@ -7,12 +7,12 @@
 //! loses that block only. `scan.json` holds what was decided afterwards: better places,
 //! frames taken back, and what to leave out of the model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,6 +27,7 @@ use crate::{history, inspect, make};
 use crate::markers::Ticked;
 use crate::project;
 use crate::refine::{spread, STOPPED};
+use crate::stickers::Sticker;
 use crate::track::Pose;
 
 pub const MAGIC: &[u8; 8] = b"EINFRM01";
@@ -35,6 +36,8 @@ pub const FRAMES: &str = "frames.bin";
 pub const NOTES: &str = "scan.json";
 /// Frames that may wait for the disk.
 const WAITING: usize = 32;
+/// After this what the disk refused is written once more.
+pub const AGAIN: Duration = Duration::from_secs(3);
 /// Parts longer than this are not ours; a damaged length must not fill the memory.
 const LONGEST: u64 = 64 << 20;
 
@@ -54,6 +57,18 @@ pub struct Frame {
     pub depth: Vec<u16>,
     /// Three bytes per pixel.
     pub color: Option<Vec<u8>>,
+    /// The stickers and tags that infrared pictures showed, as seen from here. They are only kept
+    /// when there is no colour picture to find them in.
+    pub stickers: Vec<Sticker>,
+}
+
+fn sticker_json(s: &Sticker) -> Value {
+    json!({ "at": s.at, "facing": s.facing, "radius": s.radius, "code": s.code })
+}
+
+fn sticker_from(v: &Value) -> Option<Sticker> {
+    let code = if v["code"].is_null() { None } else { Some(u16::try_from(v["code"].as_u64()?).ok()?) };
+    Some(Sticker { at: numbers(&v["at"])?, facing: numbers(&v["facing"])?, radius: v["radius"].as_f64()?, code })
 }
 
 pub fn pose_json(p: &Pose) -> Value {
@@ -125,11 +140,14 @@ fn unpack_color(data: &[u8], length: usize) -> Result<Vec<u8>, String> {
 fn block(f: &Frame) -> Vec<u8> {
     let depth = pack_depth(&f.depth);
     let color = f.color.as_deref().map(pack_color).unwrap_or_default();
-    let head = json!({
+    let mut head = json!({
         "id": f.id, "run": f.run, "pose": f.pose.as_ref().map(pose_json), "lens": f.lens, "camera": camera_json(&f.camera),
         "size": [f.size.0, f.size.1], "color_bytes": f.color.as_ref().map(Vec::len), "parts": [depth.len(), color.len()],
-    })
-    .to_string();
+    });
+    if !f.stickers.is_empty() {
+        head["stickers"] = f.stickers.iter().map(sticker_json).collect();
+    }
+    let head = head.to_string();
     let mut out = Vec::with_capacity(8 + head.len() + depth.len() + color.len());
     out.extend(BLOCK);
     out.extend((head.len() as u32).to_le_bytes());
@@ -303,6 +321,7 @@ impl Notes {
         // The old file stays whole until the new one is.
         let (file, new) = (dir.join(NOTES), dir.join("scan.json.new"));
         let write = || {
+            room(dir)?;
             let mut out = File::create(&new)?;
             out.write_all(v.to_string().as_bytes())?;
             // Else a power cut can leave the new name with nothing in it.
@@ -310,9 +329,9 @@ impl Notes {
             drop(out);
             std::fs::rename(&new, &file)
         };
-        let done = write().map_err(|e: std::io::Error| format!("{}: {e}", file.display()));
-        failed(dir, NOTES, done.as_ref().err().cloned());
-        done
+        let done = write();
+        failed(dir, NOTES, done.as_ref().err().map(reason));
+        done.map_err(|e| format!("{}: {e}", file.display()))
     }
 }
 
@@ -473,6 +492,7 @@ impl Recording {
             size: (w, height),
             depth: unpack_depth(depth, w * height)?,
             color,
+            stickers: h["stickers"].as_array().into_iter().flatten().filter_map(sticker_from).collect(),
         })
     }
 
@@ -490,10 +510,65 @@ pub fn failed(dir: &Path, file: &'static str, why: Option<String>) {
     let key = (std::path::absolute(dir).unwrap_or_else(|_| dir.into()), file);
     let mut all = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
     match why {
-        // The first reason is the cause of those after it.
-        Some(why) => _ = all.entry(key).or_insert(why),
+        Some(why) => _ = all.insert(key, why),
         None => _ = all.remove(&key),
     }
+}
+
+const FULL: &str = "the disk is full";
+const ANOTHER: &str = "its file on the disk is not as it was left";
+
+/// Why the disk refused something, in our words where a person can do something about it. Windows says
+/// it in its own language, which stands behind that in brackets.
+pub fn reason(e: &std::io::Error) -> String {
+    let ours = match (e.kind(), e.raw_os_error().filter(|_| cfg!(windows))) {
+        (ErrorKind::StorageFull | ErrorKind::QuotaExceeded, _) => return FULL.into(),
+        (_, Some(32 | 33)) => "another program has it open",
+        (ErrorKind::PermissionDenied, _) => "Windows does not allow it, maybe as another program uses it",
+        (_, Some(206)) => "its path is too long",
+        (_, Some(21 | 55 | 433 | 1167)) => "the disk is not there any more",
+        _ => return e.to_string(),
+    };
+    format!("{ours} ({e})")
+}
+
+/// Tests put a file called so into the folder of a scan to fill its disk.
+#[cfg(test)]
+pub const NO_ROOM: &str = "no room";
+
+fn room(_dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if _dir.join(NO_ROOM).exists() {
+        return Err(ErrorKind::StorageFull.into());
+    }
+    Ok(())
+}
+
+fn put(_dir: &Path, file: &mut File, block: &[u8]) -> std::io::Result<()> {
+    // A disk fills up in the middle of something.
+    #[cfg(test)]
+    if let Err(e) = room(_dir) {
+        file.write_all(&block[..block.len() / 2])?;
+        return Err(e);
+    }
+    file.write_all(block)
+}
+
+/// What to tell who works on this scan as long as not all of it is on the disk. It is written again
+/// by itself until that works.
+pub fn unwritten(dir: &Path) -> Option<String> {
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.into());
+    let all = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (why, frames) = all.get(&(dir.clone(), FRAMES)).map(|why| (why, true)).or_else(|| Some((all.get(&(dir, NOTES))?, false)))?;
+    // What to do comes early: it is read from a distance, with the scanner in the hand.
+    Some(match (why == FULL, frames) {
+        // Trying again does not help there.
+        _ if why == ANOTHER => format!("The scan cannot be saved any more, as {ANOTHER}, so scanning is paused. Save its model, then leave the scan with New Scan"),
+        (true, true) => "The disk is full, so scanning is paused. Free some space: the last moments are then saved by themselves, and you can scan on. Do not close the program before that".into(),
+        (true, false) => "The disk is full. Free some space: your last change is then saved by itself. Do not close the program before that".into(),
+        (false, true) => format!("The scan cannot be saved ({why}), so scanning is paused. It tries again by itself. Do not close the program"),
+        (false, false) => format!("Your last change cannot be saved ({why}). It tries again by itself. Do not close the program"),
+    })
 }
 
 /// Why what is in the folder of this scan is not all of it.
@@ -501,7 +576,22 @@ pub fn lacking(dir: &Path) -> Option<String> {
     let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.into());
     let all = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
     let why = |file| all.get(&(dir.clone(), file));
-    why(FRAMES).map(|e| format!("its last frames could not be written to the disk ({e})")).or_else(|| why(NOTES).map(|e| format!("its last cuts or changes could not be written to the disk ({e})")))
+    why(FRAMES).map(|e| format!("its last frames are not on the disk ({e})")).or_else(|| why(NOTES).map(|e| format!("its last cuts or changes are not on the disk ({e})")))
+}
+
+/// For those who read a scan from its folder and take that for all of it.
+pub fn whole(dir: &Path) -> Result<(), String> {
+    let name = || project::title(dir).unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    lacking(dir).map_or(Ok(()), |why| Err(format!("The scan \u{201c}{}\u{201d} is not whole on the disk, as {why}. {REMEDY}", name())))
+}
+
+/// What helps when a scan is not whole on the disk.
+const REMEDY: &str = "If the disk is full, free some space. Try again in a moment. If that does not help, save its model, leave the scan with New Scan, and open it again to go on with what was kept";
+
+/// The folder is gone with all that is in it, and what gets its name is another one.
+pub fn forget(dir: &Path) {
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.into());
+    FAILED.lock().unwrap_or_else(PoisonError::into_inner).retain(|key, _| !key.0.starts_with(&dir));
 }
 
 /// Frames that still wait for the disk, of all scans.
@@ -534,12 +624,73 @@ impl Drop for Waited {
     }
 }
 
-/// Writes frames on a thread of its own, so that tracking does not wait for the disk.
+/// What the writing thread works with.
+struct Writer {
+    dir: PathBuf,
+    file: File,
+    /// Where the last whole block ends, and whether the file ends there, too.
+    end: u64,
+    ready: bool,
+    /// Blocks that are not on the disk yet, the oldest first. Scanning pauses as soon as the disk
+    /// refuses one, so these are never many.
+    held: VecDeque<Vec<u8>>,
+    /// Whether the last try failed, and when the next one is due.
+    refused: bool,
+    next: Instant,
+    written: Arc<AtomicU64>,
+}
+
+impl Writer {
+    fn write(&mut self) -> std::io::Result<()> {
+        while let Some(block) = self.held.front() {
+            // Only when there is something new, a block that was cut short makes way for it.
+            if !self.ready {
+                self.file.set_len(self.end)?;
+                self.file.seek(SeekFrom::Start(self.end))?;
+                self.ready = true;
+            }
+            if let Err(e) = put(&self.dir, &mut self.file, block) {
+                self.ready = false;
+                return Err(e);
+            }
+            self.end += block.len() as u64;
+            self.written.store(self.end, Ordering::Relaxed);
+            self.held.pop_front();
+        }
+        Ok(())
+    }
+
+    /// A disk that was unplugged and is back takes nothing through the file as it was opened before.
+    /// While that one is still good, Windows does not open it a second time; then `e` is what is wrong.
+    fn again(&mut self, e: std::io::Error) -> std::io::Result<()> {
+        let Ok(file) = alone(OpenOptions::new().write(true)).open(self.dir.join(FRAMES)) else { return Err(e) };
+        // At most a part of the block that was refused may be there as well. With less, there would be a
+        // gap, and more is somebody else's.
+        let most = self.end + self.held.front().map_or(0, |b| b.len() as u64);
+        if !(self.end..=most).contains(&file.metadata()?.len()) {
+            return Err(std::io::Error::other(ANOTHER));
+        }
+        (self.file, self.ready) = (file, false);
+        self.write()
+    }
+
+    /// Writes what is held, and lets everybody know whether that worked.
+    fn go(&mut self) {
+        let done = self.write().or_else(|e| if reason(&e) == FULL { Err(e) } else { self.again(e) });
+        self.next = Instant::now() + AGAIN;
+        if done.is_err() || self.refused {
+            failed(&self.dir, FRAMES, done.as_ref().err().map(reason));
+        }
+        self.refused = done.is_err();
+    }
+}
+
+/// Writes frames on a thread of its own, so that tracking does not wait for the disk. What the disk
+/// refuses is kept and written later; `unwritten` tells of it meanwhile.
 pub struct Recorder {
     pub dir: PathBuf,
     orders: Option<SyncSender<Order>>,
     writer: Option<JoinHandle<()>>,
-    problem: Arc<Mutex<Option<String>>>,
     written: Arc<AtomicU64>,
 }
 
@@ -557,58 +708,40 @@ impl Recorder {
         Ok(Self::on(recording.dir.clone(), file, recording.end))
     }
 
-    fn on(dir: PathBuf, mut file: File, size: u64) -> Self {
+    fn on(dir: PathBuf, file: File, size: u64) -> Self {
         let (orders, inbox) = sync_channel(WAITING);
-        let problem = Arc::new(Mutex::new(None));
         let written = Arc::new(AtomicU64::new(size));
-        let (trouble, count, of) = (problem.clone(), written.clone(), dir.clone());
-        // Also for those who ask after the last frame, when no other one comes that would be refused.
-        let fails = move |e: std::io::Error| {
-            failed(&of, FRAMES, Some(e.to_string()));
-            *trouble.lock().unwrap() = Some(e.to_string());
-            true
-        };
-        let writer = std::thread::spawn(move || {
-            // Only when there is something new, a block that was cut short makes way for it.
-            let (mut ready, mut over) = (false, false);
-            for order in inbox {
-                match order {
-                    Order::Keep(frame, _waited) => {
-                        // After a failed write the file ends with half a block; stop there.
-                        if over {
-                            continue;
-                        }
-                        let block = block(&frame);
-                        if !ready {
-                            if let Err(e) = file.set_len(size).and_then(|()| file.seek(SeekFrom::End(0))) {
-                                over = fails(e);
-                                continue;
-                            }
-                            ready = true;
-                        }
-                        match file.write_all(&block) {
-                            Ok(()) => _ = count.fetch_add(block.len() as u64, Ordering::Relaxed),
-                            Err(e) => over = fails(e),
-                        }
+        let mut w = Writer { dir: dir.clone(), file, end: size, ready: false, held: VecDeque::new(), refused: false, next: Instant::now(), written: written.clone() };
+        let writer = std::thread::spawn(move || loop {
+            let order = if w.held.is_empty() { inbox.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { inbox.recv_timeout(w.next.saturating_duration_since(Instant::now())) };
+            match order {
+                // It counts as waiting until it is on the disk or known not to be.
+                Ok(Order::Keep(frame, _waited)) => {
+                    w.held.push_back(block(&frame));
+                    // Behind one that was refused it waits for the next try.
+                    if w.held.len() == 1 || Instant::now() >= w.next {
+                        w.go();
                     }
-                    Order::Settle(done) => _ = done.send(()),
                 }
+                Ok(Order::Settle(done)) => {
+                    w.go();
+                    done.send(()).ok();
+                }
+                Err(RecvTimeoutError::Timeout) => w.go(),
+                Err(RecvTimeoutError::Disconnected) => return w.go(),
             }
         });
-        Recorder { dir, orders: Some(orders), writer: Some(writer), problem, written }
+        Recorder { dir, orders: Some(orders), writer: Some(writer), written }
     }
 
-    /// Fails when an earlier frame could not be written.
+    /// Takes it in any case. Whether it came to the disk shows later.
     pub fn keep(&self, frame: Frame) -> Result<(), String> {
-        if let Some(e) = self.problem.lock().unwrap().as_ref() {
-            return Err(e.clone());
-        }
         let orders = self.orders.as_ref().expect("only taken when dropped");
         QUEUED.fetch_add(1, Ordering::SeqCst);
         orders.send(Order::Keep(Box::new(frame), Waited)).map_err(|_| "the writer stopped".into())
     }
 
-    /// Waits until everything is on disk.
+    /// Waits until everything is on disk, or was refused once more.
     pub fn settle(&self) {
         let (done, wait) = sync_channel(1);
         if self.orders.as_ref().is_some_and(|o| o.send(Order::Settle(done)).is_ok()) {
@@ -638,8 +771,15 @@ fn fresh(scans: &Path, name: &str, file: &str) -> Result<(PathBuf, File), String
         .ok_or("no free folder name")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(file);
-    let file = alone(OpenOptions::new().write(true).create_new(true)).open(&path).and_then(|mut f| f.write_all(MAGIC).map(|()| f)).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok((dir, file))
+    let wrong = |e| format!("{}: {e}", path.display());
+    let mut made = alone(OpenOptions::new().write(true).create_new(true)).open(&path).map_err(wrong)?;
+    if let Err(e) = made.write_all(MAGIC) {
+        drop(made);
+        // With nothing in it, it would look like a scan that is damaged.
+        discard(&dir);
+        return Err(wrong(e));
+    }
+    Ok((dir, made))
 }
 
 /// Only called like a scan once it is one, in case the program is ended meanwhile.
@@ -691,6 +831,7 @@ pub fn discard(dir: &Path) {
         _ = std::fs::remove_file(dir.join(file));
     }
     _ = std::fs::remove_dir(dir);
+    forget(dir);
 }
 
 /// No other program may write to the file at the same time, or the two would destroy it.
@@ -732,13 +873,14 @@ pub fn find(scans: &Path, name: &str) -> Option<PathBuf> {
 /// when it is whole. Returns the bytes copied.
 /// `go` is told the share that is done, and stops it by saying no.
 pub fn copy(from: &Path, to: &Path, go: &mut dyn FnMut(f64) -> bool) -> std::io::Result<u64> {
+    settled()?;
+    whole(from).map_err(std::io::Error::other)?;
     for file in [NOTES, make::FILE, history::FILE, inspect::FILE] {
         if from.join(file).exists() {
             std::fs::copy(from.join(file), to.join(file))?;
             OpenOptions::new().write(true).open(to.join(file))?.sync_all()?;
         }
     }
-    settled()?;
     let part = to.join("frames.bin.part");
     let (mut old, mut new) = (File::open(from.join(FRAMES))?, File::create(&part)?);
     let (all, mut bytes) = (old.metadata()?.len().max(1), 0);
@@ -795,7 +937,25 @@ mod tests {
             size,
             depth: (0..size.0 * size.1).map(|i| if i % 7 == 0 { 0 } else { 3000 + (i as u16 * 31) % 900 }).collect(),
             color: (id % 2 == 0).then(|| (0..300u32).map(|i| (i * i % 251) as u8).collect()),
+            stickers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn stickers_from_infrared_pictures_are_saved_with_their_frame() {
+        let scans = std::env::temp_dir().join(format!("einstar-lit-{}", std::process::id()));
+        let dot = Sticker { at: [1.25, -20.5, 300.125], facing: [0.0, 0.6, -0.8], radius: 3.0, code: None };
+        let recorder = Recorder::create(&scans).unwrap();
+        recorder.keep(Frame { stickers: vec![dot, Sticker { radius: 0.0, code: Some(4 * 311 + 2), ..dot }], ..frame(1, 0, None) }).unwrap();
+        recorder.keep(frame(3, 0, None)).unwrap();
+        let dir = recorder.dir.clone();
+        drop(recorder);
+        let recording = Recording::open(&dir).unwrap();
+        let back = recording.read(0).unwrap().stickers;
+        assert!(back.len() == 2 && back[0].at == dot.at && back[0].facing == dot.facing && back[0].radius == 3.0);
+        assert_eq!([back[0].code, back[1].code], [None, Some(4 * 311 + 2)]);
+        assert!(recording.read(1).unwrap().stickers.is_empty());
+        std::fs::remove_dir_all(&scans).unwrap();
     }
 
     #[test]
@@ -875,6 +1035,17 @@ mod tests {
     }
 
     #[test]
+    fn says_why_in_our_own_words() {
+        let why = |e: std::io::Error| reason(&e);
+        assert_eq!((why(ErrorKind::StorageFull.into()).as_str(), why(std::io::Error::other("as it is")).as_str()), (FULL, "as it is"));
+        #[cfg(windows)]
+        for (code, ours) in [(112, FULL), (32, "another program has it open ("), (5, "Windows does not allow it, maybe as another program uses it ("), (206, "its path is too long ("), (1167, "the disk is not there any more (")] {
+            let said = why(std::io::Error::from_raw_os_error(code));
+            assert!(said.starts_with(ours) && (code == 112 || said.ends_with(&format!("(os error {code}))"))), "{said}");
+        }
+    }
+
+    #[test]
     fn damage_costs_only_the_damaged_frame() {
         let scans = std::env::temp_dir().join(format!("einstar-damage-{}", std::process::id()));
         let recorder = Recorder::create(&scans).unwrap();
@@ -899,13 +1070,68 @@ mod tests {
         drop(Recorder::resume(&r).unwrap());
         assert!(std::fs::read(&path).unwrap() == data);
 
-        // A writer that cannot write is not only noticed with the next frame.
+        // What the disk refuses is known without another frame, and is written once there is room.
+        let (r, full) = (Recording::open(&dir).unwrap(), dir.join(NO_ROOM));
+        let recorder = Recorder::resume(&r).unwrap();
+        std::fs::write(&full, "").unwrap();
+        (20..23).for_each(|i| recorder.keep(frame(i, 1, place)).unwrap());
+        recorder.settle();
+        assert!(settled().is_ok() && unwritten(&dir).unwrap().starts_with("The disk is full, so scanning is paused") && whole(&dir).is_err());
+        // Half a block is there, which must not stay between the others.
+        assert!(path.metadata().unwrap().len() > recorder.bytes());
+        std::fs::remove_file(&full).unwrap();
+        recorder.settle();
+        assert!(whole(&dir).is_ok() && unwritten(&dir).is_none());
+        recorder.keep(frame(23, 1, place)).unwrap();
+        // The last try is made when it ends.
+        std::fs::write(&full, "").unwrap();
+        recorder.keep(frame(24, 1, place)).unwrap();
+        recorder.settle();
+        std::fs::remove_file(&full).unwrap();
+        let bytes = recorder.bytes();
+        drop(recorder);
+        let r = Recording::open(&dir).unwrap();
+        assert!(whole(&dir).is_ok() && r.len() == 25 && (20..25).all(|i| r.read(i).unwrap().id == i as u32) && path.metadata().unwrap().len() > bytes);
+        std::fs::write(&path, &data).unwrap();
+
+        // One that can never write leaves what is there as it is, and that is not forgotten.
         assert!(lacking(&dir).is_none());
+        let held = alone(OpenOptions::new().read(true)).open(&path).unwrap();
         let cannot = Recorder::on(dir.clone(), File::open(&path).unwrap(), 8);
         cannot.keep(frame(0, 0, None)).unwrap();
         cannot.settle();
         drop(cannot);
         assert!(lacking(&dir).is_some_and(|why| why.contains("last frames")) && std::fs::read(&path).unwrap() == data);
+        // One whose disk went away opens its file again once that is back.
+        forget(&dir);
+        let before = Recording::open(&dir).unwrap().len();
+        let back = Recorder::on(dir.clone(), File::open(&path).unwrap(), data.len() as u64);
+        back.keep(frame(99, 0, None)).unwrap();
+        back.settle();
+        assert!(whole(&dir).is_err() && std::fs::read(&path).unwrap() == data);
+        drop(held);
+        back.settle();
+        assert!(whole(&dir).is_ok() && Recording::open(&dir).unwrap().len() == before + 1);
+        drop(back);
+        // When somebody else wrote to it meanwhile, or something is missing, it is left as it is.
+        for other in [[&data[..], &[7; 9_000_000]].concat(), data[..data.len() - 1].to_vec()] {
+            std::fs::write(&path, &other).unwrap();
+            let back = Recorder::on(dir.clone(), File::open(&path).unwrap(), data.len() as u64);
+            back.keep(frame(99, 0, None)).unwrap();
+            drop(back);
+            assert!(unwritten(&dir).is_some_and(|m| m.contains(ANOTHER) && !m.contains("by itself")) && std::fs::read(&path).unwrap() == other);
+            forget(&dir);
+        }
+        std::fs::write(&path, &data).unwrap();
+        failed(&dir, FRAMES, Some(FULL.into()));
+        // A copy would look whole. What gets this name once the scan is gone is another one.
+        let other = scans.join("copy");
+        std::fs::create_dir(&other).unwrap();
+        assert!(copy(&dir, &other, &mut |_| true).unwrap_err().to_string().contains("last frames") && other.read_dir().unwrap().next().is_none());
+        forget(&scans.join("another"));
+        assert!(whole(&dir).is_err());
+        forget(&scans);
+        assert!(whole(&dir).is_ok() && copy(&dir, &other, &mut |_| true).is_ok());
         // Made of marks alone, each of which has to be looked at.
         std::fs::write(&path, [&MAGIC[..], &b"FRAM\0\0\0\0".repeat(20_000)].concat()).unwrap();
         assert!(Recording::open(&dir).is_err_and(|e| e.contains("too much")));

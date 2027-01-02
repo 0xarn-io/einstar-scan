@@ -777,7 +777,7 @@ mod tests {
             let mut color = picture_of(&at, &STICKERS);
             // The light comes from the scanner and is never the same twice.
             color.iter_mut().for_each(|v| *v = (f32::from(*v) * (1.0 - 0.03 * (i % 5) as f32)) as u8);
-            recorder.keep(Frame { id: i, run: 0, pose: Some(at), lens: LENS, camera: camera.clone(), size: depth::Live::SIZE, depth: photograph(&at, false, i), color: Some(color) }).unwrap();
+            recorder.keep(Frame { id: i, run: 0, pose: Some(at), lens: LENS, camera: camera.clone(), size: depth::Live::SIZE, depth: photograph(&at, false, i), color: Some(color), stickers: Vec::new() }).unwrap();
         }
         recorder.settle();
         let recording = Recording::open(&recorder.dir).unwrap();

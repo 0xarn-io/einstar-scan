@@ -16,6 +16,7 @@ use crate::depth::cores;
 use crate::finish::Finish;
 use crate::frames::{Notes, Recorder, Recording};
 use crate::gpu::Card;
+use crate::infrared::chosen;
 use crate::markers::Ticked;
 use crate::planes::cross;
 use crate::rays;
@@ -531,6 +532,7 @@ fn settle(scan: &Scan, recording: &Recording, poses: &mut [Option<Pose>], from: 
         let frame = recording.read(i)?;
         let surface = scan.surface(&frame.depth, frame.size, frame.lens, 1)?;
         let (stickers, flat) = Scan::stickers_and_tags(frame.color.as_deref(), &frame.camera, &surface, &scan.markers);
+        let stickers = [stickers, chosen(&frame.stickers, &scan.markers)].concat();
         Ok(View { flat: Some((flat, half_size(&frame.camera))), ..View::new(i, pose, &surface, stickers) })
     };
     let placed: Vec<usize> = (0..poses.len()).filter(|&i| poses[i].is_some()).collect();
@@ -617,6 +619,7 @@ pub fn together(halves: &mut [Half; 2], progress: Progress) -> Result<Option<Sea
         let frame = half.recording.read(k)?;
         let surface = Surface::new(&frame.depth, frame.size, frame.lens, half.range, 1);
         let stickers = Scan::stickers(frame.color.as_deref(), &frame.camera, &surface, &half.markers);
+        let stickers = [stickers, chosen(&frame.stickers, &half.markers)].concat();
         Ok(View { part, own: (half.own)(k, &surface).chunks(64).map(|c| c.iter().rev().fold(0, |all, own| all << 1 | u64::from(*own))).collect(), ..View::new(i, pose, &surface, stickers) })
     };
     let placed: Vec<usize> = (0..poses.len()).filter(|&i| poses[i].is_some()).collect();
@@ -698,6 +701,7 @@ fn build(scan: &mut Scan, recording: &Recording, mut poses: Vec<Option<Pose>>, n
             scan.aim(frame.lens, &frame.camera);
             scan.leave_out_moved(&mut surface, &poses[i].unwrap())?;
             scan.place(&surface, poses[i].unwrap(), frame.color.as_deref())?;
+            scan.learn(&poses[i].unwrap(), &frame.stickers);
         }
         scan.wait()?;
     }
@@ -756,7 +760,7 @@ fn find_lost(scan: &mut Scan, recording: &Recording, poses: &mut [Option<Pose>],
         let frame = recording.read(i)?;
         let surface = scan.surface(&frame.depth, frame.size, frame.lens, cores())?;
         scan.aim(frame.lens, &frame.camera);
-        if let Some(pose) = scan.find(&surface, frame.color.as_deref(), &near)? {
+        if let Some(pose) = scan.find(&surface, frame.color.as_deref(), &frame.stickers, &near)? {
             poses[i] = Some(pose);
             found += 1;
         }
@@ -873,7 +877,7 @@ mod tests {
             if i == 0 {
                 first = step.pose.after(&at.inverse());
             }
-            recorder.keep(Frame { id: i as u32, run: 0, pose: Some(first.after(at)), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth, color: None }).unwrap();
+            recorder.keep(Frame { id: i as u32, run: 0, pose: Some(first.after(at)), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth, color: None, stickers: Vec::new() }).unwrap();
         }
         let dir = recorder.dir.clone();
         drop(recorder);
@@ -905,7 +909,7 @@ mod tests {
             let recorder = Recorder::create(&scans).unwrap();
             for i in 0..4 {
                 let pose = Pose { t: [if i < 2 { 0.0 } else { far }, 0.0, 0.0], ..Pose::default() }.after(&place(0.0));
-                recorder.keep(Frame { id: i, run: 0, pose: Some(pose), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(&place(0.0), true, i), color: None }).unwrap();
+                recorder.keep(Frame { id: i, run: 0, pose: Some(pose), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(&place(0.0), true, i), color: None, stickers: Vec::new() }).unwrap();
             }
             let dir = recorder.dir.clone();
             drop(recorder);
@@ -938,7 +942,7 @@ mod tests {
         for i in 0..8 {
             let at = place(f64::from(i % 4) * 2.0);
             let pose = Pose { t: [if i < 4 { 0.0 } else { 3400.0 }, 0.0, 0.0], ..Pose::default() }.after(&at);
-            recorder.keep(Frame { id: i, run: 0, pose: Some(pose), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(&at, true, i), color: None }).unwrap();
+            recorder.keep(Frame { id: i, run: 0, pose: Some(pose), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(&at, true, i), color: None, stickers: Vec::new() }).unwrap();
         }
         let dir = recorder.dir.clone();
         drop(recorder);
@@ -958,7 +962,7 @@ mod tests {
         let camera = crate::calibration::Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
         for i in 0..24 {
             let at = place(f64::from(i) * 15.0);
-            recorder.keep(Frame { id: i, run: 0, pose: Some(at), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(&at, true, i), color: None }).unwrap();
+            recorder.keep(Frame { id: i, run: 0, pose: Some(at), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(&at, true, i), color: None, stickers: Vec::new() }).unwrap();
         }
         let dir = recorder.dir.clone();
         drop(recorder);
@@ -1008,7 +1012,7 @@ mod tests {
         for i in 0..n as usize {
             let pose = (!(40..46).contains(&i)).then(|| drifted(i));
             let depth = photograph(&truth[i], true, i as u32);
-            recorder.keep(Frame { id: i as u32, run: 0, pose, lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth, color: None }).unwrap();
+            recorder.keep(Frame { id: i as u32, run: 0, pose, lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth, color: None, stickers: Vec::new() }).unwrap();
         }
         let dir = recorder.dir.clone();
         drop(recorder);
@@ -1054,7 +1058,7 @@ mod tests {
             let share = i as f64 / 40.0;
             let drifted = Pose { r: rotation([0.006 * share, -0.005 * share, 0.01 * share]), t: [2.5 * share, -1.5 * share, 2.0 * share] }.after(at);
             let depth = with_someone_behind(at, i as u32);
-            recorder.keep(Frame { id: i as u32, run: 0, pose: Some(drifted), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth, color: None }).unwrap();
+            recorder.keep(Frame { id: i as u32, run: 0, pose: Some(drifted), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth, color: None, stickers: Vec::new() }).unwrap();
         }
         let dir = recorder.dir.clone();
         drop(recorder);
@@ -1098,7 +1102,7 @@ mod tests {
                 let share = i as f64 / 16.0;
                 let pose = Pose { r: Pose::default().r, t: [3.0 * share, 0.0, -3.0 * share] }.after(at);
                 let color = Some(crate::scan::tests::picture_of(at, &crate::scan::tests::STICKERS));
-                recorder.keep(Frame { id: i as u32, run: 0, pose: Some(pose), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(at, false, seed + i as u32), color }).unwrap();
+                recorder.keep(Frame { id: i as u32, run: 0, pose: Some(pose), lens: LENS, camera: camera.clone(), size: crate::depth::Live::SIZE, depth: photograph(at, false, seed + i as u32), color, stickers: Vec::new() }).unwrap();
             }
             let dir = recorder.dir.clone();
             drop(recorder);

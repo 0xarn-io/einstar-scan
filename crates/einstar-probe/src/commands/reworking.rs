@@ -9,11 +9,12 @@ use crate::rework::Reworked;
 
 /// The command behind a short way of the page and the window, without its "/edit/".
 pub fn id(short: &str) -> Option<&'static str> {
-    ["mesh.smooth", "mesh.fewer", "mesh.more", "mesh.flatten", "mesh.spikes", "mesh.even", "mesh.thicken", "mesh.hollow", "mesh.turn_over", "mesh.brush", "mesh.push", "mesh.sharpen", "mesh.scale"].into_iter().find(|id| id.strip_prefix("mesh.") == Some(short))
+    ["mesh.smooth", "mesh.fewer", "mesh.more", "mesh.flatten", "mesh.spikes", "mesh.even", "mesh.thicken", "mesh.hollow", "mesh.turn_over", "mesh.brush", "mesh.push", "mesh.sharpen", "mesh.scale", "mesh.keep", "mesh.repair_all"].into_iter().find(|id| id.strip_prefix("mesh.") == Some(short))
 }
 
 pub fn reworked() -> Value {
     let mut all = gives();
+    all["properties"]["note"] = typed("string", "What the person should know about it; the window says it too");
     all["properties"]["before"] = typed("integer", "Triangles there were in the part that was worked on");
     all["properties"]["after"] = typed("integer", "And how many there are in it now");
     all
@@ -105,6 +106,9 @@ pub fn spikes(env: &Env, p: &Value) -> Answer {
         let (r, count) = w.despiked(mm, go).map_err(said)?;
         let mut all = told(r);
         all["spikes"] = json!(count);
+        if count == 0 {
+            all["note"] = json!("Nothing there sticks out like a needle.");
+        }
         Ok(all)
     })
 }
@@ -141,16 +145,31 @@ pub fn thicken_takes() -> Value {
 
 pub fn thicken_gives() -> Value {
     let mut all = reworked();
-    all["properties"]["crossing"] = typed("integer", "Pairs of triangles that run through each other, in bends narrower than the wall. mesh.repair may mend them");
+    all["properties"]["crossing"] = typed("integer", "Pairs of triangles that run through each other all the same. They are marked in the window then, and mesh.repair may mend them");
+    all["properties"]["thinnest_mm"] = typed("number", "How thick the wall is where it is thinnest. In bends narrower than the wall it is as thick as there is room");
+    all["properties"]["thinner_percent"] = typed("number", "How much of the wall is thinner than asked for");
     all
 }
 
 pub fn thicken(env: &Env, p: &Value) -> Answer {
     let mm = p["mm"].as_f64().unwrap_or_default() * if p["outwards"] == true { -1.0 } else { 1.0 };
     long_work(env, "Thickening", move |w, go| {
-        let (r, crossing) = w.thickened(mm, go).map_err(said)?;
+        let (r, wall) = w.thickened(mm, go).map_err(said)?;
+        let round = |v: f64| (v * 100.0).round() / 100.0;
         let mut all = told(r);
-        all["crossing"] = json!(crossing);
+        (all["crossing"], all["thinnest_mm"], all["thinner_percent"]) = (json!(wall.crossing), json!(round(wall.thinnest)), json!(round(wall.thinner)));
+        let mut note = String::new();
+        if wall.thinnest < 0.95 * mm.abs() {
+            note = format!("In narrow bends there is no room for the whole wall: it is thinner on {} % of the surface, {:.1} mm at the thinnest.", if wall.thinner < 1.0 { "less than 1".into() } else { format!("{:.0}", wall.thinner) }, wall.thinnest);
+        }
+        if wall.crossing > 0 {
+            // So that nobody prints it without knowing.
+            w.watched = true;
+            note += " It still runs through itself where marks are. Repair those places before you print it.";
+        }
+        if !note.is_empty() {
+            all["note"] = json!(note.trim_start());
+        }
         Ok(all)
     })
 }
@@ -267,6 +286,112 @@ pub fn scale(env: &Env, p: &Value) -> Answer {
     })
 }
 
+pub fn repair_all_takes() -> Value {
+    object(
+        json!({
+            "loose_mm": named("Loose bits under", number(0.0, 1000.0, "Takes loose pieces away that are smaller across than this, never the largest; 5 unless given")),
+            "holes_mm": named("Holes up to", number(0.0, 1e5, "Closes holes up to this long around; 10 unless given. Larger ones may be where the scan ends")),
+        }),
+        &[],
+    )
+}
+
+pub fn repair_all_gives() -> Value {
+    let mut all = gives();
+    for (key, doc) in [
+        ("bad", "Bad spots that were mended: folded, thin, doubled and crossing triangles"),
+        ("holes", "Holes that were closed"),
+        ("loose", "Loose pieces that were taken away"),
+        ("bad_left", "Bad spots that stay. They and the next two are marked in the window"),
+        ("holes_left", "Holes there are still; mesh.problems lists them"),
+        ("loose_left", "Loose bits there are still"),
+    ] {
+        all["properties"][key] = typed("integer", doc);
+    }
+    all["properties"]["note"] = typed("string", "The same in words, as the window says it");
+    all
+}
+
+pub fn repair_all(env: &Env, p: &Value) -> Answer {
+    let (loose, holes) = (p["loose_mm"].as_f64().unwrap_or(5.0), p["holes_mm"].as_f64().unwrap_or(10.0));
+    long_work(env, "Repairing the mesh", move |w, go| {
+        let done = w.tidied_up(loose, holes, go).map_err(said)?;
+        w.watched |= done.bad_left + done.holes_left + done.loose_left > 0;
+        Ok(json!({
+            "bad": done.bad, "holes": done.holes, "loose": done.loose, "bad_left": done.bad_left, "holes_left": done.holes_left,
+            "loose_left": done.loose_left, "note": done.said(),
+        }))
+    })
+}
+
+pub fn pieces_takes() -> Value {
+    object(json!({ "most": json!({ "type": "integer", "minimum": 1, "maximum": 1000, "description": "List this many at most; 50 unless given" }) }), &[])
+}
+
+pub fn pieces_gives() -> Value {
+    let mut all = gives();
+    all["properties"]["pieces"] = typed("integer", "How many loose pieces the mesh has");
+    all["properties"]["list"] = typed("array", "The largest first: size_mm along x, y and z, area_mm2, triangles, and at, a place on it in mm for mesh.select by piece");
+    all
+}
+
+pub fn pieces(env: &Env, p: &Value) -> Answer {
+    let most = p["most"].as_u64().unwrap_or(50) as usize;
+    long_work(env, "", move |w, _| {
+        let all = w.loose_pieces();
+        let round = |v: f64| (v * 1000.0).round() / 1000.0;
+        let list: Vec<Value> = all.iter().take(most).map(|p| json!({ "size_mm": p.size.map(round), "area_mm2": round(p.area), "triangles": p.triangles, "at": p.at.map(round) })).collect();
+        Ok(json!({ "pieces": all.len(), "list": list }))
+    })
+}
+
+pub fn keep(env: &Env, _: &Value) -> Answer {
+    long_work(env, "", |w, _| w.keep().map(|()| Value::Null).map_err(said))
+}
+
+/// The kinds of files a part can be saved as. Points alone are none of them.
+const PARTS: [&str; 5] = ["3mf", "stl", "ply", "obj", "glb"];
+
+pub fn save_chosen_takes() -> Value {
+    object(
+        json!({
+            "format": choice(&PARTS, "As for model.export"),
+            "photos": typed("boolean", "GLB only: puts the scan's colour photos on it. Left out, it has them if the scan does"),
+            "path": typed("string", "Full path on a drive of this computer, ending in the format; the folder must exist"),
+            "overwrite": typed("boolean", "Replace the file if there is one"),
+        }),
+        &["format"],
+    )
+}
+
+pub fn save_chosen_gives() -> Value {
+    at_least(json!({ "file": typed("string", "Where it is"), "bytes": typed("integer", "Its size"), "triangles": typed("integer", "In it") }))
+}
+
+pub fn save_chosen(env: &Env, p: &Value) -> Answer {
+    let format = p["format"].as_str().unwrap_or_default();
+    let photos = p["photos"].as_bool().or((format != "glb").then_some(false));
+    if photos == Some(true) && format != "glb" {
+        return no(Kind::Bad, "Only GLB can take the photos of a part", "format as glb");
+    }
+    let given = asked_file(p, format)?;
+    let mut part = None;
+    long_work(env, "", |w, _| {
+        part = Some((w.chosen_mesh(), w.model().clone()));
+        Ok(Value::Null)
+    })?;
+    let Some((mesh, model)) = part.filter(|p| !p.0.triangles.is_empty()) else {
+        return no(Kind::Conflict, "Nothing of the mesh is chosen", "mesh.select, for a loose piece by piece");
+    };
+    let name = name_of(&env.shared.lock().joining).map_or("scan".to_string(), |n| n.replace('/', " - ")) + " part";
+    let (files, mut told) = export::filed_part(env.shared, env.scans, &model, &mesh, format, photos, &name, env.off).or_else(|e| no(Kind::Conflict, e, ""))?;
+    let written = store(env, given, &name, &files, p["overwrite"] == true)?;
+    for (key, value) in [("file", json!(written[0])), ("bytes", json!(files[0].1.len())), ("triangles", json!(mesh.triangles.len()))] {
+        told[key] = value;
+    }
+    Ok(told)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +409,32 @@ mod tests {
         for wrong in [json!({}), json!({ "percent": 90, "to_mm": 9 }), json!({ "percent": 90, "along": "x" })] {
             assert_eq!(rig.run("mesh.scale", wrong, false).unwrap_err().kind, Kind::Bad);
         }
+    }
+
+    #[test]
+    fn a_piece_is_saved_by_itself_and_kept() {
+        let rig = Rig::new("pieces");
+        with_mesh(&rig);
+        let run = |id: &str, p: Value| rig.run(id, p, false);
+        // A strip across the middle goes, so there are two.
+        run("mesh.select", json!({ "by": "box", "low_mm": [-1, -1000, -1000], "high_mm": [2, 1000, 1000] })).unwrap();
+        run("mesh.delete", json!({})).unwrap();
+        let v = run("mesh.pieces", json!({})).unwrap();
+        assert!(v["pieces"] == 2 && v["list"].as_array().unwrap().len() == 2, "{v}");
+        assert!(run("mesh.save_chosen", json!({ "format": "stl" })).is_err() && run("mesh.keep", json!({})).is_err());
+        let small = v["list"][1].clone();
+        assert_eq!(run("mesh.select", json!({ "by": "piece", "points": [small["at"]] })).unwrap()["chosen"], small["triangles"]);
+        for format in PARTS {
+            let v = run("mesh.save_chosen", json!({ "format": format })).unwrap();
+            let size = std::fs::metadata(v["file"].as_str().unwrap()).unwrap().len();
+            assert!(v["triangles"] == small["triangles"] && v["bytes"] == size, "{v}");
+            if format == "stl" {
+                assert_eq!(size, 84 + 50 * small["triangles"].as_u64().unwrap());
+            }
+        }
+        let v = run("mesh.keep", json!({})).unwrap();
+        assert!(v["triangles"] == small["triangles"] && v["undo"] == "Keep only this", "{v}");
+        assert_eq!(run("mesh.pieces", json!({})).unwrap()["pieces"], 1);
     }
 
     #[test]

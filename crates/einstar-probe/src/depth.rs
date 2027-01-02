@@ -1003,6 +1003,11 @@ impl Live {
         Camera { r: matmul(&r, &transpose(&self.matcher.rect.left)), t, ..self.calib.color.clone() }
     }
 
+    /// The left infrared camera, placed in the same way.
+    pub fn left_camera(&self) -> Camera {
+        Camera { r: transpose(&self.matcher.rect.left), t: [0.0; 3], ..self.calib.ir_left.clone() }
+    }
+
     /// Uses another calibration from now on.
     pub fn change(&mut self, calib: Calibration) -> Result<(), String> {
         self.matcher = Matcher::new(&calib, [0.0; 3], LIVE_MIN_DEPTH, LIVE_MAX_DEPTH)?;

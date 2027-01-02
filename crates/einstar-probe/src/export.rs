@@ -203,6 +203,8 @@ pub struct Sound {
     pub triangles: Vec<[u32; 3]>,
     /// Edges that only one triangle has: the surface is not closed there.
     pub open: usize,
+    /// Which of the points before each one is, or between which two it lies.
+    pub from: Vec<[u32; 2]>,
 }
 
 /// Without triangles that are flat, and without those that lie back to back on another one,
@@ -295,13 +297,14 @@ pub fn apart(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> Sound {
         }
     }
     let mut number = vec![u32::MAX; same.len()];
-    let mut made = Vec::new();
+    let (mut made, mut from) = (Vec::new(), Vec::new());
     let mut out = triangles.clone();
     for c in 0..same.len() as u32 {
         let r = root(&mut same, c) as usize;
         if number[r] == u32::MAX {
             number[r] = made.len() as u32;
             made.push(points[corner(c) as usize]);
+            from.push([corner(c); 2]);
         }
         out[c as usize / 3][c as usize % 3] = number[r];
     }
@@ -315,6 +318,7 @@ pub fn apart(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> Sound {
             // In two halves it is open in both.
             open += usize::from(a == b);
             let (p, q) = ends(a);
+            from.push([from[p as usize][0], from[q as usize][0]]);
             let (p, q) = (made[p as usize], made[q as usize]);
             middle.extend([(a, made.len() as u32), (b, made.len() as u32)]);
             made.push(std::array::from_fn(|k| (p[k] + q[k]) / 2.0));
@@ -331,21 +335,22 @@ pub fn apart(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> Sound {
         out[t as usize] = fan[0];
         out.extend(&fan[1..]);
     }
-    Sound { points: made, triangles: out, open }
+    Sound { points: made, triangles: out, open, from }
 }
 
-/// 3MF for slicers: only the shape, in mm.
+/// 3MF for slicers: the shape in mm, and a colour for each point where there are any. Programs
+/// that know no colours leave those out.
 pub fn threemf(plain: &Plain, level: &Pose) -> Result<(Vec<u8>, usize), String> {
-    written(&plain.points, &plain.triangles, level, true)
+    written(&plain.points, plain.colored().then_some(&plain.colors[..]), &plain.triangles, level, true)
 }
 
 /// 3MF for CAD programs: not moved onto a printer's plate, so that it lies where the model does.
 pub fn threemf_as_it_lies(points: &[Vec3], triangles: &[[u32; 3]], level: &Pose) -> Result<Vec<u8>, String> {
     let points: Vec<[f32; 3]> = points.iter().map(|p| p.map(|v| v as f32)).collect();
-    written(&points, triangles, level, false).map(|f| f.0)
+    written(&points, None, triangles, level, false).map(|f| f.0)
 }
 
-fn written(points: &[[f32; 3]], triangles: &[[u32; 3]], level: &Pose, plate: bool) -> Result<(Vec<u8>, usize), String> {
+fn written(points: &[[f32; 3]], colors: Option<&[[u8; 3]]>, triangles: &[[u32; 3]], level: &Pose, plate: bool) -> Result<(Vec<u8>, usize), String> {
     let sound = apart(points, triangles);
     if sound.triangles.is_empty() {
         return Err("This mesh encloses nothing that could be printed".into());
@@ -356,10 +361,29 @@ fn written(points: &[[f32; 3]], triangles: &[[u32; 3]], level: &Pose, plate: boo
     let [x, y, z] = low.map(|v| if plate && v.is_finite() && v < f64::MAX { -v } else { 0.0 });
     let mut model = Vec::with_capacity(points.len() * 50 + sound.triangles.len() * 45);
     let line = "writing to memory";
+    // Each colour once. In steps of 4, which nobody sees, or there would be a colour for every point.
+    let mut number = vec![0u32; points.len()];
+    let mut group = String::new();
+    if let Some(colors) = colors {
+        let mut known: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+        group = "<m:colorgroup id=\"2\">\n".into();
+        for (number, [a, b]) in number.iter_mut().zip(&sound.from) {
+            let (a, b) = (colors[*a as usize], colors[*b as usize]);
+            let mixed: [u8; 3] = std::array::from_fn(|k| (((u32::from(a[k]) + u32::from(b[k])) / 2 + 2).min(255) / 4 * 4) as u8);
+            // Black is where the colour is not known.
+            let color = if a == [0; 3] || b == [0; 3] { [172; 3] } else { mixed };
+            let next = known.len() as u32;
+            *number = *known.entry(color).or_insert_with(|| {
+                group += &format!("<m:color color=\"#{:02X}{:02X}{:02X}\"/>\n", color[0], color[1], color[2]);
+                next
+            });
+        }
+        group += "</m:colorgroup>\n";
+    }
     write!(
         model,
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n\
-         <metadata name=\"Application\">Einstar Scan</metadata>\n<resources><object id=\"1\" type=\"model\" name=\"scan\"><mesh>\n<vertices>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\">\n\
+         <metadata name=\"Application\">Einstar Scan</metadata>\n<resources>{group}<object id=\"1\" type=\"model\" name=\"scan\"><mesh>\n<vertices>\n"
     )
     .expect(line);
     for [x, y, z] in &points {
@@ -367,7 +391,12 @@ fn written(points: &[[f32; 3]], triangles: &[[u32; 3]], level: &Pose, plate: boo
     }
     model.extend(b"</vertices>\n<triangles>\n");
     for [a, b, c] in &sound.triangles {
-        writeln!(model, "<triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"/>").expect(line);
+        if group.is_empty() {
+            writeln!(model, "<triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"/>").expect(line);
+        } else {
+            let [i, j, k] = [a, b, c].map(|p| number[*p as usize]);
+            writeln!(model, "<triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\" pid=\"2\" p1=\"{i}\" p2=\"{j}\" p3=\"{k}\"/>").expect(line);
+        }
     }
     write!(model, "</triangles>\n</mesh></object></resources>\n<build><item objectid=\"1\" transform=\"1 0 0 0 1 0 0 0 1 {x:.4} {y:.4} {z:.4}\"/></build>\n</model>\n").expect(line);
     const TYPES: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>\n";
@@ -424,10 +453,15 @@ pub fn zip(files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
 /// left open, a GLB has them if it can. `name` is the file's, without its ending. `off` says when
 /// it is not wanted any more.
 pub fn filed(shared: &Shared, scans: &Path, m: &Model, kind: &str, photos: Option<bool>, name: &str, off: &(dyn Fn() -> bool + Sync)) -> Result<(Files, Value), String> {
+    filed_part(shared, scans, m, m.mesh(), kind, photos, name, off)
+}
+
+/// The same for `mesh`, which is a part of this model.
+#[allow(clippy::too_many_arguments)]
+pub fn filed_part(shared: &Shared, scans: &Path, m: &Model, mesh: &Mesh, kind: &str, photos: Option<bool>, name: &str, off: &(dyn Fn() -> bool + Sync)) -> Result<(Files, Value), String> {
     if photos == Some(true) && !matches!(kind, "glb" | "obj") {
         return Err("Only GLB and OBJ can take the photos".into());
     }
-    let mesh = m.mesh();
     if mesh.corners.is_empty() {
         return Err("There is nothing left of the model to save".into());
     }
@@ -531,7 +565,14 @@ fn pictured<'a>(shared: &'a Shared, scans: &Path, m: &Model, plain: &Plain, off:
     }
     let baking = Baking::start(shared, off)?;
     let (recording, poses) = taken(shared, &dir, m)?;
-    match parts::far_aside(|| bake::bake(&plain.shape(), &recording, &poses, &mut |what, share| baking.goes_on(what, share))) {
+    // The photos show the thing as large as it was.
+    let scaled = { let s = shared.lock(); let j = &s.joining; j.made.as_ref().filter(|made| made.model.version == m.version).and_then(|_| j.editing.scaled()) };
+    let as_seen = scaled.map(|s| {
+        let points: Vec<Vec3> = plain.points.iter().map(|p| p.map(f64::from)).collect();
+        s.undone(&points).iter().map(|p| p.map(|v| v as f32)).collect::<Vec<_>>()
+    });
+    let shape = Shape { points: as_seen.as_deref().unwrap_or(&plain.points), ..plain.shape() };
+    match parts::far_aside(|| bake::bake(&shape, &recording, &poses, &mut |what, share| baking.goes_on(what, share))) {
         Err(e) if e == STOPPED => Err(NOT_SAVED.into()),
         done => Ok(done.map(|b| (b, baking))),
     }
@@ -824,6 +865,10 @@ mod tests {
         std::io::Read::read_to_string(&mut flate2::read::DeflateDecoder::new(&file[first + 16..first + 16 + size]), &mut text).unwrap();
         assert!(text.contains("unit=\"millimeter\"") && text.contains("transform=\"1 0 0 0 1 0 0 0 1 30.0000 -5.0000 -8.0000\""), "{text}");
         assert_eq!((text.matches("<vertex ").count(), text.matches("<triangle ").count()), (4, 2));
+        // Red, green, blue and nearly black, each at its point.
+        let colors: Vec<&str> = text.split("color=\"#").skip(1).map(|c| &c[..6]).collect();
+        assert_eq!(colors, ["FC0000", "00FC00", "0000FC", "080808"]);
+        assert!(text.contains("v1=\"0\" v2=\"1\" v3=\"2\" pid=\"2\" p1=\"0\" p2=\"1\" p3=\"2\"") && text.find("</m:colorgroup>") < text.find("<object "), "{text}");
     }
 
     #[test]

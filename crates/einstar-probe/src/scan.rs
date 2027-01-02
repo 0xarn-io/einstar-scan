@@ -13,6 +13,7 @@ use crate::cover::Cover;
 use crate::depth::{self, rotation, Live};
 use crate::frames::{Notes, Recording};
 use crate::gpu::Card;
+use crate::infrared::chosen;
 use crate::landmarks::Landmarks;
 use crate::mesh::Mesh;
 use crate::rays;
@@ -137,6 +138,11 @@ pub struct Scan {
     pub board: Board,
     /// The stickers the last picture showed, from the scanner's view.
     pub seen: Vec<Sticker>,
+    /// For the next frame, in case it has no colour picture: another one to look for stickers in,
+    /// of the same size, and what took it, at its full size.
+    pub instead: Option<(Vec<u8>, Camera)>,
+    /// What took the picture that the last stickers were looked for in, when not the colour camera.
+    eye: Option<Camera>,
     /// The first frame showed something flat to stand on, now at height 0.
     pub table: bool,
     /// How often and how well each place was seen.
@@ -173,6 +179,8 @@ impl Scan {
             places: Vec::new(),
             board: Board::default(),
             seen: Vec::new(),
+            instead: None,
+            eye: None,
             table: false,
             cover: Cover::default(),
             run: 0,
@@ -320,8 +328,11 @@ impl Scan {
             || color.map(picture).transpose().map(|c| c.map(|rgb| Arc::new(Texture::new(rgb, PICTURE, &self.camera)))),
         );
         let (mut surface, texture) = (surface?, texture?);
-        let (seen, flat) = color.map_or_else(Default::default, |rgb| stickers::find_all(rgb, PICTURE, &self.camera, &surface, &self.markers));
-        let all = [seen.clone(), rays::stickers(&self.board.known(), &flat, &self.camera)].concat();
+        let instead = self.instead.take().filter(|_| color.is_none());
+        self.eye = instead.as_ref().map(|i| half_size(&i.1));
+        let shows = color.or(instead.as_ref().map(|i| &i.0[..]));
+        let (seen, flat) = shows.map_or_else(Default::default, |rgb| stickers::find_all(rgb, PICTURE, self.eye(), &surface, &self.markers));
+        let all = [seen.clone(), rays::stickers(&self.board.known(), &flat, self.eye())].concat();
         self.seen = seen;
         let (Some(middle), Some(probe)) = (surface.middle(), Probe::new(&surface, texture.as_deref(), all)) else {
             // The last frame that showed something may still help when this passes soon.
@@ -368,6 +379,18 @@ impl Scan {
         Ok(step)
     }
 
+    /// What the stickers were looked for with.
+    fn eye(&self) -> &Camera {
+        self.eye.as_ref().unwrap_or(&self.camera)
+    }
+
+    /// Learns the stickers that were saved with a frame taken from a known place.
+    pub fn learn(&mut self, pose: &Pose, saved: &[Sticker]) {
+        if !saved.is_empty() {
+            self.board.learn(pose, &chosen(saved, &self.markers));
+        }
+    }
+
     /// What a depth image shows within the range in use.
     pub fn surface(&self, depth: &[u16], size: (usize, usize), lens: [f64; 3], threads: usize) -> Result<Surface, String> {
         if size != self.size || depth.len() != size.0 * size.1 {
@@ -406,11 +429,12 @@ impl Scan {
     }
 
     /// Finds the place of a depth image taken near one of `near`, or anywhere among known
-    /// stickers, if there is no doubt about it.
-    pub fn find(&self, surface: &Surface, color: Option<&[u8]>, near: &[Pose]) -> Result<Option<Pose>, String> {
+    /// stickers, if there is no doubt about it. `saved` are the stickers that were saved with it.
+    pub fn find(&self, surface: &Surface, color: Option<&[u8]>, saved: &[Sticker], near: &[Pose]) -> Result<Option<Pose>, String> {
         let texture = color.map(picture).transpose()?.map(|rgb| Texture::new(rgb, PICTURE, &self.camera));
         let (mut seen, flat) = color.map_or_else(Default::default, |rgb| stickers::find_all(rgb, PICTURE, &self.camera, surface, &self.markers));
         seen.extend(rays::stickers(&self.board.known(), &flat, &self.camera));
+        seen.extend(chosen(saved, &self.markers));
         let Some(probe) = Probe::new(surface, texture.as_ref(), seen) else { return Ok(None) };
         if let Some(fit) = self.recognise(&probe)?.filter(|f| f.recognised) && !self.moved_tag(&probe, None, &fit)? {
             return Ok(Some(fit.pose));
@@ -475,7 +499,7 @@ impl Scan {
             return Ok(fits);
         }
         let all = fits.len();
-        fits.retain(|f| !self.board.contradicts(&f.pose, &probe.stickers, probe.surface, &self.camera, PICTURE));
+        fits.retain(|f| !self.board.contradicts(&f.pose, &probe.stickers, probe.surface, self.eye(), PICTURE));
         let most = fits.iter().map(|f| f.agree).fold(0.0, f64::max);
         if fits.len() < all || most < 0.95 {
             let mut plain = self.try_with(probe, &[], before, guesses)?;
@@ -710,7 +734,7 @@ impl Scan {
                 // from a frame that was placed is enough then.
                 let beyond = best.is_none_or(|b| b.covered * 2 < b.samples || b.agree > 0.5);
                 let clear = moved.agree > 0.75 && moved.hold > if moved.whole.is_some_and(|a| a > 0.75) { 0.004 } else { 0.02 } && moved.matched * 2 > moved.samples && moved.whole.is_none_or(|a| a > 0.6);
-                let refused = chosen.is_some_and(|f| slips(&f)) || self.board.contradicts(&led, &probe.stickers, probe.surface, &self.camera, PICTURE);
+                let refused = chosen.is_some_and(|f| slips(&f)) || self.board.contradicts(&led, &probe.stickers, probe.surface, self.eye(), PICTURE);
                 if beyond && clear && (trusted || moved.whole.is_none()) && self.lost == 0 && unsure == 0 && !refused {
                     return Ok(Step { pose: led, problem: None, fit: Some(moved) });
                 }
@@ -1369,6 +1393,38 @@ pub mod tests {
         assert!(step.problem.is_none(), "{step:?}");
     }
 
+    /// Without a colour picture the infrared one shows the stickers, and they hold a scan on a
+    /// bare table and lead back to it.
+    #[test]
+    fn stickers_in_an_infrared_picture_hold_a_bare_table() {
+        let Some(mut scan) = start() else { return };
+        let camera = Camera { fx: 1000.0, fy: 1000.0, cx: 640.0, cy: 512.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] };
+        // The colour camera looks elsewhere.
+        scan.aim(LENS, &Camera { t: [300.0, 0.0, 0.0], ..camera.clone() });
+        let spots = [[-60.0, 0.0], [-25.0, 31.0], [0.0, -28.0], [33.0, 9.0], [62.0, -17.0], [20.0, 45.0], [-38.0, -41.0]];
+        let mut from = Pose::default();
+        let mut add = |scan: &mut Scan, i: u32, degrees: f64, seen: bool| {
+            let at = place(degrees);
+            scan.instead = seen.then(|| (picture_of(&at, &spots), camera.clone()));
+            let step = scan.add(i, &photograph(&at, false, i), None).unwrap();
+            if i == 0 {
+                from = step.pose.after(&at.inverse());
+            }
+            (step.problem, from.after(&at).distance(&step.pose).0)
+        };
+        for i in 0..25 {
+            let (problem, off) = add(&mut scan, i, f64::from(i) * 2.0, true);
+            assert!(problem.is_none() && off < 1.0, "{i}: {off:.2} mm off, {problem:?}");
+        }
+        assert!(scan.board.count() >= 6, "{}", scan.board.count());
+        // Nothing but a bare table for a while, then another place with the stickers.
+        for i in 25..60 {
+            assert!(add(&mut scan, i, 48.0, false).0.is_some() || i < 27);
+        }
+        let back = (60..70).map(|i| add(&mut scan, i, f64::from(i - 50), true)).find(|s| s.0.is_none());
+        assert!(back.is_some_and(|s| s.1 < 1.0), "{back:?}");
+    }
+
     #[test]
     fn refining_does_not_accept_one_key_off() {
         for border in [40.0, 60.0, 80.0] {
@@ -1379,7 +1435,7 @@ pub mod tests {
             let (truth, mut wrong) = (scan.pose, scan.pose);
             wrong.t[0] += 19.0;
             let surface = scan.surface(&photograph(&a, false, 5), scan.size, LENS, 8).unwrap();
-            let off = scan.find(&surface, Some(&rgb), &[wrong]).unwrap().map(|p| p.distance(&truth).0);
+            let off = scan.find(&surface, Some(&rgb), &[], &[wrong]).unwrap().map(|p| p.distance(&truth).0);
             println!("FIND {border} {off:?}");
             assert!(off.is_none_or(|off| off < 1.0), "{off:?} mm off");
         }

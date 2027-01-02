@@ -90,24 +90,14 @@ fn side(a: [i64; 3], b: [i64; 3], c: [i64; 3], d: [i64; 3]) -> i128 {
 /// Whether two triangles run through each other. Where they only touch, or share a corner, they
 /// do not.
 pub fn crossing(w: &Work, one: u32, two: u32) -> bool {
-    let (s, t) = (w.triangles[one as usize], w.triangles[two as usize]);
-    let at = |c: u32| steps(&w.corners[c as usize]).map(i64::from);
-    let through = |s: [u32; 3], t: [u32; 3]| {
-        let p = t.map(at);
-        sides(s).into_iter().any(|(a, b)| {
-            if t.contains(&a) || t.contains(&b) {
-                return false;
-            }
-            let (q, r) = (at(a), at(b));
-            if side(p[0], p[1], p[2], q) * side(p[0], p[1], p[2], r) >= 0 {
-                return false;
-            }
-            // Right through an edge or a corner counts as well.
-            let round = [0, 1, 2].map(|k| side(q, r, p[k], p[(k + 1) % 3]));
-            round.iter().all(|v| *v >= 0) || round.iter().all(|v| *v <= 0)
-        })
-    };
-    through(s, t) || through(t, s)
+    w.faces().crossing(one, two)
+}
+
+/// Triangles between corners, of the mesh or of something that is to become a part of it.
+#[derive(Clone, Copy)]
+pub struct Faces<'a> {
+    pub corners: &'a [Corner],
+    pub triangles: &'a [[u32; 3]],
 }
 
 impl Work {
@@ -159,7 +149,7 @@ impl Work {
     }
 
     /// The surface of each piece, and the pieces that are small.
-    fn loose_bits(&self, pieces: &[u32]) -> (HashMap<u32, f64>, Vec<Problem>) {
+    pub fn loose_bits(&self, pieces: &[u32]) -> (HashMap<u32, f64>, Vec<Problem>) {
         let areas: Vec<(u32, f64)> = self.slots().map(|n| (pieces[self.triangles[n as usize][0] as usize], length(self.face(n)) / 2.0)).collect();
         let mut sizes: HashMap<u32, f64> = HashMap::new();
         for same in areas.chunk_by(|a, b| a.0 == b.0) {
@@ -244,61 +234,21 @@ impl Work {
         (open, found.into_iter().filter_map(|f| f.1).collect())
     }
 
-    /// The box around a triangle, in steps.
-    pub fn span(&self, slot: u32) -> Span {
-        let p = self.triangles[slot as usize].map(|c| steps(&self.corners[c as usize]));
-        [std::array::from_fn(|k| p[0][k].min(p[1][k]).min(p[2][k])), std::array::from_fn(|k| p[0][k].max(p[1][k]).max(p[2][k]))]
+    fn faces(&self) -> Faces<'_> {
+        Faces { corners: &self.corners, triangles: &self.triangles }
     }
 
-    /// Pairs of these triangles that run through each other, those with at least one that is
-    /// asked for.
+    pub fn span(&self, slot: u32) -> Span {
+        self.faces().span(slot)
+    }
+
+    /// See `Faces::crossed`.
     pub fn crossed(&self, slots: &[u32], asked: impl Fn(u32) -> bool + Sync) -> Vec<(u32, u32)> {
-        // Each goes by boxes that are about as large as it is, so none is in many.
-        let level = |[low, high]: &Span| {
-            let wide = (0..3).map(|k| high[k] - low[k]).max().unwrap_or(0);
-            (0..).find(|l| wide <= (2 * BOX) << l).unwrap_or(0)
-        };
-        let cells = |l: u32, span: Span| {
-            let [low, high] = span.map(|p| p.map(|v| u64::from(v / (BOX << l))));
-            (low[2]..=high[2]).flat_map(move |z| (low[1]..=high[1]).flat_map(move |y| (low[0]..=high[0]).map(move |x| u64::from(l) << 56 | z << 36 | y << 18 | x)))
-        };
-        // Its number twice, plus one for those that are smaller than the box.
-        let mut boxes: Vec<(u64, u64)> = slots.par_iter().flat_map_iter(|&n| { let s = self.span(n); cells(level(&s), s).map(move |c| (c, u64::from(n) * 2)) }).collect();
-        let wide: HashSet<u64> = boxes.par_iter().map(|b| b.0).filter(|c| c >> 56 > 0).collect();
-        if !wide.is_empty() {
-            let mut levels: Vec<u32> = wide.iter().map(|c| (c >> 56) as u32).collect();
-            levels.sort_unstable();
-            levels.dedup();
-            let (levels, wide) = (&levels, &wide);
-            let small: Vec<(u64, u64)> = slots.par_iter().flat_map_iter(|&n| {
-                let s = self.span(n);
-                let own = level(&s);
-                levels.iter().filter(move |l| **l > own).flat_map(move |l| cells(*l, s)).filter(|c| wide.contains(c)).map(move |c| (c, u64::from(n) * 2 + 1))
-            }).collect();
-            boxes.extend(small);
-        }
-        boxes.par_sort_unstable();
-        let some: Vec<&[(u64, u64)]> = boxes.chunk_by(|a, b| a.0 == b.0).filter(|c| c.len() > 1).collect();
-        let pairs = |same: &&[(u64, u64)]| {
-            // Those as large as the box first. Two smaller ones meet in a smaller box.
-            let mut its: Vec<(bool, u32, Span)> = same.iter().map(|s| (s.1 & 1 == 1, (s.1 / 2) as u32, self.span((s.1 / 2) as u32))).collect();
-            its.sort_by_key(|i| i.0);
-            let own = its.iter().take_while(|i| !i.0).count();
-            let of = |i: usize| {
-                let (_, n, a) = its[i];
-                let hit = |(_, m, b): &&(bool, u32, Span)| (0..3).all(|k| a[0][k] <= b[1][k] && b[0][k] <= a[1][k]) && (asked(n) || asked(*m)) && crossing(self, n, *m);
-                its[i + 1..].iter().filter(hit).map(|(_, m, _)| (n.min(*m), n.max(*m))).collect::<Vec<_>>()
-            };
-            if its.len() > 1000 { (0..own).into_par_iter().flat_map_iter(of).collect() } else { (0..own).flat_map(of).collect::<Vec<_>>() }
-        };
-        let mut pairs: Vec<(u32, u32)> = some.par_iter().with_min_len(64).flat_map_iter(pairs).collect();
-        pairs.par_sort_unstable();
-        pairs.dedup();
-        pairs
+        self.faces().crossed(slots, asked)
     }
 
     /// Puts bad triangles that touch or run through each other together.
-    fn spots(&self, mut bad: Vec<(u32, &'static str)>, crossed: &[(u32, u32)]) -> Vec<Problem> {
+    pub fn spots(&self, mut bad: Vec<(u32, &'static str)>, crossed: &[(u32, u32)]) -> Vec<Problem> {
         bad.sort_by_key(|b| b.0);
         bad.dedup_by_key(|b| b.0);
         let at: HashMap<u32, u32> = (0..).zip(&bad).map(|(i, b)| (b.0, i)).collect();
@@ -343,6 +293,82 @@ impl Work {
         let largest = all.iter().max_by_key(|a| (a.1.0, std::cmp::Reverse(*a.0))).map(|a| *a.0);
         all.retain(|piece, (count, [low, high])| Some(*piece) != largest && (*count < triangles || length(minus(*high, *low)) < mm));
         (self.slots().filter(|&n| all.contains_key(&pieces[self.triangles[n as usize][0] as usize])).collect(), all.len())
+    }
+}
+
+impl Faces<'_> {
+    fn crossing(&self, one: u32, two: u32) -> bool {
+        let (s, t) = (self.triangles[one as usize], self.triangles[two as usize]);
+        let at = |c: u32| steps(&self.corners[c as usize]).map(i64::from);
+        let through = |s: [u32; 3], t: [u32; 3]| {
+            let p = t.map(at);
+            sides(s).into_iter().any(|(a, b)| {
+                if t.contains(&a) || t.contains(&b) {
+                    return false;
+                }
+                let (q, r) = (at(a), at(b));
+                if side(p[0], p[1], p[2], q) * side(p[0], p[1], p[2], r) >= 0 {
+                    return false;
+                }
+                // Right through an edge or a corner counts as well.
+                let round = [0, 1, 2].map(|k| side(q, r, p[k], p[(k + 1) % 3]));
+                round.iter().all(|v| *v >= 0) || round.iter().all(|v| *v <= 0)
+            })
+        };
+        through(s, t) || through(t, s)
+    }
+
+    /// The box around a triangle, in steps.
+    pub fn span(&self, slot: u32) -> Span {
+        let p = self.triangles[slot as usize].map(|c| steps(&self.corners[c as usize]));
+        [std::array::from_fn(|k| p[0][k].min(p[1][k]).min(p[2][k])), std::array::from_fn(|k| p[0][k].max(p[1][k]).max(p[2][k]))]
+    }
+
+    /// Pairs of these triangles that run through each other, those with at least one that is
+    /// asked for.
+    pub fn crossed(&self, slots: &[u32], asked: impl Fn(u32) -> bool + Sync) -> Vec<(u32, u32)> {
+        // Each goes by boxes that are about as large as it is, so none is in many.
+        let level = |[low, high]: &Span| {
+            let wide = (0..3).map(|k| high[k] - low[k]).max().unwrap_or(0);
+            (0..).find(|l| wide <= (2 * BOX) << l).unwrap_or(0)
+        };
+        let cells = |l: u32, span: Span| {
+            let [low, high] = span.map(|p| p.map(|v| u64::from(v / (BOX << l))));
+            (low[2]..=high[2]).flat_map(move |z| (low[1]..=high[1]).flat_map(move |y| (low[0]..=high[0]).map(move |x| u64::from(l) << 56 | z << 36 | y << 18 | x)))
+        };
+        // Its number twice, plus one for those that are smaller than the box.
+        let mut boxes: Vec<(u64, u64)> = slots.par_iter().flat_map_iter(|&n| { let s = self.span(n); cells(level(&s), s).map(move |c| (c, u64::from(n) * 2)) }).collect();
+        let wide: HashSet<u64> = boxes.par_iter().map(|b| b.0).filter(|c| c >> 56 > 0).collect();
+        if !wide.is_empty() {
+            let mut levels: Vec<u32> = wide.iter().map(|c| (c >> 56) as u32).collect();
+            levels.sort_unstable();
+            levels.dedup();
+            let (levels, wide) = (&levels, &wide);
+            let small: Vec<(u64, u64)> = slots.par_iter().flat_map_iter(|&n| {
+                let s = self.span(n);
+                let own = level(&s);
+                levels.iter().filter(move |l| **l > own).flat_map(move |l| cells(*l, s)).filter(|c| wide.contains(c)).map(move |c| (c, u64::from(n) * 2 + 1))
+            }).collect();
+            boxes.extend(small);
+        }
+        boxes.par_sort_unstable();
+        let some: Vec<&[(u64, u64)]> = boxes.chunk_by(|a, b| a.0 == b.0).filter(|c| c.len() > 1).collect();
+        let pairs = |same: &&[(u64, u64)]| {
+            // Those as large as the box first. Two smaller ones meet in a smaller box.
+            let mut its: Vec<(bool, u32, Span)> = same.iter().map(|s| (s.1 & 1 == 1, (s.1 / 2) as u32, self.span((s.1 / 2) as u32))).collect();
+            its.sort_by_key(|i| i.0);
+            let own = its.iter().take_while(|i| !i.0).count();
+            let of = |i: usize| {
+                let (_, n, a) = its[i];
+                let hit = |(_, m, b): &&(bool, u32, Span)| (0..3).all(|k| a[0][k] <= b[1][k] && b[0][k] <= a[1][k]) && (asked(n) || asked(*m)) && self.crossing(n, *m);
+                its[i + 1..].iter().filter(hit).map(|(_, m, _)| (n.min(*m), n.max(*m))).collect::<Vec<_>>()
+            };
+            if its.len() > 1000 { (0..own).into_par_iter().flat_map_iter(of).collect() } else { (0..own).flat_map(of).collect::<Vec<_>>() }
+        };
+        let mut pairs: Vec<(u32, u32)> = some.par_iter().with_min_len(64).flat_map_iter(pairs).collect();
+        pairs.par_sort_unstable();
+        pairs.dedup();
+        pairs
     }
 }
 

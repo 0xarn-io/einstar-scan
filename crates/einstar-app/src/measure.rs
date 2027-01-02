@@ -201,7 +201,7 @@ impl Measure {
             }
             None => {
                 let (text, tone) = self.why[0].as_ref().map_or(("Measuring…", StatusTone::Dim), |why| (why, StatusTone::Warning));
-                ui_kit::status_line(ui, text, tone);
+                crate::themes::status_line(ui, text, tone);
                 return false;
             }
         }
@@ -218,7 +218,7 @@ impl Measure {
         }
         let Some(s) = self.section.as_ref().filter(|s| s.axis == axis) else {
             let (text, tone) = self.why[1].as_ref().map_or(("Cutting…", StatusTone::Dim), |why| (why, StatusTone::Warning));
-            ui_kit::status_line(ui, text, tone);
+            crate::themes::status_line(ui, text, tone);
             return false;
         };
         let Some(size) = s.size else {

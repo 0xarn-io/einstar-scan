@@ -34,6 +34,8 @@ static GIVEN: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Whether Windows is to be told that such files belong to this program. Not for one that runs
 /// on another port or plays a capture, as in tests.
 static KINDS: AtomicBool = AtomicBool::new(false);
+/// Windows opens such files with this program now, which the window has not said yet.
+static NEW_KIND: AtomicBool = AtomicBool::new(false);
 /// The program is to start again once it has ended.
 static AGAIN: AtomicBool = AtomicBool::new(false);
 
@@ -104,13 +106,15 @@ impl einstar_app::Chosen for crate::edit::Chosen {
 }
 
 impl Program {
-    /// Has Windows open project files with this program, unless the settings say otherwise.
-    fn follow_kind(&self, settings: &Value) {
-        if KINDS.load(Ordering::SeqCst)
-            && let Err(why) = filetype::set(settings["open_files"] != false, &self.scans)
-        {
-            log::note(&format!("project files will not open with a double click: {why}"));
+    /// Has Windows open project files with this program, unless the settings say otherwise. `asked`
+    /// tells that the person just set it.
+    fn follow_kind(&self, settings: &Value, asked: bool) -> Result<(), String> {
+        if !KINDS.load(Ordering::SeqCst) {
+            return Ok(());
         }
+        let on = settings["open_files"] != false;
+        let done = if asked { filetype::set(on, &self.scans).map(|()| false) } else { filetype::follow(on, &self.scans) };
+        done.map(|new| NEW_KIND.store(new, Ordering::SeqCst)).inspect_err(|why| log::note(&format!("which program opens project files was not changed: {why}")))
     }
 
     fn run(&self, id: &str, params: &Value) -> Result<Value, String> {
@@ -250,10 +254,21 @@ impl Host for Program {
         // Beside its place first: what was there stays until all of the new is written.
         let (file, part) = (self.scans.join(KEPT), self.scans.join(format!("{KEPT}.part")));
         let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-        if self.kept()["open_files"] != settings["open_files"] {
-            self.follow_kind(settings);
+        let told = if self.kept()["open_files"] == settings["open_files"] { Ok(()) } else { self.follow_kind(settings, true) };
+        std::fs::create_dir_all(&self.scans).and_then(|()| std::fs::write(&part, text)).and_then(|()| std::fs::rename(&part, &file)).map_err(|e| format!("The settings could not be kept: {e}"))?;
+        told
+    }
+
+    fn opens_files(&self) -> bool {
+        let new = NEW_KIND.swap(false, Ordering::SeqCst);
+        if new && let Err(why) = filetype::told() {
+            log::note(&format!("the next start says again that Windows opens project files with this program: {why}"));
         }
-        std::fs::create_dir_all(&self.scans).and_then(|()| std::fs::write(&part, text)).and_then(|()| std::fs::rename(&part, &file)).map_err(|e| format!("The settings could not be kept: {e}"))
+        new
+    }
+
+    fn no_files(&self) -> Option<&'static str> {
+        (!filetype::may()).then_some(filetype::PASSING)
     }
 
     fn picture(&self, scan: &str) -> Option<ColorImage> {
@@ -323,7 +338,7 @@ impl Host for Program {
 pub fn show(shared: &Arc<Shared>, card: Option<&Card>, scans: &Path) {
     if let Some(window) = WAITING.lock().unwrap().take() {
         let program = Program { shared: shared.clone(), card: card.cloned(), scans: scans.to_path_buf(), away: AtomicBool::new(false), chat: chat::Chat::new(shared.clone(), scans.to_path_buf()) };
-        program.follow_kind(&program.kept());
+        _ = program.follow_kind(&program.kept(), false);
         let _unused = window.send(program);
     }
 }

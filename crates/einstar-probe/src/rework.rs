@@ -8,8 +8,9 @@ use rayon::prelude::*;
 
 use crate::brush::{self, Does};
 use crate::calibration::Vec3;
-use crate::edit::{How, Work, NONE};
+use crate::edit::{How, Work, NONE, SCALE};
 use crate::even;
+use crate::fill::Follow;
 use crate::flat;
 use crate::fewer::{fewer_held, Fewer, Shape};
 use crate::finish::{length, minus};
@@ -19,6 +20,7 @@ use crate::mend::Go;
 use crate::mesh::folded;
 use crate::net::{Net, FLAT};
 use crate::planes::cross;
+use crate::problems::Faces;
 use crate::refine::STOPPED;
 use crate::sharpen;
 use crate::volume::{steps, Corner, GRID, PARTS};
@@ -49,6 +51,17 @@ impl Piece {
         }).sum();
         all / self.slots.len().max(1) as f64
     }
+}
+
+/// What came of a wall.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct Wall {
+    /// Pairs of triangles that run through each other all the same.
+    pub crossing: usize,
+    /// How thick it is where it is thinnest, in mm, and how much of it is thinner than asked
+    /// for, of a hundred.
+    pub thinnest: f64,
+    pub thinner: f64,
 }
 
 /// How many triangles the part had and has.
@@ -299,9 +312,9 @@ impl Work {
     }
 
     /// Makes a wall `mm` thick of an open surface. It goes behind the surface, which stays as it
-    /// was measured, or in front of it when `mm` is less than nothing. Also returns how many
-    /// pairs of triangles run through each other, as they do in bends narrower than the wall.
-    pub fn thickened(&mut self, mm: f64, go: Go) -> Result<(Reworked, usize), String> {
+    /// was measured, or in front of it when `mm` is less than nothing. In bends that are narrower
+    /// than the wall it is as thick as there is room.
+    pub fn thickened(&mut self, mm: f64, go: Go) -> Result<(Reworked, Wall), String> {
         let piece = self.piece();
         if piece.held.contains(&true) {
             return Err("choose whole pieces, or nothing for all of the mesh".into());
@@ -309,11 +322,56 @@ impl Work {
         if !go(0.1) {
             return Err(STOPPED.into());
         }
-        let more = hollow::second_side(&piece.shape, mm);
+        let (mut more, feet) = hollow::second_side(&piece.shape, mm);
+        let (thinnest, thinner) = self.with_room(&piece, &mut more, &feet, mm.abs(), go)?;
         let from = if mm < 0.0 { self.triangles.len() + piece.slots.len() } else { self.triangles.len() } as u32;
         let done = self.put_on(&piece, more, mm < 0.0, "Thicken")?;
-        let new: Vec<u32> = (from..self.triangles.len() as u32).collect();
-        Ok((done, self.crossed(&new, |_| true).len()))
+        let crossing = self.crossed(&self.slots().collect::<Vec<_>>(), |n| n >= from).len();
+        Ok((done, Wall { crossing, thinnest, thinner }))
+    }
+
+    /// Lets a second side end nearer to the first one where it would run through itself or through
+    /// that. Returns how thick the wall is then where it is thinnest, and how much of it is
+    /// thinner, of a hundred.
+    fn with_room(&self, piece: &Piece, more: &mut Shape, feet: &[Vec3], mm: f64, go: Go) -> Result<(f64, f64), String> {
+        const ROUNDS: usize = 14;
+        const LESS: f64 = 0.7;
+        let (old, first) = (piece.shape.points.len() as u32, piece.shape.triangles.len() as u32);
+        let most = (GRID * PARTS - 1) as f64 * self.step();
+        if more.points.iter().flatten().any(|v| !(0.0..=most).contains(v)) {
+            return Err("that would reach out of the room a scan has".into());
+        }
+        let triangles: Vec<[u32; 3]> = piece.shape.triangles.iter().chain(&more.triangles).copied().collect();
+        let at = |p: &Vec3| packed(self.whole_steps(*p), [0.0; 4], [0.0, 0.0, 1.0]);
+        let mut corners: Vec<Corner> = piece.shape.points.iter().chain(&more.points).map(at).collect();
+        let slots: Vec<u32> = (0..triangles.len() as u32).collect();
+        let far = more.points.clone();
+        let least = (3.0 * self.step() / mm).min(1.0);
+        let mut share = vec![1.0f64; far.len()];
+        let mut asked: Vec<bool> = slots.iter().map(|&n| n >= first).collect();
+        for round in 0..ROUNDS {
+            if !go(0.1 + 0.8 * round as f64 / ROUNDS as f64) {
+                return Err(STOPPED.into());
+            }
+            let pairs = Faces { corners: &corners, triangles: &triangles }.crossed(&slots, |n| asked[n as usize]);
+            let mut hit: Vec<u32> = pairs.iter().flat_map(|p| [p.0, p.1]).filter(|&n| n >= first).flat_map(|n| triangles[n as usize]).filter(|&c| c >= old).collect();
+            hit.par_sort_unstable();
+            hit.dedup();
+            hit.retain(|&c| share[(c - old) as usize] > least);
+            if hit.is_empty() {
+                break;
+            }
+            let mut moved = vec![false; corners.len()];
+            for c in hit {
+                let i = (c - old) as usize;
+                share[i] = (share[i] * LESS).max(least);
+                more.points[i] = std::array::from_fn(|k| feet[i][k] + (far[i][k] - feet[i][k]) * share[i]);
+                (corners[c as usize], moved[c as usize]) = (at(&more.points[i]), true);
+            }
+            asked = triangles.par_iter().map(|t| t.iter().any(|&c| moved[c as usize])).collect();
+        }
+        let thinner = share.iter().filter(|s| **s < 0.95).count() as f64 * 100.0 / share.len().max(1) as f64;
+        Ok((share.iter().copied().fold(1.0, f64::min) * mm, thinner))
     }
 
     /// Leaves a wall `mm` thick of a closed body: everything further in goes.
@@ -330,7 +388,7 @@ impl Work {
         let foot = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0, low[2]];
         let points: Vec<Vec3> = places.iter().map(|p| back.apply(std::array::from_fn(|k| foot[k] + (p[k] - foot[k]) * by[k]))).collect();
         let chosen = self.all_chosen();
-        let done = self.put_at(&piece, &points, "Scale")?;
+        let done = self.put_at(&piece, &points, SCALE)?;
         self.take(&chosen, How::Replace);
         Ok((done, std::array::from_fn(|k| (high[k] - low[k]) * by[k])))
     }
@@ -514,7 +572,42 @@ impl Work {
         if count == 0 {
             return Ok((Reworked { before: piece.slots.len(), after: piece.slots.len() }, 0));
         }
-        Ok((self.put_at(&piece, &points, "Remove spikes")?, count))
+        let kept = self.several();
+        match self.without(&piece, &points, go) {
+            Ok(done) => self.as_one(kept, "Remove spikes").map(|()| (done, count)),
+            Err(e) => self.not_done(kept).and(Err(e)),
+        }
+    }
+
+    /// Takes needles back to `points`, and makes the surface anew where triangles lie on each
+    /// other then. These are several edits.
+    fn without(&mut self, piece: &Piece, points: &[Vec3], go: Go) -> Result<Reworked, String> {
+        let moved: Vec<u32> = piece.numbers.iter().zip(points).filter(|(c, p)| steps(&self.corners[**c as usize]) != self.whole_steps(**p)).map(|m| *m.0).collect();
+        let mut done = self.put_at(piece, points, "Remove spikes")?;
+        let mut near: Vec<u32> = moved.iter().flat_map(|&c| self.around(c)).collect();
+        near.sort_unstable();
+        near.dedup();
+        let bad = |w: &Self, slots: &[u32]| -> Vec<(u32, &'static str)> { slots.iter().filter(|&&n| !w.gone[n as usize]).filter_map(|&n| w.misshapen(n).map(|why| (n, why))).collect() };
+        let wrong = bad(self, &near);
+        if wrong.is_empty() {
+            return Ok(done);
+        }
+        let (count, first, holds) = (wrong.len(), self.triangles.len() as u32, self.holds());
+        let spots = self.spots(wrong, &[]);
+        match self.repair(&spots, Follow::Curve, &mut |share| go(0.3 + 0.6 * share)) {
+            Err(e) if e == STOPPED => return Err(e),
+            Err(_) => return Ok(done),
+            Ok(_) => {}
+        }
+        let new: Vec<u32> = (first..self.triangles.len() as u32).collect();
+        near.extend(&new);
+        if bad(self, &near).len() >= count {
+            self.go_to(holds)?;
+        }
+        let its: Vec<u32> = piece.slots.iter().chain(&new).copied().filter(|&n| self.gone.get(n as usize) == Some(&false)).collect();
+        done.after = its.len();
+        self.take(if piece.whole { &[] } else { &its }, How::Replace);
+        Ok(done)
     }
 
     /// Makes all triangles about the same size, with sides of about `mm`, or of the length
@@ -763,6 +856,81 @@ mod tests {
         assert_eq!((w.despiked(None, &mut on).unwrap().1, w.holds()), (0, 1));
     }
 
+    /// A needle whose foot is folded over what is beside it.
+    fn crooked() -> Mesh {
+        let mut mesh = stepped(100, 2);
+        for (i, x) in [(20 + 20 * 100, 90), (21 + 20 * 100, -60), (20 + 21 * 100, 70)] {
+            let at = steps(&mesh.corners[i]);
+            mesh.corners[i] = packed([(at[0] as i32 + x) as u32, at[1], at[2] + 64], look(&mesh.corners[i]), [0.0, 0.0, 1.0]);
+        }
+        mesh
+    }
+
+    #[test]
+    fn several_edits_become_one() {
+        let mut w = work(crooked(), None);
+        let (first, part) = (placed(w.model().mesh()), box_of(&w, [5.0, 5.0], [16.0, 16.0]));
+        w.take(&part, How::Replace);
+        let kept = w.several();
+        w.smoothed(2.0, false, &mut on).unwrap();
+        w.more(None, &mut on).unwrap();
+        w.fewer(Fewer::Count(part.len()), &mut on).unwrap();
+        let (then, chosen) = (placed(w.model().mesh()), w.count);
+        w.as_one(kept, "All of it").unwrap();
+        assert!((w.holds(), w.count) == (1, chosen) && placed(w.model().mesh()) == then && w.about().undo.as_deref() == Some("All of it"));
+        sound(&w);
+        w.go_to(0).unwrap();
+        assert!(placed(w.model().mesh()) == first && w.all_chosen() == part);
+        w.go_to(1).unwrap();
+        assert!(placed(w.model().mesh()) == then);
+        // Or nothing at all, and what was taken back can still be done again.
+        w.go_to(0).unwrap();
+        let kept = w.several();
+        w.smoothed(2.0, false, &mut on).unwrap();
+        w.not_done(kept).unwrap();
+        assert!(placed(w.model().mesh()) == first && w.all_chosen() == part);
+        w.go_to(1).unwrap();
+        assert!(placed(w.model().mesh()) == then);
+        sound(&w);
+    }
+
+    #[test]
+    fn nothing_stays_folded_where_a_needle_was() {
+        // Taking a needle back puts a corner beyond the one next to it, so that it lies on others.
+        let beyond = |w: &Work, mm: f64| {
+            let piece = w.piece();
+            let mut points = piece.shape.points.clone();
+            let far = |p: &Vec3| (p[0] - 20.0).hypot(p[1] - 20.0);
+            let c = (0..points.len()).min_by(|a, b| far(&points[*a]).total_cmp(&far(&points[*b]))).unwrap();
+            points[c][0] += mm;
+            (piece, points)
+        };
+        let bad = |w: &Work| w.slots().filter(|&n| w.misshapen(n).is_some()).count();
+        for mm in [0.8, 1.3] {
+            for some in [false, true] {
+                let mut w = work(stepped(100, 2), None);
+                let (first, open) = (placed(w.model().mesh()), wrong_edges(w.model().mesh()));
+                let (was, part) = (bad(&w), box_of(&w, [15.0, 15.0], [25.0, 25.0]));
+                if some {
+                    w.take(&part, How::Replace);
+                }
+                let (piece, points) = beyond(&w, mm);
+                w.put_at(&piece, &points, "Needle").unwrap();
+                let folded = bad(&w);
+                w.go_to(0).unwrap();
+                let kept = w.several();
+                w.without(&piece, &points, &mut on).unwrap();
+                w.as_one(kept, "Remove spikes").unwrap();
+                println!("{mm} mm: {was} at first, {folded} folded, {} after the repair", bad(&w));
+                assert!(folded > was && bad(&w) <= was && w.holds() == 1 && (w.count > 0) == some);
+                assert_eq!(wrong_edges(w.model().mesh()), open);
+                sound(&w);
+                w.go_to(0).unwrap();
+                assert!(placed(w.model().mesh()) == first && (w.count > 0) == some);
+            }
+        }
+    }
+
     #[test]
     fn triangles_become_even() {
         for chosen in [false, true] {
@@ -799,9 +967,9 @@ mod tests {
         for mm in [1.0, -1.0] {
             let mut w = work(stepped(100, 0), None);
             let first = placed(w.model().mesh());
-            let (done, crossing) = w.thickened(mm, &mut on).unwrap();
-            assert!(done.after * 10 > 18 * done.before && crossing < 300 && w.count == 0, "{done:?} {crossing}");
-            println!("{mm}: {crossing} crossing");
+            let (done, wall) = w.thickened(mm, &mut on).unwrap();
+            println!("{mm}: {wall:?}");
+            assert!(done.after * 10 > 18 * done.before && wall.crossing == 0 && w.count == 0, "{done:?} {wall:?}");
             assert_eq!(wrong_edges(w.model().mesh()), 0);
             sound(&w);
             let area = 40.5 * 49.5 + 4.0 * 49.5 + 4.5 * 49.5;
@@ -850,7 +1018,7 @@ mod tests {
                 ("more", |w| w.more(None, &mut on).map(|r| r.0)),
                 ("even", |w| w.evened(None, &mut on).map(|r| r.0)),
                 ("spikes", |w| w.despiked(None, &mut on).map(|r| { println!("  {} spikes", r.1); r.0 })),
-                ("thicken 1 mm", |w| { let all = w.all_chosen(); let whole = w.whole_pieces(&all); w.take(&whole, How::Replace); w.thickened(1.0, &mut on).map(|r| { println!("  {} crossing", r.1); r.0 }) }),
+                ("thicken 1 mm", |w| { let all = w.all_chosen(); let whole = w.whole_pieces(&all); w.take(&whole, How::Replace); w.thickened(1.0, &mut on).map(|r| { println!("  {:?}", r.1); r.0 }) }),
                 ("hollow 2 mm", |w| w.hollowed(2.0, &mut on)),
                 ("push 0.3 mm", |w| w.pushed(0.3, &mut on).map(|r| { println!("  {} crossing", r.1); r.0 })),
             ];
@@ -865,13 +1033,15 @@ mod tests {
                         w.take(&near, How::Replace);
                     }
                     let bad = |w: &Work| w.slots().filter(|&n| w.misshapen(n).is_some()).count();
-                    let (open, wrong) = (open_edges(w.model().mesh()).len(), bad(&w));
+                    let holes = |w: &mut Work| w.problems().iter().filter(|p| p.what == crate::problems::What::Hole).count();
+                    let (open, wrong, rims) = (open_edges(w.model().mesh()).len(), bad(&w), holes(&mut w));
                     let began = std::time::Instant::now();
                     let done = job(&mut w);
                     let took = began.elapsed().as_secs_f64();
+                    let left = holes(&mut w);
                     let mesh = w.model().mesh();
                     let off = crate::make::apart(&points, &mesh.positions(w.spacing), &mesh.triangles);
-                    println!("  {name}{}: {done:?}, {took:.2} s, open edges {open} -> {}, thin or folded {wrong} -> {}, off {:.3} half, {:.3} most, {:.3} worst mm", if part { " on a part" } else { "" }, open_edges(mesh).len(), bad(&w), off.half, off.most, off.worst);
+                    println!("  {name}{}: {done:?}, {took:.2} s, open edges {open} -> {}, thin or folded {wrong} -> {}, holes {rims} -> {}, off {:.3} half, {:.3} most, {:.3} worst mm", if part { " on a part" } else { "" }, open_edges(mesh).len(), bad(&w), left, off.half, off.most, off.worst);
                 }
             }
         }
@@ -941,10 +1111,30 @@ mod tests {
             assert!((size[k] - was[k] * [1.1, 0.5, 1.0][k]).abs() < 1e-9 && (w.size()[k] - size[k]).abs() < 0.05, "{size:?} {:?}", w.size());
         }
         assert!((low(&w) - foot).abs() < 0.03);
+        // Where each place was is known, also after another one on top and some other edit.
+        let c = w.triangles[some[7] as usize][0];
+        let then = { w.go_to(0).unwrap(); w.point(c) };
+        w.go_to(1).unwrap();
+        w.scaled([0.9; 3], &mut on).unwrap();
+        w.turned_over().unwrap();
+        let is = w.about().scaled.unwrap().undone(&[w.point(c)])[0];
+        assert!(length(minus(is, then)) < 0.05, "{is:?} {then:?}");
+        // And when it lay askew while it was made larger by different amounts, and was moved after that.
+        w.go_to(0).unwrap();
+        let levelled = w.level;
+        w.level = crate::track::Pose { r: crate::depth::rotation([0.3, -0.5, 0.8]), t: [4.0, 5.0, 6.0] }.after(&levelled);
+        w.scaled([1.4, 0.7, 1.1], &mut on).unwrap();
+        w.level = levelled;
+        let is = w.about().scaled.unwrap().undone(&[w.point(c)])[0];
+        assert!(length(minus(is, then)) < 0.05, "{is:?} {then:?}");
+        w.go_to(0).unwrap();
+        w.scaled([1.1, 0.5, 1.0], &mut on).unwrap();
+        w.go_to(1).unwrap();
+        assert!(w.about().scaled.is_some());
         sound(&w);
         assert!(w.scaled([1e6; 3], &mut on).err().unwrap().contains("room"));
         w.go_to(0).unwrap();
-        assert!(w.size() == was && w.all_chosen() == some);
+        assert!(w.size() == was && w.all_chosen() == some && w.about().scaled.is_none());
     }
 
     #[test]

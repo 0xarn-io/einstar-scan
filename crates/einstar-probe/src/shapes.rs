@@ -17,7 +17,8 @@ use crate::planes::{cross, normalize};
 use crate::track::{dot, Pose};
 
 mod seek;
-pub use seek::{propose, same};
+pub use seek::propose;
+pub use seek::{same, seek};
 
 /// Fewer points than this say nothing about a shape.
 const FEWEST: usize = 40;
@@ -1052,6 +1053,23 @@ pub mod tests {
     }
 
     #[test]
+    fn a_bent_sheet_is_one_face() {
+        // 200 x 140 mm, and the middle 2.5 mm higher than two of its ends.
+        let mut chance = Chance(9);
+        let round = 2000.0_f64;
+        let sheet: Vec<Dot> = (0..=400).flat_map(|i| (0..=280).map(move |j| (f64::from(i) / 2.0 - 100.0, f64::from(j) / 2.0 - 70.0))).map(|(x, y)| {
+            let z = (round * round - x * x).sqrt() - round;
+            Dot { at: [x, y, z + chance.error(0.05)].map(|v| v as f32), facing: normalize([x / round + chance.error(0.05), chance.error(0.05), 1.0]).map(|v| v as f32) }
+        }).collect();
+        let found = seek(&sheet, 0.5, 20, &|| false);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (f, within) = &found[0];
+        assert!(f.form.kind == Kind::Plane && f.form.way[2] > 0.9999 && f.size[0] > 195.0 && f.size[1] > 135.0, "{f:?}");
+        // How uneven it is, is told, and it can be found again as it was.
+        assert!(f.uneven[0].is_some_and(|mm| (1.9..=2.7).contains(&mm)) && *within == Some(2.0), "{f:?}");
+    }
+
+    #[test]
     fn nothing_is_proposed_where_nothing_is_sure() {
         let mut chance = Chance(5);
         // A ball, a bowed shell, and hardly anything.
@@ -1063,6 +1081,25 @@ pub mod tests {
             Dot { at: [x, y, z + chance.error(0.04)].map(|v| v as f32), facing: normalize([-dx, -dy, 1.0]).map(|v| v as f32) }
         }).collect();
         let found = propose(&waves, 0.5, 20, &|| false);
+        assert!(found.is_empty(), "{found:?}");
+        // Strips of a wide drum are no flat faces, nor is a piece of a wider one.
+        let wide = surface(&form(Kind::Cylinder, 500.0, 0.0, false), [-40.0, 40.0], [0.0, 0.1], 0.04);
+        let found = propose(&wide, 0.5, 20, &|| false);
+        assert!(found.iter().all(|f| f.form.kind != Kind::Plane), "{found:?}");
+        let drum = surface(&form(Kind::Cylinder, 120.0, 0.0, false), [-25.0, 25.0], [0.0, 1.0], 0.04);
+        let found = propose(&drum, 0.5, 20, &|| false);
+        assert!(found.iter().all(|f| f.form.kind == Kind::Cylinder && (f.form.radius - 120.0).abs() < 0.2), "{found:?}");
+        // A thin rod is found, but not one that is bent by a millimetre.
+        let rod = form(Kind::Cylinder, 2.3, 0.0, false);
+        let straight = surface(&rod, [-8.0, 8.0], [0.0, 1.0], 0.04);
+        let found = propose(&straight, 0.5, 20, &|| false);
+        assert!(found.len() == 1 && (found[0].form.radius - 2.3).abs() < 0.03, "{found:?}");
+        let side = beside(rod.way)[0];
+        let bent: Vec<Dot> = straight.iter().map(|d| {
+            let along = dot(minus(d.place(), rod.at), rod.way);
+            Dot { at: std::array::from_fn(|k| d.at[k] + (side[k] * 0.015 * along * along) as f32), ..*d }
+        }).collect();
+        let found = propose(&bent, 0.5, 20, &|| false);
         assert!(found.is_empty(), "{found:?}");
         assert!(propose(&waves[..20], 0.5, 20, &|| false).is_empty() && propose(&[], 0.5, 20, &|| false).is_empty());
     }

@@ -19,7 +19,7 @@ pub struct Place {
 /// In the order of `Workspace`.
 pub const PLACES: [Place; 3] = [
     Place { id: "scanning", name: "Scanning", icon: "scan", about: "Capture the object with the scanner", tabs: &[("scan", "Scan"), ("setup", "Setup"), ("view", "View")], ramp: AccentRamp::Main },
-    Place { id: "processing", name: "Processing", icon: "mesh", about: "From the points to a finished mesh", tabs: &[("points", "Points"), ("mesh", "Mesh"), ("edit", "Edit"), ("view", "View")], ramp: AccentRamp::Surface },
+    Place { id: "processing", name: "Processing", icon: "mesh", about: "From the points to a finished mesh", tabs: &[("points", "Points"), ("mesh", "Mesh"), ("edit", "Edit"), ("dfm", "DFM"), ("view", "View")], ramp: AccentRamp::Surface },
     Place { id: "inspection", name: "Inspection", icon: "measure", about: "Look at the result, measure it and compare it with a model", tabs: &[("measure", "Measure"), ("features", "Features"), ("compare", "Compare"), ("view", "View")], ramp: AccentRamp::Render },
 ];
 
@@ -46,8 +46,8 @@ impl Tabs {
         let entered = now.workspace == here && was.workspace != here;
         if entered || was.finished() != now.finished() && self.now(here) != "view" {
             match now.finished() {
-                // This one brings the mesh up itself.
-                true if !entered && self.now(here) == "edit" => {}
+                // These two bring the mesh up themselves.
+                true if !entered && ["edit", "dfm"].contains(&self.now(here)) => {}
                 true => self.open(here, "mesh"),
                 // One may have come to make it.
                 false if entered => {}
@@ -106,12 +106,14 @@ mod tests {
     #[test]
     fn what_works_on_the_mesh_stays_open_when_it_comes_up() {
         let (points, mesh) = (state("processing", false, json!({})), state("processing", true, json!({})));
-        let mut tabs = Tabs::default();
-        tabs.open(Workspace::Processing, "edit");
-        tabs.follow(&points, &mesh, false);
-        assert_eq!(tabs.now(Workspace::Processing), "edit");
-        tabs.follow(&mesh, &points, false);
-        assert_eq!(tabs.now(Workspace::Processing), "points");
+        for tab in ["edit", "dfm"] {
+            let mut tabs = Tabs::default();
+            tabs.open(Workspace::Processing, tab);
+            tabs.follow(&points, &mesh, false);
+            assert_eq!(tabs.now(Workspace::Processing), tab);
+            tabs.follow(&mesh, &points, false);
+            assert_eq!(tabs.now(Workspace::Processing), "points");
+        }
     }
 
     #[test]

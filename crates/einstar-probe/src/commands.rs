@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use crate::both::{self, Place};
 use crate::calibration::Vec3;
+use crate::crop::Block;
 use crate::finish::{self, Cut, Holes, Stroke};
 use crate::joiner::Task;
 use crate::calibrate;
@@ -354,6 +355,7 @@ pub const COMMANDS: &[Command] = &[
             if let Some(why) = &s.joining.unavailable {
                 return no(Kind::Conflict, format!("Scanning is not possible on this computer: {why}"), "");
             }
+            on_disk(&s.joining)?;
             if s.joining.busy() {
                 return no(Kind::Conflict, BUSY, WAIT);
             }
@@ -1037,6 +1039,42 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(editing::bridge),
     },
     Command {
+        id: "mesh.cut_flat",
+        label: "Cut flat",
+        doc: "Cuts the mesh along a plane, takes one side away and closes the cut with a flat end, as for a level foot. Needs a mesh without holes where it is cut, unless it stays open there. The scan itself stays as it is.",
+        mark: Mark::Changes,
+        takes: || editing::plane_takes(true),
+        gives: editing::gives,
+        run: Run::Slow(editing::cut_flat),
+    },
+    Command {
+        id: "mesh.mirror",
+        label: "Mirror",
+        doc: "Takes one side of a plane through the mesh away and puts the other side there, mirrored and joined: for something with two like halves of which one was scanned better.",
+        mark: Mark::Changes,
+        takes: || editing::plane_takes(false),
+        gives: editing::gives,
+        run: Run::Slow(editing::mirror),
+    },
+    Command {
+        id: "mesh.make_printable",
+        label: "Make printable",
+        doc: "Makes one closed body of the mesh, for 3D printing: a new surface lies on the scanned one, goes smoothly across every hole, never runs through itself, and stands on a flat foot when the scan is open below. Loose parts and hollows inside go. Tells what was made up, moved or lost. The scan itself stays as it is.",
+        mark: Mark::Changes,
+        takes: editing::printable_takes,
+        gives: editing::printable_gives,
+        run: Run::Slow(editing::make_printable),
+    },
+    Command {
+        id: "mesh.check_print",
+        label: "Check for printing",
+        doc: "Tells whether the mesh can be 3D printed: closed, one piece, nothing through itself, walls at least wall_mm thick, and a flat face to stand on; with `for` also what filament, resin or powder needs; with its size, its volume and the places where it is too thin.",
+        mark: Mark::Reads,
+        takes: editing::check_takes,
+        gives: editing::check_gives,
+        run: Run::Slow(editing::check_print),
+    },
+    Command {
         id: "mesh.undo",
         label: "Undo",
         doc: "Takes back the last edits of the mesh, also after the scan was closed and opened again. With all, the mesh is as it was made.",
@@ -1154,6 +1192,42 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(reworking::push),
     },
     Command {
+        id: "mesh.repair_all",
+        label: "Repair all",
+        doc: "Looks for everything wrong with the mesh and mends what can be mended without guessing, as one edit: bad spots, tiny holes, and loose bits under a size. Says how much was mended and what is left.",
+        mark: Mark::Changes,
+        takes: reworking::repair_all_takes,
+        gives: reworking::repair_all_gives,
+        run: Run::Slow(reworking::repair_all),
+    },
+    Command {
+        id: "mesh.pieces",
+        label: "List the loose pieces",
+        doc: "Lists the pieces of the mesh that do not hang together, with their size. To save one as a file or keep only that one: mesh.select by piece with its at, then mesh.save_chosen or mesh.keep.",
+        mark: Mark::Reads,
+        takes: reworking::pieces_takes,
+        gives: reworking::pieces_gives,
+        run: Run::Slow(reworking::pieces),
+    },
+    Command {
+        id: "mesh.save_chosen",
+        label: "Save what is chosen",
+        doc: "Saves what is chosen of the mesh as a file of its own, in mm except for GLB, and leaves the mesh as it is. Without a path it goes into the folder exports beside the scans, under a new name.",
+        mark: Mark::Files,
+        takes: reworking::save_chosen_takes,
+        gives: reworking::save_chosen_gives,
+        run: Run::Slow(reworking::save_chosen),
+    },
+    Command {
+        id: "mesh.keep",
+        label: "Keep only this",
+        doc: "Takes all of the mesh away that is not chosen, as one edit.",
+        mark: Mark::Changes,
+        takes: || object(json!({}), &[]),
+        gives: editing::gives,
+        run: Run::Slow(reworking::keep),
+    },
+    Command {
         id: "mesh.scale",
         label: "Scale",
         doc: "Makes the whole mesh larger or smaller, for example for a material that shrinks, or until one side has the length it should. The middle of its foot stays where it is. The scanned points keep their size, so the mesh no longer lies on them.",
@@ -1200,7 +1274,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "model.cut",
         label: "Cut",
-        doc: "Cuts away everything inside an outline, through the whole depth of the model or, with only_seen, only what is in front. Give the outline in pixels of a picture from model.picture, or from -1 to 1 with a view matrix. Or give strokes, to cut away only what is near a line, as a brush does. model.uncut takes it back.",
+        doc: "Cuts away everything inside an outline, through the whole depth of the model or, with only_seen, only what is in front. Give the outline in pixels of a picture from model.picture, or from -1 to 1 with a view matrix. Or give strokes, to cut away only what is near a line, as a brush does, or a box, to keep only what is in it. model.uncut takes it back.",
         mark: Mark::Changes,
         takes: || {
             object(
@@ -1216,13 +1290,23 @@ pub const COMMANDS: &[Command] = &[
                         "properties": { "radius_mm": number(0.05, 500.0, "How far from the line things go"), "line": list(numbers(3, "x, y, z in the levelled model space, mm"), 1, Cut::MOST_STROKED, "Points of the line in turn") },
                         "required": ["radius_mm", "line"], "additionalProperties": false,
                     }), 1, Cut::MOST_STROKED, "Instead of an outline: all strokes of a brush that make one cut"),
-                    "version": whole(0, i64::MAX, "With view or strokes: version of the model it was drawn on"),
+                    "box": block("Instead of an outline: all outside of this box goes. model.box says how much that is, and gives one to begin with"),
+                    "version": whole(0, i64::MAX, "With view, strokes or box: version of the model it was drawn on"),
                 }),
                 &[],
             )
         },
         gives: || at_least(json!({ "cuts": { "type": "integer" } })),
         run: Run::Quick(cut),
+    },
+    Command {
+        id: "model.box",
+        label: "Box",
+        doc: "Says how much of the model lies outside of a box, before model.cut takes that away. Without a box it gives one to begin with, round what was seen best, turned as that lies. Changes nothing.",
+        mark: Mark::Reads,
+        takes: || object(json!({ "box": block("The box; its numbers stand along its own sides") }), &[]),
+        gives: || at_least(json!({ "box": { "type": "object" }, "points": { "type": "integer" }, "outside": typed("integer", "How many of the points would go"), "version": { "type": "integer" } })),
+        run: Run::Slow(boxed),
     },
     Command {
         id: "model.uncut",
@@ -1626,7 +1710,7 @@ pub const COMMANDS: &[Command] = &[
         takes: || {
             object(
                 json!({
-                    "format": choice(&KINDS, "PLY has colours and normals, OBJ colours, STL only the shape, ASC only the points as text, GLB all in one file for viewers and Blender, 3MF the shape for slicers"),
+                    "format": choice(&KINDS, "PLY has colours and normals, OBJ colours, STL only the shape, ASC only the points as text, GLB all in one file for viewers and Blender, 3MF the shape for slicers, with a colour for each point"),
                     "photos": typed("boolean", "GLB and OBJ: puts the scan's colour photos on the surface, sharper than a colour for each point. Left out, GLB has them if the scan does and OBJ does not"),
                     "path": typed("string", "Full path on a drive of this computer, ending in the format; the folder must exist"),
                     "overwrite": typed("boolean", "Replace the file if there is one"),
@@ -1947,7 +2031,7 @@ fn state_schema() -> Value {
         "watched": typed("boolean", "Someone watches, without which the lights cannot be on"),
         "ready": typed("boolean", "No work on a saved scan is left and the model shows all that was scanned and chosen"),
         "message": { "type": ["string", "null"], "description": "What went wrong last" },
-        "seen": { "type": ["object", "null"], "description": "How many stickers and tags are in view, and how many of them the scan knows. Null when they are not looked for, as without the colour light or with no kind ticked in markers.list. While the scanner is lost, a tag that is half in view may count as stickers" },
+        "seen": { "type": ["object", "null"], "description": "How many stickers and tags are in view, and how many of them the scan knows. Null when they are not looked for, as with no kind ticked in markers.list. While the scanner is lost, a tag that is half in view may count as stickers" },
         "scan": at_least(json!({
             "on": typed("boolean", "Frames are being joined"), "frames": typed("integer", "Joined so far"),
             "problem": { "type": ["string", "null"], "description": "Why the last frame was not joined" },
@@ -2055,9 +2139,17 @@ fn begin(s: &mut State) {
     s.message.take_if(|m| m.starts_with("This scan ") || m.starts_with("What is more than "));
 }
 
+/// The open scan stays as it is as long as the disk does not take all of it.
+fn on_disk(j: &Joining) -> Result<(), Refusal> {
+    j.unwritten.clone().map_or(Ok(()), |why| Err(Refusal { kind: Kind::Conflict, why, hint: "It is written by itself within seconds once the disk takes it. discard_unsaved: true leaves the scan without it".into() }))
+}
+
 /// Whether the scan there is may be left. Returns its name.
 fn leave(s: &State, p: &Value) -> Result<Option<String>, Refusal> {
     let j = &s.joining;
+    if p["discard_unsaved"] != true {
+        on_disk(j).map_err(|e| Refusal { why: format!("{}. New Scan leaves it without that", e.why), ..e })?;
+    }
     if j.frames > 0 && j.saved.is_none() && p["discard_unsaved"] != true {
         return no(Kind::Conflict, "This scan could not be saved and would be lost. Save its model first", "model.export saves it; discard_unsaved: true leaves it all the same");
     }
@@ -2075,6 +2167,9 @@ fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
         return no(Kind::Conflict, "The mesh is still being edited", "Try again in a moment");
     }
     let opening = task.opens();
+    if !opening {
+        on_disk(j)?;
+    }
     if !opening && j.saved.is_none() && !matches!(task, Task::Put(..) | Task::Settle(_)) {
         return no(Kind::Conflict, "There is no saved scan to work on. Scan something or open a saved scan", "");
     }
@@ -2119,9 +2214,52 @@ fn points<const N: usize>(v: &Value) -> Vec<[f64; N]> {
     v.as_array().into_iter().flatten().filter_map(point).collect()
 }
 
+/// A box as `Block` reads it.
+fn block(doc: &str) -> Value {
+    let side = |doc: &str| list(json!({ "type": ["number", "null"] }), 3, 3, doc);
+    let mut v = object(
+        json!({
+            "low_mm": side("Where it begins along its own x and y and upwards, in the levelled model space; null where it is open. Only the last one: keeps what is above that height"),
+            "high_mm": side("Where it ends, the same way"),
+            "turn_deg": number(-360.0, 360.0, "How far it is turned about the way up through the origin, from x towards y; 0 unless given"),
+        }),
+        &["low_mm", "high_mm"],
+    );
+    v["description"] = json!(doc);
+    v
+}
+
+const NO_BOX: &str = "This is not a box. Each side has to begin before it ends, and one at least has to be closed";
+
+fn boxed(env: &Env, p: &Value) -> Answer {
+    let given = if p["box"].is_null() { None } else { Some(Block::from_json(&p["box"]).map_or_else(|| no(Kind::Bad, NO_BOX, ""), Ok)?) };
+    let model = {
+        let s = env.shared.lock();
+        changeable(&s)?;
+        s.joining.model.clone()
+    };
+    let Some(model) = model.filter(|m| !m.mesh().corners.is_empty()) else { return no(Kind::Conflict, EMPTY, EMPTY_HINT) };
+    let points: Vec<(Vec3, u32)> = model.mesh().corners.par_iter().map(|c| (model.level.apply(position(c, model.spacing)), c[3] & 0xff)).collect();
+    let Some(block) = given.or_else(|| Block::round(&points)) else { return no(Kind::Conflict, "There is too little of the scan for a box", "") };
+    let outside = points.par_iter().filter(|p| block.hides(p.0)).count();
+    Ok(json!({ "box": block.json(), "points": points.len(), "outside": outside, "version": model.version }))
+}
+
 fn cut(s: &mut State, _: &Path, p: &Value) -> Answer {
     settled(s)?;
     alone(s)?;
+    if !p["box"].is_null() {
+        if ["outline", "keep", "only_seen", "open", "picture", "view", "strokes"].iter().any(|k| !p[*k].is_null()) {
+            return no(Kind::Bad, "This cut is a box and something else at once", "Give only one of outline, strokes and box");
+        }
+        if p["version"].as_u64().is_some_and(|v| !s.joining.stands(v)) {
+            return no(Kind::Conflict, STALE, "It was put upright or is of another scan now; ask model.box for a new one");
+        }
+        changeable(s)?;
+        let Some(block) = Block::from_json(&p["box"]) else { return no(Kind::Bad, NO_BOX, "") };
+        s.joining.finish.cuts.push(Cut::Box(block.before(&s.joining.finish.placing.now())));
+        return Ok(json!({ "cuts": s.joining.finish.cuts.len() }));
+    }
     if let Some(strokes) = p["strokes"].as_array() {
         if ["outline", "keep", "only_seen", "open", "picture", "view"].iter().any(|k| !p[*k].is_null()) {
             return no(Kind::Bad, "This cut is an outline and strokes at once", "Give either outline or strokes; keep, only_seen, picture and view go with outline");
@@ -2142,7 +2280,7 @@ fn cut(s: &mut State, _: &Path, p: &Value) -> Answer {
     }
     let outline = points(&p["outline"]);
     if outline.is_empty() {
-        return no(Kind::Bad, "This does not say what to cut", "Give either outline or strokes");
+        return no(Kind::Bad, "This does not say what to cut", "Give either outline, strokes or box");
     }
     let (view, outline, version) = match (p["picture"].as_u64(), point::<16>(&p["view"])) {
         (Some(number), None) => picture::outline(number, &outline).map(|(view, outline, version)| (view, outline, Some(version))).or_else(|e| no(Kind::Missing, STALE, e))?,
@@ -2236,7 +2374,11 @@ fn checkable(s: &State) -> Result<(), Refusal> {
 }
 
 fn advice(env: &Env, _: &Value) -> Answer {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    advice_within(env, Duration::from_secs(10))
+}
+
+fn advice_within(env: &Env, most: Duration) -> Answer {
+    let deadline = Instant::now() + most;
     let mut s = env.shared.lock();
     loop {
         checkable(&s)?;
@@ -2863,6 +3005,7 @@ fn copy(env: &Env, p: &Value) -> Answer {
         return no(Kind::Bad, "This name cannot be used. Take a short one without signs such as : / ? * and without a dot at either end", "");
     }
     resting(env, name)?;
+    projects::kept(env)?;
     called_off(env)?;
     let _one = project::alone();
     let need = project::weight(&from);
@@ -2873,7 +3016,7 @@ fn copy(env: &Env, p: &Value) -> Answer {
     let target = from.parent().unwrap_or(env.scans).join(to);
     let failed = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::Interrupted => no(Kind::Conflict, "Copying was stopped, and nothing of it was kept", ""),
-        _ => no(Kind::Conflict, format!("The scan could not be copied: {e}"), target.display().to_string()),
+        _ => no(Kind::Conflict, format!("The scan could not be copied: {}", frames::reason(&e)), target.display().to_string()),
     };
     match std::fs::create_dir(&target) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return no(Kind::Conflict, "There is a scan or folder with this name already. Choose another", ""),
@@ -2915,7 +3058,7 @@ pub fn check(schema: &Value, value: &Value, at: &str) -> Result<(), String> {
         return Err(format!("{place} must be {}{shown}", kinds.join(" or ")));
     }
     if let Some(choices) = schema["enum"].as_array().filter(|c| !c.contains(value)) {
-        return Err(format!("{place} must be one of {}", choices.iter().map(|c| c.as_str().unwrap_or_default()).collect::<Vec<_>>().join(", ")));
+        return Err(format!("{place} must be one of {}", choices.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")));
     }
     if let Some(v) = value.as_f64() {
         let [low, high] = ["minimum", "maximum"].map(|k| schema[k].as_f64());
@@ -3176,7 +3319,9 @@ mod tests {
 
     impl Rig {
         pub fn new(name: &str) -> Self {
-            let folder = std::env::temp_dir().join(format!("einstar-commands-{name}-{}", std::process::id()));
+            // Two tests may use the same name, and each takes its folder away when it ends.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let folder = std::env::temp_dir().join(format!("einstar-commands-{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
             std::fs::create_dir_all(folder.join("scans/one")).unwrap();
             std::fs::write(folder.join("scans/one/frames.bin"), b"EINFRM01").unwrap();
             let shared = Shared::new();
@@ -3197,7 +3342,10 @@ mod tests {
         }
 
         pub fn run(&self, id: &str, params: Value, sure: bool) -> Answer {
-            run(&Env { shared: &self.shared, scans: &self.folder.join("scans"), off: &never }, id, &params, sure).inspect_err(plain)
+            let done = run(&Env { shared: &self.shared, scans: &self.folder.join("scans"), off: &never }, id, &params, sure).inspect_err(plain);
+            // No thread is here that writes down a scan that was left.
+            self.shared.lock().joining.left = None;
+            done
         }
 
         fn batch(&self, steps: Value, sure: bool) -> Result<Value, (usize, Refusal)> {
@@ -3289,7 +3437,8 @@ mod tests {
             ("model.result", json!({ "as": "points" }), vec![json!({}), json!({ "as": "solid" })]),
             ("model.table", json!({ "hide": true }), vec![json!({}), json!({ "hide": 1 })]),
             ("model.holes", json!({ "fill": "small" }), vec![json!({}), json!({ "fill": "some" })]),
-            ("model.cut", json!({ "outline": square, "view": vec![1.0; 16] }), vec![json!({}), json!({ "strokes": [] }), json!({ "outline": square, "view": vec![1.0; 16], "keep": true, "only_seen": true }), json!({ "strokes": [{ "radius_mm": 0, "line": [[0, 0, 0]] }] }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0, 0]] }], "outline": square }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0]] }] }), json!({ "outline": square }), json!({ "outline": [[0, 0], [1, 1]], "view": vec![1.0; 16] }), json!({ "outline": square, "view": [1] })]),
+            ("model.cut", json!({ "outline": square, "view": vec![1.0; 16] }), vec![json!({}), json!({ "strokes": [] }), json!({ "outline": square, "view": vec![1.0; 16], "keep": true, "only_seen": true }), json!({ "strokes": [{ "radius_mm": 0, "line": [[0, 0, 0]] }] }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0, 0]] }], "outline": square }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0]] }] }), json!({ "box": { "low_mm": [0, 0, 0] } }), json!({ "box": { "low_mm": [1, 0, 0], "high_mm": [0, 1, 1] } }), json!({ "box": { "low_mm": [0, 0, 0], "high_mm": [1, 1, 1] }, "outline": square }), json!({ "outline": square }), json!({ "outline": [[0, 0], [1, 1]], "view": vec![1.0; 16] }), json!({ "outline": square, "view": [1] })]),
+            ("model.box", json!({ "box": { "low_mm": [null, null, -500], "high_mm": [null, null, null] } }), vec![json!({ "box": { "low_mm": [1, 0, 0], "high_mm": [0, 1, 1] } }), json!({ "box": 1 })]),
             ("model.stray", json!({ "what": "pieces", "mm": 5 }), vec![json!({ "what": "all" }), json!({ "mm": 0 }), json!({ "hide": 1 })]),
             ("model.delete_stray", json!({}), vec![json!({ "x": 1 })]),
             ("model.uncut", json!({ "all": true }), vec![json!({ "all": "x" })]),
@@ -3304,6 +3453,8 @@ mod tests {
             ("mesh.delete", json!({}), vec![json!({ "x": 1 })]),
             ("mesh.problems", json!({ "what": "hole" }), vec![json!({ "what": "spots" }), json!({ "most": -1 })]),
             ("mesh.bridge", json!({ "from": [-10, 50, 55], "to": [10, 50, 55] }), vec![json!({ "from": [0, 0, 0] })]),
+            ("mesh.cut_flat", json!({ "at": [20, 50, 55], "keep": [-1, 0, 0], "close": false }), vec![json!({ "at": [0, 50, 55] }), json!({ "at": [0, 50, 55], "keep": [0, 0, 0] }), json!({ "at": [0, 50, 55], "keep": [1, 0, 0], "close": 1 })]),
+            ("mesh.mirror", json!({ "at": [0, 50, 55], "keep": [-1, 0, 0] }), vec![json!({ "keep": [1, 0, 0] }), json!({ "at": [0, 50, 55], "keep": [1, 0, 0], "close": true })]),
             ("mesh.fill", json!({ "at": [0, 60, 55] }), vec![json!({}), json!({ "id": 3, "at": [0, 0, 0] })]),
             ("mesh.repair", json!({ "what": "all", "most_mm": 90 }), vec![json!({}), json!({ "ids": [] }), json!({ "ids": [1], "what": "all" })]),
             ("mesh.erase", json!({ "follow": "slope" }), vec![json!({ "follow": "me" })]),
@@ -3317,9 +3468,15 @@ mod tests {
             ("mesh.brush", json!({ "does": "smooth", "points": [[0, 45, 55]], "radius_mm": 8 }), vec![json!({ "does": "smooth", "radius_mm": 8 }), json!({ "does": "push", "points": [[0, 45, 55]], "radius_mm": 8 }), json!({ "does": "paint", "points": [[0, 45, 55]], "radius_mm": 8 })]),
             ("mesh.push", json!({ "mm": 0.2 }), vec![json!({}), json!({ "mm": 1000 })]),
             ("mesh.scale", json!({ "percent": 102 }), vec![json!({}), json!({ "percent": 0 }), json!({ "xyz_percent": [100, 100] })]),
+            ("mesh.repair_all", json!({ "holes_mm": 5 }), vec![json!({ "holes_mm": -1 })]),
+            ("mesh.pieces", json!({}), vec![json!({ "most": 0 })]),
+            ("mesh.save_chosen", json!({ "format": "3mf" }), vec![json!({}), json!({ "format": "asc" }), json!({ "format": "stl", "photos": true })]),
             ("mesh.sharpen", json!({}), vec![json!({ "mm": 1 })]),
             ("mesh.turn_over", json!({}), vec![json!({ "mm": 1 })]),
             ("mesh.thicken", json!({ "mm": 1 }), vec![json!({}), json!({ "mm": 0 })]),
+            ("mesh.keep", json!({}), vec![json!({ "x": 1 })]),
+            ("mesh.make_printable", json!({ "foot": "none" }), vec![json!({ "foot": "round" }), json!({ "detail_mm": 0 })]),
+            ("mesh.check_print", json!({ "for": "resin", "wall_mm": 1.2 }), vec![json!({ "wall_mm": 0 }), json!({ "for": "wood" })]),
             ("mesh.undo", json!({ "steps": 2 }), vec![json!({ "steps": 0 })]),
             ("mesh.redo", json!({ "all": true }), vec![json!({ "all": 1 })]),
             ("compare.result", json!({ "within_mm": 0.3 }), vec![json!({ "within_mm": 0 }), json!({ "within_mm": 11 })]),
@@ -3545,6 +3702,9 @@ mod tests {
             if id == "mesh.hollow" {
                 editing::tests::with_ball(&rig);
             }
+            if id == "mesh.keep" {
+                rig.run("mesh.select", json!({ "by": "box", "low_mm": [-1000, -1000, -1000], "high_mm": [0, 1000, 1000] }), false).unwrap();
+            }
             if id == "model.stray" {
                 // Nobody here builds the model anew after the cuts before.
                 let mut s = rig.shared.lock();
@@ -3557,7 +3717,7 @@ mod tests {
                 editing::tests::with_mesh(&rig);
             }
             // These work on a place that was chosen, and the next on all of it.
-            if matches!(id, "mesh.flatten" | "mesh.sharpen") {
+            if matches!(id, "mesh.flatten" | "mesh.sharpen" | "mesh.save_chosen") {
                 rig.run("mesh.select", json!({ "by": "box", "low_mm": [-8, 45, 0], "high_mm": [-2, 55, 100] }), false).unwrap();
             }
             if matches!(id, "mesh.spikes" | "mesh.turn_over") {
@@ -3822,7 +3982,7 @@ mod tests {
         let of = |mark: Mark| COMMANDS.iter().filter(|c| c.mark == mark).map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(of(Mark::Lights), ["scanner.start", "scanner.color_light", "scan.start", "calibration.check", "calibration.guide"]);
         assert_eq!(of(Mark::Overwrites), ["scan.delete", "project.delete", "scan.back", "scan.refine"]);
-        assert_eq!(of(Mark::Files), ["scan.join_all", "scan.import", "project.new", "project.save_file", "project.open_file", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "dimension.export", "model.export", "model.to_solidcraft", "model.pack", "compare.report", "calibration.sheet", "tags.sheet"]);
+        assert_eq!(of(Mark::Files), ["scan.join_all", "scan.import", "project.new", "project.save_file", "project.open_file", "scan.copy", "scan.join", "exstar.open", "exstar.save", "mesh.save_chosen", "model.save_section", "dimension.export", "model.export", "model.to_solidcraft", "model.pack", "compare.report", "calibration.sheet", "tags.sheet"]);
         let rig = Rig::new("marks");
         rig.shared.lock().joining.frames = 50;
         let file = rig.folder.join("a.ply");

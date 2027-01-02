@@ -56,6 +56,9 @@ const MASTERS: &[(&str, &str)] = &[
     ("type_open", "<path d='M8 20L32 32L32 59L8 46Z' fill='A'/><path d='M56 20L32 32L32 59L56 46Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='O' stroke='Y' stroke-width='3.5'/><circle cx='17' cy='33' r='4' fill='O'/><circle cx='25' cy='47' r='4' fill='O'/><circle cx='45' cy='40' r='4' fill='O'/>"),
     ("type_cleaned", "<path d='M8 20L32 32L32 59L8 46Z' fill='A'/><path d='M56 20L32 32L32 59L56 46Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='O' stroke='Y' stroke-width='3.5'/>"),
     ("type_watertight", "<path d='M8 20L32 32L32 59L8 46Z' fill='A'/><path d='M56 20L32 32L32 59L56 46Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='Y'/>"),
+    // A nozzle over what it makes, and that with a tick.
+    ("dfm", "<path d='M16 2L48 2L48 12L36 25L28 25L16 12Z' fill='Y'/><path d='M12 30L52 30L52 54L12 54Z' fill='B'/><path d='M12 38L52 38M12 46L52 46' stroke='A' stroke-width='3.5'/><path d='M4 58L60 58' stroke='A' stroke-width='5'/>"),
+    ("dfm_check", "<path d='M8 26L48 26L48 50L8 50Z' fill='B'/><path d='M8 34L48 34M8 42L48 42' stroke='A' stroke-width='3.5'/><path d='M4 56L60 56' stroke='A' stroke-width='5'/><path d='M26 20L38 32L60 6' stroke='Y' stroke-width='7'/>"),
     ("edit", "<path d='M4 50L20 38L60 46L44 60Z' fill='B'/><path d='M12 48C18 40 30 40 34 48C28 54 18 54 12 48Z' fill='Y'/><path d='M24 34L48 4L58 12L32 40Z' fill='A'/><path d='M24 34L32 40L22 46Z' fill='Z'/>"),
     ("undo", "<path d='M12 24L38 24C60 24 60 52 38 52L22 52' %/><path d='M24 8L6 24L24 40Z' fill='L'/>"),
     ("redo", "<path d='M52 24L26 24C4 24 4 52 26 52L42 52' %/><path d='M40 8L58 24L40 40Z' fill='L'/>"),
@@ -152,6 +155,7 @@ const MASTERS: &[(&str, &str)] = &[
     ("spikes", "<path d='M6 46L58 46L58 56L6 56Z' fill='A'/><path d='M25 46L32 6L39 46Z' fill='Y'/>"),
     ("even", "<path d='M8 32L20 12L44 12L56 32L44 52L20 52Z' fill='A'/><path d='M8 32L20 12L44 12L56 32L44 52L20 52ZM8 32L56 32M20 12L44 52M44 12L20 52' stroke='Y' stroke-width='4'/>"),
     // A surface with a second side; a body with a room in it; an arrow round an edge.
+    ("repair_all", "<path d='M6 20L32 6L58 20L58 46L32 58L6 46Z' fill='A'/><path d='M18 33L28 43L47 22' stroke='Y' stroke-width='7'/>"),
     ("sharpen", "<path d='M8 56L8 30C8 16 16 8 30 8L56 8' %/><path d='M8 30L8 8L30 8' stroke='Y' stroke-width='6'/>"),
     ("thicken", "<path d='M6 26C20 12 44 12 58 26L58 44C44 30 20 30 6 44Z' fill='A'/><path d='M6 26C20 12 44 12 58 26' stroke='Y' stroke-width='6'/>"),
     ("hollow", "<path d='M8 8L56 8L56 56L8 56Z' fill='A'/><path d='M20 20L44 20L44 44L20 44Z' fill='O'/><path d='M20 20L44 20L44 44L20 44Z' stroke='Y' stroke-width='4'/>"),

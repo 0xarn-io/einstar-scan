@@ -18,14 +18,16 @@ is how to work with such a pack, whichever object it is of.
 ## Say how large something is
 
 Use the best source there is, in this order, and say which one it was:
-1. `dimensions`, `distances` and `shapes` in `features.json`. They rest on hundreds of points or more.
+1. `dimensions`, `distances` and `shapes` in `features.json`. They rest on hundreds of points or more. Then `own.faces`, the flat
+   faces along the part's own axes: the difference of two is a width or a height, good to about 0.2 mm.
 2. `sections`: distances between straight parts of an outline, good to about 0.2 mm. Corners are rounded by the scan, so measure
    from one straight part to another, not from corner to corner.
-3. `box`: the whole size, of everything that is in the scan. One loose bit of scan makes it too large, so compare it with a view.
+3. `own.box`: the whole size along its own sides, of everything that is in the scan. One loose bit of scan makes it too large,
+   so compare it with a view.
 4. The mesh: load it with any library that reads 3MF, such as `trimesh` for Python, and measure or fit there. Without one: a 3MF is
    a ZIP, and `3D/3dmodel.model` in it is plain XML with `<vertex x y z>` and `<triangle v1 v2 v3>`, in mm and in the scan's axes.
 5. Pixels of a view, times its `mm_per_pixel`. Good to one or two pixels, and only across the line of sight.
-Never measure in a photo: things near the camera look larger.
+Never take a length straight from a photo: things near the camera look larger. Use its camera numbers, as below.
 
 Give a number with its doubt: "29.9 mm, give or take 0.2". The scanner is good to about 0.1 mm at best.
 
@@ -39,7 +41,11 @@ Give a number with its doubt: "29.9 mm, give or take 0.2". The scanner is good t
 
 ## Say how good it is
 
-- `not_scanned` (with the `edge` of each gap as places in space), outlined in `views/seen *.png`, is where little was seen; `open_edges` are holes in the surface.
+- `report` is a card of a few lines, each with a `mark`: good, look (worth a look), bad, or unknown. Start with it.
+- `not_scanned` (with the `edge` of each gap as places in space), outlined in `views/seen *.png`, is where little was seen;
+  `open_edges` are holes in the surface.
+- `open_sides` are whole sides without a surface: never scanned, or cut away because something touched them. `box` is too small
+  there if the thing goes on.
 - `mesh.off_mm` tells how far the mesh in the pack is from the scan's own. `made_with` tells whether holes were filled.
 - `scan.detail_mm` is the distance between points: nothing smaller than about twice that is there.
 - `compared`, if it is not null, is how far the part is from a model of how it should be.

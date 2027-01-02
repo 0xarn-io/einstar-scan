@@ -143,7 +143,7 @@ pub fn open_file(env: &Env, p: &Value) -> Answer {
     let scan = if alone { Some(dir.clone()) } else { project::latest(&dir) };
     let opened = match &scan {
         Some(scan) => go(env, scan.clone()),
-        None => clear(env, Some(last(&dir))).map(|_| ()),
+        None => clear(env, Some(last(&dir)), false).map(|_| ()),
     };
     // Something else may have begun meanwhile. It is here all the same, and once is enough.
     let waits = match opened {
@@ -182,6 +182,25 @@ pub fn info(env: &Env, p: &Value) -> Answer {
 mod tests {
     use super::*;
     use crate::commands::tests::Rig;
+
+    #[test]
+    fn what_was_cut_right_before_leaving_is_in_the_file() {
+        let rig = Rig::new("left");
+        let (notes, file) = (rig.folder.join("scans/one/scan.json"), rig.folder.join(format!("one.{ENDING}")));
+        // The scan was just left, and its thread has not come to writing it down.
+        rig.shared.update(|s| s.joining.left = Some(Default::default()));
+        std::thread::scope(|all| {
+            all.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::fs::write(&notes, "{ \"cut\": 1 }").unwrap();
+                rig.shared.update(|s| s.joining.left = None);
+            });
+            rig.run("project.save_file", json!({ "scan": "one", "path": file }), false).unwrap();
+        });
+        let v = rig.run("project.open_file", json!({ "path": file, "again": true }), false).unwrap();
+        let new = rig.folder.join("scans").join(v["name"].as_str().unwrap()).join("scan.json");
+        assert_eq!(std::fs::read_to_string(new).unwrap(), "{ \"cut\": 1 }");
+    }
 
     #[test]
     fn a_project_goes_into_a_file_and_comes_back() {

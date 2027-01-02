@@ -86,6 +86,8 @@ pub struct Scan {
     pub left_out: Vec<(String, String)>,
     /// Name and size on disk.
     pub saved: Option<(String, f64)>,
+    /// What to say as long as the disk does not take all of it.
+    pub unwritten: Option<String>,
     pub job: Option<(String, f64)>,
     /// The shapes and dimensions measured on it.
     pub inspect: Option<crate::features::Inspect>,
@@ -240,6 +242,7 @@ impl Status {
                 others: count(&s["others"]["version"]),
                 beside: s["others"]["scans"].as_array().map_or(0, Vec::len),
                 left_out: s["others"]["trouble"].as_array().into_iter().flatten().filter_map(|t| Some((t["name"].as_str()?.into(), t["why"].as_str()?.into()))).collect(),
+                unwritten: text(&s["unwritten"]),
                 saved: text(&s["saved"]["name"]).map(|name| (name, number(&s["saved"]["bytes"]))),
                 job: text(&s["job"]["what"]).map(|what| (what, number(&s["job"]["share"]))),
                 refined: s["refined"].is_object().then(|| Refined {
@@ -295,7 +298,6 @@ impl Status {
             Some([stickers, 0]) => format!("{} in view", count(stickers, "sticker")),
             Some([0, tags]) => format!("{} in view", count(tags, "tag")),
             Some([stickers, tags]) => format!("{}, {} in view", count(tags, "tag"), count(stickers, "sticker")),
-            None if !self.color => "Colour light is off: stickers and tags are not seen".into(),
             None if self.scan.markers.is_empty() => "No stickers or tags are ticked".into(),
             None => String::new(),
         }
@@ -380,6 +382,8 @@ impl Status {
         let mut all = Vec::new();
         if self.some() && s.saved.is_none() && !self.shown() {
             all.push("This scan is not saved. It will be lost.".into());
+        } else if s.unwritten.is_some() {
+            all.push("The last part of this scan is not saved yet, as the disk does not take it. It will be lost.".into());
         } else if s.on && s.frames == 0 {
             all.push("A scan is about to begin. It stops.".into());
         } else if s.on {
@@ -431,7 +435,8 @@ impl Status {
             return "The finished model of an EXStar project".into();
         }
         let later = if self.some() && s.next_spacing != s.spacing { format!(" · shown with {} mm detail, {} mm with the next scan or Refine", s.spacing, s.next_spacing) } else { String::new() };
-        let saved = s.saved.as_ref().map(|(_, bytes)| format!(" · {} saved", size(*bytes))).unwrap_or_default();
+        let yet = if s.unwritten.is_some() { ", the last part not yet" } else { "" };
+        let saved = s.saved.as_ref().map(|(_, bytes)| format!(" · {} saved{yet}", size(*bytes))).unwrap_or_default();
         match (s.on, self.some()) {
             (true, false) => "Point the scanner at the object".into(),
             (true, true) => format!("Scanning · {} frames joined{saved}{later}", s.frames),
@@ -762,6 +767,7 @@ mod tests {
             (json!({}), true, &["The web page"]),
             (json!({ "on": true }), false, &["A scan is about to begin"]),
             (json!({ "frames": 12, "on": true }), false, &["This scan is not saved"]),
+            (json!({ "frames": 12, "saved": saved, "unwritten": "The disk is full" }), false, &["The last part of this scan"]),
             (json!({ "frames": 12, "saved": saved, "on": true, "cuts": 1 }), true, &["A scan is running. It stops; its 12 frames", "The web page"]),
             (json!({ "frames": 12, "saved": saved, "job": { "what": "Refining", "share": 0.5 } }), false, &["\u{201c}Refining\u{201d}"]),
         ] {
@@ -782,7 +788,8 @@ mod tests {
         assert_eq!(on(true, Some([0, 0]), &["dots-6"]).in_view(), "No stickers or tags in view");
         assert_eq!(on(true, None, &["dots-6"]).in_view(), "");
         assert_eq!(on(true, None, &[]).in_view(), "No stickers or tags are ticked");
-        assert!(on(false, None, &["dots-6"]).in_view().starts_with("Colour light is off"));
+        // They are found without the colour light, too.
+        assert_eq!(on(false, Some([0, 3]), &["tags-20"]).in_view(), "3 tags in view");
         assert_eq!(Status { phase: "off".into(), ..on(true, Some([7, 1]), &[]) }.in_view(), "");
         let read = Status::read(&json!({ "seen": { "stickers": 2, "tags": 3, "known": 1 }, "scan": { "markers": ["dots-6", "tags-20"] } }));
         assert_eq!((read.seen, read.scan.markers), (Some([2, 3]), vec!["dots-6".to_string(), "tags-20".to_string()]));

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{pos2, vec2, Align, CornerRadius, FontId, Id, Key, Layout, Modifiers, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder};
 use serde_json::{json, Value};
-use solidcraft_theme::{composite, Tokens};
+use solidcraft_theme::{composite, contrast_ratio, Tokens};
 use solidcraft_ui_kit::type_face::{semibold, RichTextExt as _};
 use solidcraft_ui_kit::{self as ui_kit, AssistantEntryState, AssistantTone, AssistantToolState, BackingTooltipExt as _, Button};
 
@@ -32,6 +32,8 @@ const LAID_OUT: usize = 16_000;
 const READ: f64 = 0.7;
 /// The fold of the agents that are not installed, beside those of the conversation.
 const MISSING: (usize, bool) = (usize::MAX, false);
+/// The fold of the agents one could talk to instead.
+const OTHERS: (usize, bool) = (usize::MAX, true);
 /// The agent that needs a key instead of a sign-in.
 const KEYED: &str = "api";
 /// As long as the person's own instructions may be, in bytes.
@@ -837,8 +839,23 @@ impl Chat {
         }
     }
 
-    /// Before anything was said: which agents there are, as in SolidCraft's panel.
+    /// The agent that is chosen can be talked to, as far as one can tell.
+    fn settled(&self) -> bool {
+        self.state == State::Off && self.why.is_none() && self.chosen().is_some_and(|a| a.starts && a.login != "none")
+    }
+
+    /// Before anything was said: which agents there are, as in SolidCraft's panel. Folded once one
+    /// is chosen, as what to begin with needs the room; the list above has them, too.
     fn agents(&mut self, ui: &mut Ui, tell: Tell<'_>) {
+        if self.settled() {
+            let open = self.folds.get(&OTHERS).copied().unwrap_or(false);
+            if fold(ui, open, "Other agents", Tokens::get().text_dim) {
+                self.folds.insert(OTHERS, !open);
+            }
+            if !open {
+                return;
+            }
+        }
         ui.horizontal(|ui| {
             ui.label("Agent");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -913,15 +930,20 @@ impl Chat {
             let item = &self.items[n];
             match item.kind {
                 Kind::User => {
-                    ui.push_id(n, |ui| {
+                    let bubble = ui.push_id(n, |ui| {
                         ui_kit::assistant_bubble(ui, |ui| {
                             ui.add(egui::Label::new(&item.text).selectable(true).wrap());
                             if item.picture || item.queued || item.dropped {
                                 let more = if item.dropped { "Not sent" } else if item.queued { "Waits until it is done" } else { "With a picture of the view" };
                                 ui.label(RichText::new(more).size(Tokens::get().font_small).color(Tokens::get().text_dim));
                             }
-                        });
+                        })
                     });
+                    let t = Tokens::get();
+                    if as_card(&t) {
+                        // In a theme of two colours the bubble is as the card.
+                        ui.painter().rect_stroke(bubble.inner.response.rect, CornerRadius::same(t.radius_xl), Stroke::new(1.0, readable(t.border, t.panel, 2.5)), StrokeKind::Inside);
+                    }
                 }
                 Kind::Agent => {
                     let mut pressed = None;
@@ -1060,12 +1082,21 @@ impl Chat {
     fn welcome(&self, ui: &mut Ui) -> Option<Start> {
         let t = Tokens::get();
         let mut chosen = None;
-        ui.add_space(t.space_16);
+        if self.starts.is_empty() {
+            ui.add_space(t.space_16);
+        }
         let (title, about) = match self.starts {
             [] => ("What shall we scan?", "Ask how to scan something, or have it done: it can start and pause the scan, hide the table, make the mesh and save it. You see everything it does."),
             _ => ("What shall we do with it?", "Ask about what is open, or have it done. You see everything it does."),
         };
+        let size = t.control_height + t.space_16;
+        let disc = Rect::from_center_size(pos2(ui.max_rect().center().x, ui.cursor().top() + size / 2.0), vec2(size, size));
         ui_kit::assistant_empty(ui, title, about, |ui| {
+            if as_card(&t) {
+                // The kit's own mark does not show in this theme.
+                ui.painter().circle_filled(disc.center(), size / 2.0, t.accent);
+                ui_kit::icons::paint_ink(ui.painter(), disc.shrink(t.space_8), "assistant", readable(t.selected_ink, t.accent, 2.5));
+            }
             for start in self.starts.iter().filter(|s| self.packs || **s != PACK) {
                 let row = ui_kit::button(ui, start.0, Button::Normal);
                 if if start.1 { row.backing_on_hover_text("A picture of your view goes along") } else { row }.clicked() {
@@ -1470,6 +1501,11 @@ fn levels(ui: &mut Ui, now: &str) -> Option<&'static str> {
         ui.add(egui::Label::new(RichText::new(WARNED).size(t.font_small).color(t.text_dim)).wrap());
     });
     chosen
+}
+
+/// Whether what is softly coloured looks as the card does, as in a theme of two colours.
+fn as_card(t: &Tokens) -> bool {
+    contrast_ratio(composite(t.accent_soft, t.panel), t.panel) < 1.05
 }
 
 /// A line that folds what is under it. True if it was pressed.

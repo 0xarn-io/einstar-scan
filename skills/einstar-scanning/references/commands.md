@@ -66,33 +66,42 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.mesh` *b* | changes | Makes the finished mesh, of the `type` open, clean or watertight, with its own detail, smoothing and number of triangles; then wait for ready |
 | `model.table` *b* | changes | Hides the table, or shows it again |
 | `model.holes` *b* | changes | The same for the quick surface: fills no holes, small ones or all |
-| `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth or with `only_seen` only what is in front; or with `strokes` only what is within `radius_mm` of a line, as a brush does |
+| `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth or with `only_seen` only what is in front; or with `strokes` only what is within `radius_mm` of a line, as a brush does; or with `box` all that is outside of it |
 | `model.uncut` *b* | changes | Takes back the last cut; `all` needs `confirm: true`, and there is no redo |
+| `model.box` | reads | How many points lie outside of a `box` (`low_mm`, `high_mm`, `turn_deg`); without one, a box to begin with, round what was seen best |
 | `model.stray` | changes | Finds and marks the pieces of the points under `mm` (5) across that lie apart, lone points too, to look at before `model.delete_stray`; `hide` takes the marks off. With `what: "noise"` instead the points that stick out of the surface by more than `mm` (half the detail) and were seen little |
 | `model.delete_stray` *b* | changes | Deletes those. It counts as a cut: `model.uncut` takes it back |
-| `mesh.select` *b* | changes | Chooses triangles of the made mesh: near points, in a box, inside an outline, a whole loose piece, a flat or a smooth area, what has the colour of a place, sharp bends, or all; replaces, adds or removes |
-| `mesh.change_selection` *b* | changes | More, less, whole pieces, the others, or nothing |
-| `mesh.delete` *b* | changes | Takes the chosen triangles out of the mesh. The scan stays as it is |
-| `mesh.problems` *b* | reads | Lists holes, bad spots and loose bits of the made mesh, each with its place and an `id`, and marks them in the window |
-| `mesh.repair` *b* | changes | Repairs those `ids`, or `what`: all, hole, bad or loose, as one edit; holes over `most_mm` (100) around are left |
-| `mesh.stray` *b* | changes | Chooses the loose pieces under so many `triangles` or `mm`, never the largest, to look at before `mesh.delete` |
-| `mesh.erase` *b* | changes | Takes the chosen bump or scar away and closes the place the way the surface around it goes |
-| `mesh.fill` *b* | changes | Closes one hole, by `id` or `at` a place on its rim; `follow`: flat, slope or curve |
-| `mesh.bridge` *b* | changes | Lays a strip across a long hole, `from` one place on its rim `to` another |
-| `mesh.smooth` *b* | changes | Evens out ripples up to `mm` wide (3) on the chosen part, or on all of the mesh when nothing is chosen; `keep_edges: false` rounds sharp edges too |
-| `mesh.fewer` *b* | changes | Fewer triangles there: `keep_percent` (50), `triangles` in that part, or as few as stay `within_mm` of the surface |
-| `mesh.more` *b* | changes | Divides the triangles there until no side is longer than `mm`, or each into about four; the surface stays where it is |
-| `mesh.flatten` *b* | changes | Puts the chosen part into the plane that fits it best. Needs something chosen |
-| `mesh.spikes` *b* | changes | Takes back points that stick out like needles, there or on all of the mesh; `spikes` says how many |
-| `mesh.even` *b* | changes | Triangles of about one size, with sides of about `mm`; the shape and its sharp edges stay |
-| `mesh.brush` *b* | changes | `does` smooth, flatten or push along `points` (or `lines`, or `pixels` of a `picture`) with `radius_mm`, `strength`; push needs `mm`, below 0 for in |
-| `mesh.push` *b* | changes | Moves the surface by `mm`, out or in (below 0): room for a fit, or a place that stands out. `crossing` as in `mesh.thicken` |
-| `mesh.sharpen` *b* | changes | Makes a rounded edge sharp: choose the rounding along it first, for example with `mesh.select` by `bent` and `mesh.change_selection` grow |
-| `mesh.thicken` *b* | changes | Makes an open surface a solid wall of `mm`, behind it or `outwards`; whole pieces only. `crossing` above 0: the wall runs through itself in narrow bends |
-| `mesh.hollow` *b* | changes | Leaves a wall of `mm` of a closed mesh. There is no opening in it: a print in resin or powder needs one |
-| `mesh.turn_over` *b* | changes | Lets the surface face the other way |
-| `mesh.scale` *b* | changes | The whole mesh larger or smaller: `percent`, `xyz_percent`, or `to_mm` for its length `along` x, y, z or the longest. The points keep their size |
-| `mesh.undo` *b*, `mesh.redo` *b* | changes | Takes back or does again one edit of the mesh, `steps` of them or `all`; kept with the scan |
+| `mesh.select` | changes | Chooses triangles of the made mesh: near points, in a box, inside an outline, a whole loose piece, a flat or a smooth area, what has the colour of a place, sharp bends, or all; replaces, adds or removes |
+| `mesh.change_selection` | changes | More, less, whole pieces, the others, or nothing |
+| `mesh.delete` | changes | Takes the chosen triangles out of the mesh. The scan stays as it is |
+| `mesh.problems` | reads | Lists holes, bad spots and loose bits of the made mesh, each with its place and an `id`, and marks them in the window |
+| `mesh.repair` | changes | Repairs those `ids`, or `what`: all, hole, bad or loose, as one edit; holes over `most_mm` (100) around are left |
+| `mesh.stray` | changes | Chooses the loose pieces under so many `triangles` or `mm`, never the largest, to look at before `mesh.delete` |
+| `mesh.erase` | changes | Takes the chosen bump or scar away and closes the place the way the surface around it goes |
+| `mesh.fill` | changes | Closes one hole, by `id` or `at` a place on its rim; `follow`: flat, slope or curve |
+| `mesh.bridge` | changes | Lays a strip across a long hole, `from` one place on its rim `to` another |
+| `mesh.cut_flat` | changes | Cuts along a plane through `at`, keeps the side `keep` points to, and closes the cut flat |
+| `mesh.mirror` | changes | Puts the side `keep` points to on the other side of the plane as well, mirrored and joined |
+| `mesh.make_printable` | changes | Makes one closed body of the mesh for 3D printing, on a flat foot when the scan is open below; tells what was made up, moved or lost |
+| `mesh.check_print` | reads | Tells whether the mesh can be printed: closed, one piece, nothing through itself, walls at least `wall_mm` (0.8), a flat foot; `for` filament, resin or powder adds `gap_mm`, overhangs, and `opening_mm` for a hollow; with size, volume and thin places |
+| `mesh.smooth` | changes | Evens out ripples up to `mm` wide (3) on the chosen part, or on all of the mesh when nothing is chosen; `keep_edges: false` rounds sharp edges too |
+| `mesh.fewer` | changes | Fewer triangles there: `keep_percent` (50), `triangles` in that part, or as few as stay `within_mm` of the surface |
+| `mesh.more` | changes | Divides the triangles there until no side is longer than `mm`, or each into about four; the surface stays where it is |
+| `mesh.flatten` | changes | Puts the chosen part into the plane that fits it best. Needs something chosen |
+| `mesh.spikes` | changes | Takes back points that stick out like needles, there or on all of the mesh; `spikes` says how many |
+| `mesh.even` | changes | Triangles of about one size, with sides of about `mm`; the shape and its sharp edges stay |
+| `mesh.brush` | changes | `does` smooth, flatten or push along `points` (or `lines`, or `pixels` of a `picture`) with `radius_mm`, `strength`; push needs `mm`, below 0 for in |
+| `mesh.push` | changes | Moves the surface by `mm`, out or in (below 0): room for a fit, or a place that stands out. `crossing` as in `mesh.thicken` |
+| `mesh.sharpen` | changes | Makes a rounded edge sharp: choose the rounding along it first, for example with `mesh.select` by `bent` and `mesh.change_selection` grow |
+| `mesh.thicken` | changes | Makes an open surface a solid wall of `mm`, behind it or `outwards`; whole pieces only. Thinner where a bend has no room for it: `thinnest_mm`. `crossing` above 0: it still runs through itself there |
+| `mesh.hollow` | changes | Leaves a wall of `mm` of a closed mesh. There is no opening in it: a print in resin or powder needs one |
+| `mesh.turn_over` | changes | Lets the surface face the other way |
+| `mesh.repair_all` | changes | Finds and mends in one edit: bad spots, holes up to `holes_mm` (10) around, loose bits under `loose_mm` (5); says what is left |
+| `mesh.pieces` | reads | The loose pieces, largest first: `size_mm`, `area_mm2`, and `at` for `mesh.select` by `piece` |
+| `mesh.save_chosen` | files | What is chosen as a file of its own: `format` 3mf, stl, ply, obj or glb, `path` |
+| `mesh.keep` | changes | Keeps only what is chosen |
+| `mesh.scale` | changes | The whole mesh larger or smaller: `percent`, `xyz_percent`, or `to_mm` for its length `along` x, y, z or the longest. The points keep their size |
+| `mesh.undo`, `mesh.redo` | changes | Takes back or does again one edit of the mesh, `steps` of them or `all`; kept with the scan |
 | `model.check` | reads | Size, surface, volume if closed, how well seen, open edges |
 | `model.report` | reads | The report card the person sees: a few `lines`, each with a `mark` (good, look, bad, unknown), what to `say`, the command that can `mend` it (null when only the person can, by scanning more), and `at` when it is about one place |
 | `model.measure` | reads | Distance between two points |

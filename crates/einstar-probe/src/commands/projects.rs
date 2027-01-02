@@ -52,13 +52,13 @@ pub(super) fn resting(env: &Env) -> Result<(), Refusal> {
 
 /// Leaves the scan that is open for an empty one in this project, or in none. The thread that
 /// has its files open lets go of them then. Returns which start that is, to see later whether
-/// something else was begun.
-pub(super) fn clear(env: &Env, project: Option<String>) -> Result<u64, Refusal> {
+/// something else was begun. With a scan that `goes`, nothing of it has to be kept.
+pub(super) fn clear(env: &Env, project: Option<String>, goes: bool) -> Result<u64, Refusal> {
     kept(env)?;
     let mut done = Ok(0);
     env.shared.update(|s| {
         // Things may have changed since `resting`.
-        done = if s.joining.on || s.joining.busy() || s.joining.editing.busy() { no(Kind::Conflict, BUSY, super::WAIT) } else { leave(s, &Value::Null).map(|_| 0) };
+        done = if s.joining.on || s.joining.busy() || s.joining.editing.busy() { no(Kind::Conflict, BUSY, super::WAIT) } else { leave(s, &json!({ "discard_unsaved": goes })).map(|_| 0) };
         if done.is_ok() {
             super::begin(s);
             s.joining.project = project;
@@ -68,11 +68,11 @@ pub(super) fn clear(env: &Env, project: Option<String>) -> Result<u64, Refusal> 
     done
 }
 
-/// Waits until the thread that owns the scan has written down what was cut last.
+/// Waits until the thread that owns the scan has written down what was cut last, also in one that was just left.
 pub(super) fn kept(env: &Env) -> Result<(), Refusal> {
     let begun = Instant::now();
     let mut s = env.shared.lock();
-    while s.joining.saved.is_some() && s.joining.kept != s.joining.finish {
+    while s.joining.left.is_some() || s.joining.saved.is_some() && s.joining.kept != s.joining.finish {
         if begun.elapsed() > Duration::from_secs(5) {
             return no(Kind::Conflict, super::BUILDS, super::WAIT);
         }
@@ -137,7 +137,7 @@ pub fn new(env: &Env, p: &Value) -> Answer {
     });
     let dir = project::create(env.scans, &title).or_else(|e| no(Kind::Conflict, format!("The project could not be made: {e}"), ""))?;
     changed(env);
-    clear(env, Some(last(&dir)))?;
+    clear(env, Some(last(&dir)), false)?;
     Ok(json!({ "project": last(&dir), "title": title }))
 }
 
@@ -148,14 +148,14 @@ pub fn enter(env: &Env, p: &Value) -> Answer {
     let scan = project::latest(&dir);
     match &scan {
         Some(scan) => open(env, scan.clone(), |_| true)?,
-        None => _ = clear(env, Some(name.into()))?,
+        None => _ = clear(env, Some(name.into()), false)?,
     }
     Ok(json!({ "project": name, "scan": scan.map(|d| project::name_of(env.scans, &d)) }))
 }
 
 pub fn close(env: &Env, _: &Value) -> Answer {
     let was = env.shared.lock().joining.project.clone();
-    clear(env, None)?;
+    clear(env, None, false)?;
     Ok(json!({ "left": was }))
 }
 
@@ -369,7 +369,7 @@ pub fn delete(env: &Env, p: &Value) -> Answer {
         return no(Kind::Conflict, project::CHANGED, "");
     }
     let was_open = { let s = env.shared.lock(); name_of(&s.joining) == Some(&name) };
-    let cleared = if was_open { Some(clear(env, project::of(&name))?) } else { None };
+    let cleared = if was_open { Some(clear(env, project::of(&name), true)?) } else { None };
     let done = project::delete(&dir, p["bytes"].as_u64().unwrap_or_default());
     changed(env);
     let next = match &done {
@@ -393,7 +393,7 @@ pub fn delete_project(env: &Env, p: &Value) -> Answer {
         return no(Kind::Conflict, project::CHANGED, "");
     }
     let was_open = env.shared.lock().joining.project.as_deref() == Some(name);
-    let cleared = if was_open { Some(clear(env, None)?) } else { None };
+    let cleared = if was_open { Some(clear(env, None, true)?) } else { None };
     let count = |key: &str| p[key].as_u64().unwrap_or_default();
     let done = project::delete_all(&dir, count("scans") as usize, count("bytes"));
     changed(env);

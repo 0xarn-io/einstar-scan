@@ -51,7 +51,7 @@ pub fn state_json(s: &State) -> Value {
         // Another number when there are other scans or projects, or they are called otherwise.
         "listed": s.listed,
         // What was seen long ago is not in view.
-        "seen": s.seen.filter(|_| s.phase == "on" && s.color && s.views[DEPTH].fps() > 0.0).map(|n| json!({ "stickers": n.stickers, "tags": n.tags, "known": n.known })),
+        "seen": s.seen.filter(|_| s.phase == "on" && s.views[DEPTH].fps() > 0.0).map(|n| json!({ "stickers": n.stickers, "tags": n.tags, "known": n.known })),
         "scan": {
             "unavailable": j.unavailable,
             "on": j.on,
@@ -80,6 +80,8 @@ pub fn state_json(s: &State) -> Value {
             "project": j.project,
             // The other scans of it that are shown, too.
             "others": s.others.json(),
+            // Null when all of it is on the disk.
+            "unwritten": j.unwritten,
             "saved": j.saved.as_ref().map(|(name, bytes)| json!({ "name": name, "bytes": bytes })),
             "job": j.job.as_ref().or(j.baking.as_ref().map(|b| &b.1)).map(|job| json!({ "what": job.what, "share": round(job.share) })),
             "refined": j.report.map(|r| json!({
@@ -99,7 +101,7 @@ pub fn state_json(s: &State) -> Value {
             "model": s.drawn().map(|m| json!({ "version": m.version, "corners": m.corners, "triangles": m.triangles })),
             "make": j.unavailable.is_none().then(|| j.made.as_ref().map_or_else(Make::default, |m| m.make.clone()).json()),
             "mesh": j.made.as_ref().map(|m| m.json(j.mesh_current(), j.show_mesh && j.mesh_current())),
-            "edit": j.made.as_ref().filter(|_| j.mesh_current()).map(|_| j.editing.json()),
+            "edit": j.made.as_ref().filter(|_| j.mesh_current()).map(|m| { let mut v = j.editing.json(); v["print"] = j.editing.print(Some(m)); v["processes"] = crate::dfm::processes(); v }),
         },
         "chat": s.chat,
         "view": s.view,
@@ -426,6 +428,13 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
     if path == "/given" {
         return Some(crate::app::give(shared, given(query).into()).map_or_else(|why| Answer::no("400 Bad Request", why), |()| Answer::done()));
     }
+    // The page asked already about a scan that was never saved. What is only waiting for the disk is not
+    // given up with one press.
+    let leaves = if shared.lock().joining.unwritten.is_none() { json!({ "discard_unsaved": true }) } else { json!({}) };
+    let also = |mut params: Value| {
+        params.as_object_mut().zip(leaves.as_object().cloned()).into_iter().for_each(|(p, more)| p.extend(more));
+        params
+    };
     let (id, params) = match path {
         "/scan" => match query {
             "on" => {
@@ -433,7 +442,9 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
                 ("scan.start", json!({}))
             }
             "off" => ("scan.pause", json!({})),
-            "new" => ("scan.new", json!({ "discard_unsaved": true })),
+            "new" => ("scan.new", leaves),
+            // Somebody was asked about that, too.
+            "leave" => ("scan.new", json!({ "discard_unsaved": true })),
             _ => return Some(Answer::done()),
         },
         "/workspace" => ("window.workspace", json!({ "show": query })),
@@ -457,6 +468,10 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
                 "erase" => "mesh.erase",
                 "fill" => "mesh.fill",
                 "bridge" => "mesh.bridge",
+                "cut" => "mesh.cut_flat",
+                "mirror" => "mesh.mirror",
+                "printable" => "mesh.make_printable",
+                "check" => "mesh.check_print",
                 other => commands::reworked(other)?,
             };
             (id, if body.is_empty() { json!({}) } else { serde_json::from_slice(body).unwrap_or_default() })
@@ -489,8 +504,8 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
         "/cut" => {
             let sent: Value = serde_json::from_slice(body).unwrap_or_default();
             let pairs: Vec<_> = sent["outline"].as_array().map(|a| a.chunks(2).map(|p| json!(p)).collect()).unwrap_or_default();
-            // A brush has strokes and no outline.
-            let mut params = if sent["strokes"].is_null() { json!({ "view": sent["view"], "outline": pairs }) } else { json!({ "strokes": sent["strokes"] }) };
+            // A box has sides, and a brush has strokes, and no outline.
+            let mut params = if !sent["box"].is_null() { json!({ "box": sent["box"] }) } else if sent["strokes"].is_null() { json!({ "view": sent["view"], "outline": pairs }) } else { json!({ "strokes": sent["strokes"] }) };
             if sent["version"].is_u64() {
                 params["version"] = sent["version"].clone();
             }
@@ -505,10 +520,10 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
         "/stray" => ("model.stray", if body.is_empty() { json!({}) } else { serde_json::from_slice(body).unwrap_or_default() }),
         "/stray/delete" => ("model.delete_stray", json!({})),
         "/uncut" => ("model.uncut", json!({ "all": query == "all" })),
-        "/open" => ("scan.open", json!({ "name": decoded(query).unwrap_or_default(), "discard_unsaved": true })),
+        "/open" => ("scan.open", also(json!({ "name": decoded(query).unwrap_or_default() }))),
         // The path of a project of EXStar: its frames as a new scan, or the model made there.
-        "/exstar/open" => ("exstar.open", json!({ "path": given(query), "discard_unsaved": true })),
-        "/exstar/show" => ("exstar.show", json!({ "path": given(query), "discard_unsaved": true })),
+        "/exstar/open" => ("exstar.open", also(json!({ "path": given(query) }))),
+        "/exstar/show" => ("exstar.show", also(json!({ "path": given(query) }))),
         "/exstar/save" => ("exstar.save", json!({ "path": given(query) })),
         // What to save and where, as for the command.
         "/export" => ("model.export", serde_json::from_slice(body).unwrap_or_default()),

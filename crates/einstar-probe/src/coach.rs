@@ -22,6 +22,8 @@ pub enum Cue {
     Hint(Hint),
     /// It knows its place again.
     Found,
+    /// Scanning was paused, as the disk does not take the scan.
+    Stopped,
 }
 
 impl Hint {
@@ -159,6 +161,7 @@ mod sound {
         match cue {
             Cue::Hint(Hint::Lost) => &[(440.0, 0.13), (311.0, 0.22)],
             Cue::Found => &[(523.0, 0.09), (784.0, 0.16)],
+            Cue::Stopped => &[(392.0, 0.11), (294.0, 0.11), (196.0, 0.2)],
             Cue::Hint(Hint::Near) => &[(988.0, 0.06), (0.0, 0.05), (988.0, 0.06), (0.0, 0.05), (988.0, 0.06)],
             Cue::Hint(Hint::Far) => &[(247.0, 0.12), (0.0, 0.07), (247.0, 0.12)],
         }
@@ -287,7 +290,7 @@ mod tests {
     /// Short, quiet, and no two alike. With `SOUNDS` set to a folder it writes them there.
     #[test]
     fn sounds_are_short_quiet_and_distinct() {
-        let all = [Cue::Hint(Hint::Lost), Cue::Found, Cue::Hint(Hint::Near), Cue::Hint(Hint::Far)];
+        let all = [Cue::Hint(Hint::Lost), Cue::Found, Cue::Hint(Hint::Near), Cue::Hint(Hint::Far), Cue::Stopped];
         let files = all.map(sound::wav);
         for (cue, file) in all.iter().zip(&files) {
             let samples: Vec<i32> = file[44..].chunks(2).map(|b| i32::from(i16::from_le_bytes([b[0], b[1]]))).collect();
@@ -298,6 +301,6 @@ mod tests {
                 std::fs::write(std::path::Path::new(&folder).join(format!("{cue:?}.wav").replace(['(', ')'], "")), file).unwrap();
             }
         }
-        assert!((0..4).all(|i| (0..i).all(|k| files[i] != files[k])));
+        assert!((0..all.len()).all(|i| (0..i).all(|k| files[i] != files[k])));
     }
 }
