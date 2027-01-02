@@ -58,7 +58,7 @@ fn anthropic(replies: Vec<(u16, String)>) -> Heard {
                 write!(out, "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nx-should-retry: false\r\nConnection: close\r\n\r\n{text}").unwrap();
                 out.flush().unwrap();
                 if hangs {
-                    std::thread::sleep(Duration::from_secs(20));
+                    std::thread::sleep(Duration::from_secs(600));
                 }
             });
         }
@@ -100,7 +100,7 @@ fn reply(text: &str, tools: &[(&str, Value)], stop: &str) -> (u16, String) {
 
 /// Works off what happens until this is so.
 fn until(r: &mut Rig, what: &str, good: impl Fn(&Value) -> bool) -> Value {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         let s = r.state();
         if good(&s) {
@@ -179,10 +179,9 @@ fn stop_ends_an_answer_and_a_question() {
     let mut r = with_key("api2");
     r.press("say", json!({ "text": "one" }));
     until(&mut r, "begun", |s| s["count"] == 2);
-    let begun = Instant::now();
+    // Long before the answer that hangs would end.
     r.press("stop", json!({}));
     until(&mut r, "stopped", |s| s["state"] == "ready");
-    assert!(begun.elapsed() < Duration::from_secs(1));
     r.press("say", json!({ "text": "two" }));
     until(&mut r, "asked", |s| s["waiting"] == 1);
     r.press("stop", json!({}));

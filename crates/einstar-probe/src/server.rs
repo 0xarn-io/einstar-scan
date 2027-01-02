@@ -483,7 +483,8 @@ fn change(shared: &Shared, scans: &Path, path: &str, query: &str, body: &[u8]) -
         "/cut" => {
             let sent: Value = serde_json::from_slice(body).unwrap_or_default();
             let pairs: Vec<_> = sent["outline"].as_array().map(|a| a.chunks(2).map(|p| json!(p)).collect()).unwrap_or_default();
-            let mut params = json!({ "view": sent["view"], "outline": pairs });
+            // A brush has strokes and no outline.
+            let mut params = if sent["strokes"].is_null() { json!({ "view": sent["view"], "outline": pairs }) } else { json!({ "strokes": sent["strokes"] }) };
             if sent["version"].is_u64() {
                 params["version"] = sent["version"].clone();
             }
@@ -708,6 +709,8 @@ mod tests {
             ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,\"x\",1]}}"), "400"),
             ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,1,1],\"keep\":1}}"), "400"),
             ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,1,1],\"keep\":false}}"), "204"),
+            ("/cut", "", "{\"strokes\":[{\"radius_mm\":2,\"line\":[[0,0]]}]}", "400"),
+            ("/cut", "", "{\"strokes\":[{\"radius_mm\":2,\"line\":[[0,0,0],[5,0,0]]}],\"version\":null}", "204"),
             // Drawn on a model that has been turned since.
             ("/cut", "", &format!("{{\"view\":[{view}],\"outline\":[0,0,1,0,1,1],\"version\":4}}"), "409"),
             ("/open", "..%2Fsecret", "", "404"),
@@ -718,6 +721,6 @@ mod tests {
         }
         assert!(post("/reboot", "", "").is_none());
         let s = shared.lock();
-        assert_eq!((s.joining.range, s.joining.finish.cuts.len(), s.joining.next_spacing), ([200.0, 600.0], 1, 0.5));
+        assert_eq!((s.joining.range, s.joining.finish.cuts.len(), s.joining.next_spacing), ([200.0, 600.0], 2, 0.5));
     }
 }

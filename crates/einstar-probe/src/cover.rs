@@ -226,9 +226,10 @@ mod tests {
     #[test]
     fn takes_little_time() {
         let (mut cover, seen) = (Cover::default(), surface(&place(0.0), 1));
-        let begun = std::time::Instant::now();
-        (0..100).for_each(|i| cover.add(&seen, &place(f64::from(i))));
-        let each = begun.elapsed().as_secs_f64() * 10.0;
+        // The one in the middle, as other programs can be in the way of some.
+        let mut took: Vec<f64> = (0..100).map(|i| { let begun = std::time::Instant::now(); cover.add(&seen, &place(f64::from(i))); begun.elapsed().as_secs_f64() * 1000.0 }).collect();
+        took.sort_by(f64::total_cmp);
+        let each = took[50];
         println!("{each:.2} ms a frame, {} cells", cover.len());
         assert!(each < 5.0, "{each} ms");
     }

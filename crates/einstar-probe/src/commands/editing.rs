@@ -859,7 +859,10 @@ pub mod tests {
         std::thread::scope(|s| {
             s.spawn(|| work(&env, |w| {
                 begun.wait();
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                // Until the one below waits for it.
+                while rig.shared.lock().joining.editing.busy.load(Ordering::SeqCst) < 2 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 w.delete().unwrap();
                 Ok(json!({}))
             }).unwrap());

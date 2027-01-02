@@ -15,7 +15,7 @@ use crate::track::dot;
 use crate::volume::{steps, Corner};
 
 /// A piece with less surface than this share of the largest is a loose bit.
-const LOOSE: f64 = 0.01;
+pub const LOOSE: f64 = 0.01;
 /// A triangle so many times as long as it is high is as thin as a needle.
 const THIN: f64 = 100.0;
 /// Two triangles that turn back more sharply than this at their edge lie on each other.

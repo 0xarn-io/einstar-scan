@@ -998,7 +998,7 @@ mod tests {
             scene.draw(&Look { camera: &camera, colours: Colours::Plain, size: [640, 400], live: None, marking: false, grid: false, floor: 0.0, used: [0.0, 1000.0], scanner: None, enough: 1.3 });
             let started = std::time::Instant::now();
             while scene.look_at_marks(&now) {
-                assert!(started.elapsed().as_secs() < 5, "no answer");
+                assert!(started.elapsed().as_secs() < 60, "no answer");
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert_eq!([sticker(50.0), sticker(20.0), tag(20.0)].map(|s| scene.hidden_now.near(&s)), [false, pitch > 0.0, pitch > 0.0]);

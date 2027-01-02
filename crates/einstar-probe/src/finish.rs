@@ -23,6 +23,44 @@ pub enum Cut {
     Outline(Outline),
     /// Small pieces that lay apart.
     Pieces(Arc<Places>),
+    /// What a round brush went over.
+    Strokes(Vec<Stroke>),
+}
+
+/// All that is near a line, in the levelled space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stroke {
+    radius: f64,
+    line: Vec<Vec3>,
+    /// The box round it.
+    bounds: [Vec3; 2],
+}
+
+impl Stroke {
+    /// None when the numbers do not describe one.
+    pub fn new(radius: f64, line: Vec<Vec3>) -> Option<Self> {
+        if !(radius > 0.0 && radius < 1e4) || !(1..=Cut::MOST_STROKED).contains(&line.len()) || line.iter().flatten().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let end = |far: f64, pick: fn(f64, f64) -> f64| std::array::from_fn(|k| line.iter().fold(far, |v, p| pick(v, p[k])));
+        let (low, high): (Vec3, Vec3) = (end(f64::INFINITY, f64::min), end(f64::NEG_INFINITY, f64::max));
+        Some(Stroke { radius, bounds: [low.map(|v| v - radius), high.map(|v| v + radius)], line })
+    }
+
+    fn hides(&self, p: Vec3) -> bool {
+        if (0..3).any(|k| p[k] < self.bounds[0][k] || p[k] > self.bounds[1][k]) {
+            return false;
+        }
+        // A line of one point is a ball.
+        let last = self.line.len().saturating_sub(2);
+        (0..=last).any(|i| {
+            let (a, way) = (self.line[i], minus(self.line[(i + 1).min(self.line.len() - 1)], self.line[i]));
+            let (from, long) = (minus(p, a), dot(way, way));
+            let along = if long > 0.0 { (dot(from, way) / long).clamp(0.0, 1.0) } else { 0.0 };
+            let away = minus(from, way.map(|v| v * along));
+            dot(away, away) <= self.radius * self.radius
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +72,8 @@ pub struct Outline {
 
 impl Cut {
     pub const MOST_POINTS: usize = 400;
+    /// So many points the lines of a brush have together at most.
+    pub const MOST_STROKED: usize = 1000;
 
     /// None when the numbers do not describe an outline.
     pub fn new(view: &[f64], outline: &[f64]) -> Option<Self> {
@@ -59,6 +99,7 @@ impl Cut {
         match self {
             Cut::Outline(cut) => cut.hides(p),
             Cut::Pieces(places) => places.hides(p),
+            Cut::Strokes(all) => all.iter().any(|s| s.hides(p)),
         }
     }
 
@@ -66,6 +107,7 @@ impl Cut {
         match self {
             Cut::Outline(cut) => json!({ "view": cut.view, "outline": cut.outline }),
             Cut::Pieces(places) => json!({ "pieces": places.json() }),
+            Cut::Strokes(all) => json!({ "strokes": all.iter().map(|s| json!({ "radius": s.radius, "line": s.line })).collect::<Vec<_>>() }),
         }
     }
 }
@@ -144,11 +186,15 @@ impl Finish {
         let numbers = |v: &Value| -> Vec<f64> {
             v.as_array().into_iter().flatten().flat_map(|v| v.as_array().cloned().unwrap_or_else(|| vec![v.clone()])).filter_map(|v| v.as_f64()).collect()
         };
+        let strokes = |v: &Value| -> Option<Cut> {
+            let one = |s: &Value| Stroke::new(s["radius"].as_f64()?, numbers(&s["line"]).chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect());
+            Some(Cut::Strokes(v.as_array()?.iter().map(one).collect::<Option<_>>()?))
+        };
         Finish {
             no_table: v["no_table"] == true,
             holes: v["holes"].as_str().and_then(Holes::named).unwrap_or_default(),
             points: v["points"] == true,
-            cuts: v["cuts"].as_array().into_iter().flatten().filter_map(|c| if c["pieces"].is_object() { Places::from_json(&c["pieces"]).map(|p| Cut::Pieces(Arc::new(p))) } else { Cut::new(&numbers(&c["view"]), &numbers(&c["outline"])) }).collect(),
+            cuts: v["cuts"].as_array().into_iter().flatten().filter_map(|c| if c["strokes"].is_array() { strokes(&c["strokes"]) } else if c["pieces"].is_object() { Places::from_json(&c["pieces"]).map(|p| Cut::Pieces(Arc::new(p))) } else { Cut::new(&numbers(&c["view"]), &numbers(&c["outline"])) }).collect(),
         }
     }
 
@@ -484,6 +530,18 @@ pub mod tests {
         assert!(around.hides([-3.0, -0.5, 0.0]) && around.hides([3.0, -0.5, 0.0]));
         let most = [0.1; 2 * Cut::MOST_POINTS];
         assert!(Cut::new(&view, &most).unwrap().around().is_none());
+    }
+
+    #[test]
+    fn a_brush_takes_what_is_near_its_line() {
+        let bar = Stroke::new(2.0, vec![[0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]]).unwrap();
+        let cut = Cut::Strokes(vec![bar, Stroke::new(1.0, vec![[50.0; 3]]).unwrap()]);
+        for (p, goes) in [([5.0, 1.9, 0.0], true), ([5.0, 2.1, 0.0], false), ([-1.9, 0.0, 0.0], true), ([-1.5, 1.5, 0.0], false), ([10.0, 11.0, 1.0], true), ([5.0, 5.0, 0.0], false), ([50.0, 50.9, 50.0], true), ([50.0, 51.1, 50.0], false)] {
+            assert_eq!(cut.hides(p), goes, "{p:?}");
+        }
+        let finish = Finish { cuts: vec![cut], ..Finish::default() };
+        assert_eq!(Finish::from_json(&serde_json::from_str(&finish.json().to_string()).unwrap()), finish);
+        assert!(Stroke::new(0.0, vec![[0.0; 3]]).is_none() && Stroke::new(1.0, vec![]).is_none() && Stroke::new(1.0, vec![[f64::NAN; 3]]).is_none());
     }
 
     #[test]

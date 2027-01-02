@@ -1,5 +1,20 @@
 # Changes
 
+## 0.6.8 (2 January 2027)
+
+- The tab Edit keeps its tools when it is opened while the points are shown. Until now the toolbar went back to Mesh.
+- Cut has a brush, for scraps: paint over them and press Enter. `[` and `]` make it narrower and wider. It takes only what
+  is that near to the surface, nothing behind it. Agents give `strokes` to `model.cut` for the same.
+- The PDF report of a comparison has a second page with the places that are too far off: how far, how large, where.
+- The assistant has a column of its own at the edge of the window, as high as the window and as wide as you drag it; the
+  live pictures stand beside it in their full size. It comes back as wide as it was. An arrangement from 0.6.3, where it
+  stood under the pictures, is changed by itself; everything else in it stays.
+- Each picture is placed in less time while scanning with 0.5 mm detail.
+- A mesh of the type Open, cleaned now loses its loose bits, too, and its ragged edges are tidied. What was left out is
+  told when it is more than crumbs. New meshes begin with this type.
+- Fit All Together lays all scans of a project that are in place on each other at once, from three on. Small errors no
+  longer add up from one scan to the next round something big. It says how well they fit and which one fits worst.
+
 ## 0.6.7 (2 January 2027)
 
 - In Features, the small line under a shape or dimension is no longer cut off. Where less than half of the way round

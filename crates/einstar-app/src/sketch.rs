@@ -4,7 +4,7 @@
 
 use egui::Pos2;
 
-use crate::camera::{add, dot, Axes, Camera, M4, V3};
+use crate::camera::{add, dot, length, Axes, Camera, M4, V3};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Shape {
@@ -13,14 +13,17 @@ pub enum Shape {
     Rectangle,
     Circle,
     Polygon,
+    /// Painted over with a round brush. Only to cut: the mesh has a brush of its own.
+    Brush,
 }
 
 /// The name of each, which is that of its icon as well.
-pub const SHAPES: [(Shape, &str, &str, &str); 4] = [
+pub const SHAPES: [(Shape, &str, &str, &str); 5] = [
     (Shape::Lasso, "lasso", "Lasso", "Draw freely around it"),
     (Shape::Rectangle, "rectangle", "Rectangle", "Drag from one corner to the other"),
     (Shape::Circle, "circle", "Circle", "Drag from the middle outwards"),
     (Shape::Polygon, "polygon", "Polygon", "Press the corners, for straight edges"),
+    (Shape::Brush, "edit", "Brush", "Paint over it"),
 ];
 
 /// What the program is given.
@@ -28,6 +31,54 @@ pub struct Outline {
     pub view: M4,
     /// x and y one after the other, −1 to 1 across and up.
     pub points: Vec<f64>,
+}
+
+/// What was drawn, for the program.
+pub enum Drawn {
+    Outline(Outline),
+    Strokes(Strokes),
+}
+
+/// What a brush went over: lines on the model, each with how far to both sides it reaches, in mm.
+#[derive(Default)]
+pub struct Strokes {
+    pub lines: Vec<(f64, Vec<V3>)>,
+    /// The next point begins a line of its own.
+    apart: bool,
+    points: usize,
+}
+
+impl Strokes {
+    /// The program takes no more at once.
+    const MOST: usize = 1000;
+
+    pub fn full(&self) -> bool {
+        self.points >= Self::MOST
+    }
+
+    /// The brush was set down, or there is nothing under it.
+    pub fn lift(&mut self) {
+        self.apart = true;
+    }
+
+    pub fn reach(&mut self, radius: f64, at: V3) {
+        if self.full() {
+            return;
+        }
+        // Where it jumps it went on to something farther away.
+        let far = self.lines.last().and_then(|l| l.1.last()).map(|last| length(add(at, *last, -1.0)));
+        match (far, self.lines.last_mut()) {
+            (Some(far), Some(line)) if !self.apart && line.0 == radius && far <= (radius * 4.0).max(15.0) => {
+                // Steps this short leave the edge as even as it looks.
+                if far < radius / 3.0 {
+                    return;
+                }
+                line.1.push(at);
+            }
+            _ => self.lines.push((radius, vec![at])),
+        }
+        (self.apart, self.points) = (false, self.points + 1);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,10 +213,27 @@ mod tests {
         let outline = drawn(Shape::Lasso, &round).outline().unwrap();
         assert!((200..=300).contains(&(outline.points.len() / 2)));
         assert_eq!(outline.points[..2], [1.0, 0.0]);
-        for shape in SHAPES {
+        for shape in &SHAPES[..4] {
             assert!(drawn(shape.0, &[[0.1, 0.1]]).outline().is_none());
             assert!(drawn(shape.0, &[[0.1, 0.1], [0.101, 0.101]]).outline().is_none());
         }
+    }
+
+    #[test]
+    fn a_stroke_ends_where_it_jumps_or_the_brush_was_lifted() {
+        let mut s = Strokes::default();
+        for x in 0..100 {
+            s.reach(3.0, [f64::from(x) * 0.25, 0.0, 0.0]);
+        }
+        s.reach(3.0, [25.0, 0.0, 80.0]);
+        s.lift();
+        s.reach(3.0, [25.0, 0.0, 80.5]);
+        s.reach(5.0, [25.0, 0.0, 84.0]);
+        assert_eq!(s.lines.iter().map(|l| (l.0, l.1.len())).collect::<Vec<_>>(), [(3.0, 25), (3.0, 1), (3.0, 1), (5.0, 1)]);
+        for x in 0..2000 {
+            s.reach(1.0, [f64::from(x), 0.0, 0.0]);
+        }
+        assert!(s.full() && s.lines.iter().map(|l| l.1.len()).sum::<usize>() == 1000);
     }
 
     #[test]

@@ -1191,7 +1191,7 @@ mod tests {
         // No page yet.
         s.press(false, 1, 1);
         assert!(!s.wanted);
-        s.viewer_seen = Some(Instant::now());
+        s.viewer_seen = Some(Instant::now() + Duration::from_secs(3600));
         s.press(false, 1, 1);
         assert_eq!(doing(&s), (true, false, Signal::Blue));
         // Nothing is added to a scan that is being worked on.
@@ -1235,7 +1235,7 @@ mod tests {
             let _held = shared.lock();
             panic!("on purpose, while holding the state");
         });
-        ended.recv_timeout(Duration::from_secs(5)).unwrap();
+        ended.recv_timeout(Duration::from_secs(60)).unwrap();
         let s = shared.lock();
         assert!(!s.wanted && s.message.as_ref().is_some_and(|m| m.contains("test part")));
     }

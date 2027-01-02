@@ -24,6 +24,7 @@ use crate::picture::{self, Camera, Show};
 use crate::planes::{cross, normalize};
 use crate::refine::{self, Progress, STOPPED};
 use crate::reference::{self, Reference, UNITS};
+use crate::report::{Report, Table, LEFT, WIDE};
 use crate::scan::{Scan, RANGE};
 use crate::shape::Pair;
 use crate::thing::{coarse, cube, Dot, Spot, Thing, FINE};
@@ -248,6 +249,11 @@ fn told_by(points: &[Spot], reference: &Reference, place: Pose) -> Way {
 /// Moves the reference until the scanned points lie on it. Points further off than nearly all
 /// others, as where a dent is, count less and less, so that they show and do not pull.
 fn settle(surface: &Surface, points: &[Spot], place: Pose, off: f64) -> Way {
+    settled(surface, points, place, off, 60)
+}
+
+/// In no more than so many steps. With none it stays where it is, and this tells how it fits.
+fn settled(surface: &Surface, points: &[Spot], place: Pose, off: f64, steps: usize) -> Way {
     // Here the points are moved over the reference, which is the same the other way round.
     let mut pose = place.inverse();
     let size = surface.of.size();
@@ -264,7 +270,7 @@ fn settle(surface: &Surface, points: &[Spot], place: Pose, off: f64) -> Way {
             .collect()
     };
     let mut gate = off;
-    for round in 0..60 {
+    for round in 0..steps {
         let found = meets(&pose, gate);
         if found.len() < 50 {
             break;
@@ -309,6 +315,10 @@ pub enum Told {
     Way(usize),
     /// Places on the scan as it stands, and the same ones on the reference as in its file.
     Points(Vec<(Vec3, Vec3)>),
+    /// Exactly there, by holes or faces named as datums: from the reference to the scan as it
+    /// stands. Nothing is fitted any more.
+    #[allow(dead_code)]
+    Datums(Pose),
 }
 
 /// What there is to do for a comparison.
@@ -436,6 +446,10 @@ impl Comparing {
         let (way, how) = match told {
             Told::Way(k) => (*self.ways.get(*k).ok_or("There is no such way")?, "chosen"),
             Told::Points(points) => (told_by(&self.sides.points, &self.sides.reference, both::by_points(points)?), "points"),
+            Told::Datums(place) => {
+                let s = &self.sides;
+                (Way { place: *place, part: part_of(&s.reference, &s.points), ..settled(&Surface::new(&s.reference), &few(&s.points), *place, 6.0, 0) }, "datums")
+            }
         };
         if way.near < 0.3 * way.part {
             return Err("The scan and the reference do not lie on each other there".into());
@@ -532,9 +546,14 @@ impl Comparing {
 
     /// The page to save, once it is sure.
     pub fn page(&self, scan: &str) -> Option<Result<Vec<u8>, String>> {
+        self.pages(scan, &[])
+    }
+
+    /// The same, with what else was found out about the scan in tables after it.
+    pub fn pages(&self, scan: &str, tables: &[Table]) -> Option<Result<Vec<u8>, String>> {
         let (title, mut told) = headline(&self.file, scan, self.within, self.how);
         told.extend(self.note.map(String::from));
-        self.found.as_ref().map(|f| f.page(self.within, &title, &told))
+        self.found.as_ref().map(|f| f.pages(self.within, self.how == "datums", &title, &told, tables))
     }
 }
 
@@ -830,27 +849,26 @@ impl Found {
         [first, best(Some(first))]
     }
 
-    /// One page with the numbers and two views, as PDF. `told` is what it says below the title.
-    pub fn page(&self, within: f64, title: &str, told: &[String]) -> Result<Vec<u8>, String> {
+    /// A page with the numbers and two views, as PDF, and after it the places that are too far
+    /// off and these tables. `told` is what it says below the title, `datums` that the
+    /// reference lies by datums.
+    pub fn pages(&self, within: f64, datums: bool, title: &str, told: &[String], tables: &[Table]) -> Result<Vec<u8>, String> {
         let model = self.model(within);
         let views = self.sides(within).map(|(yaw, pitch)| picture::model(&model, Camera::new(yaw, pitch, [1100, 960]), None, None, Show::Scale));
-        let mut images = Vec::new();
-        for view in views {
+        let mut page = Report::new(title);
+        for (k, view) in views.into_iter().enumerate() {
             let view = view?;
             let mut out = Vec::new();
             let mut encoder = jpeg_encoder::Encoder::new(&mut out, 90);
             encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
             encoder.encode(&view.rgb, view.camera.size[0] as u16, view.camera.size[1] as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| format!("The picture could not be made: {e}"))?;
-            images.push((view.camera.size, out));
+            // They take 89 x 77.7 mm each.
+            page.image(view.camera.size, out, [15.0 + 91.0 * k as f64, 63.0, 89.0, 89.0 * 960.0 / 1100.0]);
         }
         let n = self.numbers(within);
         let number = |name: &str| n[name].as_f64().unwrap_or_default();
         let share = |v: f64| format!("{:.1} %", v * 100.0);
-        let mut page = Page::default();
-        page.text(15.0, 21.0, 6.0, true, &short(title, 48));
-        for (k, line) in told.iter().enumerate() {
-            page.text(15.0, 28.5 + 5.0 * k as f64, 3.4, false, &short(line, 105));
-        }
+        page.lines(told, 3.4);
         let end = |name: &str| format!("{:+.2} mm", number(name));
         let big = [
             (share(number("within_share")), format!("within {within} mm")),
@@ -864,15 +882,11 @@ impl Found {
             page.text(x, 52.0, 5.4, true, value);
             page.text(x, 57.0, 3.0, false, name);
         }
-        // The views take 89 x 77.7 mm each.
-        for k in 0..2 {
-            page.image(k, [15.0 + 91.0 * k as f64, 63.0, 89.0, 89.0 * 960.0 / 1100.0]);
-        }
         // How many points are how far off, in the colours of the views, which makes it their scale.
         const STEPS: usize = 100;
         let heap = self.heap(within, STEPS);
         let most = heap.iter().copied().fold(1e-9, f64::max);
-        let (left, bottom, wide, high) = (15.0, 207.0, 180.0, 42.0);
+        let (left, bottom, wide, high) = (LEFT, 207.0, WIDE, 42.0);
         for (k, share) in heap.iter().enumerate() {
             let off = ((k as f64 + 0.5) / STEPS as f64 * 2.0 - 1.0) * STRONGEST * within;
             let step = wide / STEPS as f64;
@@ -904,14 +918,51 @@ impl Found {
                 lines.push(format!("Furthest {end}: {mm:+.2} mm at x {x:.1}, y {y:.1}, z {z:.1} mm of the model."));
             }
         }
-        lines.push("The reference was laid on the scan so that most of it fits best, not by holes or faces named as a datum.".into());
-        lines.push("Of something scanned mostly from one side an even error can stay hidden: fitting the two takes it for a shift.".into());
+        if datums {
+            lines.push("The reference lies on the scan by the holes or faces that were named as datums, not where most of it fits best.".into());
+        } else {
+            lines.push("The reference was laid on the scan so that most of it fits best, not by holes or faces named as a datum.".into());
+            lines.push("Of something scanned mostly from one side an even error can stay hidden: fitting the two takes it for a shift.".into());
+        }
         for (k, line) in lines.iter().enumerate() {
             page.text(left, 232.0 + 5.0 * k as f64, 3.2, false, line);
         }
-        page.text(left, 284.0, 2.8, false, "Einstar Scan. Not a certified measurement.");
-        Ok(page.pdf(&images))
+        page.end_page();
+        if let Some(places) = listed(&n, within) {
+            page.table(&places);
+        }
+        for t in tables {
+            page.table(t);
+        }
+        Ok(page.pdf())
     }
+}
+
+/// The places that are too far off, if there are any, as on the scan: the worst is number 1.
+fn listed(n: &Value, within: f64) -> Option<Table> {
+    let places = n["places"].as_array().filter(|p| !p.is_empty())?;
+    let mm = |v: &Value, signs: usize| format!("{:.signs$}", v.as_f64().unwrap_or_default());
+    let rows = places.iter().enumerate().map(|(k, p)| {
+        let at = |i: usize| mm(&p["at"][i], 1);
+        (vec![(k + 1).to_string(), format!("{:+.2}", p["off_mm"].as_f64().unwrap_or_default()), mm(&p["across_mm"], 1), mm(&p["area_mm2"], 1), at(0), at(1), at(2)], None)
+    });
+    let count = n["places_count"].as_u64().unwrap_or_default() as usize;
+    let more = if count > places.len() { format!(" These are the worst of {count}.") } else { String::new() };
+    Some(Table {
+        title: format!("Places further off than {within} mm"),
+        head: ["No.", "Off, mm", "Across, mm", "Area, mm\u{b2}", "x", "y", "z"].map(String::from).to_vec(),
+        rows: rows.collect(),
+        note: format!("+ is outside the reference, - inside. x, y and z say where it is furthest off, in mm of the model.{more}"),
+    })
+}
+
+/// The same pages without a comparison: only the lines and the tables.
+#[allow(dead_code)]
+pub fn tables(title: &str, told: &[String], tables: &[Table]) -> Vec<u8> {
+    let mut page = Report::new(title);
+    page.lines(told, 3.4);
+    tables.iter().for_each(|t| page.table(t));
+    page.pdf()
 }
 
 /// What stands below the title of a page.
@@ -965,72 +1016,6 @@ pub fn run(dir: &Path, file: &Path, unit: Option<f64>, within: f64, out: Option<
 pub fn bare(scan: &mut Scan, finish: &Finish) -> Result<Model, String> {
     let finish = Finish { holes: Holes::Keep, points: false, ..finish.clone() };
     Ok(Model::finished(finish.build(scan.corners()?, scan.spacing(), &scan.level, scan.table), scan.spacing(), scan.level, next_version()))
-}
-
-fn short(text: &str, most: usize) -> String {
-    if text.chars().count() <= most { text.into() } else { text.chars().take(most - 3).chain("...".chars()).collect() }
-}
-
-/// A4, upright, in mm from the top left.
-#[derive(Default)]
-struct Page(String);
-
-impl Page {
-    const POINT: f64 = 72.0 / 25.4;
-    const SIZE: [f64; 2] = [210.0, 297.0];
-
-    /// Text on a line at this height.
-    fn text(&mut self, x: f64, y: f64, size: f64, bold: bool, words: &str) {
-        // The fonts every reader has know the signs of western Europe, one byte each.
-        let words: String = words.chars().map(|c| match c {
-            '(' | ')' | '\\' => format!("\\{c}"),
-            ' '..='~' => c.to_string(),
-            '\u{a0}'..='\u{ff}' => format!("\\{:03o}", c as u32),
-            _ => "?".into(),
-        }).collect();
-        let p = Self::POINT;
-        self.0 += &format!("BT 0.13 g /{} {:.2} Tf 1 0 0 1 {:.3} {:.3} Tm ({words}) Tj ET\n", if bold { "B" } else { "F" }, size * p, x * p, (Self::SIZE[1] - y) * p);
-    }
-
-    fn fill(&mut self, [x, y, w, h]: [f64; 4], color: [u8; 3]) {
-        let [r, g, b] = color.map(|v| f64::from(v) / 255.0);
-        let p = Self::POINT;
-        self.0 += &format!("{r:.3} {g:.3} {b:.3} rg {:.3} {:.3} {:.3} {:.3} re f\n", x * p, (Self::SIZE[1] - y - h) * p, w * p, h * p);
-    }
-
-    fn image(&mut self, number: usize, [x, y, w, h]: [f64; 4]) {
-        let p = Self::POINT;
-        self.0 += &format!("q {:.3} 0 0 {:.3} {:.3} {:.3} cm /I{number} Do Q\n", w * p, h * p, x * p, (Self::SIZE[1] - y - h) * p);
-    }
-
-    /// With these JPEG pictures.
-    fn pdf(self, images: &[([usize; 2], Vec<u8>)]) -> Vec<u8> {
-        let stream = |head: String, data: &[u8]| [format!("<< {head}/Length {} >>\nstream\n", data.len()).as_bytes(), data, b"\nendstream"].concat();
-        let list: String = (0..images.len()).map(|k| format!("/I{k} {} 0 R ", 7 + k)).collect();
-        let [w, h] = Self::SIZE.map(|v| v * Self::POINT);
-        let font = |name: &str| format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >>").into_bytes();
-        let mut parts = vec![
-            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.3} {h:.3}] /Contents 4 0 R /Resources << /Font << /F 5 0 R /B 6 0 R >> /XObject << {list}>> >> >>").into_bytes(),
-            stream(String::new(), self.0.as_bytes()),
-            font("Helvetica"),
-            font("Helvetica-Bold"),
-        ];
-        parts.extend(images.iter().map(|([w, h], data)| stream(format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode "), data)));
-        // The second line tells programs that it is not plain text.
-        let (mut out, mut starts) = (b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec(), Vec::new());
-        for (k, part) in parts.iter().enumerate() {
-            starts.push(out.len());
-            out.extend(format!("{} 0 obj\n", k + 1).as_bytes());
-            out.extend(part);
-            out.extend(b"\nendobj\n");
-        }
-        let table = out.len();
-        let list: String = starts.iter().map(|s| format!("{s:010} 00000 n \n")).collect();
-        out.extend(format!("xref\n0 {0}\n0000000000 65535 f \n{list}trailer\n<< /Size {0} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n", parts.len() + 1).as_bytes());
-        out
-    }
 }
 
 #[cfg(test)]
@@ -1170,6 +1155,13 @@ pub mod tests {
         assert!(by_points["how"] == "points" && (by_points["result"]["inside_mm"].as_f64().unwrap() + 1.0).abs() < 0.05, "{by_points:#}");
         // And the dent is where it was made.
         assert!((by_points["result"]["inside_at"][0].as_f64().unwrap() - 59.0).abs() < 0.2);
+        // By datums it stays exactly where it was told, also where it does not fit best.
+        let there = turned().moved(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.3], [0.0; 3], 1.0);
+        let fixed = plain.placed(&Told::Datums(there), &mut go).unwrap();
+        assert!(fixed.ways()[0].place.t == there.t && fixed.ways()[0].place.r == there.r && fixed.json(true)["how"] == "datums");
+        assert!(fixed.json(true)["result"]["half_mm"].as_f64().unwrap() > by_points["result"]["half_mm"].as_f64().unwrap());
+        let text = fixed.page("x").unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&text).contains("named as datums"));
         let nowhere = [[0.0; 3], [60.0, 0.0, 0.0], [0.0, 40.0, 0.0]].map(|p| (p, back.apply([p[0], p[1], p[2] + 11.0]))).to_vec();
         assert!(plain.placed(&Told::Points(nowhere), &mut go).is_err());
     }
@@ -1213,13 +1205,16 @@ pub mod tests {
         let drawn = found.model(0.1);
         let reds = drawn.mesh().corners.iter().filter(|c| c[2] & 0xff > 220 && c[2] >> 16 & 0xff < 150).count();
         assert!(reds > 20, "{reds}");
-        let page = found.page(0.1, "Block (1).stl", &["Scan: one".into()]).unwrap();
+        let page = found.pages(0.1, false, "Block (1).stl", &["Scan: one".into()], &[]).unwrap();
         if let Ok(out) = std::env::var("PAGE") {
             std::fs::write(out, &page).unwrap();
         }
         assert!(page.starts_with(b"%PDF-1.4") && page.len() > 20_000);
         let table: usize = String::from_utf8_lossy(&page[page.len() - 40..]).lines().rev().nth(1).unwrap().parse().unwrap();
-        assert!(page[table..].starts_with(b"xref\n0 9\n"));
+        // Two pages with two pictures: the numbers, and the places that are too far off.
+        assert!(page[table..].starts_with(b"xref\n0 11\n"));
+        let text = String::from_utf8_lossy(&page);
+        assert!(text.contains("(Places further off than 0.1 mm)") && text.contains(&format!("({:+.2})", n["places"][0]["off_mm"].as_f64().unwrap())));
     }
 
     #[test]

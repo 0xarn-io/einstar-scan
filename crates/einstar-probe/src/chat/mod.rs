@@ -50,7 +50,7 @@ const FORGOTTEN: Duration = Duration::from_secs(300);
 /// An agent has to be ready by then.
 const STARTING: Duration = Duration::from_secs(90);
 /// So long after a stopped command, nothing more of it comes.
-const SETTLING: Duration = Duration::from_millis(300);
+const SETTLING: Duration = Duration::from_millis(if cfg!(test) { 3000 } else { 300 });
 /// The window hears of new text at most this often.
 const PACE: Duration = Duration::from_millis(50);
 

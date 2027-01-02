@@ -141,6 +141,8 @@ const MASTERS: &[(&str, &str)] = &[
     ("thicken", "<path d='M6 26C20 12 44 12 58 26L58 44C44 30 20 30 6 44Z' fill='A'/><path d='M6 26C20 12 44 12 58 26' stroke='Y' stroke-width='6'/>"),
     ("hollow", "<path d='M8 8L56 8L56 56L8 56Z' fill='A'/><path d='M20 20L44 20L44 44L20 44Z' fill='O'/><path d='M20 20L44 20L44 44L20 44Z' stroke='Y' stroke-width='4'/>"),
     ("turn_over", "<path d='M6 36L58 36L50 56L14 56Z' fill='A'/><path d='M14 28C18 8 46 8 50 24' %/><path d='M42 20L60 20L51 34Z' fill='L'/>"),
+    // Parts that are pushed onto each other.
+    ("settle", "<path d='M20 20L44 20L44 44L20 44Z' fill='A'/><path d='M32 20L44 20L44 44L32 44Z' fill='B'/><path d='M0 22L0 42L14 32ZM64 22L64 42L50 32ZM22 0L42 0L32 14ZM22 64L42 64L32 50Z' fill='Y'/>"),
     ("zoom", "<circle cx='27' cy='27' r='17' %/><path d='M40 40L57 57' stroke='L' stroke-width='7'/>"),
     ("turn_around", "<path d='M14 20A22 22 0 1 1 10 36' %/><path d='M8 6L14 24L30 18Z' fill='L'/>"),
     ("delete", "<path d='M10 16L54 16M24 16L24 8L40 8L40 16' $/><path d='M14 20L50 20L46 58L18 58Z' fill='B'/>"),

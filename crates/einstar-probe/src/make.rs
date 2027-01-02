@@ -24,6 +24,7 @@ use crate::refine::{self, Progress, STOPPED};
 use crate::scan::Scan;
 use crate::smooth::{self, Smooth};
 use crate::stickers::Sticker;
+use crate::tidy;
 use crate::track::Pose;
 use crate::volume::{cube_id, Corner, Volume, GRID, PARTS};
 
@@ -36,19 +37,62 @@ const NOTHING_THERE: f64 = 10.0;
 pub const FILE: &str = "mesh.bin";
 const MAGIC: &[u8; 8] = b"EINMESH1";
 
+/// What becomes of the holes and the loose bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kind {
+    /// Everything stays as it was scanned.
+    Open,
+    /// Loose bits go, open edges are tidied, and small holes are filled.
+    #[default]
+    Clean,
+    /// One closed surface around each piece: every hole is filled.
+    Watertight,
+    /// Every hole is filled as well as it goes. Could be chosen before there were kinds.
+    Filled,
+}
+
+const KINDS: [(&str, Kind); 3] = [("open", Kind::Open), ("clean", Kind::Clean), ("watertight", Kind::Watertight)];
+
+impl Kind {
+    pub fn named(name: &str) -> Option<Self> {
+        KINDS.iter().find(|k| k.0 == name).map(|k| k.1)
+    }
+
+    pub fn name(self) -> Option<&'static str> {
+        KINDS.iter().find(|k| k.1 == self).map(|k| k.0)
+    }
+
+    /// The same as it was said before there were kinds.
+    fn of(holes: Holes, closed: bool) -> Self {
+        match holes {
+            _ if closed => Kind::Watertight,
+            Holes::Keep => Kind::Open,
+            Holes::Small => Kind::Clean,
+            Holes::All => Kind::Filled,
+        }
+    }
+
+    /// Which holes are filled when it is not closed as a whole.
+    fn holes(self) -> Holes {
+        match self {
+            Kind::Open | Kind::Watertight => Holes::Keep,
+            Kind::Clean => Holes::Small,
+            Kind::Filled => Holes::All,
+        }
+    }
+}
+
 /// How a mesh is to be made.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Make {
     /// Distance between its points in mm; that of the scan if none is given.
     pub detail: Option<f64>,
-    pub holes: Holes,
+    pub kind: Kind,
     pub smooth: Smooth,
     /// At most about so many triangles.
     pub triangles: Option<usize>,
     /// As few triangles as keep the shape within so many mm.
     pub within: Option<f64>,
-    /// Watertight, for printing; then all holes are filled.
-    pub closed: bool,
 }
 
 /// What can be asked for: numbers of triangles, and distances in mm.
@@ -57,19 +101,24 @@ pub const WITHIN: [f64; 2] = [0.005, 5.0];
 
 impl Default for Make {
     fn default() -> Self {
-        Make { detail: None, holes: Holes::Small, smooth: Smooth::Light, triangles: None, within: None, closed: false }
+        Make { detail: None, kind: Kind::Clean, smooth: Smooth::Light, triangles: None, within: None }
     }
 }
 
 impl Make {
     /// Only what can be chosen: the window offers the settings that are named here.
     pub fn json(&self) -> Value {
-        json!({ "detail_mm": self.detail, "holes": self.holes.name(), "smooth": self.smooth.name(), "triangles": self.triangles, "within_mm": self.within, "closed": self.closed })
+        let mut all = json!({ "detail_mm": self.detail, "type": self.kind.name(), "smooth": self.smooth.name(), "triangles": self.triangles, "within_mm": self.within });
+        if self.kind.name().is_none() {
+            (all["holes"], all["closed"]) = (json!(self.kind.holes().name()), json!(false));
+        }
+        all
     }
 
     /// What is left out is as in `default`. The error is for the user.
     pub fn from_json(v: &Value) -> Result<Self, String> {
         let mut make = Make::default();
+        let (mut kind, mut holes, mut closed) = (None, None, None);
         for (name, v) in v.as_object().ok_or("the settings of a mesh have to be named")? {
             match name.as_str() {
                 "detail_mm" if v.is_null() => make.detail = None,
@@ -77,9 +126,12 @@ impl Make {
                     let mm = v.as_f64().filter(|d| (DETAIL[0]..=DETAIL[1]).contains(d));
                     make.detail = Some(mm.ok_or_else(|| format!("the detail of a mesh is from {} to {} mm", DETAIL[0], DETAIL[1]))?);
                 }
-                "holes" => make.holes = v.as_str().and_then(Holes::named).ok_or("holes can be: keep, small, all")?,
+                "type" if v.is_null() => {}
+                "type" => kind = Some(v.as_str().and_then(Kind::named).ok_or("the type of a mesh can be: open, clean, watertight")?),
+                // As it was said before there was a type.
+                "holes" => holes = Some(v.as_str().and_then(Holes::named).ok_or("holes can be: keep, small, all")?),
                 "smooth" => make.smooth = v.as_str().and_then(Smooth::named).ok_or("smoothing can be: off, light, strong")?,
-                "closed" => make.closed = v.as_bool().ok_or("closed for printing is either on or off")?,
+                "closed" => closed = Some(v.as_bool().ok_or("closed is either on or off")?),
                 "triangles" if v.is_null() => make.triangles = None,
                 "triangles" => {
                     let n = v.as_u64().filter(|n| (TRIANGLES[0]..=TRIANGLES[1]).contains(n));
@@ -93,6 +145,14 @@ impl Make {
                 other => return Err(format!("a mesh has no setting called {other}")),
             }
         }
+        if holes.is_some() || closed.is_some() {
+            let said = Kind::of(holes.unwrap_or(Holes::Small), closed.unwrap_or(false));
+            if kind.is_some_and(|k| k != said) {
+                return Err("choose the type of the mesh alone; holes or closed say otherwise".into());
+            }
+            kind = Some(said);
+        }
+        make.kind = kind.unwrap_or_default();
         if make.triangles.is_some() && make.within.is_some() {
             return Err("choose either a number of triangles or how closely the shape is kept, not both".into());
         }
@@ -312,6 +372,8 @@ pub fn make(card: &Card, scan: &mut Scan, recording: &Recording, notes: &Notes, 
 /// Also returns what someone should know about the result.
 fn shaped(mut mesh: Mesh, spacing: f64, how: &Make, go: &mut (dyn FnMut(f64) -> Result<(), String> + Send)) -> Result<(Mesh, Vec<String>), String> {
     let (mut told, step) = (Vec::new(), spacing / PARTS as f64);
+    let closing = how.kind == Kind::Watertight;
+    let left_out = |pieces: usize, share: f64| (pieces > 0).then(|| format!("Loose pieces were left out, {pieces} of them larger than a square centimetre: {:.1} % of the surface in all.", share * 100.0));
     let fewer = how.triangles.map(Fewer::Count).or(how.within.map(Fewer::Within));
     if how.smooth != Smooth::Off {
         let mut shape = shape_of(mesh, spacing);
@@ -319,24 +381,27 @@ fn shaped(mut mesh: Mesh, spacing: f64, how: &Make, go: &mut (dyn FnMut(f64) -> 
         mesh = mesh_of(shape, spacing);
     }
     go(0.3)?;
-    if let Some(most) = how.holes.most().filter(|_| !how.closed) {
+    if how.kind == Kind::Clean {
+        let (tidy, pieces, share) = tidy::tidied(shape_of(mesh, spacing), spacing / 2.0);
+        mesh = mesh_of(tidy, spacing);
+        told.extend(left_out(pieces, share));
+    }
+    if let Some(most) = how.kind.holes().most() {
         mesh = crate::finish::filled(mesh, spacing, most);
     }
-    if !how.closed && fewer.is_none() {
+    if !closing && fewer.is_none() {
         return Ok((mesh, told));
     }
     let mut shape = shape_of(mesh, spacing);
-    if how.closed {
+    if closing {
         let (whole, pieces, share) = closed::closed(shape, &mut |share| go(0.3 + 0.1 * share))?;
         shape = whole;
         singled(&mut shape.points, step);
-        if pieces > 0 {
-            told.push(format!("For printing, loose pieces were left out, {pieces} of them larger than a square centimetre: {:.1} % of the surface in all.", share * 100.0));
-        }
+        told.extend(left_out(pieces, share));
     }
     go(0.4)?;
     if let Some(fewer) = fewer {
-        if !how.closed {
+        if !closing {
             // Where the surface touches itself, nothing could be taken away.
             shape = closed::untangled(shape, 0.0);
         }
@@ -345,7 +410,7 @@ fn shaped(mut mesh: Mesh, spacing: f64, how: &Make, go: &mut (dyn FnMut(f64) -> 
             told.push(format!("The shape could not be kept with so few triangles. This mesh has {}.", shape.triangles.len()));
         }
     }
-    if how.closed {
+    if closing {
         // Corners that came together from different sides, which is rare.
         singled(&mut shape.points, step);
     }
@@ -545,13 +610,22 @@ mod tests {
 
     #[test]
     fn settings_come_back_and_wrong_ones_are_refused() {
-        let make = Make { detail: Some(0.3), holes: Holes::All, smooth: Smooth::Light, triangles: Some(5000), within: None, closed: true };
+        let make = Make { detail: Some(0.3), kind: Kind::Watertight, smooth: Smooth::Light, triangles: Some(5000), within: None };
         assert_eq!(Make::from_json(&make.json()), Ok(make.clone()));
         let make = Make { triangles: None, within: Some(0.05), ..make };
         assert_eq!(Make::from_json(&make.json()), Ok(make));
         assert_eq!(Make::from_json(&json!({})), Ok(Make::default()));
         assert_eq!(Make::from_json(&Make::default().json()), Ok(Make::default()));
-        for wrong in [json!(null), json!({ "detail_mm": 0.1 }), json!({ "detail_mm": "fine" }), json!({ "holes": "some" }), json!({ "smooth": "much" }), json!({ "triangles": 3.5 }), json!({ "triangles": 1000, "within_mm": 0.1 }), json!({ "closed": "yes" }), json!({ "colour": 1 })] {
+        // What was said before there was a type still counts, also with the same type beside it.
+        for (said, kind) in [
+            (json!({ "holes": "keep", "closed": false }), Kind::Open), (json!({ "holes": "small", "closed": false }), Kind::Clean), (json!({ "holes": "all" }), Kind::Filled),
+            (json!({ "holes": "keep", "closed": true }), Kind::Watertight), (json!({ "closed": true, "type": "watertight" }), Kind::Watertight), (json!({ "type": "open" }), Kind::Open),
+        ] {
+            let make = Make::from_json(&said).unwrap();
+            assert_eq!((make.kind, Make::from_json(&make.json())), (kind, Ok(make.clone())), "{said}");
+        }
+        assert!(Make::default().json()["type"] == "clean" && Make::default().json().get("holes").is_none());
+        for wrong in [json!(null), json!({ "detail_mm": 0.1 }), json!({ "detail_mm": "fine" }), json!({ "holes": "some" }), json!({ "smooth": "much" }), json!({ "triangles": 3.5 }), json!({ "triangles": 1000, "within_mm": 0.1 }), json!({ "closed": "yes" }), json!({ "colour": 1 }), json!({ "type": "shut" }), json!({ "type": "open", "closed": true }), json!({ "type": "open", "holes": "small" })] {
             assert!(Make::from_json(&wrong).is_err(), "{wrong}");
         }
     }
@@ -571,7 +645,7 @@ mod tests {
         let edge = |m: &Mesh| m.corners.iter().map(|c| position(c, spacing)).map(|p| p[0].min(40.0 - p[0]) + p[2]).fold(0.0, f64::max);
         let mut before = f64::INFINITY;
         for smooth in [Smooth::Off, Smooth::Light, Smooth::Strong] {
-            let how = Make { smooth, holes: Holes::Keep, ..Make::default() };
+            let how = Make { smooth, kind: Kind::Open, ..Make::default() };
             let mesh = shaped(mesh_of(shape.clone(), spacing), spacing, &how, &mut |_| Ok(())).unwrap().0;
             let worst = mesh.corners.iter().zip(&shape.points).map(|(c, p)| length(minus(position(c, spacing), *p))).fold(0.0, f64::max);
             println!("{}: {:.4} mm uneven, moved {worst:.3} mm at most, edge at {:.3}", smooth.name(), even(&mesh), edge(&mesh));
@@ -580,7 +654,7 @@ mod tests {
             // The sharp edge is still one.
             assert!(edge(&mesh) > 20.0 - 0.12);
         }
-        let how = Make { closed: true, triangles: Some(1000), smooth: Smooth::Light, ..Make::default() };
+        let how = Make { kind: Kind::Watertight, triangles: Some(1000), smooth: Smooth::Light, ..Make::default() };
         let mesh = shaped(mesh_of(shape, spacing), spacing, &how, &mut |_| Ok(())).unwrap().0;
         assert!(mesh.triangles.len() <= 1000 && mesh.triangles.len() > 900 && crate::fewer::flaws(&mesh.triangles) == 0);
         // Corners in one place are put beside each other.

@@ -292,7 +292,7 @@ pub struct Chat {
     /// This program has an assistant.
     pub there: bool,
     pub open: bool,
-    width: f32,
+    pub width: f32,
     talk: Option<u64>,
     state: State,
     why: Option<String>,
@@ -395,7 +395,7 @@ impl Chat {
         // Whether it was open when the program last ended.
         if first {
             self.open = v["panel"]["open"] == true;
-            self.width = v["panel"]["width"].as_f64().map_or(320.0, |w| w.clamp(240.0, 600.0) as f32);
+            self.width = v["panel"]["width"].as_f64().map_or(320.0, |w| w.clamp(240.0, 1200.0) as f32);
         }
         let talk = v["talk"].as_u64();
         if self.talk != talk {
@@ -512,6 +512,14 @@ impl Chat {
             ctx.memory_mut(|m| m.request_focus(input_id()));
         } else {
             ctx.memory_mut(|m| m.surrender_focus(input_id()));
+        }
+    }
+
+    /// The panel was made wider or narrower.
+    pub fn resized(&mut self, width: f32, tell: Tell<'_>) {
+        if self.there && (self.width - width).abs() >= 1.0 {
+            self.width = width;
+            self.remember(tell);
         }
     }
 

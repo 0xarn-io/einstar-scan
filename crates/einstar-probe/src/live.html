@@ -142,7 +142,7 @@
   <span class="group" data-in="scanning" title="Only what is this far from the scanner is used">Range <input type="number" id="nearest" min="0" max="990" step="10" value="0" aria-label="Nearest distance in mm">–<input type="number" id="farthest" min="10" max="1000" step="10" value="1000" aria-label="Farthest distance in mm"> mm</span>
   <button class="tool" data-in="scanning" id="markers" title="Which kinds of stickers and numbered tags the program looks for">Stickers and tags</button>
   <i></i>
-  <label data-in="processing" title="Open: holes stay as they were scanned. Open, cleaned: small holes are filled, larger ones stay open. Watertight: one closed surface, every hole filled">Type of mesh <select id="makeType"><option value="open">Open</option><option value="clean">Open, cleaned</option><option value="watertight">Watertight</option></select></label>
+  <label data-in="processing" title="Open: everything stays as it was scanned. Open, cleaned: small holes filled, loose bits gone, edges tidied. Watertight: one closed surface, every hole filled">Type of mesh <select id="makeType"><option value="open">Open</option><option value="clean">Open, cleaned</option><option value="watertight">Watertight</option></select></label>
   <label data-in="processing" title="Takes out the roughness of the scan. Fine shapes get softer, too">Smoothing <select id="makeSmooth"><option value="off">Off</option><option value="light">Light</option><option value="strong">More</option></select></label>
   <button class="tool" data-in="processing" id="make" title="Makes one clean surface of all that was scanned" disabled>Make mesh</button>
   <span data-in="processing" id="made"></span>

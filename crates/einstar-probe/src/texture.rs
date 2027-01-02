@@ -1,6 +1,8 @@
 //! What surfaces look like, for following the scanner over parts whose shape says little:
 //! a flat plate, a round bottle or a row of equal keys.
 
+use rayon::prelude::*;
+
 use crate::calibration::{mul, Camera, Vec3};
 use crate::capture::DARK;
 use crate::track::Pose;
@@ -66,7 +68,7 @@ fn evened((w, h): (usize, usize), data: &[f32]) -> Vec<i8> {
             ((f64::from(data[y * w + x]) - mean) / (contrast + NOISE) * f64::from(PARTS)).clamp(-127.0, 127.0) as i8
         }).collect()
     };
-    (0..h).flat_map(row).collect()
+    (0..h).into_par_iter().flat_map_iter(row).collect()
 }
 
 impl Texture {

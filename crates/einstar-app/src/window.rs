@@ -17,14 +17,14 @@ use solidcraft_ui_kit::{self as ui_kit, toast, BackingTooltipExt as _, Container
 use solidcraft_window_gpu::runner::{self, App, Frame, RunOptions};
 
 use crate::calibrate::{self, Desk, Press, Room, Step};
-use crate::camera::{dot, M4, UPRIGHT};
+use crate::camera::{dot, M4, UPRIGHT, V3};
 use crate::chat::Chat;
 use crate::edit;
 use crate::features::{self, Features};
 use crate::follow::{follow, loader, others, News};
 use crate::measure::Measure;
 use crate::pictures::{advice, Mark, Spot};
-use crate::sketch::{self, Outline, Stage};
+use crate::sketch::{self, Drawn, Stage};
 use crate::scene::{grid_step, Colours, Model, Scene};
 use crate::add::{self, Places, Press as Add};
 use crate::compare::{Compare, Press as Against};
@@ -417,7 +417,7 @@ impl Window {
             if drawn(asked) != drawn(was) {
                 self.view.changed();
             }
-            self.tabs.follow(&self.status, &status);
+            self.tabs.follow(&self.status, &status, self.editing);
             // What belongs to one workspace does not go along to the other.
             if status.workspace != self.status.workspace {
                 if self.editing {
@@ -501,7 +501,11 @@ impl Window {
             }
             self.take_desk(news.desk);
             if let Some(chat) = news.chat {
+                let first = !self.chat.there;
                 self.chat.take(&chat);
+                if let Some(panels) = self.panels.as_mut().filter(|_| first && self.chat.there) {
+                    panels.set_width(Which::Assistant, self.chat.width);
+                }
             }
             self.status = status;
             if !self.status.running() {
@@ -763,7 +767,7 @@ impl Window {
     fn act(&mut self, ctx: &egui::Context, what: &str) {
         let now = ctx.input(|i| i.time);
         // These show something where the page one begins with is.
-        if self.first.open && ["open", "new", "fresh", "start", "scan", "from exstar", "show exstar", "processing", "inspection", "show compare", "add", "place", "cut", "measure", "calibrate", "refine", "back", "uncut"].contains(&what) && self.leave_first(what) {
+        if self.first.open && ["open", "new", "fresh", "start", "scan", "from exstar", "show exstar", "processing", "inspection", "show compare", "add", "place", "settle", "cut", "measure", "calibrate", "refine", "back", "uncut"].contains(&what) && self.leave_first(what) {
             return;
         }
         // Another card takes its place.
@@ -945,6 +949,7 @@ impl Window {
                 (self.chooser, self.ticking, self.calibrating) = (None, false, false);
             }
             "place" => self.tree.put(ctx, &self.status),
+            "settle" => self.tree.settle(ctx),
             "calibrate" => {
                 self.stop_looking(now);
                 self.calibrating = !self.calibrating;
@@ -1028,13 +1033,17 @@ impl Window {
         match id {
             "start" if !self.status.scanner => (can(Do::Connect) && !self.saving, "Looks for the scanner again; the program starts anew for that"),
             "start" if self.desk.step == Step::Work => (false, "The calibration is being worked out"),
-            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" | "processing" | "inspection" | "measure" | "make mesh" | "edit" | "add" | "place" | "ticks" if self.desk.busy() => (false, "Finish or stop the calibration first"),
+            "scan" | "new" | "refine" | "open" | "from exstar" | "show exstar" | "to exstar" | "processing" | "inspection" | "measure" | "make mesh" | "edit" | "add" | "place" | "settle" | "ticks" if self.desk.busy() => (false, "Finish or stop the calibration first"),
             "calibrate" if self.status.scan.adding.is_some() => (false, "Finish or leave adding the other scan first"),
             "measure" if self.matching() => (false, "Mark the places on both first"),
             "add" if self.status.scan.on => (false, "Pause the scan first"),
             "add" => when(can(Do::Add) || self.adding.is_some(), "Makes one model of this scan and another one of the same object, such as of its other side"),
             "place" => match self.tree.next(&self.status) {
                 Ok(_) => (true, "Finds where the next scan of the project lies, by tags, stickers or shape"),
+                Err(why) => (false, why),
+            },
+            "settle" => match self.tree.settles(&self.status) {
+                Ok(()) => (true, "Lays all scans of the project on each other at once, so that small errors do not add up"),
                 Err(why) => (false, why),
             },
             "start" => (can(Do::Start), "Turns the scanner's lights and cameras on or off"),
@@ -1387,7 +1396,7 @@ impl Window {
                     [button("refine", "Refine", "refine", false)]
                         .into_iter()
                         .chain(s.scan.adds.then(|| button("add", "Add Scan", "add", self.adding.is_some() || s.scan.adding.is_some())))
-                        .chain([button("place", "Put in Place", "target", false)])
+                        .chain([button("place", "Put in Place", "target", false), button("settle", "Fit All Together", "settle", false)])
                         .collect(),
                 ),
                 group("Clean Up", "cut", vec![button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)), button("stray", "Small Pieces", "piece", s.scan.stray.is_some()), button("uncut", &uncut, "undo", false), button("table", "Hide Table", "table", s.scan.no_table)]),
@@ -1713,6 +1722,8 @@ impl Window {
         let task = self.task();
         let mut pointed = None;
         let Some(mut panels) = self.panels.take() else { return };
+        // The pictures are small while the assistant needs the room in their column.
+        let small = self.chat.open && panels.together(Which::Pictures, Which::Assistant);
         panels.show(ui, &mut |which, ui| match which {
             Which::Project => self.project(ui),
             Which::Settings => self.settings(ui),
@@ -1720,7 +1731,7 @@ impl Window {
             Which::Measure if self.to_compare() => self.comparison(ui),
             Which::Measure if self.to_features() => self.features(ui),
             Which::Measure => self.measures(ui),
-            Which::Pictures => pointed = self.pictures(ui),
+            Which::Pictures => pointed = self.pictures(ui, small),
             Which::Assistant => self.assistant(ui),
             Which::Task => match task {
                 Some(Task::Calibrate) => self.calibration(ui),
@@ -1754,6 +1765,11 @@ impl Window {
         });
         if let Some(arranged) = panels.changed() {
             self.prefs.panels = Some(arranged);
+        }
+        // Once it is let go, not at each step of the way there.
+        if let Some(width) = panels.width(Which::Assistant).filter(|_| !ui.input(|i| i.pointer.any_down())) {
+            let (host, notice) = (&self.host, &mut self.notice);
+            self.chat.resized(width, &mut |what, with| tell(&**host, notice, now, what, with));
         }
         if let Some(task) = task.filter(|_| no_task) {
             self.leave(task, now);
@@ -2105,14 +2121,12 @@ impl Window {
     }
 
     /// The live pictures. Returns the place on the depth picture that the pointer is on.
-    fn pictures(&mut self, ui: &mut Ui) -> Option<[f64; 2]> {
+    fn pictures(&mut self, ui: &mut Ui, small: bool) -> Option<[f64; 2]> {
         let mut pointed = None;
         if !self.status.running() {
             ui_kit::status_line(ui, "What the scanner sees shows here while its lights are on.", StatusTone::Dim);
             return None;
         }
-        // Small while the assistant needs the room under them.
-        let small = self.chat.open;
         let (whole, gap) = (ui.available_width(), Tokens::get().space_8);
         let rows: &[&[(usize, &str)]] = if small { &[&PICTURES[..2], &PICTURES[2..]] } else { &[&PICTURES[..1], &PICTURES[1..2], &PICTURES[2..]] };
         for &pair in rows {
@@ -2394,7 +2408,8 @@ impl Window {
             let font = FontId::proportional(t.font_label);
             let hint = match self.view.tool {
                 _ if self.calibrating && self.desk.guide.is_some() => "Drag to turn the drawing",
-                Some(Tool::Cut | Tool::Lasso) if self.view.shape == sketch::Shape::Polygon => "Wheel to zoom, middle-drag to move, Backspace takes a corner back",
+                Some(Tool::Cut | Tool::Lasso) if self.view.shape() == sketch::Shape::Polygon => "Wheel to zoom, middle-drag to move, Backspace takes a corner back",
+                Some(Tool::Cut) if self.view.cuts_by_brush() => "[ and ] set how wide it is. Wheel to zoom, middle-drag to move",
                 Some(Tool::Cut) => "Wheel to zoom, middle-drag to move, Esc ends",
                 Some(Tool::Brush) if self.tools.brush > 0 => "Paint over the surface, it changes when you let go. Right-drag turns, wheel zooms",
                 Some(Tool::Brush) => "Paint to choose, Ctrl takes away. Right-drag turns, wheel zooms",
@@ -2645,7 +2660,7 @@ impl Window {
             ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, repeat: false, modifiers, .. } if *key == wanted && modifiers.matches_exact(with))))
         };
         for (key, by) in [(Key::OpenBracket, 0.8), (Key::CloseBracket, 1.25)] {
-            if self.view.tool == Some(Tool::Brush) && pressed(Modifiers::NONE, key) {
+            if self.view.brushes() && pressed(Modifiers::NONE, key) {
                 self.tools.wider(by);
             }
         }
@@ -2970,10 +2985,21 @@ impl Window {
             for stroke in [beside, Stroke::new(2.0, blue)] {
                 p.add(if stage == Stage::Open { Shape::line(line.clone(), stroke) } else { Shape::closed_line(line.clone(), stroke) });
             }
-            if self.view.shape == sketch::Shape::Polygon {
+            if self.view.shape() == sketch::Shape::Polygon {
                 for at in &line[..line.len() - usize::from(stage == Stage::Open && pointer.is_some())] {
                     p.circle(*at, 4.0, Color32::WHITE, Stroke::new(2.0, blue));
                 }
+            }
+        }
+        for (radius, line) in &self.view.strokes.lines {
+            let wide = |at: V3| Some((self.view.on_screen(at)?, self.view.on_screen(std::array::from_fn(|k| at[k] + axes.right[k] * radius))?));
+            let Some((first, edge)) = wide(line[0]) else { continue };
+            let (half, color) = (first.distance(edge), blue.gamma_multiply(0.45));
+            let path: Vec<Pos2> = line.iter().filter_map(|a| self.view.on_screen(*a)).collect();
+            if path.len() > 1 {
+                p.add(Shape::line(path, Stroke::new(2.0 * half, color)));
+            } else {
+                p.circle_filled(first, half, color);
             }
         }
         // A lone point can hardly be seen, so each small piece has a ring around it.
@@ -2995,7 +3021,7 @@ impl Window {
             }
         }
         // How far the brush reaches.
-        if let Some(over) = self.view.over.filter(|_| self.view.tool == Some(Tool::Brush))
+        if let Some(over) = self.view.over.filter(|_| self.view.brushes())
             && let Some(middle) = self.view.on_screen(over)
             && let Some(edge) = self.view.on_screen(std::array::from_fn(|k| over[k] + axes.right[k] * self.tools.radius))
         {
@@ -3105,7 +3131,8 @@ impl Window {
         };
         let on_panel = self.panels.as_ref().is_some_and(|p| p.under_pointer(ui.ctx()));
         let on_compass = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| self.prefs.navigator().covers(compass, p));
-        let outline = self.view.handle(&response, rect, &d.scene, on_compass || on_panel || Menu::any_open(ui.ctx()));
+        self.view.radius = self.tools.radius;
+        let drawn = self.view.handle(&response, rect, &d.scene, on_compass || on_panel || Menu::any_open(ui.ctx()));
         if self.view.tool.is_some() {
             response.on_hover_cursor(egui::CursorIcon::Crosshair);
         }
@@ -3142,19 +3169,24 @@ impl Window {
         } else {
             self.tools.forget();
         }
-        if let Some(outline) = outline {
-            self.use_outline(&outline, now);
+        if let Some(drawn) = drawn {
+            self.use_drawn(&drawn, now);
         }
     }
 
-    fn use_outline(&mut self, outline: &Outline, now: f64) {
+    fn use_drawn(&mut self, drawn: &Drawn, now: f64) {
         // Of the model that the outline was drawn on; there may be a newer one already.
         let version = self.shown_version();
-        if self.view.tool == Some(Tool::Lasso) {
-            return self.tools.round(outline, version, self.view.away);
-        }
-        let body = json!({ "view": outline.view, "outline": outline.points, "version": version, "keep": self.view.inside }).to_string();
-        self.send_with(now, "/cut", "", body.as_bytes());
+        let what = match drawn {
+            Drawn::Outline(outline) if self.view.tool == Some(Tool::Lasso) => return self.tools.round(outline, version, self.view.away),
+            Drawn::Outline(outline) => json!({ "view": outline.view, "outline": outline.points, "version": version, "keep": self.view.inside }),
+            Drawn::Strokes(strokes) => {
+                let line = |line: &[V3]| line.iter().map(|p| p.map(|v| (v * 100.0).round() / 100.0)).collect::<Vec<_>>();
+                let all: Vec<_> = strokes.lines.iter().map(|l| json!({ "radius_mm": l.0, "line": line(&l.1) })).collect();
+                json!({ "strokes": all, "version": version })
+            }
+        };
+        self.send_with(now, "/cut", "", what.to_string().as_bytes());
     }
 
     /// Over the view while one draws outlines: with which shape, what becomes of it, and how to
@@ -3165,13 +3197,16 @@ impl Window {
             return;
         }
         let (t, metrics) = (Tokens::get(), ui_kit::NavigationMetrics::for_size(ui_kit::NavigationSize::Regular));
-        let (shape, stage, inside) = (self.view.shape, self.view.stage(), self.view.inside);
+        let (shape, stage, inside) = (self.view.shape(), self.view.stage(), self.view.inside);
         // Name, icon, what it says, its tip and whether it is chosen; an empty name leaves a gap.
-        let mut buttons: Vec<_> = sketch::SHAPES.iter().map(|s| (s.1, s.1, s.2, s.3, Some(s.0 == shape))).collect();
+        let mut buttons: Vec<_> = sketch::SHAPES.iter().filter(|s| cuts || s.0 != sketch::Shape::Brush).map(|s| (s.1, s.1, s.2, s.3, Some(s.0 == shape))).collect();
         if cuts {
-            buttons.push(("", "", "", "", None));
-            buttons.push(("away", "cut", "Cut Inside Away", "What is inside of the outline goes, all the way through", Some(!inside)));
-            buttons.push(("keep", "inside", "Keep Inside", "All that is outside of the outline goes", Some(inside)));
+            // What is painted over goes; there is no inside to keep.
+            if !self.view.cuts_by_brush() {
+                buttons.push(("", "", "", "", None));
+                buttons.push(("away", "cut", "Cut Inside Away", "What is inside of the outline goes, all the way through", Some(!inside)));
+                buttons.push(("keep", "inside", "Keep Inside", "All that is outside of the outline goes", Some(inside)));
+            }
             if stage == Some(Stage::Closed) {
                 buttons.push(("", "", "", "", None));
                 buttons.push(("apply", "cut", "Cut", "Enter", None));
@@ -3188,10 +3223,14 @@ impl Window {
         let total = |labels: bool| (buttons.iter().map(|b| wide(b.2, labels) + ui_kit::NAV_GAP).sum::<f32>() - ui_kit::NAV_GAP + 2.0 * inset).ceil();
         // With less room only the marks are left, and what they mean is in the tips.
         let labels = total(true) <= room;
+        let reach = format!("{:.1} mm", 2.0 * self.tools.radius);
         let says = match (stage, shape) {
-            (Some(Stage::Closed), _) => "Turn the view to check it. Enter cuts, Esc drops it",
-            (_, sketch::Shape::Polygon) => "Press the corners. Enter or a double-click closes it. Dragging turns the view",
-            _ => "Drag to draw. Drag with the right button to turn the view",
+            _ if self.view.strokes.full() => "That is as much as goes at once. Enter cuts it, Esc drops it".into(),
+            (Some(_), sketch::Shape::Brush) => format!("Paint on, {reach} wide. Enter cuts it, Esc drops it"),
+            (None, sketch::Shape::Brush) => format!("Paint over what should go, {reach} wide. Drag beside it to turn the view"),
+            (Some(Stage::Closed), _) => "Turn the view to check it. Enter cuts, Esc drops it".into(),
+            (_, sketch::Shape::Polygon) => "Press the corners. Enter or a double-click closes it. Dragging turns the view".into(),
+            _ => "Drag to draw. Drag with the right button to turn the view".into(),
         };
         let rect = Rect::from_min_size(pos2((top.x - total(labels) / 2.0).round(), top.y), vec2(total(labels), metrics.height()));
         let mut pressed = None;
@@ -3213,7 +3252,7 @@ impl Window {
                     pressed = Some(*id);
                 }
             }
-            let laid = ui.painter().layout_no_wrap(says.into(), FontId::proportional(t.font_label), t.text);
+            let laid = ui.painter().layout_no_wrap(says, FontId::proportional(t.font_label), t.text);
             let under = Rect::from_center_size(rect.center_bottom() + vec2(0.0, 18.0), laid.size() + vec2(24.0, 8.0));
             ui.painter().rect(under, t.radius_md, t.overlay, Stroke::new(1.0, t.border), StrokeKind::Inside);
             ui.painter().galley(under.center() - laid.size() / 2.0, laid, t.text);
@@ -3221,14 +3260,14 @@ impl Window {
         match pressed {
             Some("away" | "keep") => self.view.inside = pressed == Some("keep"),
             Some("apply") => {
-                if let Some(outline) = self.view.take_outline() {
-                    self.use_outline(&outline, now);
+                if let Some(drawn) = self.view.take_drawn() {
+                    self.use_drawn(&drawn, now);
                 }
             }
-            Some("drop") => self.view.drop_outline(),
+            Some("drop") => self.view.drop_drawn(),
             Some(id) => {
                 // Half an outline of one shape is none of another.
-                self.view.drop_outline();
+                self.view.drop_drawn();
                 self.view.shape = sketch::SHAPES.iter().find(|s| s.1 == id).map_or(shape, |s| s.0);
             }
             None => {}
@@ -3719,7 +3758,6 @@ mod tests {
 
     impl Host for Fake {
         fn next(&self, _: u64) -> crate::Next {
-            std::thread::sleep(std::time::Duration::from_millis(5));
             let now = self.0.lock().unwrap();
             let size = json!({ "version": 1, "corners": 7, "triangles": 9 });
             let mesh = json!({ "settings": {}, "detail_mm": 1, "triangles": 9, "current": true, "shown": now.2 });
@@ -3753,6 +3791,14 @@ mod tests {
         fn again(&self) {}
     }
 
+    /// Brings the window its state before every frame. The thread that does it in the program can be
+    /// late on a busy computer, and a frame here does not wait for it.
+    fn by_hand(host: Arc<Fake>, window: &mut Window) -> impl Fn() + use<> {
+        let (out, news) = std::sync::mpsc::channel();
+        window.news = news;
+        move || out.send(News { status: Status::read(&host.next(0).state), ..News::default() }).unwrap()
+    }
+
     fn words(shape: &Shape, out: &mut Vec<(String, Pos2)>) {
         match shape {
             Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
@@ -3768,10 +3814,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut window = Window::new(host.clone(), ctx.clone(), None);
         window.first.open = false;
+        let tell = by_hand(host.clone(), &mut window);
         let mut time = 0.0;
         let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
-            // The state comes from another thread.
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            tell();
             time += 0.1;
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(time), events, ..Default::default() };
             let mut seen = Vec::new();
@@ -3822,7 +3868,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_is_dragged_over_the_view_closed_and_put_back() {
+    fn the_assistant_is_as_wide_as_it_was_made() {
         look::install();
         let ctx = egui::Context::default();
         let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)))), ctx.clone(), None);
@@ -3830,6 +3876,43 @@ mod tests {
         let mut time = 0.0;
         let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
             std::thread::sleep(std::time::Duration::from_millis(5));
+            time += 0.1;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(time), events, ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| window.whole(ui));
+        };
+        let place = |window: &Window| window.panels.as_ref().unwrap().place(Which::Assistant);
+        (0..8).for_each(|_| frame(&mut window, Vec::new()));
+        window.chat.take(&json!({ "panel": { "open": true, "width": 320 } }));
+        (0..8).for_each(|_| frame(&mut window, Vec::new()));
+        let edge = place(&window).unwrap().left_center();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut window, vec![egui::Event::PointerMoved(edge)]);
+        frame(&mut window, vec![button(edge, true)]);
+        for k in 1..=9 {
+            frame(&mut window, vec![egui::Event::PointerMoved(edge - vec2(10.0 * k as f32, 0.0))]);
+        }
+        assert_eq!(window.chat.width, 320.0, "not before it is let go");
+        frame(&mut window, vec![button(edge - vec2(90.0, 0.0), false)]);
+        (0..8).for_each(|_| frame(&mut window, Vec::new()));
+        assert_eq!((place(&window).unwrap().width(), window.chat.width), (410.0, 410.0));
+        for open in [false, true] {
+            window.act(&ctx, "assistant");
+            (0..8).for_each(|_| frame(&mut window, Vec::new()));
+            assert_eq!(place(&window).map(|r| r.width()), open.then_some(410.0));
+        }
+    }
+
+    #[test]
+    fn a_panel_is_dragged_over_the_view_closed_and_put_back() {
+        look::install();
+        let ctx = egui::Context::default();
+        let host = Arc::new(Fake(Mutex::new((1, "scanning".into(), false))));
+        let mut window = Window::new(host.clone(), ctx.clone(), None);
+        window.first.open = false;
+        let tell = by_hand(host, &mut window);
+        let mut time = 0.0;
+        let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
+            tell();
             time += 0.1;
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(time), events, ..Default::default() };
             let mut seen = Vec::new();
@@ -3904,12 +3987,12 @@ mod tests {
         let at = header(&window, 0.0);
         click(&mut window, at);
         assert!(place(&window, Which::Settings).is_none());
-        // The assistant stands under the pictures; its x closes it as its button does.
+        // The assistant stands at the edge, beside the pictures; its x closes it as its button does.
         window.act(&ctx, "panel pictures");
         window.act(&ctx, "assistant");
         click(&mut window, pos2(700.0, 880.0));
         let (pictures, chat) = (place(&window, Which::Pictures).unwrap(), place(&window, Which::Assistant).unwrap());
-        assert!(chat.height() > 300.0 && chat.width() > 250.0 && chat.bottom() < 900.0, "{pictures} {chat}");
+        assert!(chat.height() > 600.0 && chat.width() == 320.0 && chat.bottom() < 900.0 && chat.left() > pictures.right(), "{pictures} {chat}");
         click(&mut window, chat.right_top() + vec2(-16.0, 16.0));
         assert!(!window.chat.open && place(&window, Which::Assistant).is_none());
         window.act(&ctx, "assistant");

@@ -337,9 +337,10 @@ mod tests {
     #[test]
     fn looking_for_one_costs_next_to_nothing() {
         let all = interfaces();
-        let begun = Instant::now();
         let found = multi_axis_controllers();
-        let took = begun.elapsed();
+        // The shortest of several, as other programs can be in the way of any one of them.
+        let once = || { let begun = Instant::now(); multi_axis_controllers(); begun.elapsed() };
+        let took = (0..10).map(|_| once()).min().unwrap();
         assert!(found.iter().all(|f| all.iter().any(|p| Ok(p.as_str()) == f.to_str())));
         eprintln!("{} interfaces, {} of them 3D mice, looked through in {took:?}", all.len(), found.len());
         assert!(took < Duration::from_millis(500), "{took:?}");

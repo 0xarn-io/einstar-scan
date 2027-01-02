@@ -27,6 +27,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.show` | changes | Shows another scan of the project beside the open one, or hides it |
 | `scan.place` | changes | Finds where a scan lies in its project; `way` looks only by `tags`, `stickers` or `surfaces`; `to`, and `place` or `points`, when it is not sure; then wait for ready |
 | `scan.unplace` | changes | Forgets that place |
+| `scan.settle` | changes | Lays all scans of the open project that are in place on each other at once; then wait for ready |
 | `scan.import` | files | Copies a scan into the open project or another one; the original stays as it is |
 | `scan.delete` | overwrites | Puts a scan into the Recycle Bin; `bytes` as `scan.list` gives them |
 | `project.list` | reads | Projects with their scans, the open one, and scans in none |
@@ -51,10 +52,10 @@ those marked with *b*; when one step is refused, none of it is done.
 | `scan.cancel` *b* | changes | Stops opening, joining two scans, refining, taking back, making a mesh, repairing, erasing, smoothing or dividing on it, comparing, saving or opening a project file, or saving for EXStar |
 | `window.workspace` *b* | changes | Shows Scanning (scanner and points), Processing (from the points to the saved mesh) or Inspection (looking and measuring). Only Scanning while scanning is on |
 | `model.result` *b* | changes | Shows points, a quick surface, or the mesh |
-| `model.mesh` *b* | changes | Makes the finished mesh, with its own detail, holes, smoothing, number of triangles, closed for printing; then wait for ready |
+| `model.mesh` *b* | changes | Makes the finished mesh, of the `type` open, clean or watertight, with its own detail, smoothing and number of triangles; then wait for ready |
 | `model.table` *b* | changes | Hides the table, or shows it again |
 | `model.holes` *b* | changes | The same for the quick surface: fills no holes, small ones or all |
-| `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth |
+| `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth; or with `strokes` only what is within `radius_mm` of a line, as a brush does |
 | `model.uncut` *b* | changes | Takes back the last cut; `all` needs `confirm: true`, and there is no redo |
 | `model.stray` | changes | Finds and marks the pieces of the points under `mm` (5) across that lie apart, lone points too, to look at before `model.delete_stray`; `hide` takes the marks off |
 | `model.delete_stray` *b* | changes | Deletes those. It counts as a cut: `model.uncut` takes it back |
@@ -102,7 +103,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `compare.place` *b* | changes | Says how it lies when that is not sure: a `way`, or three `points` or more that are on both; then wait for ready |
 | `compare.look` *b* | changes | What the window shows of it: distances, a way, the scan or the reference alone, or nothing |
 | `compare.result` | reads | The numbers, once it is sure; `within_mm` is the tolerance |
-| `compare.report` | files | Saves them as a PDF page with two views. Needs a confirmation only to replace a file |
+| `compare.report` | files | Saves them as a PDF: a page with the numbers and two views, and one with the places that are too far off. Needs a confirmation only to replace a file |
 | `compare.close` *b* | changes | Forgets the reference |
 | `calibration.sheet` | files | Saves the printed calibration board as a PDF. Needs a confirmation only to replace a file |
 | `tags.sheet` | files | Saves an A4 sheet of numbered tags to print. Needs a confirmation only to replace a file |

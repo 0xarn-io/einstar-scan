@@ -25,11 +25,11 @@ pub enum Which {
     Measure,
     /// What is being done now in place of these, such as calibrating.
     Task,
-    Pictures,
     Assistant,
+    Pictures,
 }
 
-pub const ALL: &[Which] = &[Which::Project, Which::Settings, Which::Process, Which::Measure, Which::Task, Which::Pictures, Which::Assistant];
+pub const ALL: &[Which] = &[Which::Project, Which::Settings, Which::Process, Which::Measure, Which::Task, Which::Assistant, Which::Pictures];
 
 /// The weight of a floating panel whose height was set by hand. Only at the sides does a weight
 /// do anything, and there it begins with 1.
@@ -79,7 +79,8 @@ impl Which {
     /// Where it is in the beginning, in which column there, and how wide that is.
     fn place(self) -> (Zone, &'static str, f32) {
         match self {
-            Which::Pictures | Which::Assistant => (Zone::Right, "pictures", 300.0),
+            Which::Assistant => (Zone::Right, "assistant", 320.0),
+            Which::Pictures => (Zone::Right, "pictures", 300.0),
             _ => (Zone::Left, "project", 250.0),
         }
     }
@@ -190,7 +191,7 @@ impl Panels {
             direction: Direction::Ltr,
             motion: Motion::Animated,
         };
-        let mut runtime = PanelRuntime::new(LayoutService::new(registry()?, layout, capabilities)?, environment)?;
+        let mut runtime = PanelRuntime::new(LayoutService::new(registry(true)?, layout, capabilities)?, environment)?;
         let shared = Rc::new(RefCell::new(Shared { offered: ALL.to_vec(), ..Default::default() }));
         for which in ALL.iter().copied() {
             let shared = shared.clone();
@@ -218,12 +219,19 @@ impl Panels {
         Ok(panels)
     }
 
-    /// Where a new panel begins: under those that are there already, if there are any.
+    /// Where a new panel begins: under those that are there already, if there are any. The
+    /// assistant has a column of its own at the edge of the window.
     fn beside_others(&self, which: Which) -> PanelResult<Destination> {
-        let (zone, _, width) = which.place();
+        let (zone, column, width) = which.place();
         let (new_section, size) = (SectionId::new(format!("panel-{}", which.id()))?, Size { width, height: 320.0 });
         let sections = &self.runtime.layout().layout().sections;
-        Ok(match sections.iter().rfind(|s| s.location.zone() == zone) {
+        if which == Which::Assistant
+            && let Some(first) = sections.iter().find(|s| s.location.zone() == zone)
+        {
+            let new_column = Some(ColumnId(format!("panel-column-{column}")));
+            return Ok(Destination::Relative { section: first.id.clone(), placement: RelativePlacement::BeforeColumn, new_section, new_column, size });
+        }
+        Ok(match sections.iter().rfind(|s| s.location.zone() == zone && !s.tabs.contains(&Which::Assistant.instance())) {
             Some(last) => Destination::Relative { section: last.id.clone(), placement: RelativePlacement::Below, new_section, new_column: None, size },
             None => Destination::NewSection { section: new_section, index: sections.len(), location: SectionLocation::Dock { zone }, size },
         })
@@ -308,6 +316,31 @@ impl Panels {
     pub fn floating(&self) -> Vec<Rect> {
         let sections = self.host.frame().into_iter().flat_map(|f| &f.layout.sections);
         sections.filter(|s| s.zone == Zone::Floating).map(|s| egui_rect(s.outer)).collect()
+    }
+
+    /// How wide the column is that a panel stands in, if it stands at a side.
+    pub fn width(&self, which: Which) -> Option<f32> {
+        let layout = self.runtime.layout().layout();
+        let column = layout.containing(&which.instance()).ok()?.column.as_ref()?;
+        layout.column(column).ok().map(|c| c.width)
+    }
+
+    pub fn set_width(&mut self, which: Which, width: f32) {
+        if self.width(which).is_none_or(|now| now == width) {
+            return;
+        }
+        let column = self.runtime.layout().layout().containing(&which.instance()).ok().and_then(|s| s.column.clone());
+        if let Some(column) = column {
+            let result = self.apply(Mutation::SetColumnWidth { column, width });
+            self.tell(result);
+        }
+    }
+
+    /// Whether two panels stand in one column.
+    pub fn together(&self, one: Which, other: Which) -> bool {
+        let layout = self.runtime.layout().layout();
+        let column = |which: Which| layout.containing(&which.instance()).ok().and_then(|s| s.column.clone());
+        column(one).is_some() && column(one) == column(other)
     }
 
     /// Finds the places of the panels: inside of `room`, and off what stands in `taken`. Returns
@@ -520,10 +553,41 @@ fn inset() -> f32 {
 /// The arrangement in what was kept.
 fn arranged(saved: &Value) -> PanelResult<Layout> {
     let bytes = serde_json::to_vec(saved).map_err(|e| error(Rule::Schema, e.to_string()))?;
-    Ok(decode(&bytes, &registry()?, &beginning()?)?.envelope.layout)
+    // 0.6.3 had the assistant under the pictures, which is not allowed any more.
+    let mut layout = decode(&bytes, &registry(false)?, &beginning()?)?.envelope.layout;
+    if validate(&layout, &registry(true)?).is_err() {
+        assistant_to_the_edge(&mut layout);
+    }
+    Ok(layout)
 }
 
-fn registry() -> PanelResult<PanelRegistry> {
+/// Gives the assistant the first column at its side, and one of its own if it shares one.
+fn assistant_to_the_edge(layout: &mut Layout) {
+    let id = Which::Assistant.instance();
+    let Some(at) = layout.sections.iter().position(|s| s.tabs.contains(&id)) else { return };
+    let mut section = layout.sections.remove(at);
+    let Some(old) = layout.columns.iter().position(|c| Some(&c.id) == section.column.as_ref()) else {
+        layout.sections.insert(at, section);
+        return;
+    };
+    let column = if layout.sections.iter().any(|s| s.column == section.column) {
+        let (_, name, width) = Which::Assistant.place();
+        Column { id: ColumnId(format!("panel-column-{name}")), zone: layout.columns[old].zone, width }
+    } else {
+        layout.columns.remove(old)
+    };
+    (section.column, section.size.width) = (Some(column.id.clone()), column.width);
+    for instance in layout.instances.iter_mut().filter(|i| section.tabs.contains(&i.id)) {
+        let memory = &mut instance.memory;
+        (memory.section_index, memory.column_index, memory.size) = (0, 0, section.size);
+        (memory.column, memory.column_width) = (section.column.clone(), Some(column.width));
+    }
+    layout.columns.insert(0, column);
+    layout.sections.insert(0, section);
+}
+
+/// `pinned`: the assistant is always the outermost at its side, as in SolidCraft.
+fn registry(pinned: bool) -> PanelResult<PanelRegistry> {
     let mut registry = PanelRegistry::default();
     for which in ALL.iter().copied() {
         let (default_zone, _, width) = which.place();
@@ -536,7 +600,7 @@ fn registry() -> PanelResult<PanelRegistry> {
             min_size: Size { width: 240.0, height: which.least_height() },
             default_size: Size { width, height: 320.0 },
             max_size: Size { width: MAX_LOGICAL, height: MAX_LOGICAL },
-            edge_rule: EdgeRule::None,
+            edge_rule: if pinned && which == Which::Assistant { EdgeRule::PinOuter } else { EdgeRule::None },
             surface: PanelSurface::Translucent,
             features: PanelFeatures { popout: false, hot_closable: true, ..Default::default() },
             side_height_policy: if which.fills() { SideHeightPolicy::Fill } else { SideHeightPolicy::Content },
@@ -554,7 +618,7 @@ fn registry() -> PanelResult<PanelRegistry> {
 
 /// The arrangement in the beginning.
 fn beginning() -> PanelResult<Layout> {
-    let registry = registry()?;
+    let registry = registry(true)?;
     let mut layout = Layout::empty(WorkspaceId::new("scan")?);
     for which in ALL.iter().copied() {
         let (zone, column, width) = which.place();
@@ -915,13 +979,29 @@ mod tests {
     }
 
     #[test]
-    fn the_assistant_fills_what_the_pictures_leave() {
+    fn the_assistant_has_the_outer_column_for_itself() {
         let mut b = Bench::new(None);
         b.offered = &[Which::Settings, Which::Pictures, Which::Assistant];
         b.inside = |which| if which == Which::Assistant { 0.0 } else { 200.0 };
         b.rest();
         let (pictures, assistant) = (b.panels.place(Which::Pictures).unwrap(), b.panels.place(Which::Assistant).unwrap());
-        assert!(pictures.height() < 300.0 && assistant.height() > 450.0 && assistant.top() > pictures.bottom(), "{pictures} {assistant}");
+        assert!(pictures.height() < 300.0 && assistant.height() > 750.0 && assistant.top() == pictures.top(), "{pictures} {assistant}");
+        assert!(assistant.right() == b.size.x - SHELL_GAP && pictures.right() < assistant.left() && !b.panels.together(Which::Pictures, Which::Assistant));
+        // Its width is its own, and is there again when it comes back and after the next start.
+        b.panels.set_width(Which::Assistant, 400.0);
+        b.offered = &[Which::Settings, Which::Pictures];
+        b.rest();
+        assert!(b.panels.place(Which::Assistant).is_none() && b.panels.place(Which::Pictures).unwrap().right() == b.size.x - SHELL_GAP);
+        b.offered = &[Which::Settings, Which::Pictures, Which::Assistant];
+        b.rest();
+        assert_eq!((b.panels.place(Which::Assistant).unwrap().width(), b.panels.place(Which::Pictures).unwrap().width()), (400.0, 300.0));
+        // Closed by its x and opened again, as the window does it.
+        b.panels.set_open(Which::Assistant, false);
+        b.panels.set_open(Which::Assistant, true);
+        b.rest();
+        assert_eq!(b.panels.place(Which::Assistant).unwrap().width(), 400.0);
+        let kept = b.panels.changed().unwrap();
+        assert_eq!(Panels::new(Some(&kept)).width(Which::Assistant), Some(400.0));
         let new = |b: &Bench| b.control(|t| matches!(t, HostPointerTarget::HeaderAction { .. }));
         let at = new(&b);
         b.click(at);
@@ -931,6 +1011,32 @@ mod tests {
         let at = new(&b);
         b.click(at);
         assert!(b.panels.new_talk() && !b.panels.new_talk());
+    }
+
+    /// As 0.6.3 kept it: under the pictures, in their column.
+    #[test]
+    fn the_assistant_leaves_the_column_of_the_pictures() {
+        let mut old = beginning().unwrap();
+        let column = ColumnId("panel-column-pictures".into());
+        old.columns.retain(|c| c.id.0 != "panel-column-assistant");
+        old.columns.iter_mut().find(|c| c.id == column).unwrap().width = 360.0;
+        let at = old.sections.iter().position(|s| s.active == Which::Assistant.instance()).unwrap();
+        let mut section = old.sections.remove(at);
+        section.column = Some(column.clone());
+        old.sections.push(section);
+        for s in old.sections.iter_mut().filter(|s| s.column.as_ref() == Some(&column)) {
+            s.size.width = 360.0;
+        }
+        for i in old.instances.iter_mut().filter(|i| [Which::Assistant, Which::Pictures].map(Which::instance).contains(&i.id)) {
+            (i.memory.column, i.memory.column_width, i.memory.size.width) = (Some(column.clone()), Some(360.0), 360.0);
+        }
+        // Something else that was moved, to see that it stays so.
+        old.sections[0].collapsed = true;
+        old.instances[0].memory.collapsed = true;
+        let bytes = encode(&LayoutEnvelope::new(old), &registry(false).unwrap()).unwrap();
+        let now = Panels::new(Some(&serde_json::from_slice(&bytes).unwrap()));
+        assert_eq!((now.width(Which::Assistant), now.width(Which::Pictures)), (Some(320.0), Some(360.0)));
+        assert!(now.runtime.layout().layout().sections.iter().any(|s| s.collapsed), "the rest is as it was");
     }
 
     #[test]
@@ -1033,8 +1139,9 @@ mod tests {
         let (section, instance) = (section.clone(), old.instances.iter_mut().find(|i| i.id == Which::Pictures.instance()).unwrap());
         let memory = &mut instance.memory;
         (memory.location, memory.size, memory.weight) = (section.location, section.size, 84.0);
-        (memory.column, memory.column_width) = (None, None);
-        let kept = encode(&LayoutEnvelope::new(old), &registry().unwrap()).unwrap();
+        // A floating panel remembers no column, nor which one it was.
+        (memory.column, memory.column_width, memory.column_index) = (None, None, 0);
+        let kept = encode(&LayoutEnvelope::new(old), &registry(false).unwrap()).unwrap();
         let mut b = Bench::new(Some(&serde_json::from_slice(&kept).unwrap()));
         b.offered = &[Which::Pictures];
         for (inside, least) in [(5.0, 70.0), (400.0, 430.0)] {

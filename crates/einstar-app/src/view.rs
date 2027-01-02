@@ -10,7 +10,7 @@ use crate::camera::{add, along_axis, length, place, turn, Camera, Move, Sight, H
 use crate::pictures::Depth;
 use crate::scene::{both, Colours, Look, Model, Scene};
 use crate::status::Ask;
-use crate::sketch::{Outline, Shape, Sketch, Stage};
+use crate::sketch::{Drawn, Shape, Sketch, Stage, Strokes};
 use crate::spacemouse::Push;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +59,9 @@ pub struct View {
     /// When its last corner was pressed.
     pressed_at: f64,
     pub shape: Shape,
+    /// What the brush went over that cuts, and how far it reaches to each side, in mm.
+    pub strokes: Strokes,
+    pub radius: f64,
     /// The cut leaves what is inside of the outline, rather than what is outside.
     pub inside: bool,
     /// The points measured between.
@@ -133,6 +136,8 @@ impl View {
             sketch: None,
             pressed_at: f64::NEG_INFINITY,
             shape: Shape::default(),
+            strokes: Strokes::default(),
+            radius: 5.0,
             inside: false,
             ends: Vec::new(),
             pressed: None,
@@ -376,7 +381,22 @@ impl View {
 
     /// How far the outline is, if there is one.
     pub fn stage(&self) -> Option<Stage> {
-        self.sketch.as_ref().map(|s| s.stage)
+        let painted = (!self.strokes.lines.is_empty()).then_some(Stage::Closed);
+        self.sketch.as_ref().map(|s| s.stage).or(painted)
+    }
+
+    /// The tool in hand paints.
+    pub fn brushes(&self) -> bool {
+        self.tool == Some(Tool::Brush) || self.cuts_by_brush()
+    }
+
+    pub fn cuts_by_brush(&self) -> bool {
+        self.tool == Some(Tool::Cut) && self.shape == Shape::Brush
+    }
+
+    /// What one draws with. The mesh is not painted with this brush but with its own.
+    pub fn shape(&self) -> Shape {
+        if self.shape == Shape::Brush && !self.cuts_by_brush() { Shape::default() } else { self.shape }
     }
 
     /// The outline on the screen, with the pointer as the next corner while some are to come.
@@ -387,20 +407,24 @@ impl View {
         Some((line, sketch.stage))
     }
 
-    pub fn drop_outline(&mut self) {
-        self.sketch = None;
+    pub fn drop_drawn(&mut self) {
+        (self.sketch, self.strokes) = (None, Strokes::default());
     }
 
     /// What was drawn, to be used now.
-    pub fn take_outline(&mut self) -> Option<Outline> {
-        self.sketch.take()?.outline()
+    pub fn take_drawn(&mut self) -> Option<Drawn> {
+        let strokes = std::mem::take(&mut self.strokes);
+        if !strokes.lines.is_empty() {
+            return Some(Drawn::Strokes(strokes));
+        }
+        self.sketch.take()?.outline().map(Drawn::Outline)
     }
 
     /// Nothing more is added. Cutting waits for a yes, so that one can look from other sides
     /// first; choosing can be changed afterwards and does not.
-    fn close(&mut self) -> Option<Outline> {
+    fn close(&mut self) -> Option<Drawn> {
         if self.tool != Some(Tool::Cut) {
-            return self.take_outline();
+            return self.take_drawn();
         }
         self.sketch.take_if(|s| s.outline().is_none());
         if let Some(s) = &mut self.sketch {
@@ -411,12 +435,12 @@ impl View {
 
     fn begin(&mut self, at: Pos2, touched: Option<V3>) {
         let through = touched.or(self.extent().map(|e| e.0)).unwrap_or(self.camera.target);
-        self.sketch = Some(Sketch::new(self.shape, self.camera, self.aspect(), through, self.relative(at)));
+        self.sketch = Some(Sketch::new(self.shape(), self.camera, self.aspect(), through, self.relative(at)));
     }
 
     /// A press that did not turn the view sets a corner, or closes the outline: on its first
     /// corner, or the second of two presses at one place.
-    fn corner(&mut self, at: Pos2, now: f64, touched: Option<V3>) -> Option<Outline> {
+    fn corner(&mut self, at: Pos2, now: f64, touched: Option<V3>) -> Option<Drawn> {
         // Not as egui counts: for it the second press is the third when the corner before was quick.
         let twice = now - std::mem::replace(&mut self.pressed_at, now) < 0.4;
         let Some((line, Stage::Open)) = self.outline(None) else {
@@ -476,7 +500,7 @@ impl View {
             self.hold(false);
         }
         self.tool = tool;
-        self.sketch = None;
+        self.drop_drawn();
         (self.painting, self.over) = (None, None);
         if tool != Some(Tool::Measure) {
             self.ends.clear();
@@ -534,7 +558,7 @@ impl View {
             && a.level.iter().zip(&b.level).any(|(a, b)| (a - b).abs() > 1e-6)
         {
             self.ends.clear();
-            self.sketch = None;
+            self.drop_drawn();
         }
         if self.tool == Some(Tool::Match) {
             self.drop_press();
@@ -607,11 +631,11 @@ impl View {
 
     /// What the pointer and the keys do to the view this time, unless something else lies under
     /// the pointer. Gives an outline once it is drawn.
-    pub fn handle(&mut self, response: &Response, rect: Rect, scene: &Scene, covered: bool) -> Option<Outline> {
+    pub fn handle(&mut self, response: &Response, rect: Rect, scene: &Scene, covered: bool) -> Option<Drawn> {
         self.react(response, rect, &|v, at| v.pick(at, scene), covered)
     }
 
-    fn react(&mut self, response: &Response, rect: Rect, pick: &dyn Fn(&Self, Pos2) -> Option<V3>, covered: bool) -> Option<Outline> {
+    fn react(&mut self, response: &Response, rect: Rect, pick: &dyn Fn(&Self, Pos2) -> Option<V3>, covered: bool) -> Option<Drawn> {
         self.rect = rect;
         let ctx = &response.ctx;
         let now = ctx.input(|i| i.time);
@@ -641,9 +665,9 @@ impl View {
             }
             // A place counts only for the model it was pressed on.
             let touch = |v: &Self| pick(v, at).filter(|_| v.tool != Some(Tool::Match) || !v.undrawn);
-            if draws && plain && self.shape != Shape::Polygon {
+            if draws && plain && !matches!(self.shape(), Shape::Polygon | Shape::Brush) {
                 self.begin(at, pick(self, at));
-            } else if self.tool == Some(Tool::Brush) && plain && let Some(first) = touch(self) {
+            } else if self.brushes() && plain && let Some(first) = touch(self) {
                 // Beside the mesh there is nothing to paint on, and a drag turns the view.
                 (self.painting, self.begins) = (Some(at), true);
                 self.painted = vec![Some(first)];
@@ -671,13 +695,24 @@ impl View {
             }
             self.painting = pointer.primary_down().then_some(at);
         }
-        if self.tool == Some(Tool::Brush) && self.grip.is_none() {
+        if self.brushes() && self.grip.is_none() {
             if !over {
                 self.over = None;
             } else if let Some(last) = self.painted.last() {
                 self.over = *last;
             } else if pointer.delta() != egui::Vec2::ZERO {
                 self.over = pick(self, at);
+            }
+        }
+        if self.cuts_by_brush() {
+            if std::mem::take(&mut self.begins) {
+                self.strokes.lift();
+            }
+            for at in std::mem::take(&mut self.painted) {
+                match at {
+                    Some(at) => self.strokes.reach(self.radius, at),
+                    None => self.strokes.lift(),
+                }
             }
         }
         if let Some(mut grip) = self.grip.take() {
@@ -705,7 +740,7 @@ impl View {
                     }
                     self.ends.push(point);
                 }
-            } else if matches!(self.tool, Some(Tool::Cut | Tool::Lasso)) && self.shape == Shape::Polygon && !grip.pan && !alt && grip.button == PointerButton::Primary && !grip.far {
+            } else if matches!(self.tool, Some(Tool::Cut | Tool::Lasso)) && self.shape() == Shape::Polygon && !grip.pan && !alt && grip.button == PointerButton::Primary && !grip.far {
                 done = self.corner(at, now, grip.touched);
             }
         }
@@ -735,7 +770,7 @@ impl View {
         done.or(self.keys(ctx, now))
     }
 
-    fn keys(&mut self, ctx: &egui::Context, now: f64) -> Option<Outline> {
+    fn keys(&mut self, ctx: &egui::Context, now: f64) -> Option<Drawn> {
         // A field being typed in keeps its keys.
         if ctx.egui_wants_keyboard_input() {
             return None;
@@ -744,10 +779,10 @@ impl View {
         let taken = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         if let Some(stage) = self.stage() {
             if taken(Key::Escape) {
-                self.sketch = None;
+                self.drop_drawn();
             } else if stage != Stage::Held && taken(Key::Enter) {
                 if stage == Stage::Closed {
-                    return self.take_outline();
+                    return self.take_drawn();
                 }
                 // With too few corners it waits for more.
                 if self.sketch.as_ref().is_some_and(|s| s.outline().is_some()) {
@@ -892,7 +927,7 @@ mod tests {
         assert!(line.len() == 4 && line[2].distance(pos2(600.0, 300.0)) < 0.01);
         drag(&mut v, PointerButton::Secondary, (300.0, 200.0), (400.0, 200.0));
         assert!(v.camera != before && v.stage() == Some(Stage::Closed) && v.outline(None).unwrap().0[2].distance(line[2]) > 5.0);
-        let cut = frame(&mut v, 0.1, vec![key(Key::Enter)]).unwrap();
+        let Some(Drawn::Outline(cut)) = frame(&mut v, 0.1, vec![key(Key::Enter)]) else { panic!() };
         assert!(cut.view == before.view(v.aspect()) && v.stage().is_none() && v.tool == Some(Tool::Cut));
         // Corners by presses; a drag with the same button turns between them.
         v.shape = Shape::Polygon;
@@ -915,6 +950,14 @@ mod tests {
         assert!(v.stage().is_none() && v.tool == Some(Tool::Cut));
         frame(&mut v, 0.1, vec![key(Key::Escape)]);
         assert!(v.tool.is_none());
+        // There is nothing under this brush, so it turns the view. What it went over waits, too.
+        v.pick_up(Some(Tool::Cut));
+        v.shape = Shape::Brush;
+        let before = v.camera;
+        drag(&mut v, left, (300.0, 200.0), (340.0, 200.0));
+        assert!(v.camera != before && v.stage().is_none());
+        v.strokes.reach(5.0, [0.0; 3]);
+        assert!(v.stage() == Some(Stage::Closed) && matches!(frame(&mut v, 0.1, vec![key(Key::Enter)]), Some(Drawn::Strokes(_))) && v.stage().is_none());
         // What is chosen with it can be changed, so that does not wait.
         v.pick_up(Some(Tool::Lasso));
         v.shape = Shape::Circle;

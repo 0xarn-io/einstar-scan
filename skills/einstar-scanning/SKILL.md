@@ -99,10 +99,6 @@ Scanning. If the person switched, do not switch back without a reason.
    After a bump or when someone's hand got in, `scan.back` takes the last frames out.
 8. **Stop** the lights: `scanner.stop`, then `wait {"for": "lights_off"}`.
 
-Scans of one thing or one job belong in a project: `project.new {"title": ...}` before the first scan. What is scanned
-or imported while it is open goes into it. Scans are then named `project/scan`; take the names from `project.list` or
-`scan.list` and do not put them together yourself. `scan.rename` changes only the title people see.
-
 To scan the other side, pause, start a new scan, have the object turned over and scan again. Some of the
 object must be in both, such as its walls all around; a tag or two stuck to the object itself help with plain
 or regular shapes. Then `scan.join {"name": first, "other": second}` and `wait {"for": "ready"}`: it makes a new
@@ -124,6 +120,13 @@ To see several scans of a project as one thing, put them in place:
 4. Any other `message` says why it did not work. After "no common tags" and the like, try without `way`. Give `way` only when
    the person knows better, for example `"tags"` on an object that looks the same all round.
 
+With three scans or more in place, finish with `scan.settle {}` and `wait {"for": "ready"}`. It fits all of them to each other
+at once, so that small errors do not add up round something big. It works on the open project, and nothing in the scans
+changes. Pass on the `message`: how far apart they are where they meet, which one fits worst, and which ones have nothing in
+common with the others and stayed where they were. "Nothing was moved" is not a fault: they already lay as well as they can.
+It does not find a scan that lies in the wrong place; put that right with `scan.place` first. Run it again after placing
+another scan. There is no single step back to the places before it.
+
 `scan.unplace` takes a scan out of its place. Pictures, measures, meshes and files are still of the open scan alone: for one
 model of two scans use `scan.join`, which takes the place they already have.
 
@@ -142,9 +145,11 @@ model of two scans use `scan.join`, which takes the place they already have.
    For crumbs and lone points `model.stray {"mm": 5}` lists and marks all pieces under 5 mm that lie apart. See that
    nothing of the object is among them, then `model.delete_stray {}`; it counts as a cut. Do this after refining, which can
    leave new ones.
-3. Make the mesh: `model.mesh {}`, then `wait {"for": "ready"}`. It closes specks that are missing and takes out
-   the roughness, by 0.1 mm at most (`"smooth": "off"` leaves it). For printing add `"closed": true`: a
-   watertight mesh, also over the open bottom, without small loose pieces; `message` says how much was left out.
+3. Make the mesh: `model.mesh {}`, then `wait {"for": "ready"}`. `type` says what becomes of holes:
+   `clean` unless given (loose bits go, open edges are tidied, holes up to 40 mm around are filled), `open` (all as it
+   was scanned), or `watertight` (one closed surface, also over the open bottom, without small loose pieces).
+   `message` says how much was left out. Watertight is not yet ready to print: triangles can go through each other,
+   and walls can be too thin. Smoothing moves nothing by more than 0.1 mm (`"smooth": "off"` leaves the roughness).
    For a lighter file add `"within_mm": 0.05` or `"triangles": 200000`, not both. What is filled was not
    measured, so say so. It only stretches a skin over what is open: a side that was never scanned does not come
    back, and the print is wrong there. Scan that side, or say first of all that it is missing. `mesh` under
@@ -160,7 +165,7 @@ model of two scans use `scan.join`, which takes the place they already have.
 5. Save: `model.export {"format": "stl"}`. Without `path` the file goes into `exports`. PLY keeps colours
    and normals, STL and 3MF are for printing, OBJ for most other programs, ASC is the points alone as plain text.
    GLB is one file with the colour photos on the surface, for viewers and Blender: the best one for colours. If a
-   3MF reports `open_edges`, make the mesh with `"closed": true` first. Without a current mesh STL and 3MF are
+   3MF reports `open_edges`, make the mesh with `"type": "watertight"` first. Without a current mesh STL and 3MF are
    refused, and the others hold only points. Two meshes of one scan, such as open and filled, need a `path` with
    a name that tells them apart. Tell the person the full file name.
 
@@ -180,7 +185,7 @@ To tell how far a part is from how it should be, as a file from a CAD program or
    that spot is. Tell `note`, if there is one. Say that this is a handheld scanner, good to about 0.1 mm at best,
    and no certified measurement.
 6. Show the person the worst spot: `window.view` with `centre` at `inside_at` or `outside_at` and `width_mm` 20 to 40.
-7. `compare.report {}` saves a page as PDF.
+7. `compare.report {}` saves it as PDF.
 
 Only one reference is kept at a time. When it is not clear which of several files is right, open one after the other and
 write down the numbers of each, as the next one forgets them. A file that stays `sure: false` with no `ways` does not

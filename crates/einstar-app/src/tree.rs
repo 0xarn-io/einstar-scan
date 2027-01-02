@@ -60,6 +60,10 @@ impl Project {
         self.scans.iter().find(|s| s.place.is_none() && (begun || Some(&s.name) != first))
     }
 
+    fn placed(&self) -> usize {
+        self.scans.iter().filter(|s| s.place.is_some()).count()
+    }
+
     /// How many of its scans nothing is left of when it goes: what one was copied from may be
     /// in it, too.
     fn only_here(&self) -> usize {
@@ -321,6 +325,19 @@ impl Tree {
         }
     }
 
+    /// Whether all scans of the open project can be laid on each other at once, or why not.
+    pub fn settles(&self, status: &Status) -> Result<(), &'static str> {
+        let placed = self.list.projects.iter().find(|p| Some(&p.name) == status.scan.project.as_ref()).map_or(0, Project::placed);
+        if placed < 3 {
+            return Err("Put at least three scans of the project in place first");
+        }
+        waits(status, self.working).map_or(Ok(()), Err)
+    }
+
+    pub fn settle(&mut self, ctx: &Context) {
+        self.run(ctx, vec![("scan.settle", json!({}))]);
+    }
+
     /// Asks where the project is to go for EXStar, and has the program save it there.
     fn to_exstar(&mut self, ctx: &Context, project: Option<&Project>) {
         let Some(name) = project.map(|p| p.name.clone()).filter(|_| !self.working) else { return };
@@ -480,14 +497,16 @@ impl Tree {
             let danger = Item { danger: true, ..entry("delete project", "Delete project\u{2026}", "delete") };
             let why_not = if !rests {
                 Some(why)
-            } else if project.scans.iter().filter(|s| s.place.is_some()).count() < 2 {
+            } else if project.placed() < 2 {
                 Some("Put at least two of its scans in place first")
             } else {
                 // Any of them, as it is made of what is saved.
                 open.is_none().then_some("Open one of its scans first")
             };
             let to_exstar = Item::action("project to exstar", "Save for EXStar\u{2026}", "save").off_because(why_not.map(String::from));
-            vec![Item::action("rename", "Rename", ""), entry("close project", "Close project", ""), to_exstar, Item::sep(), danger]
+            let few = (project.placed() < 3).then(|| "Put at least three of its scans in place first".to_string());
+            let settle = entry("settle", "Fit all together", "").off_because(few);
+            vec![Item::action("rename", "Rename", ""), entry("close project", "Close project", ""), settle, to_exstar, Item::sep(), danger]
         };
         let (folded, selected, folds) = (self.folded, self.selected, &self.folds);
         let browser = Browser::new(&mut self.rows, Style::default(), top).scroll(false).keyboard(true);
@@ -573,6 +592,7 @@ impl Tree {
             }
             Event::Action { id: which, action, .. } => match (action.as_str(), scan(which)) {
                 ("rename", _) => self.rows.request_rename(which),
+                ("settle", _) => self.settle(ctx),
                 ("close project", _) => self.run(ctx, vec![("project.close", json!({}))]),
                 ("project to exstar", _) => self.to_exstar(ctx, project),
                 ("delete project", _) => self.asking = project.cloned().map(Ask::DeleteProject),

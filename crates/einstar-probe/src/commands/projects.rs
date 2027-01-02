@@ -248,6 +248,24 @@ pub fn place(env: &Env, p: &Value) -> Answer {
     done
 }
 
+/// Has it lay all scans of the open project on each other at once.
+pub fn settle(env: &Env, _: &Value) -> Answer {
+    let Some(name) = env.shared.lock().joining.project.clone() else {
+        return no(Kind::Conflict, "No project is open", "project.open opens one");
+    };
+    let project = env.scans.join(name);
+    if project::places(&project).len() < 2 {
+        return no(Kind::Conflict, "Put at least two scans of this project in place first", "scan.place does that");
+    }
+    let mut done = no(Kind::Conflict, BUSY, super::WAIT);
+    env.shared.update(|s| {
+        if !s.joining.on && s.joining.baking.is_none() {
+            done = queue(s, Task::Settle(project), "fitting the scans together", false);
+        }
+    });
+    done
+}
+
 pub fn unplace(env: &Env, p: &Value) -> Answer {
     let (project, dir) = inside(env, p)?;
     {

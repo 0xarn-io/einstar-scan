@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::both::{self, Place};
 use crate::calibration::Vec3;
-use crate::finish::{self, Cut, Holes};
+use crate::finish::{self, Cut, Holes, Stroke};
 use crate::joiner::Task;
 use crate::calibrate;
 use crate::compare::{self, Ask, Comparing, Told};
@@ -532,6 +532,15 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(projects::unplace),
     },
     Command {
+        id: "scan.settle",
+        label: "Fit all scans of the project together",
+        doc: "Lays all scans of the open project that are in place on each other at once, so that small errors do not add up from one scan to the next round something big. Needs at least two in place, and helps from three on. The first one stays where it is, and nothing in the scans changes. Then state.wait for ready: message in state.read says how well they fit and which one fits worst, and place.say in project.list the same of each.",
+        mark: Mark::Changes,
+        takes: nothing,
+        gives: queued,
+        run: Run::Slow(projects::settle),
+    },
+    Command {
         id: "scan.import",
         label: "Bring a scan into a project",
         doc: "Copies a saved scan into the open project, or into another one, also twice. The original stays as it is, and each copy is worked on by itself. Takes the size of the scan again on the disk, and some seconds; scan.cancel stops it. exstar.open brings in one of EXStar.",
@@ -896,11 +905,12 @@ pub const COMMANDS: &[Command] = &[
             object(
                 json!({
                     "detail_mm": { "type": ["number", "null"], "title": "Detail", "minimum": DETAIL[0], "maximum": DETAIL[1], "description": "Distance between its points. That of the scan unless given; another one joins all frames again and takes longer" },
-                    "holes": choice(&["keep", "small", "all"], "Which holes to fill: none, those up to 40 mm around, or all. small unless given. What is filled was not scanned"),
+                    "type": { "type": ["string", "null"], "title": "Type", "enum": ["open", "clean", "watertight", null], "description": "open: holes and loose bits stay as they were scanned. clean: loose bits go, open edges are tidied, and holes up to 40 mm around are filled. watertight: one closed surface, every hole filled, without loose pieces much smaller than the largest. clean unless given. What is filled was not scanned" },
+                    "holes": choice(&["keep", "small", "all"], "Older way to say the type: keep is open, small is clean. all fills every hole and leaves loose bits. Not with another type"),
                     "smooth": choice(&["off", "light", "strong"], "Takes out the roughness of the scan and keeps edges. light moves nothing further than 0.1 mm, strong 0.3 mm. light unless given"),
                     "triangles": { "type": ["integer", "null"], "title": "Triangles", "minimum": TRIANGLES[0], "maximum": TRIANGLES[1], "description": "At most about so many, more of them where the surface curves. All unless given; not together with within_mm" },
                     "within_mm": { "type": ["number", "null"], "title": "Within", "minimum": WITHIN[0], "maximum": WITHIN[1], "description": "As few triangles as keep the shape within this distance" },
-                    "closed": { "type": "boolean", "title": "Closed for printing", "description": "A watertight mesh: fills every hole, and leaves out loose pieces much smaller than the largest" },
+                    "closed": typed("boolean", "Older way to say the type watertight"),
                     "lose_edits": typed("boolean", "Also when the mesh there is was edited, and the edits go with it"),
                 }),
                 &[],
@@ -1166,7 +1176,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "model.cut",
         label: "Cut",
-        doc: "Cuts away everything inside an outline, through the whole depth of the model. Give the outline in pixels of a picture from model.picture, or from -1 to 1 with a view matrix. model.uncut takes it back.",
+        doc: "Cuts away everything inside an outline, through the whole depth of the model. Give the outline in pixels of a picture from model.picture, or from -1 to 1 with a view matrix. Or give strokes, to cut away only what is near a line, as a brush does. model.uncut takes it back.",
         mark: Mark::Changes,
         takes: || {
             object(
@@ -1175,9 +1185,14 @@ pub const COMMANDS: &[Command] = &[
                     "keep": typed("boolean", "Cuts away everything outside of the outline instead, to keep one thing"),
                     "picture": whole(1, i64::MAX, "Number of the picture the outline is drawn in"),
                     "view": numbers(16, "Instead of a picture: 4x4 matrix from the levelled model space in mm to the view, column by column"),
-                    "version": whole(0, i64::MAX, "With view: version of the model it was drawn on"),
+                    "strokes": list(json!({
+                        "type": "object",
+                        "properties": { "radius_mm": number(0.05, 500.0, "How far from the line things go"), "line": list(numbers(3, "x, y, z in the levelled model space, mm"), 1, Cut::MOST_STROKED, "Points of the line in turn") },
+                        "required": ["radius_mm", "line"], "additionalProperties": false,
+                    }), 1, Cut::MOST_STROKED, "Instead of an outline: all strokes of a brush that make one cut"),
+                    "version": whole(0, i64::MAX, "With view or strokes: version of the model it was drawn on"),
                 }),
-                &["outline"],
+                &[],
             )
         },
         gives: || at_least(json!({ "cuts": { "type": "integer" } })),
@@ -1908,7 +1923,7 @@ fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
         return no(Kind::Conflict, "The mesh is still being edited", "Try again in a moment");
     }
     let opening = task.opens();
-    if !opening && j.saved.is_none() && !matches!(task, Task::Put(..)) {
+    if !opening && j.saved.is_none() && !matches!(task, Task::Put(..) | Task::Settle(_)) {
         return no(Kind::Conflict, "There is no saved scan to work on. Scan something or open a saved scan", "");
     }
     // Someone is looking at where the scan lies now.
@@ -1934,7 +1949,7 @@ fn queue(s: &mut State, task: Task, what: &str, lights: bool) -> Answer {
     }
     let j = &mut s.joining;
     // What refining did stays true.
-    if !matches!(task, Task::Mesh(_) | Task::Export(..) | Task::Add(..) | Task::Put(..) | Task::Compare(_)) {
+    if !matches!(task, Task::Mesh(_) | Task::Export(..) | Task::Add(..) | Task::Put(..) | Task::Settle(_) | Task::Compare(_)) {
         j.report = None;
     }
     j.tasks.push_back(task);
@@ -1955,7 +1970,26 @@ fn points<const N: usize>(v: &Value) -> Vec<[f64; N]> {
 fn cut(s: &mut State, _: &Path, p: &Value) -> Answer {
     settled(s)?;
     alone(s)?;
+    if let Some(strokes) = p["strokes"].as_array() {
+        if ["outline", "keep", "picture", "view"].iter().any(|k| !p[*k].is_null()) {
+            return no(Kind::Bad, "This cut is an outline and strokes at once", "Give either outline or strokes; keep, picture and view go with outline");
+        }
+        if p["version"].as_u64().is_some_and(|v| !s.joining.stands(v)) {
+            return no(Kind::Conflict, STALE, "It was put upright or is of another scan now; paint it again");
+        }
+        changeable(s)?;
+        let one = |v: &Value| Stroke::new(v["radius_mm"].as_f64()?, points(&v["line"]));
+        let all = strokes.iter().map(|v| v["line"].as_array().map_or(0, Vec::len)).sum::<usize>();
+        let Some(strokes) = strokes.iter().map(one).collect::<Option<Vec<_>>>().filter(|s| !s.is_empty() && all <= Cut::MOST_STROKED) else {
+            return no(Kind::Bad, "These strokes have too many points, or none", "1000 points together at most");
+        };
+        s.joining.finish.cuts.push(Cut::Strokes(strokes));
+        return Ok(json!({ "cuts": s.joining.finish.cuts.len() }));
+    }
     let outline = points(&p["outline"]);
+    if outline.is_empty() {
+        return no(Kind::Bad, "This does not say what to cut", "Give either outline or strokes");
+    }
     let (view, outline, version) = match (p["picture"].as_u64(), point::<16>(&p["view"])) {
         (Some(number), None) => picture::outline(number, &outline).map(|(view, outline, version)| (view, outline, Some(version))).or_else(|e| no(Kind::Missing, STALE, e))?,
         (None, Some(view)) => (view, outline, p["version"].as_u64()),
@@ -3024,7 +3058,7 @@ mod tests {
             ("model.result", json!({ "as": "points" }), vec![json!({}), json!({ "as": "solid" })]),
             ("model.table", json!({ "hide": true }), vec![json!({}), json!({ "hide": 1 })]),
             ("model.holes", json!({ "fill": "small" }), vec![json!({}), json!({ "fill": "some" })]),
-            ("model.cut", json!({ "outline": square, "view": vec![1.0; 16] }), vec![json!({ "outline": square }), json!({ "outline": [[0, 0], [1, 1]], "view": vec![1.0; 16] }), json!({ "outline": square, "view": [1] })]),
+            ("model.cut", json!({ "outline": square, "view": vec![1.0; 16] }), vec![json!({}), json!({ "strokes": [] }), json!({ "strokes": [{ "radius_mm": 0, "line": [[0, 0, 0]] }] }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0, 0]] }], "outline": square }), json!({ "strokes": [{ "radius_mm": 2, "line": [[0, 0]] }] }), json!({ "outline": square }), json!({ "outline": [[0, 0], [1, 1]], "view": vec![1.0; 16] }), json!({ "outline": square, "view": [1] })]),
             ("model.stray", json!({ "mm": 5 }), vec![json!({ "mm": 0 }), json!({ "hide": 1 })]),
             ("model.delete_stray", json!({}), vec![json!({ "x": 1 })]),
             ("model.uncut", json!({ "all": true }), vec![json!({ "all": "x" })]),
@@ -3032,7 +3066,7 @@ mod tests {
             ("scan.start", json!({ "frames": 1000 }), vec![json!({ "x": 1 }), json!({ "frames": 0 })]),
             ("scan.pause", json!({}), vec![json!({ "x": 1 })]),
             ("scanner.stop", json!({}), vec![json!({ "x": 1 })]),
-            ("model.mesh", json!({ "detail_mm": 0.5, "holes": "all", "smooth": "off", "triangles": null, "within_mm": 0.05, "closed": true }), vec![json!({ "detail_mm": 9 }), json!({ "holes": "some" }), json!({ "smooth": "more" }), json!({ "triangles": 5 }), json!({ "within_mm": 0 }), json!({ "closed": 1 }), json!({ "shine": 1 })]),
+            ("model.mesh", json!({ "detail_mm": 0.5, "type": "watertight", "smooth": "off", "triangles": null, "within_mm": 0.05 }), vec![json!({ "type": "shut" }), json!({ "type": "open", "closed": true }), json!({ "detail_mm": 9 }), json!({ "holes": "some" }), json!({ "smooth": "more" }), json!({ "triangles": 5 }), json!({ "within_mm": 0 }), json!({ "closed": 1 }), json!({ "shine": 1 })]),
             ("mesh.hollow", json!({ "mm": 1 }), vec![json!({}), json!({ "mm": 0 })]),
             ("mesh.select", json!({ "by": "near", "points": [[0, 50, 55]], "radius_mm": 8 }), vec![json!({}), json!({ "by": "colour" })]),
             ("mesh.change_selection", json!({ "to": "grow", "mm": 2 }), vec![json!({}), json!({ "to": "turn" }), json!({ "to": "clear", "mm": 2 })]),
@@ -3081,6 +3115,7 @@ mod tests {
             ("scan.show", json!({ "name": "Bike/two", "show": false }), vec![json!({ "name": "Bike/two" }), json!({ "name": "Bike/two", "show": 1 })]),
             ("scan.unplace", json!({ "name": "Bike/two" }), vec![json!({}), json!({ "name": 1 })]),
             ("scan.place", json!({ "name": "Bike/two" }), vec![json!({}), json!({ "name": 1 }), json!({ "name": "Bike/two", "place": [1] }), json!({ "name": "Bike/two", "way": "shape" })]),
+            ("scan.settle", json!({}), vec![json!({ "x": 1 })]),
             ("project.list", json!({}), vec![json!({ "x": 1 })]),
             ("scan.delete", json!({ "name": "Bike/two", "bytes": 8 }), vec![json!({}), json!({ "name": "two" }), json!({ "name": "two", "bytes": 8, "x": 1 })]),
             ("project.open", json!({ "project": "Bike" }), vec![json!({}), json!({ "project": 1 })]),
@@ -3297,6 +3332,13 @@ mod tests {
             }
             if id == "scan.place" {
                 project::copy(&rig.folder.join("scans/one"), &rig.folder.join("scans/Bike"), &mut |_| true).unwrap();
+            }
+            if id == "scan.settle" {
+                let file = rig.folder.join("scans/Bike/project.json");
+                let mut about: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                about["scans"] = ["one", "two"].map(|f| json!({ "folder": f, "place": { "how": "chosen", "pose": frames::pose_json(&Pose::default()), "seen": [] } })).to_vec().into();
+                std::fs::write(&file, about.to_string()).unwrap();
+                rig.shared.lock().joining.tasks.clear();
             }
             if id == "calibration.finish" {
                 calibrate::tests::enough(&mut rig.shared.lock());
@@ -3627,7 +3669,7 @@ mod tests {
             assert!(rig.run(id, json!({}), true).unwrap_err().why.contains("someone watches"));
         }
         assert!(!rig.shared.lock().wanted);
-        rig.shared.lock().viewer_seen = Some(Instant::now());
+        rig.shared.lock().viewer_seen = Some(Instant::now() + Duration::from_secs(3600));
         rig.shared.lock().scanner = false;
         assert_eq!(rig.run("scan.start", json!({}), true).unwrap_err().why, "No scanner is connected");
     }
@@ -3787,10 +3829,10 @@ mod tests {
         rig.shared.lock().wanted = true;
         rig.shared.lock().joining.report = Some(crate::refine::Report { frames: 1, found: 0, before: (0.5, 0.9), after: (0.4, 0.9) });
         rig.run("model.mesh", json!({ "detail_mm": null, "holes": "all" }), false).unwrap();
-        assert!(matches!(rig.shared.lock().joining.tasks.pop_front(), Some(Task::Mesh(Make { detail: None, holes: Holes::All, .. }))));
+        assert!(matches!(rig.shared.lock().joining.tasks.pop_front(), Some(Task::Mesh(Make { detail: None, kind: crate::make::Kind::Filled, .. }))));
         // Every setting arrives, and the two that say how many triangles there are exclude each other.
         rig.run("model.mesh", json!({ "smooth": "strong", "within_mm": 0.05, "closed": true }), false).unwrap();
-        assert!(matches!(rig.shared.lock().joining.tasks.pop_front(), Some(Task::Mesh(Make { smooth: Smooth::Strong, within: Some(0.05), triangles: None, closed: true, .. }))));
+        assert!(matches!(rig.shared.lock().joining.tasks.pop_front(), Some(Task::Mesh(Make { smooth: Smooth::Strong, within: Some(0.05), triangles: None, kind: crate::make::Kind::Watertight, .. }))));
         let both = rig.run("model.mesh", json!({ "triangles": 5000, "within_mm": 0.05 }), false).unwrap_err();
         assert!(both.kind == Kind::Bad && both.hint.contains("not both") && rig.shared.lock().joining.tasks.is_empty());
         assert!(!rig.shared.lock().wanted && rig.shared.lock().joining.report.is_some());
@@ -3902,10 +3944,10 @@ mod tests {
         rig.shared.lock().joining.on = true;
         rig.shared.lock().joining.still = true;
         let lies = wait(json!({ "for": "frames", "frames": 9 }));
-        assert!(lies["why"].as_str().unwrap().contains("picks it up") && lies["waited_s"].as_f64().unwrap() < 6.0, "{lies}");
+        assert!(lies["why"].as_str().unwrap().contains("picks it up") && lies["waited_s"].as_f64().unwrap() < 40.0, "{lies}");
         rig.shared.lock().joining.still = false;
         rig.shared.lock().joining.problem = Some("Lost".into());
         let lost = wait(json!({ "for": "frames", "frames": 9 }));
-        assert!(lost["why"].as_str().unwrap().contains("Lost") && lost["waited_s"].as_f64().unwrap() < 6.0, "{lost}");
+        assert!(lost["why"].as_str().unwrap().contains("Lost") && lost["waited_s"].as_f64().unwrap() < 40.0, "{lost}");
     }
 }

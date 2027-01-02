@@ -1,4 +1,4 @@
-//! Makes a mesh watertight, as printing needs it: every edge has exactly two triangles, and
+//! Makes a mesh watertight: every edge has exactly two triangles, and
 //! every corner belongs to one fan of them. Then closes what is open.
 
 use std::collections::{HashMap, HashSet};
@@ -11,7 +11,7 @@ use crate::finish::{ears, length, minus};
 use crate::mesh::root;
 use crate::planes::cross;
 
-const NONE: u32 = u32::MAX;
+pub const NONE: u32 = u32::MAX;
 /// Pieces with less surface than this share of the largest are left out: nothing would hold
 /// them in a print.
 const LOOSE: f64 = 0.02;
@@ -19,7 +19,7 @@ const LOOSE: f64 = 0.02;
 /// those around.
 const APART: f64 = 0.2;
 /// A piece with more surface than this is worth a word when it is left out, in square mm.
-const WORTH: f64 = 100.0;
+pub const WORTH: f64 = 100.0;
 
 fn dot(a: Vec3, b: Vec3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -177,7 +177,7 @@ pub fn untangled(mut shape: Shape, apart: f64) -> Shape {
 }
 
 /// Which piece each corner belongs to.
-fn pieces(shape: &Shape) -> Vec<u32> {
+pub fn pieces(shape: &Shape) -> Vec<u32> {
     let mut piece: Vec<u32> = (0..shape.points.len() as u32).collect();
     for t in &shape.triangles {
         let a = root(&mut piece, t[0]);
@@ -190,7 +190,7 @@ fn pieces(shape: &Shape) -> Vec<u32> {
 }
 
 /// The sum of something over the triangles of each piece.
-fn sums(shape: &Shape, piece: &[u32], of: impl Fn([Vec3; 3]) -> f64) -> HashMap<u32, f64> {
+pub fn sums(shape: &Shape, piece: &[u32], of: impl Fn([Vec3; 3]) -> f64) -> HashMap<u32, f64> {
     let mut sums = HashMap::new();
     for t in &shape.triangles {
         *sums.entry(piece[t[0] as usize]).or_default() += of(t.map(|i| shape.points[i as usize]));

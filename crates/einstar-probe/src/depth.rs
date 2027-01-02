@@ -8,8 +8,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Mutex;
 
+use rayon::prelude::*;
 use serde_json::{json, Value};
 
 use crate::calibration::{matmul, mul, relative, transpose, Calibration, Camera, Mat3, Vec3};
@@ -151,16 +151,11 @@ pub fn cores() -> usize {
 /// the last; `fill` gets the number of the first row and the rows.
 pub fn in_rows<T: Send>(out: &mut [T], threads: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
     const ROWS: usize = 8;
-    let parts = Mutex::new(out.chunks_mut(ROWS * W).enumerate());
-    std::thread::scope(|scope| {
-        for _ in 0..threads.max(1) {
-            scope.spawn(|| loop {
-                let next = parts.lock().unwrap().next();
-                let Some((i, part)) = next else { break };
-                fill(i * ROWS, part);
-            });
-        }
-    });
+    if threads <= 1 {
+        return out.chunks_mut(ROWS * W).enumerate().for_each(|(i, part)| fill(i * ROWS, part));
+    }
+    // Starting threads for every image takes longer than much of the work.
+    out.par_chunks_mut(ROWS * W).enumerate().for_each(|(i, part)| fill(i * ROWS, part));
 }
 
 /// Resamples an image; pixels outside the source are negative.

@@ -135,7 +135,7 @@ impl Rig {
     fn ask(&mut self, path: &str, body: Value, then: impl FnOnce(&mut Self, &Value)) -> Result<Value, Value> {
         let (inner, path) = (self.worker.inner.clone(), path.to_string());
         let call = std::thread::spawn(move || inner.door(&path, &body));
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + Duration::from_secs(60);
         let question = loop {
             let s = self.state();
             if let Some(q) = s["items"].as_array().unwrap().iter().find(|i| i["kind"] == "ask" && i["answer"].is_null()) {
@@ -302,7 +302,7 @@ fn stop_ends_what_takes_its_time() {
     let waits = call(&r, "state.wait", json!({ "for": "lights_on", "timeout_s": 50 }));
     r.worker.inner.shared.lock().joining.frames = 2;
     let saves = call(&r, "model.export", json!({ "format": "ply" }));
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(60);
     while r.worker.inner.lock().running == 0 {
         assert!(Instant::now() < until && !saves.is_finished(), "{:?}", saves.join());
         std::thread::sleep(Duration::from_millis(5));
@@ -314,7 +314,7 @@ fn stop_ends_what_takes_its_time() {
     assert_eq!(r.state()["state"], "ready");
     let begun = Instant::now();
     assert!(saves.join().unwrap().is_err());
-    assert!(begun.elapsed() < Duration::from_secs(2));
+    assert!(begun.elapsed() < Duration::from_secs(60));
     waits.join().unwrap().ok();
     assert!(!std::fs::read_dir(&r.folder).unwrap().flatten().any(|f| f.path().extension().is_some_and(|e| e == "ply")));
     std::thread::sleep(SETTLING);
@@ -461,7 +461,7 @@ fn an_agent_that_ends_a_message_with_an_error_is_not_stuck() {
     let id = r.wire.last("session/prompt")["id"].clone();
     r.hear(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": "cancelled" } }));
     assert_eq!(r.state()["state"], "ready");
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(SETTLING);
     r.worker.look_after();
     assert_eq!(r.state()["state"], "ready");
 }

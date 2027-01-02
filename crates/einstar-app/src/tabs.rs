@@ -40,11 +40,14 @@ impl Tabs {
     }
 
     /// The tabs follow what is done: that for the mesh is open while the mesh is shown.
-    pub fn follow(&mut self, was: &Status, now: &Status) {
+    /// That for editing stays while one edits: the mesh may come up only after it, and after some presses more than once.
+    pub fn follow(&mut self, was: &Status, now: &Status, editing: bool) {
         let here = Workspace::Processing;
         let entered = now.workspace == here && was.workspace != here;
         if entered || was.finished() != now.finished() && self.now(here) != "view" {
             match now.finished() {
+                // This one brings the mesh up itself.
+                true if !entered && self.now(here) == "edit" => {}
                 true => self.open(here, "mesh"),
                 // One may have come to make it.
                 false if entered => {}
@@ -60,6 +63,9 @@ impl Tabs {
         }
         if now.scan.on && !was.scan.on {
             self.open(Workspace::Scanning, "scan");
+        }
+        if editing && !entered && now.scan.adding.is_none() {
+            self.open(here, "edit");
         }
     }
 }
@@ -83,18 +89,41 @@ mod tests {
         assert!(mesh.finished() && !points.finished());
         let mut tabs = Tabs::default();
         assert_eq!(tabs.now(Workspace::Processing), "points");
-        tabs.follow(&points, &mesh);
+        tabs.follow(&points, &mesh, false);
         assert_eq!(tabs.now(Workspace::Processing), "mesh");
         // Nothing new: what was chosen by hand stays.
         tabs.open(Workspace::Processing, "points");
-        tabs.follow(&mesh, &mesh);
+        tabs.follow(&mesh, &mesh, false);
         assert_eq!(tabs.now(Workspace::Processing), "points");
         tabs.open(Workspace::Processing, "view");
-        tabs.follow(&mesh, &points);
+        tabs.follow(&mesh, &points, false);
         assert_eq!(tabs.now(Workspace::Processing), "view");
         // Back from looking at it.
-        tabs.follow(&state("inspection", true, json!({})), &mesh);
+        tabs.follow(&state("inspection", true, json!({})), &mesh, false);
         assert_eq!(tabs.now(Workspace::Processing), "mesh");
+    }
+
+    #[test]
+    fn what_works_on_the_mesh_stays_open_when_it_comes_up() {
+        let (points, mesh) = (state("processing", false, json!({})), state("processing", true, json!({})));
+        let mut tabs = Tabs::default();
+        tabs.open(Workspace::Processing, "edit");
+        tabs.follow(&points, &mesh, false);
+        assert_eq!(tabs.now(Workspace::Processing), "edit");
+        tabs.follow(&mesh, &points, false);
+        assert_eq!(tabs.now(Workspace::Processing), "points");
+    }
+
+    #[test]
+    fn the_tab_for_editing_stays_while_one_edits() {
+        // Points, then Edit, pressed before the first answer came: the points come up, and then the mesh.
+        let (points, mesh) = (state("processing", false, json!({})), state("processing", true, json!({})));
+        let mut tabs = Tabs::default();
+        tabs.open(Workspace::Processing, "edit");
+        for (was, now) in [(&mesh, &points), (&points, &mesh)] {
+            tabs.follow(was, now, true);
+            assert_eq!(tabs.now(Workspace::Processing), "edit");
+        }
     }
 
     #[test]
@@ -103,7 +132,7 @@ mod tests {
         tabs.open(Workspace::Scanning, "setup");
         tabs.open(Workspace::Scanning, "mesh");
         assert_eq!(tabs.now(Workspace::Scanning), "setup");
-        tabs.follow(&state("scanning", false, json!({})), &state("scanning", false, json!({ "on": true })));
+        tabs.follow(&state("scanning", false, json!({})), &state("scanning", false, json!({ "on": true })), false);
         assert_eq!(tabs.now(Workspace::Scanning), "scan");
     }
 }

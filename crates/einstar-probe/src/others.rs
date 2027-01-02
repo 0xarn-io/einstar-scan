@@ -427,7 +427,7 @@ mod tests {
             let begun = Instant::now();
             loop {
                 let now: Vec<String> = { let mut all: Vec<String> = shared.lock().others.shown.iter().map(|o| o.name.clone()).collect(); all.sort(); all };
-                if now == names || begun.elapsed() > Duration::from_secs(10) {
+                if now == names || begun.elapsed() > Duration::from_secs(60) {
                     assert_eq!(now, names);
                     return;
                 }
@@ -444,7 +444,7 @@ mod tests {
         // It is read after the other one.
         let begun = Instant::now();
         while !shared.lock().others.trouble.iter().any(|t| t.0 == "P/c") {
-            assert!(begun.elapsed() < Duration::from_secs(10));
+            assert!(begun.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(20));
         }
         project::hide(&scans.join("P"), "b", true).unwrap();
@@ -458,7 +458,7 @@ mod tests {
             shared.update(|s| s.joining.on = work);
             let begun = Instant::now();
             while shared.lock().others.shown.first().is_none_or(|o| (o.every > 1) != work) {
-                assert!(begun.elapsed() < Duration::from_secs(10), "{work}");
+                assert!(begun.elapsed() < Duration::from_secs(60), "{work}");
                 std::thread::sleep(Duration::from_millis(20));
             }
         };

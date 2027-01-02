@@ -36,7 +36,7 @@ const GOING: &str = ".deleted ";
 /// One that is being copied, or a project that is being unpacked.
 pub const COPYING: &str = ".copying ";
 /// The scan that was open is let go of within this time.
-const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 5000 });
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// A scan in a project.
 pub struct Entry {
@@ -180,28 +180,34 @@ fn moved(scan: &Path, seen: &[(usize, Pose)]) -> Pose {
 
 /// Writes down where a scan lies, or that it is not put in place any more.
 pub fn lay(dir: &Path, folder: &str, lies: Option<&Lies>) -> Result<(), String> {
-    let place = match lies {
-        None => Value::Null,
-        Some(l) => {
-            let scan = dir.join(folder);
-            let poses = Recording::open(&scan)?.poses(&Notes::load(&scan)?);
-            let all: Vec<(usize, Pose)> = poses.iter().enumerate().filter_map(|(k, p)| Some((k, (*p)?))).collect();
-            let seen: Vec<Value> = all.iter().step_by(all.len().div_ceil(16).max(1)).map(|(k, p)| json!([k, frames::pose_json(p)])).collect();
-            let mut v = l.json();
-            (v["pose"], v["seen"]) = (frames::pose_json(&l.pose), seen.into());
-            v
-        }
+    lay_all(dir, &[(folder, lies)])
+}
+
+/// The same for several scans: all of it is written down, or nothing.
+pub fn lay_all(dir: &Path, scans: &[(&str, Option<&Lies>)]) -> Result<(), String> {
+    let place = |(folder, lies): &(&str, Option<&Lies>)| -> Result<Value, String> {
+        let Some(l) = lies else { return Ok(Value::Null) };
+        let scan = dir.join(folder);
+        let poses = Recording::open(&scan)?.poses(&Notes::load(&scan)?);
+        let all: Vec<(usize, Pose)> = poses.iter().enumerate().filter_map(|(k, p)| Some((k, (*p)?))).collect();
+        let seen: Vec<Value> = all.iter().step_by(all.len().div_ceil(16).max(1)).map(|(k, p)| json!([k, frames::pose_json(p)])).collect();
+        let mut v = l.json();
+        (v["pose"], v["seen"]) = (frames::pose_json(&l.pose), seen.into());
+        Ok(v)
     };
+    let places = scans.iter().map(place).collect::<Result<Vec<_>, _>>()?;
     change(dir, |v| {
         if !v["scans"].is_array() {
             v["scans"] = json!([]);
         }
         let list = v["scans"].as_array_mut().expect("just made");
-        let at = list.iter().position(|s| s["folder"] == *folder).unwrap_or_else(|| {
-            list.push(json!({ "folder": folder }));
-            list.len() - 1
-        });
-        list[at]["place"] = place;
+        for ((folder, _), place) in scans.iter().zip(places) {
+            let at = list.iter().position(|s| s["folder"] == **folder).unwrap_or_else(|| {
+                list.push(json!({ "folder": folder }));
+                list.len() - 1
+            });
+            list[at]["place"] = place;
+        }
     })
 }
 

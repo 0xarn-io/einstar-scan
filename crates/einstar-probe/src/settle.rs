@@ -87,8 +87,6 @@ struct Link {
 /// How well one scan goes with the others.
 #[derive(Clone, Debug, Default)]
 pub struct One {
-    /// How far its middle was moved, in mm.
-    pub moved: f64,
     /// How far its surface is from that of the others where they meet, in mm.
     pub apart: f64,
     /// Which of the scans it shares something with. Without any it stays where it was.
@@ -194,7 +192,6 @@ pub fn together(scans: &[(&Path, Pose)], progress: Progress) -> Result<Settled, 
         let mine: Vec<(usize, &Met)> = links.iter().zip(kept).filter_map(|(l, m)| l.of.iter().position(|&k| k == i).map(|side| (l.of[1 - side], m))).collect();
         let near: usize = mine.iter().map(|m| m.1.near).sum();
         One {
-            moved: distance(old[i].apply(parts[i].middle()), poses[i].apply(parts[i].middle())),
             apart: mine.iter().map(|m| m.1.sum).sum::<f64>() / near.max(1) as f64,
             with: mine.iter().map(|m| m.0).collect(),
         }

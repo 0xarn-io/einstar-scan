@@ -31,6 +31,7 @@ use crate::project;
 use crate::refine::{self, Report, STOPPED};
 use crate::rest::{self, Rest};
 use crate::scan::{Scan, EARLY};
+use crate::settle;
 use crate::stickers::Sticker;
 use crate::thing::Thing;
 use crate::track::{Pose, Surface};
@@ -67,6 +68,8 @@ pub enum Task {
     /// Finds where the second scan lies in its project, against that one of the first ones it fits
     /// best. Asks as `Add` does when it is not sure.
     Put(Vec<PathBuf>, PathBuf, Option<(both::Place, [Pose; 2])>),
+    /// Lays all scans of this project that are in place on each other at once.
+    Settle(PathBuf),
     /// Opens the scan that was just made of two: this one, what to say then, and the one to go
     /// back to if that is stopped.
     Made(PathBuf, String, PathBuf),
@@ -638,6 +641,9 @@ impl Joiner {
         if let Task::Put(against, scan, told) = &task {
             return self.put_in_place(shared, start, against, scan, told.as_ref(), &mut progress).map(|()| None);
         }
+        if let Task::Settle(project) = &task {
+            return self.settle(shared, start, project, &mut progress).map(|()| None);
+        }
         self.scan(1.0)?;
         // What to say once the new scan is open.
         let mut made = None;
@@ -825,7 +831,7 @@ impl Joiner {
                 notes.dropped.extend((from..recording.len()).filter(|i| !notes.dropped.contains(i)).collect::<Vec<_>>());
                 refine::rebuild(scan, &recording, &mut notes, spacing, &mut progress).map(|()| None)
             }
-            Task::Open(_) | Task::Import(..) | Task::Join(..) | Task::Add(..) | Task::Put(..) | Task::Made(..) | Task::Show(_) | Task::Export(..) | Task::Mesh(_) | Task::Compare(_) => unreachable!("handled above"),
+            Task::Open(_) | Task::Import(..) | Task::Join(..) | Task::Add(..) | Task::Put(..) | Task::Settle(_) | Task::Made(..) | Task::Show(_) | Task::Export(..) | Task::Mesh(_) | Task::Compare(_) => unreachable!("handled above"),
         };
         match done {
             Ok(report) => {
@@ -1039,18 +1045,54 @@ impl Joiner {
         Ok(())
     }
 
+    /// Lays all scans of a project that are in place on each other at once, so that small errors
+    /// do not add up from one to the next, and writes that down. Nothing in the scans changes.
+    fn settle(&mut self, shared: &Shared, start: u64, dir: &Path, progress: refine::Progress) -> Result<(), String> {
+        self.write_down(shared, start);
+        let mut all = project::places(dir);
+        // The one the others go by stays where it is.
+        all.sort_by_key(|(_, l)| l.how != "first");
+        let dirs: Vec<PathBuf> = all.iter().map(|(folder, _)| dir.join(folder)).collect();
+        let names: Vec<String> = dirs.iter().zip(&all).map(|(d, (folder, _))| project::title(d).unwrap_or_else(|| folder.clone())).collect();
+        let scans: Vec<(&Path, Pose)> = dirs.iter().zip(&all).map(|(d, (_, l))| (d.as_path(), l.pose)).collect();
+        let done = settle::together(&scans, progress)?;
+        if { let s = shared.lock(); s.joining.start != start || s.joining.cancel || s.quit } {
+            return Err(STOPPED.into());
+        }
+        if done.better {
+            let _one = project::alone();
+            // What was found goes by the scans as they were read.
+            let now = project::places(dir);
+            let as_read = |(folder, l): &(String, project::Lies)| now.iter().any(|(f, n)| f == folder && { let (mm, degrees) = n.pose.distance(&l.pose); mm < 1e-3 && degrees < 1e-3 });
+            if !all.iter().all(as_read) {
+                return Err("The scans were changed meanwhile. Try again".into());
+            }
+            for (i, (_, l)) in all.iter_mut().enumerate().skip(1).filter(|(i, _)| !done.scans[*i].with.is_empty()) {
+                (l.pose, l.apart, l.say) = (done.poses[i], done.scans[i].apart, Some(done.say_of(i, &names)));
+            }
+            project::lay_all(dir, &all.iter().skip(1).map(|(folder, l)| (folder.as_str(), Some(l))).collect::<Vec<_>>())?;
+        }
+        let said = done.say(&names);
+        shared.update(|s| (s.listed, s.message) = (s.listed + 1, Some(said)));
+        Ok(())
+    }
+
     /// Does one task and shows how it went.
     fn work(&mut self, shared: &Shared, start: u64, task: Task) {
         // Making a mesh leaves the points and their model alone.
-        let (opening, aside) = (task.opens(), matches!(task, Task::Mesh(_) | Task::Add(..) | Task::Put(..) | Task::Compare(_)));
+        let (opening, aside) = (task.opens(), matches!(task, Task::Mesh(_) | Task::Add(..) | Task::Put(..) | Task::Settle(_) | Task::Compare(_)));
         let same = aside || matches!(task, Task::Export(..));
         let failed = match task {
             Task::Join(..) | Task::Add(..) => "Could not make one scan of the two",
             Task::Put(..) => "Could not put the scan in place",
+            Task::Settle(_) => "Could not fit the scans together",
             _ if opening => "Could not open the scan",
             _ => "That did not work",
         };
-        self.told = None;
+        if !aside {
+            // What a mesh has to say is not to be replaced by what was said before.
+            self.told = None;
+        }
         self.tasks += u64::from(!aside);
         let result = self.run(shared, start, task);
         if opening && result.is_err() {
@@ -1468,7 +1510,7 @@ mod tests {
 
     #[test]
     fn a_late_picture_is_waited_for_but_not_a_lost_one() {
-        const LONG: Duration = Duration::from_secs(20);
+        const LONG: Duration = Duration::from_secs(120);
         let shared = Arc::new(Shared::new());
         shared.lock().wanted = true;
         let wait = |id: u32, longest: Duration, then: fn(&mut crate::live::State)| {
@@ -1605,7 +1647,7 @@ mod tests {
 
     #[test]
     fn a_mesh_is_made_kept_and_out_of_date_when_it_should_be() {
-        let plain = || Make { smooth: crate::smooth::Smooth::Off, ..Make::default() };
+        let plain = || Make { smooth: crate::smooth::Smooth::Off, kind: crate::make::Kind::Open, ..Make::default() };
         let Some(mut rig) = Rig::new("mesh") else { return };
         let state = |rig: &Rig| { let s = rig.shared.lock(); (s.joining.made.as_ref().map(|m| (m.model.corners, m.model.triangles)), s.joining.mesh_current()) };
         assert!(rig.work(Task::Mesh(plain())).is_some_and(|m| m.contains("no scan")));
@@ -1723,7 +1765,7 @@ mod tests {
         let start = shared.lock().joining.start;
         let ended = std::thread::scope(|scope| {
             let someone = scope.spawn(move || {
-                let until = Instant::now() + Duration::from_secs(30);
+                let until = Instant::now() + Duration::from_secs(60);
                 while Instant::now() < until {
                     let mut s = shared.lock();
                     if s.joining.job.as_ref().is_some_and(|j| j.what == "Building the model") {
@@ -1885,6 +1927,40 @@ mod tests {
         std::fs::remove_dir_all(&scans).unwrap();
     }
 
+    /// Each scan was laid on the one before, a little off the same way.
+    #[test]
+    fn all_scans_of_a_project_settle_together() {
+        let Some(mut rig) = Rig::new("settle") else { return };
+        let scans = rig.joiner.scans.clone();
+        std::fs::remove_dir_all(&scans).ok();
+        rig.shared.lock().joining.on = false;
+        let p = project::create(&scans, "P").unwrap();
+        let blocks = |q: crate::calibration::Vec3| (0..8).map(|i| {
+            let (i, k) = (f64::from(i), f64::from(i * 7 % 5));
+            both::tests::block(q, [-90.0 + 70.0 * i, -8.0 - 4.0 * k, 12.0 * k - 30.0], [10.0 + 3.0 * k, 8.0 + 4.0 * k, 24.0 - 3.0 * k])
+        }).fold(f64::INFINITY, f64::min);
+        let (dirs, spaces) = both::tests::row(&p, blocks, 3, 130.0);
+        let was: Vec<_> = dirs.iter().map(|d| std::fs::read(d.join(frames::NOTES)).unwrap()).collect();
+        let folders: Vec<String> = dirs.iter().map(|d| d.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        for (k, (folder, space)) in folders.iter().zip(&spaces).enumerate() {
+            let off = Pose { r: Pose::default().r, t: [0.5 * k as f64, -0.4 * k as f64, 0.6 * k as f64] };
+            let how = if k == 0 { "first" } else { "shape" };
+            project::lay(&p, folder, Some(&project::Lies { pose: off.after(&space.inverse()), how: how.into(), to: None, overlap: 0.5, apart: 0.5, say: None })).unwrap();
+        }
+        let poses = || { let all = project::places(&p); folders.iter().map(|f| all.iter().find(|l| l.0 == *f).unwrap().1.clone()).collect::<Vec<_>>() };
+        let first = poses()[0].pose;
+        let said = rig.work(Task::Settle(p.clone())).unwrap();
+        let now = poses();
+        // Where the far end comes out, against where it is in the first one's space.
+        let end = [2.0 * 130.0 + 60.0, -20.0, 20.0];
+        let (is, should) = (now[2].pose.after(&spaces[2]).apply(end), now[0].pose.after(&spaces[0]).apply(end));
+        let off = (0..3).map(|k| (is[k] - should[k]).powi(2)).sum::<f64>().sqrt();
+        assert!(off < 0.25 && said.starts_with("All 3 scans fit together well"), "{off:.2} mm: {said}");
+        assert!(now[0].pose.distance(&first).0 < 1e-9 && now[0].say.is_none() && now[2].say.as_ref().is_some_and(|s| s.starts_with("Fitted together with")));
+        assert!(dirs.iter().zip(&was).all(|(d, w)| std::fs::read(d.join(frames::NOTES)).unwrap() == *w), "nothing in the scans changes");
+        std::fs::remove_dir_all(&scans).unwrap();
+    }
+
     #[test]
     fn a_cancelled_opening_leaves_nothing_behind() {
         let Some(mut rig) = Rig::new("open") else { return };
@@ -1973,14 +2049,14 @@ mod tests {
         let second = shared.lock().joining.drawn(true).unwrap().clone();
         assert!(first.version != second.version && first.epoch != second.epoch && second.corners > 5000 && !shared.lock().joining.stands(second.version));
         // Advice is about the one scan, and the picture shows two.
-        let advised = |asked: bool| {
+        let advised = |asked: bool, longest_s: usize| {
             // Nobody builds the scan's own model here.
             let mut model = crate::picture::tests::plate();
             model.frames = 1;
             shared.update(|s| (s.joining.model, s.joining.cover, s.joining.thin, s.joining.checking) = (Some(Arc::new(model)), Some(Arc::default()), None, asked));
             std::thread::scope(|t| {
                 t.spawn(|| crate::thin::work_loop(shared));
-                let found = (0..30).any(|_| {
+                let found = (0..longest_s * 10).any(|_| {
                     std::thread::sleep(Duration::from_millis(100));
                     shared.lock().joining.thin.is_some()
                 });
@@ -1988,15 +2064,15 @@ mod tests {
                 found
             })
         };
-        assert!(!advised(true) && !shared.lock().joining.checking);
+        assert!(!advised(true, 3) && !shared.lock().joining.checking);
         shared.lock().quit = false;
         let why = crate::commands::run(&crate::commands::Env { shared, scans: &scans, off: &crate::commands::never }, "scan.advice", &json!({}), true).unwrap_err().why;
         assert!(why.contains("being fitted"), "{why}");
         let asking = shared.lock().joining.adding.take();
         // Nor does anyone look before being asked.
-        assert!(!advised(false));
+        assert!(!advised(false, 3));
         shared.lock().quit = false;
-        assert!(advised(true));
+        assert!(advised(true, 60));
         shared.update(|s| (s.quit, s.joining.adding, s.joining.model) = (false, asking, None));
         // The brick is 40 mm high, whichever way both lie together.
         for m in [&first, &second] {

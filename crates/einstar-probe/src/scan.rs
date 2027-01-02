@@ -1,9 +1,10 @@
 //! Joins depth images into one model while the scanner moves.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use rayon::prelude::*;
 use serde_json::{json, Value};
 
 use crate::calibration::{mul, Calibration, Camera, Vec3};
@@ -146,12 +147,15 @@ pub struct Scan {
     pub range: [f64; 2],
     /// The kinds of stickers and tags that are looked for.
     pub markers: Ticked,
+    /// The model as it is now, from the places that were asked for, and whether smooth.
+    views: Mutex<Vec<(bool, Arc<Sight>)>>,
 }
 
 impl Scan {
     pub fn new(card: &Card, spacing: f64) -> Result<Self, String> {
         Ok(Scan {
             volume: Volume::new(card, Live::SIZE, PICTURE.0 * PICTURE.1, spacing)?,
+            views: Mutex::default(),
             size: Live::SIZE,
             camera: Camera { fx: 1.0, fy: 1.0, cx: 0.0, cy: 0.0, dist: [0.0; 5], r: Pose::default().r, t: [0.0; 3] },
             pose: Pose::default(),
@@ -182,6 +186,7 @@ impl Scan {
     pub fn aim(&mut self, lens: [f64; 3], camera: &Camera) {
         self.volume.lens = lens;
         self.camera = half_size(camera);
+        self.forget_views();
     }
 
     /// The stickers in a colour picture. `camera` is what took it, at its full size.
@@ -196,6 +201,7 @@ impl Scan {
 
     /// Starts over with an empty model.
     pub fn clear(&mut self, spacing: f64) {
+        self.forget_views();
         self.volume.spacing = spacing;
         self.volume.above = None;
         self.volume.clear();
@@ -307,6 +313,7 @@ impl Scan {
     /// Adds a depth image (tenths of a millimetre) and the colour picture taken with it.
     /// `id` counts the camera's frames, those left out included.
     pub fn add(&mut self, id: u32, depth: &[u16], color: Option<&[u8]>) -> Result<Step, String> {
+        self.forget_views();
         let (surface, texture) = rayon::join(
             || self.surface(depth, self.size, self.volume.lens, depth::cores()),
             || color.map(picture).transpose().map(|c| c.map(|rgb| Arc::new(Texture::new(rgb, PICTURE, &self.camera)))),
@@ -416,6 +423,7 @@ impl Scan {
 
     /// Adds a depth image taken from `self.pose` to the model.
     fn blend(&mut self, surface: &Surface, middle: Vec3, color: Option<&[u8]>) -> Result<(), String> {
+        self.forget_views();
         if self.frames == 0 {
             let (level, table) = surface.level(middle);
             self.level = level.after(&self.pose.inverse());
@@ -478,12 +486,28 @@ impl Scan {
         Ok(fits)
     }
 
-    fn try_with(&self, probe: &Probe, stickers: &[Sticker], before: Option<Look>, guesses: &[(Pose, f64)]) -> Result<Vec<Fit>, String> {
+    /// To be called whenever the model or the lens changes.
+    fn forget_views(&mut self) {
+        self.views.get_mut().unwrap().clear();
+    }
+
+    /// What the model looks like from a place. The same one is often asked for again.
+    fn view(&self, at: &Pose, smooth: bool) -> Result<Arc<Sight>, String> {
         // The graphics card shows one view at a time.
+        let mut views = self.views.lock().unwrap();
+        if let Some((_, sight)) = views.iter().find(|(s, v)| *s == smooth && v.from.r == at.r && v.from.t == at.t) {
+            return Ok(sight.clone());
+        }
+        let sight = Arc::new(self.volume.look(at, smooth)?);
+        views.push((smooth, sight.clone()));
+        Ok(sight)
+    }
+
+    fn try_with(&self, probe: &Probe, stickers: &[Sticker], before: Option<Look>, guesses: &[(Pose, f64)]) -> Result<Vec<Fit>, String> {
         let lay = |guesses: &[(Pose, f64)]| -> Result<Vec<Option<Fit>>, String> {
             // Smooth directions find the place again after a miss. Otherwise they let it slide more.
-            let views: Vec<Sight> = guesses.iter().map(|g| self.volume.look(&g.0, self.lost > 0)).collect::<Result<_, _>>()?;
-            Ok(spread(guesses.len(), |i| settle(probe, &views[i], before.or_else(|| self.look_near(&guesses[i].0)), &self.board.pins(&guesses[i].0, stickers, guesses[i].1), guesses[i].0, guesses[i].1)))
+            let views: Vec<Arc<Sight>> = guesses.iter().map(|g| self.view(&g.0, self.lost > 0)).collect::<Result<_, _>>()?;
+            Ok(at_once(guesses.len(), |i| settle(probe, &views[i], before.or_else(|| self.look_near(&guesses[i].0)), &self.board.pins(&guesses[i].0, stickers, guesses[i].1), guesses[i].0, guesses[i].1)))
         };
         let (mut fits, mut again) = (Vec::new(), Vec::new());
         for (fit, (guess, _)) in lay(guesses)?.into_iter().zip(guesses) {
@@ -553,7 +577,16 @@ impl Scan {
             let enough = |f: &Fit| f.pins >= HELD || f.agree > if self.lost > 0 { steady } else if f.whole.is_none() { 0.72 } else { 0.0 } && (unsure == 0 || certain(f));
             let holds = |f: &Fit| !doubt && enough(f) && (f.whole.is_some() || !slides(f) && (!lost(f) || f.hold > 0.04 * (1.0 - f.agree)));
             let guess = self.board.settle(&expected, &probe.stickers, WIDE).unwrap_or(expected);
-            let mut fit = self.try_at(probe, None, &[(guess, CLOSE)])?.pop();
+            // How the scanner moved since the last frame, whatever the model says. At the same
+            // time, because many frames need it and there is little time.
+            let way = last.as_ref().map(|Last { sight, stickers, texture, landmarks: before, .. }| (sight, stickers, texture.as_ref().map(|texture| Look { texture, sight }), before));
+            let step = || way.map(|(sight, stickers, look, before)| {
+                let seen = landmarks.zip(before.as_ref()).and_then(|(now, before)| now.find(before)).map(|(p, _)| (p, CLOSE));
+                let guesses: Vec<(Pose, f64)> = seen.into_iter().chain([(self.motion.times(f64::from(gap)), CLOSE), (Pose::default(), WIDE)]).collect();
+                at_once(guesses.len(), |i| settle(probe, sight, look, &stickers.pins(&guesses[i].0, &probe.stickers, guesses[i].1), guesses[i].0, guesses[i].1))
+            });
+            let (first, steps) = rayon::join(|| self.try_at(probe, None, &[(guess, CLOSE)]), step);
+            let mut fit = first?.pop();
             if let Some(f) = &mut fit {
                 f.sure_place = near(&f.pose, &expected, 15.0 + 1.5 * astray, 6.0 + 0.3 * astray) && self.unsure == 0 && holds(f);
             }
@@ -577,15 +610,10 @@ impl Scan {
             // move along with the scanner for long. Holding still shows nothing, but where
             // almost everything agrees that is enough.
             let still = |f: &Fit| f.agree < 0.97 && near(&f.pose, &self.found, 5.0, 1.5);
-            // How the scanner moved since the last frame, whatever the model says.
-            let moved = last.as_ref().and_then(|Last { sight, stickers, texture, landmarks: before, .. }| {
-                let look = texture.as_ref().map(|texture| Look { texture, sight });
-                let seen = landmarks.zip(before.as_ref()).and_then(|(now, before)| now.find(before)).map(|(p, _)| (p, CLOSE));
-                let guesses = [(self.motion.times(f64::from(gap)), CLOSE), (Pose::default(), WIDE)];
+            let moved = way.zip(steps).and_then(|((sight, stickers, look, _), steps)| {
                 let mut found: Option<Fit> = None;
                 let better = |f: &Fit, found: &Option<Fit>| f.agree > 0.6 && f.hold > 0.001 && f.error < 1.0 && f.matched * 3 > f.samples && found.is_none_or(|b| level(f) > level(&b));
-                for (guess, gate) in seen.into_iter().chain(guesses) {
-                    let Some(f) = settle(probe, sight, look, &stickers.pins(&guess, &probe.stickers, gate), guess, gate) else { continue };
+                for f in steps.into_iter().flatten() {
                     if better(&f, &found) {
                         found = Some(f);
                     }
@@ -606,7 +634,7 @@ impl Scan {
                             starts.push(base.after(&Pose { r: rotation(turn), t: [0.0; 3] }));
                         }
                     }
-                    let mut far: Vec<(Pose, f64)> = spread(starts.len(), |i| rough(probe, sight, starts[i])).into_iter().flatten().collect();
+                    let mut far: Vec<(Pose, f64)> = at_once(starts.len(), |i| rough(probe, sight, starts[i])).into_iter().flatten().collect();
                     far.sort_by(|a, b| b.1.total_cmp(&a.1));
                     let mut ends: Vec<Pose> = Vec::new();
                     for (pose, _) in far {
@@ -614,7 +642,7 @@ impl Scan {
                             ends.push(pose);
                         }
                     }
-                    for f in spread(ends.len(), |i| settle(probe, sight, look, &stickers.pins(&ends[i], &probe.stickers, CLOSE), ends[i], CLOSE)).into_iter().flatten() {
+                    for f in at_once(ends.len(), |i| settle(probe, sight, look, &stickers.pins(&ends[i], &probe.stickers, CLOSE), ends[i], CLOSE)).into_iter().flatten() {
                         if better(&f, &found) {
                             found = Some(f);
                         }
@@ -815,6 +843,11 @@ impl Scan {
     pub fn behind(&self) -> bool {
         self.volume.behind
     }
+}
+
+/// Works through `0..n` at once; the answers are in order.
+fn at_once<T: Send>(n: usize, work: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    (0..n).into_par_iter().map(work).collect()
 }
 
 const LOST: &str = "Lost: go back to a part you already scanned";

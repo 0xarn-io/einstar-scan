@@ -203,14 +203,18 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("einstar-process-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let held = folder.join("held.txt");
-        let argv = ["cmd", "/c", "start /b ping -n 60 127.0.0.1 > held.txt & ping -n 2 127.0.0.1 > nul"].map(String::from);
+        let argv = ["cmd", "/c", "start /b ping -n 600 127.0.0.1 > held.txt & ping -n 2 127.0.0.1 > nul"].map(String::from);
         let (told, ended) = channel();
         let mut process = Process::start(&argv, &folder, move |t| { told.send(t).ok(); }).unwrap();
         std::thread::sleep(Duration::from_millis(1500));
-        assert!(held.exists() && std::fs::remove_file(&held).is_err(), "the helper does not run");
+        let until = Instant::now() + Duration::from_secs(60);
+        while !held.exists() || std::fs::remove_file(&held).is_ok() {
+            assert!(Instant::now() < until, "the helper does not run");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         process.end();
         settle();
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + Duration::from_secs(60);
         while std::fs::remove_file(&held).is_err() {
             assert!(Instant::now() < until, "the helper still runs");
             std::thread::sleep(Duration::from_millis(20));

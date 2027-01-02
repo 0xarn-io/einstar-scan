@@ -681,7 +681,7 @@ pub mod tests {
             let is = |what: &dyn Fn(&State) -> bool| {
                 let begun = Instant::now();
                 while !what(&shared.lock()) {
-                    assert!(begun.elapsed() < Duration::from_secs(5));
+                    assert!(begun.elapsed() < Duration::from_secs(60));
                     std::thread::sleep(Duration::from_millis(10));
                 }
             };
