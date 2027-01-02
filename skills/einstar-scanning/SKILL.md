@@ -1,6 +1,6 @@
 ---
 name: einstar-scanning
-description: Runs the Einstar handheld 3D scanner program for a person holding the scanner, and judges, refines, cleans up, repairs, measures, compares and saves scans. Use when asked to scan an object, continue or check a scan, open or refine a saved scan, put scans into a project, join two scans, repair or edit a scanned mesh, compare a part with its CAD model, or export a scanned model as PLY, STL, 3MF or OBJ.
+description: Runs the Einstar handheld 3D scanner program for a person holding the scanner, and judges, refines, cleans up, repairs, measures, compares and saves scans. Use when asked to scan an object, continue or check a scan, open or refine a saved scan, put scans into a project, join two scans, repair or edit a scanned mesh, compare a part with its CAD model, pack a scan for another agent or for reverse engineering in CAD, or export a scanned model as PLY, STL, 3MF or OBJ.
 ---
 
 # Scanning with the Einstar
@@ -30,7 +30,7 @@ References, read them when you get there with `skill_reference {"file": ...}`:
    `wait` longer than 120 seconds at a time while they are on. If you are connected by
    address (HTTP), only the open page keeps them on.
 3. **Saved scans.** Every scan is saved while it is made. `scan.refine` and `scan.back` change what
-   is saved for good. Make a copy with `scan.copy` and work on that, unless the person says it is not
+   is saved for good. Make a copy with `scan.copy` first, unless the person says it is not
    needed. `scan.start` adds to the scan that is open, also to a saved one. `model.uncut {"all": true}` loses
    all cuts. `scan.delete` and `project.delete` put scans into the Recycle Bin: only when the person asks for just
    that, and after telling them what goes. Never delete scan folders by other means.
@@ -137,12 +137,14 @@ model of two scans use `scan.join`, which takes the place they already have.
 
 ## Finish a scan
 
-1. Copy, open, refine:
-   `scan.copy {"name": "...", "to": "... refined"}`, `scan.open {"name": "... refined"}`,
-   `wait {"for": "ready"}`, `scan.refine` with confirm, `wait {"for": "ready", "timeout_s": 600}`.
-   Then read `refined` under `scan` in the state: `apart_mm` should be less than before. If `message` tells of a
-   problem, the scan is as it was.
-2. Clean up: `model.table {"hide": true}`; for the rest take a `screenshot`, then
+1. Keep a copy, then refine the open scan, so that the person stays in the one they know:
+   `scan.copy {"name": "...", "to": "... as scanned"}`, `scan.refine` with confirm, `wait {"for": "ready", "timeout_s": 600}`.
+   The copy takes as much room on the disk as the scan (`bytes` in `scan.list`). Then read `refined` under `scan` in the
+   state: `apart_mm` should be less than before. If `message` tells of a problem, the scan is as it was.
+2. Clean up. First the table, if `table` in the state is true: that can also be a flat side of the object, and hiding it would
+   then take most of the object away. Look with `model.check`: `low` is `low_mm[2]` and `high` is `low + size_mm[2]`. Only when
+   `high` is at least `-low`, so when more stands on it than lies under it, `model.table {"hide": true}`. Otherwise leave it, and
+   tell the person that it may be a side of the object; they can still hide it. For the rest take a `screenshot`, then
    `model.cut {"picture": 3, "outline": [[x, y], ...]}` in pixels of that picture. A cut goes through the
    **whole depth**, so choose a side where nothing you want to keep lies in front or behind. Look from two
    sides afterwards. To keep one thing and nothing else, draw around it and add `"keep": true`: one cut instead
@@ -151,7 +153,8 @@ model of two scans use `scan.join`, which takes the place they already have.
    For crumbs and lone points `model.stray {"mm": 5}` lists and marks all pieces under 5 mm that lie apart. See that
    nothing of the object is among them, then `model.delete_stray {}`; it counts as a cut. Do this after refining, which can
    leave new ones.
-3. Make the mesh: `model.mesh {}`, then `wait {"for": "ready"}`. `type` says what becomes of holes:
+3. Make the mesh: `model.mesh {}`, then `wait {"for": "ready"}`. The window has the same
+   three types, as Open, Open, cleaned and Watertight. `type` says what becomes of holes:
    `clean` unless given (loose bits go, open edges are tidied, holes up to 40 mm around are filled), `open` (all as it
    was scanned), or `watertight` (one closed surface, also over the open bottom, without small loose pieces).
    `message` says how much was left out. Watertight is not yet ready to print: triangles can go through each other,
@@ -258,10 +261,39 @@ taken back with `mesh.undo`, also after the scan was closed.
 Making the mesh anew loses all edits: `model.mesh` is refused then until the person agreed and you give
 `lose_edits: true`. So choose detail and smoothing first, and edit last.
 
+Other tools for the chosen part or the whole mesh: `mesh.spikes` takes needles back, `mesh.flatten` makes a chosen face flat,
+`mesh.sharpen` a chosen rounding sharp, `mesh.even` gives triangles of one size, `mesh.push` moves the surface in or out for a
+fit, and `mesh.scale {"percent": 101.5}` changes the size of the whole mesh, such as for a material that shrinks; its sizes are
+then no longer those of the object. For printing, `mesh.thicken` gives an open surface a wall and `mesh.hollow` leaves only a wall of a closed mesh. They make
+a shape somebody wants, not one that was measured: say so.
+
+## Hand a scan to another agent
+
+`model.pack` makes a folder that an agent without these tools understands by itself: a `README.md`, the mesh, numbers, views and
+some of the photos; `file` is the same as one ZIP. To go on with the scan itself on another computer, with this program, take
+`project.save_file` instead. For an agent that is to say what something is, describe it or plan with it, `{"for": "agent"}` is enough.
+For "make a CAD model of this", reverse engineering, or a part to be drawn again with exact faces, prepare the scan first.
+One part to a pack: if two things are in the scan, above all if they touch, make a copy for each and cut the other away.
+Otherwise all sizes, cuts and checks in the pack are those of both together.
+1. Finish it as above: refined, the table hidden if it is one, everything cut away that is not the part.
+2. `model.mesh {"smooth": "off", "type": "open"}`, then `wait {"for": "ready"}`. Not closed: what is filled looks like a
+   measured surface and is none.
+3. Lay shapes on what the part is made of, as under "Measure holes, faces and axes": the large flat faces first, both of each
+   pair, such as left and right, as a width needs two; then the faces of each step, then every hole, pin and round boss. Give names such as "Top" or "Bore left". This is the most useful thing you can do here: whoever
+   builds it takes the sizes from these numbers, not from triangles. Eight good shapes are better than thirty doubtful ones.
+   Add dimensions the person named, such as the distance between two holes.
+4. `model.pack {"for": "cad"}`. Its README also says how to build the part, in the words of SolidCraft.
+
+Before you pack, tell the person that up to 16 photos go along. They are cropped to the object, but what stood right behind it
+can still show; `"photos": "none"` leaves them out, and `"whole"` is only for a person who asks for it. Afterwards read `notes`
+in the answer and tell them: they say what was not scanned. If a side is missing that matters, scan it first. Pass nothing on
+yourself: give the person the `folder` or `file`, unless they told you who gets it. Whoever gets it also needs one sentence about what the
+thing is for and which sizes have to fit something else. If you build it yourself, read the pack's `README.md` and follow it.
+
 ## What these tools cannot do
 
 - Move the scanner, focus, or tell what is outside its view. Only the person can.
-- Make a solid with exact faces (STEP), or put back a shape that was never scanned.
+- Make a solid with exact faces (STEP): `model.pack` prepares that for a CAD program. Or put back a shape that was never scanned.
 - Undo `scan.refine` or `scan.back`; hence the copy.
 - Correct a measure by scaling. If straight things come out bent or known measures are off by the same share
   everywhere, tell the person and offer `calibration.check`. If the board is not at hand, `calibration.sheet`

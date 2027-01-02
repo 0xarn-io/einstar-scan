@@ -44,6 +44,10 @@ const MASTERS: &[(&str, &str)] = &[
     ("back", "<path d='M14 20A22 22 0 1 1 10 36' %/><path d='M8 6L14 24L30 18Z' fill='L'/><path d='M32 20L32 34L42 40' stroke='Y' stroke-width='5'/>"),
     ("refine", "<path d='M6 48C16 28 24 60 34 40C42 24 50 44 58 30' stroke='C' stroke-width='5'/><path d='M6 34C20 22 44 22 58 14' stroke='Y' stroke-width='6'/><path d='M48 44L51 51L58 54L51 57L48 64L45 57L38 54L45 51Z' fill='X'/>"),
     ("cut", "<circle cx='17' cy='48' r='8' $/><circle cx='47' cy='48' r='8' $/><path d='M22 41L44 6M42 41L20 6' stroke='Y' stroke-width='6'/>"),
+    // The flag at the end of the way.
+    ("finish", "<path d='M14 5L14 60' %/><path d='M14 8L56 8L46 23L56 38L14 38Z' fill='A'/><path d='M23 22L30 29L41 16' stroke='Y' stroke-width='5'/>"),
+    // A sheet with lines that are ticked.
+    ("report", "<path d='M10 6L54 6L54 58L10 58Z' fill='A'/><path d='M17 20L21 24L28 15M17 39L21 43L28 34' stroke='Y' stroke-width='5'/><path d='M34 20L47 20M34 39L47 39' stroke='I' stroke-width='5'/>"),
     // A body of triangles.
     ("box", "<path d='M32 6L56 20L56 46L32 59L8 46L8 20ZM32 32L32 59M8 20L32 32L56 20' stroke='Y' stroke-width='3.5'/>"),
     ("mesh", "<path d='M32 6L56 20L56 46L32 59L8 46L8 20Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='A'/><path d='M32 6L56 20L56 46L32 59L8 46L8 20ZM32 6L32 59M8 20L32 32L56 20M8 46L32 32L56 46' stroke='Y' stroke-width='3.5'/>"),
@@ -63,6 +67,8 @@ const MASTERS: &[(&str, &str)] = &[
     ("export", "<path d='M8 30L8 56L56 56L56 30' %/><path d='M32 44L32 16' stroke='Y' stroke-width='7'/><path d='M18 22L32 4L46 22Z' fill='Y'/>"),
     // A body with its sizes, and an arrow into it.
     ("cad", "<path d='M8 24L28 14L48 24L48 46L28 56L8 46Z' fill='A'/><path d='M28 34L48 24L48 46L28 56Z' fill='B'/><path d='M8 24L28 34L28 56' $/><path d='M58 6L40 24' stroke='Y' stroke-width='6'/><path d='M34 14L34 30L50 30Z' fill='Y'/>"),
+    // A parcel, open at the top.
+    ("pack", "<path d='M6 24L32 36L32 60L6 48Z' fill='A'/><path d='M32 36L58 24L58 48L32 60Z' fill='B'/><path d='M6 24L32 12L58 24L32 36Z' fill='Y'/><path d='M19 30L19 42' $/>"),
     ("home", "<path d='M6 32L32 8L58 32' %/><path d='M14 32L32 16L50 32L50 56L38 56L38 40L26 40L26 56L14 56Z' fill='L'/>"),
     ("fit", "<path d='M8 22L8 8L22 8M42 8L56 8L56 22M56 42L56 56L42 56M22 56L8 56L8 42' %/><path d='M20 20L44 20L44 44L20 44Z' fill='L'/>"),
     ("eye", "<path d='M4 32C16 10 48 10 60 32C48 54 16 54 4 32Z' %/><circle cx='32' cy='32' r='9' fill='L'/>"),

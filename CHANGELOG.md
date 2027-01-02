@@ -1,5 +1,23 @@
 # Changes
 
+## 0.6.11 (2 January 2027)
+
+- The name of each group in the toolbar opens its menu, as its arrow says; until now nothing happened. In a narrow
+  window what has no room as a button, such as Side and Reset Layout, was out of reach.
+- Pack for an Agent, beside Open in SolidCraft: a folder that an AI agent without this program understands by itself. In it
+  are the mesh with fewer triangles, the shapes and dimensions you measured as numbers, cross-sections (DXF), views from all
+  sides, up to 16 of the colour photos, where the scan is not to be trusted, and a text that explains it all. Choose For CAD
+  and the text also says how to build the part again as a real CAD model. The scan stays as it is.
+  The same is there as one ZIP file, to pass on.
+- The photos in it are cropped to the object, but what stood right behind it can still show. You can leave them out.
+- Finish, beside Scan and at the start of Processing, goes from the scan to a finished mesh in one press. It shows a list:
+  refine, hide the table, delete small pieces, make the mesh, check it, and save a file if you tick that. Each says what it
+  does. They are done one after the other and can be stopped. Before refining, which cannot be undone, the scan is kept as
+  a copy. At the end stands what was done and how good the scan is.
+- A report card for a scan, in Inspection under Measure: what was covered and where gaps are, how fine it is, whether all
+  frames found their place, colours, whether the mesh is closed, and the size. Each line has a mark, and a press on it goes
+  to what helps. Agents have the same card as `model.report`.
+
 ## 0.6.10 (2 January 2027)
 
 - A panel with more in it than fits shows its scroll bar all the time, not only under the pointer.

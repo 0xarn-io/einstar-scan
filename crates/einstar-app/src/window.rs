@@ -35,6 +35,8 @@ use crate::tree::{Show, Tree};
 use crate::view::{Tool, View};
 use crate::panels::{Panels, Which};
 use crate::prefs::{self, Prefs};
+use crate::finish::{self, Finish};
+use crate::report::{self, Report};
 use crate::rework;
 use crate::start::{self, StartPage};
 use crate::tabs::{Tabs, PLACES};
@@ -187,6 +189,14 @@ struct Window {
     markers: Vec<Marker>,
     /// The list of them is open.
     ticking: bool,
+    /// The list of steps to a finished mesh is open, or what came of them.
+    finishing: bool,
+    finish: Finish,
+    /// The report card is open.
+    reporting: bool,
+    report: Report,
+    /// The tab to open as soon as its workspace is there.
+    bound: Option<(Workspace, &'static str)>,
     /// Which kind of tags to print, and the number of the first one on the sheet.
     sheet: Option<usize>,
     first_tag: u64,
@@ -332,6 +342,11 @@ impl Window {
             spots: (Vec::new(), None),
             told: None,
             ticking: false,
+            finishing: false,
+            finish: Finish::default(),
+            reporting: false,
+            report: Report::default(),
+            bound: None,
             sheet: None,
             first_tag: 0,
             files: channel(),
@@ -436,6 +451,7 @@ impl Window {
             self.tabs.follow(&self.status, &status, self.editing);
             // What belongs to one workspace does not go along to the other.
             if status.workspace != self.status.workspace {
+                self.reporting = false;
                 if self.editing {
                     self.leave_editing();
                 }
@@ -715,6 +731,25 @@ impl Window {
         });
     }
 
+    /// Has a folder made that an agent can be handed, or one that builds the part again in CAD,
+    /// and shows it.
+    fn pack(&mut self, ctx: &egui::Context, cad: bool, photos: bool) {
+        self.saving = true;
+        self.notice = Some(("Packing. This can take a minute…".into(), ctx.input(|i| i.time) + 120.0, false));
+        let (host, out, ctx) = (self.host.clone(), self.files.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _writing = WRITING.lock();
+            let done = host.ask("model.pack", &serde_json::json!({ "for": if cad { "cad" } else { "agent" }, "photos": if photos { "cropped" } else { "none" } }));
+            let _unused = out.send(done.map(|told| {
+                let folder = told["folder"].as_str().unwrap_or_default();
+                show_folder(Path::new(folder));
+                let look = if told["photos"].as_u64().unwrap_or(0) > 0 { " Look through its photos first: they can show what stood behind the object" } else { "" };
+                Some(format!("Packed in {folder}.{look}"))
+            }));
+            ctx.request_repaint();
+        });
+    }
+
     /// Saves a sheet of tags for printing.
     fn print_board(&mut self, ctx: &egui::Context) {
         let host = self.host.clone();
@@ -888,6 +923,15 @@ impl Window {
                 self.tabs.open(Workspace::Processing, "mesh");
                 self.send(now, "/workspace", "processing");
             }
+            "finish" => {
+                (self.finishing, self.reporting) = (!self.finishing, false);
+                (self.big, self.chooser, self.ticking, self.calibrating, self.adding) = (None, None, false, false, None);
+                self.leave_editing();
+            }
+            "report" => {
+                (self.reporting, self.finishing) = (!self.reporting, false);
+                (self.chooser, self.ticking, self.calibrating, self.adding) = (None, false, false, None);
+            }
             "stray" if self.status.scan.stray.is_some() => self.tools.hide_stray(),
             "stray" => self.tools.find_stray(),
             "table" => self.send(now, "/table", if self.status.scan.no_table { "keep" } else { "remove" }),
@@ -999,7 +1043,7 @@ impl Window {
             "edit" => {
                 self.stop_looking(now);
                 (self.big, self.chooser, self.ticking, self.calibrating, self.adding) = (None, None, false, false, None);
-                self.editing = true;
+                (self.editing, self.reporting, self.finishing) = (true, false, false);
                 self.view.pick_up(Some(self.tools.tool));
                 if self.status.scan.mesh.as_ref().is_some_and(|m| !m.shown) {
                     self.send(now, "/result", "mesh");
@@ -1110,6 +1154,7 @@ impl Window {
             "show exstar" => self.exstar(ctx, "/exstar/show"),
             "to exstar" => self.exstar(ctx, "/exstar/save"),
             "solidcraft" => self.to_solidcraft(ctx),
+            "pack agent" | "pack agent bare" | "pack cad" | "pack cad bare" => self.pack(ctx, what.starts_with("pack cad"), !what.ends_with("bare")),
             _ => {}
         }
     }
@@ -1171,6 +1216,9 @@ impl Window {
             "ply" | "obj" | "glb" if can(Do::Save) && !surface => (false, "This needs a surface; make the mesh first"),
             "cut" if self.status.finished() && !self.status.shown() => (false, "Show the points first: this cuts the scan, not the mesh"),
             "stray" if self.status.finished() && !self.status.shown() => (false, "Show the points first: this cleans the points. The mesh has Find Problems, under Edit"),
+            "finish" if self.status.scan.on => (false, "Pause the scan first"),
+            "finish" => when(self.finishing || self.finish.runs() || s.frames > 0 && s.job.is_none(), "From the scan to a finished mesh in one press: a list of steps to tick, done one after the other"),
+            "report" => when(self.reporting || self.status.some() && !s.on && s.job.is_none(), "Says in a few lines how good the scan is, and what would make it better"),
             "stray" => when(can(Do::Stray), "Marks all small pieces of the points that lie apart, to look at before you delete them. Press again to hide the marks"),
             "table" => when(can(Do::Table), if s.no_table { "Shows the flat surface the object stands on again" } else { "Leaves out the flat surface the object stands on" }),
             "ticks" => (true, "Which stickers and numbered tags are looked for, and sheets of tags to print"),
@@ -1246,6 +1294,7 @@ impl Window {
             "save" => self.command(self.save_kind()),
             "save as" => when(can(Do::Save) && !self.saving, "Saves the mesh or the points as a file"),
             "solidcraft" => when(can(Do::Save) && !self.saving, "Saves the mesh, or the points while there is no mesh, and opens the file in SolidCraft as a new design"),
+            "pack" | "pack agent" | "pack agent bare" | "pack cad" | "pack cad bare" => when(can(Do::Save) && !self.saving && !s.on && s.job.is_none(), "Makes a folder that an AI agent without this program understands by itself: the mesh, sizes, cross-sections, views, photos, and what it is all about. The photos are cropped to the object, but what stood right behind it can still show"),
             "ply" | "obj" => when(can(Do::Save) && !self.saving, "Saves the model as a file, with its colours"),
             "points" => when(can(Do::Save) && !self.saving, "Saves the scanned points with their colours"),
             "asc" => when(can(Do::Save) && !self.saving, "Saves the points as plain text, one in each line"),
@@ -1273,6 +1322,8 @@ impl Window {
     fn offers(&self, button: &str, before: &str) -> Vec<Item> {
         match button {
             "background" => ["As the theme", "Dark", "Light"].iter().enumerate().map(|(k, name)| Item::action(&format!("background {k}"), &format!("{before}{name}"), "").checked(k == self.prefs.background_now())).collect(),
+            "pack" => [("pack agent", "For Any Agent"), ("pack cad", "For an Agent That Builds It in CAD"), ("pack agent bare", "For Any Agent, No Photos"), ("pack cad bare", "For CAD, No Photos")]
+                .map(|(id, name)| Item::action(id, &format!("{before}{name}"), "").on_if(self.command(id).0)).into(),
             "print tags" => stickers::tags(&self.markers).map(|(id, name, _)| Item::action(&format!("print {id}"), &format!("{before}{name}"), "").on_if(!self.saving)).collect(),
             _ => self.save_items(before),
         }
@@ -1286,9 +1337,11 @@ impl Window {
             if id == preferred { item.key("Ctrl+S") } else { item }
         };
         let [mesh, points] = self.kinds();
-        let (can, why) = self.command("solidcraft");
-        let there = Item::action("solidcraft", "Open in SolidCraft", "cad").on_if(can).off_because(Some(why.to_string()).filter(|_| !can));
-        mesh.into_iter().map(entry).chain([Item::sep()]).chain(points.into_iter().map(entry)).chain([Item::sep(), there]).collect()
+        let there = [("solidcraft", "Open in SolidCraft", "cad"), ("pack agent", "Pack for an Agent", "pack"), ("pack cad", "Pack for CAD", "pack")].map(|(id, label, icon)| {
+            let (can, why) = self.command(id);
+            Item::action(id, label, icon).on_if(can).off_because(Some(why.to_string()).filter(|_| !can))
+        });
+        mesh.into_iter().map(entry).chain([Item::sep()]).chain(points.into_iter().map(entry)).chain([Item::sep()]).chain(there).collect()
     }
 
     /// What Ctrl+S saves: the kind chosen in Preferences, or the points while there is nothing else.
@@ -1430,6 +1483,7 @@ impl Window {
     /// One of the tabs was pressed. Those for the points and the mesh show what they are for.
     fn open_tab(&mut self, ctx: &egui::Context, id: &str) {
         self.tabs.open(self.status.workspace, id);
+        (self.reporting, self.finishing, self.bound) = (false, false, None);
         if self.editing && id != "edit" {
             self.leave_editing();
         }
@@ -1477,6 +1531,7 @@ impl Window {
         let open = button("open", "Open Scan", "open", self.chooser.is_some());
         let save = || button("save as", "Save", "export", false);
         let cad = || button("solidcraft", "Open in SolidCraft", "cad", false);
+        let pack = || button("pack", "Pack for an Agent", "pack", false);
         let place = &PLACES[s.workspace as usize];
         let tab = self.tabs.now(s.workspace);
         let colour = |k: usize, label, icon| {
@@ -1499,6 +1554,7 @@ impl Window {
                         button("scan", s.scan_label(), if s.scan.on { "pause" } else { "scan" }, s.scan.on),
                         button("back", "Take Back", "back", false),
                         button("gaps", "Find Gaps", "gaps", s.scan.checking),
+                        button("finish", "Finish", "finish", self.finishing),
                     ],
                 ),
                 group("File", "export", vec![button("new", "New Scan", "fresh", false), open]),
@@ -1509,6 +1565,7 @@ impl Window {
                 group("Print", "print", vec![button("print tags", "Tag Sheet", "print", false), button("print board", "Dot Sheet", "board", false)]),
             ],
             "points" => vec![
+                group("All at Once", "finish", vec![button("finish", "Finish", "finish", self.finishing)]),
                 group(
                     "Improve",
                     "refine",
@@ -1520,7 +1577,7 @@ impl Window {
                         .collect(),
                 ),
                 group("Clean Up", "cut", vec![button("cut", "Cut", "cut", self.view.tool == Some(Tool::Cut)), button("stray", "Small Pieces", "piece", s.scan.stray.is_some()), button("uncut", &uncut, "undo", false), button("table", "Hide Table", "table", s.scan.no_table)]),
-                group("File", "export", vec![open, save(), cad()]),
+                group("File", "export", vec![open, save(), cad(), pack()]),
             ],
             "edit" => vec![
                 group("Choose", "edit", vec![with("with brush", "Paint", "edit", Tool::Brush), with("with lasso", "Draw Around", "lasso", Tool::Lasso), with("with area", "Area", "area", Tool::Area), with("with piece", "Loose Piece", "piece", Tool::Piece)]),
@@ -1528,16 +1585,17 @@ impl Window {
                 group("Repair", "gaps", vec![button("find", "Find Problems", "gaps", s.scan.edit.as_ref().is_some_and(|e| e.problems.is_some())), with("bridge", "Bridge", "bridge", Tool::Bridge)]),
                 group("Surface", "smooth", rework::TOOLS.iter().filter(|t| !rework::BODY.contains(&t.id)).map(|t| button(t.id, t.name, t.icon, false)).collect()),
                 group("Steps", "undo", vec![button("mesh undo", "Undo", "undo", false), button("mesh redo", "Redo", "redo", false)]),
-                group("File", "export", vec![save(), cad()]),
+                group("File", "export", vec![save(), cad(), pack()]),
             ],
             "mesh" => vec![
                 group("Mesh", "mesh", vec![button("make mesh", if s.scan.mesh.is_some() { "Make Again" } else { "Make Mesh" }, "mesh", false)]),
-                group("File", "export", vec![open, save(), cad()]),
+                group("File", "export", vec![open, save(), cad(), pack()]),
             ],
             "measure" => vec![
+                group("Judge", "report", vec![button("report", "Report Card", "report", self.reporting)]),
                 group("Distance", "measure", vec![button("measure", "Two Points", "measure", self.view.tool == Some(Tool::Measure))]),
                 group("Cross-Section", "section", vec![across(0, "Across X"), across(1, "Across Y"), across(2, "Across Z"), button("save cut", "Save DXF", "export", false)]),
-                group("File", "export", vec![open, save(), cad()]),
+                group("File", "export", vec![open, save(), cad(), pack()]),
             ],
             "compare" => vec![
                 group("Model", "mesh", vec![button("compare model", "Choose Model", "open", false), button("compare close", "Close", "close", false)]),
@@ -1547,7 +1605,7 @@ impl Window {
             "features" => vec![
                 group("Lay a Shape", "plane", vec![shape(0, "fit plane"), shape(1, "fit cylinder"), shape(2, "fit sphere"), shape(3, "fit cone"), button("find shapes", "Find All", "zoom", false)]),
                 group("Table", "export", vec![button("save table", "Save CSV", "export", false), button("save table pdf", "Save PDF", "export", false)]),
-                group("File", "export", vec![open, save()]),
+                group("File", "export", vec![open, save(), pack()]),
             ],
             _ => vec![
                 // What is about the scanner only where that is used.
@@ -1581,10 +1639,10 @@ impl Window {
             ],
         };
         // In a narrow window what these buttons offer stands in the menu of the group itself.
-        for (id, before) in [("save as", "Save as "), ("background", "Background: "), ("print tags", "Tags of ")] {
+        for (id, before) in [("save as", "Save as "), ("pack", "Pack: "), ("background", "Background: "), ("print tags", "Tags of ")] {
             for group in groups.iter_mut().filter(|g| g.more.iter().any(|i| i.id == id)) {
                 // That menu ends with what is a button beside it.
-                group.more.retain(|i| i.id != id && (id, &*i.id) != ("save as", "solidcraft"));
+                group.more.retain(|i| i.id != id && !(id == "save as" && ["solidcraft", "pack"].contains(&&*i.id)));
                 group.more.extend(self.offers(id, before));
             }
         }
@@ -1638,7 +1696,7 @@ impl Window {
                     _ => self.command(id).1.to_string(),
                 };
                 let response = drawn.response.backing_on_hover_text(tip.clone()).backing_on_disabled_hover_text(tip);
-                if matches!(id, "save as" | "background" | "print tags") {
+                if matches!(id, "save as" | "pack" | "background" | "print tags") {
                     kind = Menu::button_items(&response, &self.offers(id, "")).map(|i| i.id).or(kind);
                 }
                 if id == "navigator" {
@@ -1646,7 +1704,17 @@ impl Window {
                 }
             }
         }
+        // The name of a group opens a menu of all it has, also of what has no room as a button.
+        let mut listed = None;
+        for drawn in &out.groups {
+            let small = out.actions.iter().any(|a| matches!(a, ribbon::Action::Open { group } if *group == drawn.group));
+            let name = &drawn.label_response;
+            listed = Menu::button_items_triggered(name, &row.groups[drawn.group].more, small || name.clicked()).picked.or(listed);
+        }
         drop(row);
+        if let Some(item) = listed {
+            self.act(&ui.ctx().clone(), &item.id);
+        }
         if let Some(kind) = kind {
             self.act(&ui.ctx().clone(), &kind);
         }
@@ -1766,6 +1834,8 @@ impl Window {
             () if self.ticking => Some(Task::Markers),
             () if self.tree.bringing => Some(Task::Bring),
             () if self.calibrating => Some(Task::Calibrate),
+            () if self.finishing => Some(Task::Finish),
+            () if self.reporting => Some(Task::Report),
             () if self.editing && self.status.workspace != Workspace::Inspection => Some(Task::Edit),
             () => None,
         }
@@ -1784,6 +1854,8 @@ impl Window {
             Task::Open => self.chooser = None,
             Task::Markers => self.ticking = false,
             Task::Bring => self.tree.bringing = false,
+            Task::Finish => self.finishing = false,
+            Task::Report => self.reporting = false,
             Task::Edit => self.leave_editing(),
         }
     }
@@ -1860,6 +1932,8 @@ impl Window {
                 Some(Task::Open) => self.chooser(ui),
                 Some(Task::Markers) => self.ticks(ui),
                 Some(Task::Bring) => self.bring(ui),
+                Some(Task::Finish) => self.complete(ui),
+                Some(Task::Report) => self.judge(ui),
                 Some(Task::Edit) => self.edit(ui),
                 None => {}
             },
@@ -2188,6 +2262,58 @@ impl Window {
                 self.features.panel(ui, self.status.scan.inspect.as_ref().unwrap_or(&none), in_hand);
             }
         });
+    }
+
+    /// How good the scan is, and the way to what helps.
+    fn judge(&mut self, ui: &mut Ui) {
+        self.report.follow(&self.host, ui.ctx(), &self.status);
+        let pressed = self.report.panel(ui, &self.status);
+        let Some((place, tab, _)) = pressed.as_deref().and_then(report::way) else { return };
+        let now = ui.input(|i| i.time);
+        if pressed.as_deref() == Some("scan.check") && !self.status.scan.checking {
+            self.send(now, "/check", "on");
+        }
+        let there = PLACES.iter().position(|p| p.id == place).map(|k| [Workspace::Scanning, Workspace::Processing, Workspace::Inspection][k]);
+        self.bound = there.map(|w| (w, tab));
+        if there != Some(self.status.workspace) {
+            self.send(now, "/workspace", place);
+        }
+    }
+
+    /// The steps to a finished mesh, and then how good it is.
+    fn complete(&mut self, ui: &mut Ui) {
+        let (ctx, now) = (ui.ctx().clone(), ui.input(|i| i.time));
+        match self.finish.panel(ui, &self.status, &mut self.make) {
+            Some(finish::Press::Go) => {
+                self.stop_looking(now);
+                self.finish.start(&self.host, &ctx, &self.status, &self.make);
+            }
+            Some(finish::Press::Stop) => {
+                self.finish.stop();
+                if self.status.job().is_some() {
+                    self.send(now, "/cancel", "");
+                }
+            }
+            Some(finish::Press::Uncut) => self.send(now, "/uncut", ""),
+            Some(finish::Press::Again) => self.finish.again(&self.status),
+            Some(finish::Press::Leave) => self.finishing = false,
+            None => {}
+        }
+        if self.finish.told() {
+            ui.add_space(Tokens::get().space_6);
+            ui_kit::section_heading(ui, "How good it is");
+            self.judge(ui);
+        }
+    }
+
+    /// Opens the tab one was on the way to, and hears how the steps go.
+    fn arrive(&mut self, ctx: &egui::Context) {
+        if self.finish.follow(&self.status) && !self.finishing {
+            self.notice = Some(("The scan is finished as far as was ticked. Press Finish to see what came out".into(), ctx.input(|i| i.time) + 10.0, false));
+        }
+        if let Some((_, tab)) = self.bound.take_if(|(place, _)| *place == self.status.workspace) {
+            self.open_tab(ctx, tab);
+        }
     }
 
     /// What measures.
@@ -2597,6 +2723,8 @@ impl Window {
             ui.painter().galley(pos2(room.left() + 18.0, room.center().y - line.size().y / 2.0), line, color);
         });
         if cancel {
+            // No other step is to begin after the one that is stopped here.
+            self.finish.stop();
             self.send(now, "/cancel", "");
         }
     }
@@ -3599,6 +3727,8 @@ enum Task {
     Open,
     Markers,
     Bring,
+    Finish,
+    Report,
     Edit,
 }
 
@@ -3611,6 +3741,8 @@ impl Task {
             Task::Open => ["Open a saved scan", "folder"],
             Task::Markers => ["Stickers and tags", "scan"],
             Task::Bring => ["Bring a scan in", "add"],
+            Task::Finish => ["Finish", "finish"],
+            Task::Report => ["Report card", "report"],
             Task::Edit => ["Edit mesh", "edit"],
         }
     }
@@ -3760,12 +3892,18 @@ fn group<'a>(key: &'static str, icon: &'static str, buttons: Vec<ribbon::Button<
         name: key,
         label: key,
         tip: key,
-        more: buttons.iter().map(|b| Item::action(b.id, b.label, b.icon).on_if(b.enabled)).collect(),
+        more: buttons
+            .iter()
+            .map(|b| {
+                let item = Item::action(b.id, b.label, b.icon).on_if(b.enabled);
+                if b.pressed { item.checked(true) } else { item }
+            })
+            .collect(),
         commands: buttons.iter().map(|b| b.id).collect(),
         buttons,
         cells: Vec::new(),
         icon: Some(icon),
-        enabled: false,
+        enabled: true,
         open: false,
         running: None,
     }
@@ -3852,6 +3990,7 @@ impl Window {
         }
         self.take_files(&ctx, now);
         self.preferences(&ctx, now);
+        self.arrive(&ctx);
         self.portrait();
         // The scanner's own button, a page or an agent may have begun something.
         if self.first.open && !self.status.phase.is_empty() {
@@ -4051,6 +4190,7 @@ mod tests {
         fn shared(&self) -> bool { false }
         fn away(&self, _: bool) {}
         fn again(&self) {}
+        fn ask(&self, id: &str, _: &Value) -> Result<Value, String> { if id == "model.report" { Ok(report::tests::told()) } else { Err(String::new()) } }
     }
 
     /// Brings the window its state before every frame. The thread that does it in the program can be
@@ -4158,6 +4298,17 @@ mod tests {
         assert!(window.calibrating && !window.ticking);
         press(&mut window, "Scan");
         assert!(!window.calibrating && !window.ticking);
+        // The report card leads to what helps.
+        for (line, place, tab) in [("Closed", Workspace::Processing, "mesh"), ("Covered", Workspace::Scanning, "scan")] {
+            let before = PLACES[window.status.workspace as usize].name;
+            press(&mut window, before);
+            press(&mut window, "Inspection");
+            press(&mut window, "Measure");
+            press(&mut window, "Report Card");
+            assert!(window.reporting);
+            press(&mut window, line);
+            assert_eq!((window.status.workspace, window.tabs.now(place), window.reporting), (place, tab, false), "{line}");
+        }
     }
 
     /// Folded or closed, the panel that says what to press would leave the tool without a word.
@@ -4222,6 +4373,38 @@ mod tests {
         assert!(!window.packs.asks());
         assert_eq!(serde_json::from_str::<Value>(&host.0.lock().unwrap().1).unwrap(), json!({ "path": file, "again": true }));
         assert!(window.notice.as_ref().is_some_and(|n| n.0.starts_with("Opened") && !n.2), "{:?}", window.notice);
+    }
+
+    /// In a narrow window not all buttons of a group have room: its menu has them all.
+    #[test]
+    fn the_name_of_a_group_opens_its_menu() {
+        look::install();
+        let ctx = egui::Context::default();
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)))), ctx.clone(), None);
+        window.first.open = false;
+        window.tabs.open(Workspace::Scanning, "view");
+        let mut time = 0.0;
+        let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
+            time += 0.1;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))), time: Some(time), events, ..Default::default() };
+            let mut seen = Vec::new();
+            ctx.run_ui(raw, |ui| window.whole(ui)).shapes.iter().for_each(|s| words(&s.shape, &mut seen));
+            seen
+        };
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut press = |window: &mut Window, text: &str| {
+            let at = (0..8).map(|_| frame(window, Vec::new())).last().unwrap().iter().rev().find(|w| w.0 == text).unwrap_or_else(|| panic!("no {text}")).1;
+            for events in [vec![egui::Event::PointerMoved(at)], vec![button(at, true)], vec![button(at, false)]] {
+                frame(window, events);
+            }
+            (0..8).map(|_| frame(window, Vec::new())).last().unwrap()
+        };
+        window.panels.as_mut().unwrap().set_open(Which::Project, false);
+        let listed = |seen: &[(String, Pos2)]| seen.iter().any(|w| w.0 == "Reset Layout");
+        assert!(!listed(&press(&mut window, "View")), "it has no room as a button, or this shows nothing");
+        assert!(listed(&press(&mut window, "Panels")));
+        press(&mut window, "Reset Layout");
+        assert!(window.panels.as_ref().unwrap().is_open(Which::Project));
     }
 
     #[test]

@@ -37,6 +37,8 @@ mod files;
 pub use editing::Editing;
 
 mod inspecting;
+mod packing;
+mod reporting;
 mod reworking;
 pub use reworking::id as reworked;
 
@@ -289,7 +291,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scanner.start",
         label: "Start",
-        doc: "Switches the scanner's lights and cameras on to look, without scanning. They go off by themselves when nobody watches.",
+        doc: "Turns the scanner's lights and cameras on to look, without scanning. They go off by themselves when nobody watches.",
         mark: Mark::Lights,
         takes: nothing,
         gives: lights,
@@ -796,7 +798,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "scan.advice",
         label: "What to scan again",
-        doc: "Gaps in the object's surface that the scanner hardly ever looked into, so that another pass can close them, the largest first. Not told: openings that were looked into often, which the object has itself or where it is too dark or shiny, edges of cuts, and gaps under 40 mm around. Looked for only when asked, while the scan is paused or the scanner lies still; may take some seconds. The person does not see it; scan.check shows it to them.",
+        doc: "Which places need more scanning: gaps in the object's surface that the scanner hardly ever looked into, so that another pass can close them, the largest first. Not told: openings that were looked into often, which the object has itself or where it is too dark or shiny, edges of cuts, and gaps under 40 mm around. Looked for only when asked, while the scan is paused or the scanner lies still; may take some seconds. The person does not see it; scan.check shows it to them.",
         mark: Mark::Reads,
         takes: nothing,
         gives: || {
@@ -908,7 +910,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "model.mesh",
         label: "Make mesh",
-        doc: "Makes the finished mesh of the scan as it is now, without what is cut away or hidden, and shows it. Takes the place of the mesh made before; the scan stays as it is. Switches the lights off. Then state.wait for ready; mesh under scan in the state tells what came out. Scanning on, refining or cutting leaves it out of date: then make it again.",
+        doc: "Makes the finished mesh of the scan as it is now, without what is cut away or hidden, and shows it: open or watertight, with all triangles or fewer. Takes the place of the mesh made before; the scan stays as it is. Switches the lights off. Then state.wait for ready; mesh under scan in the state tells what came out. Scanning on, refining or cutting leaves it out of date: then make it again.",
         mark: Mark::Changes,
         takes: || {
             object(
@@ -1264,6 +1266,15 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(check_model),
     },
     Command {
+        id: "model.report",
+        label: "Report card",
+        doc: "How good the scan is, in a few lines for the person, each with a mark and the command that helps: what was covered, detail, frames without a place, colours, the mesh, size. Changes nothing. The numbers behind it: model.check and scan.advice. Can take seconds. Pause first.",
+        mark: Mark::Reads,
+        takes: nothing,
+        gives: reporting::gives,
+        run: Run::Slow(reporting::report),
+    },
+    Command {
         id: "model.measure",
         label: "Measure",
         doc: "Distance between two points of the model in mm. Give them as x, y, z, or as pixels of a picture from model.picture. Each is moved to the nearest scanned point.",
@@ -1332,7 +1343,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "shape.fit",
         label: "Fit a shape",
-        doc: "Lays a plane, cylinder, sphere or cone through the scanned points at a place on the model, as far as the surface follows it, and gives its size, place and direction and how well it fits. It is kept with the scan, which itself stays as it is. A hole is a cylinder seen from inside.",
+        doc: "Lays a plane, cylinder, sphere or cone through the scanned points at a place on the model, as far as the surface follows it, and gives its size, such as the diameter of a hole, its place and direction, and how well it fits. It is kept with the scan, which itself stays as it is. A hole is a cylinder seen from inside.",
         mark: Mark::Changes,
         takes: inspecting::fit_takes,
         gives: inspecting::fit_gives,
@@ -1540,9 +1551,18 @@ pub const COMMANDS: &[Command] = &[
         run: Run::Slow(|env, _| to_solidcraft(env, solidcraft::find(), &solidcraft::start)),
     },
     Command {
+        id: "model.pack",
+        label: "Pack for an Agent",
+        doc: "Makes a folder that another agent, without this program, understands by itself, or a CAD agent for reverse engineering: README, mesh (3MF), measured shapes and sections as numbers, DXF, views, a few colour photos with the place of the camera, and what not to trust. With for: cad the README also says how to rebuild the part as a CAD model. It goes into exports beside the scans, under a new name, with the same as one zip file; the scan stays as it is. Tell the person that the photos can show what stood behind the object; photos: none leaves them out. Make a mesh first, and fit shapes to the main faces and bores: that makes it much better. Up to a minute; scan.cancel stops it.",
+        mark: Mark::Files,
+        takes: packing::takes,
+        gives: packing::gives,
+        run: Run::Slow(packing::pack),
+    },
+    Command {
         id: "compare.open",
         label: "Compare with a model",
-        doc: "Lays a model of how the thing should be, from a file, on the scan by its shape, and measures how far the scanned points are from it. Clean up first: cut away what is not the thing. Nothing of the scan is changed. Switches the lights off. Then state.wait for ready; compare under scan in the state says whether it is sure how the reference lies. Takes some seconds.",
+        doc: "Lays a model of how the thing should be, from a file, on the scan by its shape, and measures how far the scanned part is from that design. Clean up first: cut away what is not the thing. Nothing of the scan is changed. Switches the lights off. Then state.wait for ready; compare under scan in the state says whether it is sure how the reference lies. Takes some seconds.",
         mark: Mark::Changes,
         takes: || {
             object(
@@ -2736,6 +2756,10 @@ fn copy(env: &Env, p: &Value) -> Answer {
     resting(env, name)?;
     called_off(env)?;
     let _one = project::alone();
+    let need = project::weight(&from);
+    if let Some(free) = project::room(env.scans).filter(|free| *free < need + projects::SPARE) {
+        return no(Kind::Conflict, format!("There is not enough room on the disk. The copy takes {}, and {} are free", projects::size(need), projects::size(free)), "");
+    }
     // Beside it, in the same project.
     let target = from.parent().unwrap_or(env.scans).join(to);
     let failed = |e: std::io::Error| match e.kind() {
@@ -3064,6 +3088,7 @@ mod tests {
             ("scan.list", json!({}), vec![json!([])]),
             ("scan.copy", json!({ "name": "one", "to": "two" }), vec![json!({ "name": "one" }), json!({ "name": 1, "to": "x" })]),
             ("model.check", json!({}), vec![json!({ "x": 1 })]),
+            ("model.report", json!({}), vec![json!({ "x": 1 })]),
             ("model.measure", json!({ "points": [[100, 100, 10], [130, 140, 10]] }), vec![json!({ "points": [[0, 0, 0]] }), json!({ "points": [[0, 0], [1, 1]] })]),
             ("model.section", json!({ "axis": "z", "at_mm": 10, "outline": true }), vec![json!({ "axis": "z" }), json!({ "axis": "up", "at_mm": 1 }), json!({ "axis": "x", "at_mm": "1" })]),
             ("model.save_section", json!({ "axis": "x", "at_mm": 110 }), vec![json!({ "axis": "x" }), json!({ "axis": "x", "at_mm": 110, "path": "a.dxf" })]),
@@ -3082,6 +3107,7 @@ mod tests {
             ("camera.picture", json!({ "camera": "depth" }), vec![json!({}), json!({ "camera": "front" })]),
             ("model.export", json!({ "format": "stl" }), vec![json!({}), json!({ "format": "exe" }), json!({ "format": "ply", "photos": true })]),
             ("model.to_solidcraft", json!({}), vec![json!({ "x": 1 })]),
+            ("model.pack", json!({}), vec![json!({ "within_mm": 0 }), json!({ "for": "me" }), json!({ "photos": true })]),
             ("markers.list", json!({}), vec![json!({ "x": 1 })]),
             ("markers.tick", json!({ "kind": "tags-30", "on": true }), vec![json!({}), json!({ "kind": "tags-30" }), json!({ "kind": "tags-31", "on": true })]),
             ("model.stickers", json!({}), vec![json!({ "x": 1 })]),
@@ -3632,7 +3658,7 @@ mod tests {
         let of = |mark: Mark| COMMANDS.iter().filter(|c| c.mark == mark).map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(of(Mark::Lights), ["scanner.start", "scanner.color_light", "scan.start", "calibration.check", "calibration.guide"]);
         assert_eq!(of(Mark::Overwrites), ["scan.delete", "project.delete", "scan.back", "scan.refine"]);
-        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "project.save_file", "project.open_file", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "dimension.export", "model.export", "model.to_solidcraft", "compare.report", "calibration.sheet", "tags.sheet"]);
+        assert_eq!(of(Mark::Files), ["scan.import", "project.new", "project.save_file", "project.open_file", "scan.copy", "scan.join", "exstar.open", "exstar.save", "model.save_section", "dimension.export", "model.export", "model.to_solidcraft", "model.pack", "compare.report", "calibration.sheet", "tags.sheet"]);
         let rig = Rig::new("marks");
         rig.shared.lock().joining.frames = 50;
         let file = rig.folder.join("a.ply");

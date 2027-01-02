@@ -13,7 +13,7 @@ use solidcraft_theme::{composite, contrast_ratio, ColorVision, Custom, Tokens};
 use solidcraft_ui_kit::theme_accent::{AccentSwatch, ACCENT};
 use solidcraft_ui_kit::theme_files::{self, OptionDef, OptionKind, OptionValue, ThemeFile};
 use solidcraft_ui_kit::theme_options::{self, Provider};
-use solidcraft_ui_kit::{self as ui_kit, icons, AccentCustomView, AccentView, ThemeOptionRow, ThemeOptionsText};
+use solidcraft_ui_kit::{self as ui_kit, icons, AccentCustomView, AccentView, StatusTone, ThemeOptionRow, ThemeOptionsText};
 use solidcraft_ui_text::tr_by_id;
 
 /// What was chosen of a theme's own options, such as its accent.
@@ -190,6 +190,17 @@ pub fn wear(id: &str, own: &[ThemeFile], chosen: Option<&Chosen>) -> bool {
     solidcraft_theme::set_dark(dark);
     icons::set_theme_palette(file.and_then(|f| theme_files::resolve_icon_palette(f, chosen)).map(|p| (dark, seen_icons(p))));
     dark
+}
+
+/// The kit's line of news in a card, but its yellow and red can be read in every theme.
+pub fn status_line(ui: &mut Ui, text: &str, tone: StatusTone) {
+    let t = Tokens::get();
+    let ink = match tone {
+        StatusTone::Dim => t.text_dim,
+        StatusTone::Warning => readable(t.warning, t.panel, 4.5),
+        StatusTone::Error => readable(t.error, t.panel, 4.5),
+    };
+    ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_label).color(ink)).wrap());
 }
 
 /// The colour itself where it shows on this ground, otherwise as much lighter or darker as it
@@ -439,6 +450,11 @@ pub mod tests {
                             ui.set_width(300.0);
                             let mut kind = json!({ "holes": "small", "closed": false }).as_object().cloned().unwrap();
                             crate::make::panel(ui, &mut kind, None, 1.0, true, None);
+                            crate::report::tests::example().panel(ui, &crate::status::Status::read(&json!({ "scan": { "frames": 9, "saved": { "name": "one", "bytes": 9 } } })));
+                            let scan = crate::status::Status::read(&crate::finish::tests::state("one", false));
+                            let mut finish = crate::finish::Finish::default();
+                            finish.follow(&scan);
+                            finish.panel(ui, &scan, &mut kind);
                             crate::stickers::chosen(ui, &kinds, &[]);
                             crate::stickers::tiles(ui, &kinds, &["dot-3".into()]);
                         });

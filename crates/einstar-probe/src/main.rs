@@ -167,6 +167,7 @@ mod mesh;
 mod net;
 mod packed;
 mod parts;
+mod photos;
 mod others;
 mod picture;
 mod planes;

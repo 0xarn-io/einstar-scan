@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 
 use crate::bake::{self, Baked, Shape};
-use crate::calibration::mul;
+use crate::calibration::{mul, Vec3};
 use crate::finish::Finish;
 use crate::commands::{FORMATS, KINDS};
 use crate::frames::{self, Notes, Recording};
@@ -336,14 +336,24 @@ pub fn apart(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> Sound {
 
 /// 3MF for slicers: only the shape, in mm.
 pub fn threemf(plain: &Plain, level: &Pose) -> Result<(Vec<u8>, usize), String> {
-    let sound = apart(&plain.points, &plain.triangles);
+    written(&plain.points, &plain.triangles, level, true)
+}
+
+/// 3MF for CAD programs: not moved onto a printer's plate, so that it lies where the model does.
+pub fn threemf_as_it_lies(points: &[Vec3], triangles: &[[u32; 3]], level: &Pose) -> Result<Vec<u8>, String> {
+    let points: Vec<[f32; 3]> = points.iter().map(|p| p.map(|v| v as f32)).collect();
+    written(&points, triangles, level, false).map(|f| f.0)
+}
+
+fn written(points: &[[f32; 3]], triangles: &[[u32; 3]], level: &Pose, plate: bool) -> Result<(Vec<u8>, usize), String> {
+    let sound = apart(points, triangles);
     if sound.triangles.is_empty() {
         return Err("This mesh encloses nothing that could be printed".into());
     }
     let points: Vec<[f64; 3]> = sound.points.iter().map(|p| level.apply(p.map(f64::from))).collect();
     let low = points.iter().fold([f64::MAX; 3], |l, p| std::array::from_fn(|k| l[k].min(p[k])));
     // On the plate, and not beside it.
-    let [x, y, z] = low.map(|v| if v.is_finite() && v < f64::MAX { -v } else { 0.0 });
+    let [x, y, z] = low.map(|v| if plate && v.is_finite() && v < f64::MAX { -v } else { 0.0 });
     let mut model = Vec::with_capacity(points.len() * 50 + sound.triangles.len() * 45);
     let line = "writing to memory";
     write!(
@@ -520,7 +530,17 @@ fn pictured<'a>(shared: &'a Shared, scans: &Path, m: &Model, plain: &Plain, off:
         return Err("Pause the scan first: photos are put on when it rests".into());
     }
     let baking = Baking::start(shared, off)?;
-    let (recording, notes) = (Recording::open(&dir)?, Notes::load(&dir)?);
+    let (recording, poses) = taken(shared, &dir, m)?;
+    match parts::far_aside(|| bake::bake(&plain.shape(), &recording, &poses, &mut |what, share| baking.goes_on(what, share))) {
+        Err(e) if e == STOPPED => Err(NOT_SAVED.into()),
+        done => Ok(done.map(|b| (b, baking))),
+    }
+}
+
+/// The frames of the scan in `dir`, and where each was taken in the space of `m`, which has to
+/// be the model of it that is open. Fails for what may go well at another time.
+pub fn taken(shared: &Shared, dir: &Path, m: &Model) -> Result<(Recording, Vec<Option<Pose>>), String> {
+    let (recording, notes) = (Recording::open(dir)?, Notes::load(dir)?);
     // What was read has to belong to this model and not to what came after it: after Refine
     // the old one stays for a moment.
     let (same, made) = {
@@ -536,10 +556,7 @@ fn pictured<'a>(shared: &'a Shared, scans: &Path, m: &Model, plain: &Plain, off:
     if let Some(made) = made {
         poses = places(&made, poses.len());
     }
-    match parts::far_aside(|| bake::bake(&plain.shape(), &recording, &poses, &mut |what, share| baking.goes_on(what, share))) {
-        Err(e) if e == STOPPED => Err(NOT_SAVED.into()),
-        done => Ok(done.map(|b| (b, baking))),
-    }
+    Ok((recording, poses))
 }
 
 /// Writes files that belong together, the one to open first. What was there stays whole until

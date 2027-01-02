@@ -417,7 +417,7 @@ fn shaped(mut mesh: Mesh, spacing: f64, how: &Make, go: &mut (dyn FnMut(f64) -> 
     Ok((mesh_of(shape, spacing), told))
 }
 
-fn shape_of(mesh: Mesh, spacing: f64) -> Shape {
+pub fn shape_of(mesh: Mesh, spacing: f64) -> Shape {
     let look = |c: &Corner| [c[2] & 0xff, c[2] >> 8 & 0xff, c[2] >> 16 & 0xff, c[3] & 0xff].map(|v| v as f32);
     Shape { points: mesh.corners.par_iter().map(|c| position(c, spacing)).collect(), looks: mesh.corners.par_iter().map(look).collect(), triangles: mesh.triangles }
 }

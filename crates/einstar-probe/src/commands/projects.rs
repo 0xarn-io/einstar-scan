@@ -290,10 +290,11 @@ pub fn undo(env: &Env, _: &Value) -> Answer {
     Ok(json!({ "undone": step }))
 }
 
+/// Has to stay free, so that scanning can go on.
+pub const SPARE: u64 = 1 << 30;
+
 /// Copies another scan into a project. That one stays as it is.
 pub fn import(env: &Env, p: &Value) -> Answer {
-    /// Has to stay free, so that scanning can go on.
-    const SPARE: u64 = 1 << 30;
     let from = scan(env, p)?;
     let open_project = env.shared.lock().joining.project.clone();
     let Some(name) = p["project"].as_str().map(String::from).or(open_project) else {

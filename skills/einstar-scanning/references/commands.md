@@ -84,6 +84,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `mesh.scale` *b* | changes | The whole mesh larger or smaller: `percent`, `xyz_percent`, or `to_mm` for its length `along` x, y, z or the longest. The points keep their size |
 | `mesh.undo` *b*, `mesh.redo` *b* | changes | Takes back or does again one edit of the mesh, `steps` of them or `all`; kept with the scan |
 | `model.check` | reads | Size, surface, volume if closed, how well seen, open edges |
+| `model.report` | reads | The report card the person sees: a few `lines`, each with a `mark` (good, look, bad, unknown), what to `say`, the command that can `mend` it (null when only the person can, by scanning more), and `at` when it is about one place |
 | `model.measure` | reads | Distance between two points |
 | `model.section` | reads | Size, length and area of the outline where a flat plane cuts the model |
 | `model.save_section` | files | Saves that outline as a DXF drawing for CAD. Needs a confirmation only to replace a file |
@@ -102,6 +103,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.picture` | reads | The model from any side (tool `screenshot`) |
 | `model.export` | files | Saves PLY, STL, OBJ, ASC, GLB or 3MF; the mesh if there is a current one. STL and 3MF need one, or the model shown as a surface. `photos` puts the colour photos on GLB and OBJ. Needs a confirmation only to replace a file |
 | `model.to_solidcraft` | files | Saves the mesh (STL) or else the points (PLY) into `exports` and opens it in SolidCraft, the CAD program, as a new design on the person's screen; refused if it is not installed |
+| `model.pack` | files | Makes a folder in `exports` that an agent without these tools understands by itself, `for` any agent or `cad` to rebuild the part: README, mesh, shapes and sections as numbers, DXF, views, `photos` (cropped, whole or none). The scan stays as it is; `scan.cancel` stops it |
 | `compare.open` *b* | changes | Lays a model of how the thing should be (STL, OBJ, PLY, 3MF; STEP and SolidCraft designs if SolidCraft is installed) on the scan and measures how far off the scan is; then wait for ready |
 | `compare.place` *b* | changes | Says how it lies when that is not sure: a `way`, or three `points` or more that are on both; then wait for ready |
 | `compare.look` *b* | changes | What the window shows of it: distances, a way, the scan or the reference alone, or nothing |

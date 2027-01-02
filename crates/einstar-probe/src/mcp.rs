@@ -321,10 +321,39 @@ mod tests {
 
     #[test]
     fn finds_commands_by_words() {
-        for (words, id) in [("fill holes", "model.holes"), ("save as stl file", "model.export"), ("distance between points", "model.measure"), ("undo cut", "model.uncut"), ("turn off lights", "scanner.stop"), ("hide the table", "model.table"), ("smooth", "model.mesh"), ("fewer triangles", "model.mesh"), ("watertight for printing", "model.mesh")] {
+        let mut wrong: Vec<String> = Vec::new();
+        for (words, id) in [("fill holes", "model.holes"), ("save as stl file", "model.export"), ("distance between points", "model.measure"), ("undo cut", "model.uncut"), ("turn off lights", "scanner.stop"), ("turn the lights on", "scanner.start"), ("hide the table", "model.table"), ("smooth", "model.mesh"), ("fewer triangles", "model.mesh"), ("watertight for printing", "model.mesh")] {
             let (_, v) = told("find_commands", json!({ "query": words }));
             assert!(v["matches"].as_array().unwrap().iter().any(|m| m["id"] == id), "{words}: {v}");
         }
+        // As people ask, with words that many commands have. One of the first three has to be right.
+        for (words, id) in [
+            ("make a CAD model from the scan", "model.pack"),
+            ("reverse engineering", "model.pack"),
+            ("give the scan to another agent with photos", "model.pack"),
+            ("open in solidcraft", "model.to_solidcraft"),
+            ("diameter of a hole", "shape.fit"),
+            ("how far is the part from its design", "compare.open"),
+            ("remove the table from the scan", "model.table"),
+            ("save as 3mf for printing", "model.export"),
+            ("join two scans of the same object", "scan.join"),
+            ("delete small floating pieces", "model.delete_stray"),
+            ("make the walls thicker", "mesh.thicken"),
+            ("print tags to put around the object", "tags.sheet"),
+            ("what did I miss, which places need more scanning", "scan.advice"),
+            ("close a hole in the mesh", "mesh.fill"),
+            ("cross-section as dxf", "model.save_section"),
+            ("go back to the factory calibration", "calibration.use"),
+            ("rename a scan", "scan.rename"),
+            ("undo the last edit of the mesh", "mesh.undo"),
+        ] {
+            let (_, v) = told("find_commands", json!({ "query": words }));
+            let first: Vec<_> = v["matches"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+            if !first.iter().take(3).any(|m| m == id) {
+                wrong.push(format!("{words}: {id} is not in {first:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         assert_eq!(told("find_commands", json!({})).1["commands"].as_array().unwrap().len(), commands::COMMANDS.len());
     }
 

@@ -89,7 +89,7 @@ fn sharpness(rgb: &[u8], (w, h): (usize, usize)) -> f32 {
 }
 
 /// Where a point of the camera's view shows; none close to the edge or behind.
-fn pixel(lens: &Camera, q: Vec3) -> Option<(f32, f32)> {
+pub fn pixel(lens: &Camera, q: Vec3) -> Option<(f32, f32)> {
     if q[2] < 50.0 {
         return None;
     }
@@ -147,8 +147,9 @@ fn least((w, h): (usize, usize), data: &[u16]) -> Vec<u16> {
     (0..w * h).map(|i| rows[i].min(if i >= w { rows[i - w] } else { u16::MAX }).min(if i + w < w * h { rows[i + w] } else { u16::MAX })).collect()
 }
 
-/// Reads the photos that show the most. `poses` are the places of the frames.
-fn photos(recording: &Recording, poses: &[Option<Pose>], shape: &Shape, progress: Progress) -> Result<Vec<Photo>, String> {
+/// Photos from places that are apart, the sharpest from each: where the scanner was, the number
+/// of the frame, and how sharp it is. `poses` are the places of the frames.
+pub fn apart(recording: &Recording, poses: &[Option<Pose>], progress: Progress) -> Result<Vec<(Pose, usize, f32)>, String> {
     const READING: &str = "Choosing photos";
     let all: Vec<usize> = (0..recording.len().min(poses.len())).filter(|&i| poses[i].is_some() && recording.has_color(i)).collect();
     // One group for each place, and the sharpest photo in it.
@@ -176,7 +177,12 @@ fn photos(recording: &Recording, poses: &[Option<Pose>], shape: &Shape, progress
     }
     // So many places: evenly over the scan, as the way there tells.
     let every = groups.len().div_ceil(MOST);
-    let chosen: Vec<(Pose, usize, f32)> = groups.chunks(every).map(|g| *g.iter().max_by(|a, b| a.2.total_cmp(&b.2)).unwrap()).collect();
+    Ok(groups.chunks(every).map(|g| *g.iter().max_by(|a, b| a.2.total_cmp(&b.2)).unwrap()).collect())
+}
+
+/// Reads the photos that show the most. `poses` are the places of the frames.
+fn photos(recording: &Recording, poses: &[Option<Pose>], shape: &Shape, progress: Progress) -> Result<Vec<Photo>, String> {
+    let chosen = apart(recording, poses, &mut *progress)?;
     let mut sorted: Vec<f32> = chosen.iter().map(|g| g.2).collect();
     sorted.sort_by(f32::total_cmp);
     let best = sorted[sorted.len() * 9 / 10].max(1e-6);

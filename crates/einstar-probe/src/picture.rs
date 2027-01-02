@@ -50,7 +50,7 @@ impl Camera {
         Camera { right, up: cross(right, forward), forward, centre: [0.0; 3], width_mm: 100.0, size }
     }
 
-    fn mm_per_pixel(&self) -> f64 {
+    pub fn mm_per_pixel(&self) -> f64 {
         self.width_mm / self.size[0] as f64
     }
 
@@ -147,7 +147,22 @@ fn rating(seen: f64) -> Vec3 {
 }
 
 /// Draws the model. Without a centre or width, all of it fits in.
-pub fn model(m: &Model, mut camera: Camera, centre: Option<Vec3>, width_mm: Option<f64>, show: Show) -> Result<Drawn, String> {
+pub fn model(m: &Model, camera: Camera, centre: Option<Vec3>, width_mm: Option<f64>, show: Show) -> Result<Drawn, String> {
+    let (rgb, depth, camera) = draw(m, camera, centre, width_mm, show)?;
+    let png = png(camera.size, png::ColorType::Rgb, &rgb)?;
+    let mut pictures = PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    pictures.0 += 1;
+    let number = pictures.0;
+    pictures.1.push_back(Known { number, version: m.version, camera, depth });
+    if pictures.1.len() > KNOWN {
+        pictures.1.pop_front();
+    }
+    Ok(Drawn { png, rgb, number, camera, mm_per_pixel: camera.mm_per_pixel() })
+}
+
+/// The pixels of such a picture, how far the model is in each, and the camera with all of the
+/// model in view. Nobody can cut or measure in it, as it is not remembered.
+pub fn draw(m: &Model, mut camera: Camera, centre: Option<Vec3>, width_mm: Option<f64>, show: Show) -> Result<(Vec<u8>, Vec<f32>, Camera), String> {
     if m.mesh().corners.is_empty() {
         return Err("the model is empty".into());
     }
@@ -257,15 +272,7 @@ pub fn model(m: &Model, mut camera: Camera, centre: Option<Vec3>, width_mm: Opti
             }
         }
     });
-    let png = png(camera.size, png::ColorType::Rgb, &rgb)?;
-    let mut pictures = PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
-    pictures.0 += 1;
-    let number = pictures.0;
-    pictures.1.push_back(Known { number, version: m.version, camera, depth });
-    if pictures.1.len() > KNOWN {
-        pictures.1.pop_front();
-    }
-    Ok(Drawn { png, rgb, number, camera, mm_per_pixel: camera.mm_per_pixel() })
+    Ok((rgb, depth, camera))
 }
 
 pub fn png([w, h]: [usize; 2], color: png::ColorType, data: &[u8]) -> Result<Vec<u8>, String> {

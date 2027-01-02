@@ -569,7 +569,7 @@ struct Part {
     parts: Vec<((String, String), Placed)>,
 }
 
-fn threemf(data: &[u8]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, f64), String> {
+pub fn threemf(data: &[u8]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>, f64), String> {
     let files = unzip(data, ".model")?;
     let mut parts: HashMap<(String, String), Part> = HashMap::new();
     let (mut items, mut unit) = (Vec::new(), 1.0);
