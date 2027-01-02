@@ -1,5 +1,14 @@
 # Changes
 
+## 0.6.3 (2 January 2027)
+
+- Every card is a panel now: drag it by its header, dock it left or right, let it float, join several as tabs, fold
+  or close it. View > Panels brings a closed one back, and Reset Layout puts all of them where they were. The
+  arrangement is kept.
+- The card Mesh begins with the type of mesh, in three large choices: Open, where holes stay as they were scanned; Open,
+  cleaned, where small holes are filled; and Watertight, one closed surface. They take the place of "Holes" and of
+  "Closed, for 3D printing". The web page has the same three.
+
 ## 0.6.2 (2 January 2027)
 
 - Small pieces of the points that lie apart, lone points among them, can be found and deleted before a mesh is made:

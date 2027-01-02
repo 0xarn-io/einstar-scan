@@ -13,7 +13,7 @@ use solidcraft_ui_kit::app_bar::{self, Control, Switcher};
 use solidcraft_ui_kit::frame::Side;
 use solidcraft_ui_kit::ribbon::{self, ButtonSize};
 use solidcraft_ui_kit::window_chrome::{self, TitleBar};
-use solidcraft_ui_kit::{self as ui_kit, toast, BackingTooltipExt as _, Container, Item, ItemDetail, Menu, Panel, Segments, Slider, StatusTone, Surface, WorkspaceOptions, SHELL_GAP};
+use solidcraft_ui_kit::{self as ui_kit, toast, BackingTooltipExt as _, Container, Item, ItemDetail, Menu, Panel, Segments, Slider, StatusTone, Surface, SHELL_GAP};
 use solidcraft_window_gpu::runner::{self, App, Frame, RunOptions};
 
 use crate::calibrate::{self, Desk, Press, Room, Step};
@@ -30,6 +30,7 @@ use crate::status::{scan_title, size, Adding, Comparing, Do, Look, Status, Works
 use crate::opened::Opened;
 use crate::tree::{Show, Tree};
 use crate::view::{Tool, View};
+use crate::panels::{Panels, Which};
 use crate::prefs::{self, Prefs};
 use crate::start::{self, StartPage};
 use crate::tabs::{Tabs, PLACES};
@@ -222,11 +223,10 @@ struct Window {
     chat: Chat,
     /// Something lay over its card.
     covered: bool,
-    settings_width: f32,
-    pictures_width: f32,
-    /// How high the two cards must be for what is in them.
-    settings_height: f32,
-    pictures_height: f32,
+    /// None only while they are drawn.
+    panels: Option<Panels>,
+    /// The panel of a calibration that runs was closed: whether to stop it is being asked.
+    stopping: bool,
     /// How long the last drawings took, while they are shown (F12).
     times: Option<VecDeque<f32>>,
 }
@@ -236,6 +236,7 @@ impl Window {
         look::fonts(&ctx);
         let mut prefs = Prefs::default();
         prefs.read(host.kept());
+        let panels = Panels::new(prefs.panels.as_ref());
         let mut opened = Opened::default();
         opened.read(&prefs.tabs);
         prefs.facts.markers = host.markers();
@@ -332,10 +333,8 @@ impl Window {
             about: false,
             chat: Chat::default(),
             covered: false,
-            settings_width: 250.0,
-            pictures_width: 270.0,
-            settings_height: f32::MAX,
-            pictures_height: f32::MAX,
+            panels: Some(panels),
+            stopping: false,
             times: None,
         }
     }
@@ -801,6 +800,21 @@ impl Window {
             "across x" | "across y" | "across z" => self.measure.across(what),
             "save cut" => self.save_cut(ctx),
             "navigator" => self.prefs.open_page(&self.status, "prefs:page:Navigation"),
+            "reset panels" => {
+                if let Some(panels) = &mut self.panels {
+                    panels.reset();
+                }
+            }
+            "panel project" | "panel own" | "panel pictures" => {
+                let which = match what {
+                    "panel project" => Which::Project,
+                    "panel pictures" => Which::Pictures,
+                    _ => self.own(),
+                };
+                if let Some(panels) = &mut self.panels {
+                    panels.set_open(which, !panels.is_open(which));
+                }
+            }
             "view home" | "view fit" => {
                 self.big = None;
                 if what == "view fit" { self.view.fit(now) } else { self.view.home(now) }
@@ -905,6 +919,9 @@ impl Window {
             "assistant" => {
                 let (host, notice) = (self.host.clone(), &mut self.notice);
                 self.chat.toggle(ctx, &mut |what, with| tell(&*host, notice, now, what, with));
+                if let Some(panels) = self.panels.as_mut().filter(|_| self.chat.open) {
+                    panels.unfold(Which::Assistant);
+                }
             }
             "ply" => self.save(ctx, "ply"),
             "points" => self.save(ctx, "points"),
@@ -986,6 +1003,9 @@ impl Window {
             "compare report" => when(!self.saving && s.job.is_none(), "Saves the numbers with two views as a page (PDF)"),
             "compare close" => (s.comparing.is_some(), "Forgets the model. The scan stays as it is"),
             "navigator" => (true, "What stands in the corner of the 3D view, and where"),
+            "panel own" if self.task().is_some() => (false, "Something else is in its place now"),
+            "panel project" | "panel own" | "panel pictures" => (true, "Shows this panel, or closes it"),
+            "reset panels" => (true, "Puts all panels back to where they were in the beginning"),
             "view home" => (true, "Back to the first view"),
             "view fit" => (true, "Everything there is, as large as it fits"),
             "view held" => (!self.matching(), "From where the scanner is"),
@@ -1242,6 +1262,8 @@ impl Window {
             button(id, label, icon, self.view.colours == COLOURS[k].0)
         };
         let with = |id, label, icon, tool| button(id, label, icon, self.view.tool == Some(tool));
+        let open_panel = |which| self.panels.as_ref().is_some_and(|p| p.is_open(which));
+        let (own, [title, icon]) = (self.own(), self.own_face());
         let across = |k: usize, label| button(["across x", "across y", "across z"][k], label, "section", self.measure.axis() == Some(k));
         let mut groups = match tab {
             "scan" => vec![
@@ -1299,6 +1321,15 @@ impl Window {
                 group("Look", "eye", vec![button("view home", "Home", "home", false), button("view fit", "Show All", "fit", false), button("view held", "From Scanner", "handheld", self.view.held)]),
                 group("Colours", "colours", vec![colour(0, "Plain", "box"), colour(1, "Camera", "camera"), colour(2, "Quality", "eye"), colour(3, "Distance", "measure")]),
                 group("Corner", "axes", vec![button("navigator", "Navigator", "axes", false)]),
+                group(
+                    "Panels",
+                    "sliders",
+                    [button("panel project", "Project", "folder", open_panel(Which::Project)), button("panel own", if own == Which::Settings { "Scan Settings" } else { title }, icon, open_panel(own))]
+                        .into_iter()
+                        .chain(s.scanning().then(|| button("panel pictures", "Live Pictures", "camera", open_panel(Which::Pictures))))
+                        .chain([button("reset panels", "Reset Layout", "back", false)])
+                        .collect(),
+                ),
             ],
         };
         // In a narrow window the kinds stand in the menu of the group themselves.
@@ -1379,13 +1410,10 @@ impl Window {
         }
     }
 
-    fn settings(&mut self, ui: &mut Ui, bounds: Rect) {
+    fn settings(&mut self, ui: &mut Ui) {
         let now = ui.input(|i| i.time);
-        let mut width = self.settings_width;
-        let mut height = self.settings_height;
-        let options = WorkspaceOptions { id: "settings", title: "Scan settings", icon: "sliders", bounds: snug(bounds, height), fill_height: false, compact: false, editor: false, enabled: true, header_actions: None, move_command: "" };
         let mut sent: Vec<(&str, String)> = Vec::new();
-        Panel::workspace(ui, options, &mut "left".to_string(), &mut width, |ui| fitted(ui, bounds, &mut height, |ui| {
+        ui.scope(|ui| {
             let s = self.status.clone();
             ui_kit::section_heading(ui, "Scan");
             if let Some(k) = segments(ui, "Detail, mm", DETAILS.iter().position(|d| *d == s.scan.next_spacing), &["0.5", "1", "2"], "Finer detail fills up sooner. Used by the next new scan, and by Refine") {
@@ -1439,19 +1467,174 @@ impl Window {
                     ui_kit::value_row(ui, label, &value).backing_on_hover_text(tip);
                 }
             }
-        }));
-        (self.settings_width, self.settings_height) = (width, height);
+        });
         for (path, query) in sent {
             self.send(now, path, &query);
         }
     }
 
-    /// The card for calibrations, where the settings are otherwise.
-    fn calibration(&mut self, ui: &mut Ui, bounds: Rect) {
+    /// The panel with what one sets in this workspace.
+    fn own(&self) -> Which {
+        match self.status.workspace {
+            Workspace::Scanning => Which::Settings,
+            Workspace::Processing => Which::Process,
+            Workspace::Inspection => Which::Measure,
+        }
+    }
+
+    /// Its title and icon: two of them show one thing or another.
+    fn own_face(&self) -> [&'static str; 2] {
+        match self.own() {
+            Which::Process if self.to_mesh() => ["Mesh", "mesh"],
+            Which::Measure if self.to_compare() => ["Compare", "colours"],
+            own => [own.title(), own.icon()],
+        }
+    }
+
+    fn to_compare(&self) -> bool {
+        self.tabs.now(Workspace::Inspection) == "compare"
+    }
+
+    /// What is being done in the panel that stands in for that one.
+    fn task(&self) -> Option<Task> {
+        match () {
+            () if self.desk.busy() => Some(Task::Calibrate),
+            () if self.adding.is_some() || self.status.scan.adding.is_some() => Some(Task::Add),
+            () if self.chooser.is_some() => Some(Task::Open),
+            () if self.ticking => Some(Task::Markers),
+            () if self.tree.bringing => Some(Task::Bring),
+            () if self.calibrating => Some(Task::Calibrate),
+            () if self.editing && self.status.workspace != Workspace::Inspection => Some(Task::Edit),
+            () => None,
+        }
+    }
+
+    /// Closing that panel leaves what was being done, as its way back does.
+    fn leave(&mut self, task: Task, now: f64) {
+        match task {
+            // One that runs is asked about first.
+            Task::Calibrate if self.desk.busy() => self.stopping = true,
+            Task::Calibrate => self.calibrating = false,
+            Task::Add => {
+                self.adding = None;
+                self.send(now, "/add/stop", "");
+            }
+            Task::Open => self.chooser = None,
+            Task::Markers => self.ticking = false,
+            Task::Bring => self.tree.bringing = false,
+            Task::Edit => self.leave_editing(),
+        }
+    }
+
+    /// Asks before a calibration that runs is stopped by closing its panel.
+    fn stop_calibration(&mut self, ctx: &egui::Context, now: f64) {
+        // It may have come to its end meanwhile.
+        self.stopping &= self.desk.busy();
+        if !self.stopping {
+            return;
+        }
+        let window = ui_kit::Confirm::new(Id::unique("stop calibration"), "target", "Stop this calibration?").actions("Stop", "Go on", None);
+        let (closed, action) = window.tone(ui_kit::Tone::Warning).selected(ui_kit::Action::Cancel).show(ctx, true, |ui| {
+            let t = Tokens::get();
+            ui.add(egui::Label::new(egui::RichText::new("What was measured so far is lost. The calibration in use stays as it is.").size(t.font_label).color(t.form_ink)).wrap());
+        });
+        match action {
+            ui_kit::Action::Ok => {
+                (self.stopping, self.calibrating) = (false, false);
+                self.send(now, "/calibrate/stop", "");
+            }
+            ui_kit::Action::Cancel => self.stopping = false,
+            _ if closed => self.stopping = false,
+            _ => {}
+        }
+    }
+
+    /// The panels that have something to show now, and where what. Returns what they leave free.
+    fn place_panels(&mut self, ctx: &egui::Context, view: Rect, room: Rect, taken: &[Rect]) -> Rect {
+        let (task, own) = (self.task(), self.own());
+        let mut offered = Vec::new();
+        if !self.first.open {
+            // Calibrating is about no scan.
+            if !self.desk.busy() {
+                offered.push(Which::Project);
+            }
+            offered.push(if task.is_some() { Which::Task } else { own });
+            if self.status.scanning() {
+                offered.push(Which::Pictures);
+            }
+        }
+        if self.chat.open {
+            offered.push(Which::Assistant);
+        }
+        let face = self.own_face();
+        let putting = self.status.scan.adding.as_ref().is_some_and(|a| a.putting);
+        let talk = self.chat.some();
+        let Some(panels) = &mut self.panels else { return room };
+        panels.set_task(task.map(|t| if t == Task::Add && putting { ["Put in place", "target"] } else { t.face() }));
+        panels.set_face(own, face);
+        panels.set_talk(talk);
+        panels.prepare(ctx, view, room, taken, &offered)
+    }
+
+    fn show_panels(&mut self, ui: &mut Ui) {
+        // As it was when this picture began: a press in it may have ended it.
+        let task = self.task();
+        let mut pointed = None;
+        let Some(mut panels) = self.panels.take() else { return };
+        panels.show(ui, &mut |which, ui| match which {
+            Which::Project => self.project(ui),
+            Which::Settings => self.settings(ui),
+            Which::Process => self.process(ui),
+            Which::Measure if self.to_compare() => self.comparison(ui),
+            Which::Measure => self.measures(ui),
+            Which::Pictures => pointed = self.pictures(ui),
+            Which::Assistant => self.assistant(ui),
+            Which::Task => match task {
+                Some(Task::Calibrate) => self.calibration(ui),
+                Some(Task::Add) => self.add(ui),
+                Some(Task::Open) => self.chooser(ui),
+                Some(Task::Markers) => self.ticks(ui),
+                Some(Task::Bring) => self.bring(ui),
+                Some(Task::Edit) => self.edit(ui),
+                None => {}
+            },
+        });
+        if let Some(at) = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }) {
+            self.chat.touched = panels.place(Which::Assistant).is_some_and(|r| r.contains(at));
+        }
+        if panels.new_talk() {
+            self.chat.clear();
+        }
+        (self.panels, self.pointed) = (Some(panels), pointed);
+    }
+
+    /// After everything else is drawn: what was asked of the panels.
+    fn finish_panels(&mut self, ui: &mut Ui, now: f64) {
+        let task = self.task();
+        let Some(panels) = &mut self.panels else { return };
+        panels.finish(ui);
+        // These two are there when they are needed. Closing them ends what they are for.
+        let [no_task, no_chat] = [Which::Task, Which::Assistant].map(|which| {
+            let closed = !panels.is_open(which);
+            panels.set_open(which, true);
+            closed
+        });
+        if let Some(arranged) = panels.changed() {
+            self.prefs.panels = Some(arranged);
+        }
+        if let Some(task) = task.filter(|_| no_task) {
+            self.leave(task, now);
+        }
+        if no_chat && self.chat.open {
+            self.act(&ui.ctx().clone(), "assistant");
+        }
+        self.stop_calibration(ui.ctx(), now);
+    }
+
+    /// What is in the panel for calibrations.
+    fn calibration(&mut self, ui: &mut Ui) {
         let now = ui.input(|i| i.time);
-        let mut press = None;
-        left_card(ui, bounds, ["calibration", "Calibration", "target"], (&mut self.settings_width, &mut self.settings_height), |ui| press = calibrate::panel(ui, &self.desk, self.saving));
-        match press {
+        match calibrate::panel(ui, &self.desk, self.saving) {
             Some(Press::Send(what, query)) => self.send(now, &format!("/calibrate/{what}"), query),
             Some(Press::Use(n)) => self.send(now, "/calibrate/use", &n.to_string()),
             Some(Press::Sheet) => {
@@ -1523,7 +1706,7 @@ impl Window {
     }
 
     /// The card that compares the scan with a model.
-    fn comparison(&mut self, ui: &mut Ui, bounds: Rect) {
+    fn comparison(&mut self, ui: &mut Ui) {
         let (placing, shown) = (self.placing().map(Comparing::side), self.up_to_date());
         // In hand only as long as it is asked for, whatever was done in between.
         if placing.is_some() != (self.view.tool == Some(Tool::Match)) {
@@ -1540,7 +1723,7 @@ impl Window {
         }
         let (now, ready, some) = (self.status.scan.comparing.clone(), self.compares(), self.status.some());
         let mut press = None;
-        left_card(ui, bounds, ["compare", "Compare", "colours"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+        ui.scope(|ui| {
             if !some {
                 ui_kit::status_line(ui, "Open a saved scan, or scan something first.", StatusTone::Dim);
                 return;
@@ -1570,8 +1753,8 @@ impl Window {
         }
     }
 
-    /// The card that adds another scan.
-    fn add(&mut self, ui: &mut Ui, bounds: Rect) {
+    /// Adds another scan.
+    fn add(&mut self, ui: &mut Ui) {
         let now = ui.input(|i| i.time);
         let (mut back, mut press) = (false, None);
         let (asked, job) = (self.status.scan.adding.clone(), self.status.scan.job.is_some());
@@ -1588,7 +1771,7 @@ impl Window {
         let shown = self.up_to_date();
         let ready = !job && (asked.is_some() || self.status.can(Do::Add));
         let this = self.status.scan.saved.as_ref().map(|s| s.0.as_str());
-        left_card(ui, bounds, ["add", if asked.as_ref().is_some_and(|a| a.putting) { "Put in place" } else { "Add another scan" }, "add"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+        ui.scope(|ui| {
             // Esc does not throw away what was pressed.
             back = if asked.is_some() { ui_kit::text_button(ui, "‹ Leave it", true).clicked() } else { back_button(ui) };
             press = ui.add_enabled_ui(ready, |ui| match (&asked, &self.adding) {
@@ -1620,8 +1803,14 @@ impl Window {
         }
     }
 
-    /// The card for the way from the points to a mesh.
-    fn process(&mut self, ui: &mut Ui, bounds: Rect) {
+    /// Whether the panel of Processing is about the mesh, and not about the points.
+    fn to_mesh(&self) -> bool {
+        let tab = self.tabs.now(Workspace::Processing);
+        self.losing || tab == "mesh" || tab == "edit" || tab == "view" && self.status.finished()
+    }
+
+    /// The way from the points to a mesh.
+    fn process(&mut self, ui: &mut Ui) {
         let now = ui.input(|i| i.time);
         let (mut pressed, mut sent, mut answer) = (false, Vec::new(), None);
         let edits = self.status.scan.edit.as_ref().map_or(0, |e| e.done);
@@ -1630,10 +1819,8 @@ impl Window {
         let s = &status.scan;
         let (some, theirs) = (status.some(), status.shown());
         let (ready, job) = (status.can(Do::Mesh) && !self.desk.busy(), s.job.as_ref().filter(|j| j.0.contains("mesh")).map(|j| j.1));
-        let tab = self.tabs.now(Workspace::Processing);
-        let mesh = self.losing || tab == "mesh" || tab == "edit" || tab == "view" && status.finished();
-        let title = if mesh { ["make", "Mesh", "mesh"] } else { ["points", "Points", "points"] };
-        left_card(ui, bounds, title, (&mut self.settings_width, &mut self.settings_height), |ui| {
+        let mesh = self.to_mesh();
+        ui.scope(|ui| {
             if theirs || !some {
                 let why = if theirs { "This is the finished model of an EXStar project. It stays as it is; you can measure and save it." } else { "Open a saved scan, or scan something first. Then make its mesh here." };
                 ui_kit::status_line(ui, why, StatusTone::Dim);
@@ -1677,14 +1864,14 @@ impl Window {
         }
     }
 
-    /// The card that measures.
-    fn measures(&mut self, ui: &mut Ui, bounds: Rect) {
+    /// What measures.
+    fn measures(&mut self, ui: &mut Ui) {
         if let Some(m) = self.status.scan.model.filter(|_| !self.status.scan.on) {
             self.measure.follow(&self.host, ui.ctx(), m.version);
         }
         let mut save = false;
         let (between, can_save) = (self.view.distance_between(), !self.saving);
-        left_card(ui, bounds, ["measure", "Measure", "measure"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+        ui.scope(|ui| {
             if !self.status.some() {
                 ui_kit::status_line(ui, "Open a saved scan, or scan something first.", StatusTone::Dim);
                 return;
@@ -1704,12 +1891,12 @@ impl Window {
         }
     }
 
-    /// The card that works on the mesh.
-    fn edit(&mut self, ui: &mut Ui, bounds: Rect) {
+    /// What works on the mesh.
+    fn edit(&mut self, ui: &mut Ui) {
         let (mut back, mut press, mut tool) = (false, None, self.view.tool);
         let e = self.status.scan.edit.clone().unwrap_or_default();
         let ready = self.status.can(Do::Edit);
-        left_card(ui, bounds, ["edit", "Edit mesh", "edit"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+        ui.scope(|ui| {
             back = back_button(ui);
             press = ui.add_enabled_ui(ready, |ui| edit::panel(ui, &mut self.tools, &e, &mut tool)).inner;
         });
@@ -1739,94 +1926,44 @@ impl Window {
         }
     }
 
-    fn pictures(&mut self, ui: &mut Ui, bounds: Rect) {
-        let mut width = self.pictures_width;
-        let mut height = self.pictures_height;
-        // Small while the assistant is under them.
-        let small = self.chat.open;
-        if small {
-            width = self.chat.width;
-        }
-        let options = WorkspaceOptions { id: "pictures", title: "Live pictures", icon: "camera", bounds: snug(bounds, height), fill_height: false, compact: false, editor: false, enabled: true, header_actions: None, move_command: "" };
+    /// The live pictures. Returns the place on the depth picture that the pointer is on.
+    fn pictures(&mut self, ui: &mut Ui) -> Option<[f64; 2]> {
         let mut pointed = None;
-        Panel::workspace(ui, options, &mut "right".to_string(), &mut width, |ui| {
-            fitted(ui, bounds, &mut height, |ui| {
-                if !self.status.running() {
-                    ui_kit::status_line(ui, "What the scanner sees shows here while its lights are on.", StatusTone::Dim);
-                    return;
-                }
-                let (whole, gap) = (ui.available_width(), Tokens::get().space_8);
-                let rows: &[&[(usize, &str)]] = if small { &[&PICTURES[..2], &PICTURES[2..]] } else { &[&PICTURES[..1], &PICTURES[1..2], &PICTURES[2..]] };
-                for &pair in rows {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        let wide = ((whole + gap) / pair.len() as f32 - gap).floor();
-                        for &(k, label) in pair {
-                            let response = self.picture(ui, k, label, wide);
-                            if k == DEPTH && self.status.shows(k) && let Some([near, far]) = self.view.depth().map(|d| d.colours) {
-                                self.scale(ui, response.rect, near, far);
-                            }
-                            if k == DEPTH && let Some(p) = response.hover_pos() {
-                                let at = (p - response.rect.min) / response.rect.size();
-                                pointed = Some([f64::from(at.x), f64::from(at.y)]);
-                            }
-                            if response.clicked() {
-                                self.big = if self.big == Some(k) { None } else { Some(k) };
-                            }
-                        }
-                    });
+        if !self.status.running() {
+            ui_kit::status_line(ui, "What the scanner sees shows here while its lights are on.", StatusTone::Dim);
+            return None;
+        }
+        // Small while the assistant needs the room under them.
+        let small = self.chat.open;
+        let (whole, gap) = (ui.available_width(), Tokens::get().space_8);
+        let rows: &[&[(usize, &str)]] = if small { &[&PICTURES[..2], &PICTURES[2..]] } else { &[&PICTURES[..1], &PICTURES[1..2], &PICTURES[2..]] };
+        for &pair in rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let wide = ((whole + gap) / pair.len() as f32 - gap).floor();
+                for &(k, label) in pair {
+                    let response = self.picture(ui, k, label, wide);
+                    if k == DEPTH && self.status.shows(k) && let Some([near, far]) = self.view.depth().map(|d| d.colours) {
+                        self.scale(ui, response.rect, near, far);
+                    }
+                    if k == DEPTH && let Some(p) = response.hover_pos() {
+                        let at = (p - response.rect.min) / response.rect.size();
+                        pointed = Some([f64::from(at.x), f64::from(at.y)]);
+                    }
+                    if response.clicked() {
+                        self.big = if self.big == Some(k) { None } else { Some(k) };
+                    }
                 }
             });
-        });
-        self.pointed = pointed;
-        self.pictures_height = height;
-        *if small { &mut self.chat.width } else { &mut self.pictures_width } = width;
+        }
+        pointed
     }
 
-    /// The assistant, with the live pictures over it while there are any.
-    fn assistant(&mut self, ui: &mut Ui, bounds: Rect) {
+    fn assistant(&mut self, ui: &mut Ui) {
         let now = ui.input(|i| i.time);
-        let mut place = bounds;
-        // The card needs room for a whole question, and for the warning under the message box.
-        let pictures = self.pictures_height.min(bounds.height() * 0.5).min(bounds.height() - 420.0);
-        if self.status.running() && pictures >= 100.0 {
-            self.pictures(ui, Rect::from_min_max(bounds.min, pos2(bounds.right(), bounds.top() + pictures)));
-            place.min.y += pictures;
-        } else {
-            self.pointed = None;
-        }
         self.chat.view = self.view.seen();
         let (host, notice) = (self.host.clone(), &mut self.notice);
-        let mut width = self.chat.width;
-        let chat = std::cell::RefCell::new((&mut self.chat, false));
-        let mut buttons = |ui: &mut Ui| {
-            let mut chat = chat.borrow_mut();
-            chat.1 |= chat.0.buttons(ui);
-        };
-        let options = WorkspaceOptions { id: "assistant", title: "Assistant", icon: "assistant", bounds: place, fill_height: true, compact: false, editor: false, enabled: true, header_actions: Some(&mut buttons), move_command: "" };
-        let mut tell = |what: &str, with: Value| tell(&*host, notice, now, what, with);
-        Panel::workspace(ui, options, &mut "right".to_string(), &mut width, |ui| chat.borrow_mut().0.panel(ui, &mut tell));
-        let (chat, close) = chat.into_inner();
-        if let Some(at) = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None }) {
-            chat.touched = place.contains(at);
-        }
-        chat.width = width;
-        // Once the edge is let go of.
-        if chat.moved() && !ui.input(|i| i.pointer.any_down()) {
-            chat.remember(&mut tell);
-        }
-        if close {
-            chat.toggle(ui.ctx(), &mut tell);
-        }
-    }
-
-    /// How wide the cards on the right are.
-    fn right_width(&self) -> f32 {
-        match () {
-            () if self.chat.open => self.chat.width,
-            () if self.status.scanning() => self.pictures_width,
-            () => 0.0,
-        }
+        self.chat.panel(ui, &mut |what, with| tell(&*host, notice, now, what, with));
     }
 
     fn picture(&self, ui: &mut Ui, k: usize, label: &str, width: f32) -> egui::Response {
@@ -2366,11 +2503,11 @@ impl Window {
         }
     }
 
-    /// The card with the stickers and tags to look for.
-    fn ticks(&mut self, ui: &mut Ui, bounds: Rect) {
+    /// The stickers and tags to look for.
+    fn ticks(&mut self, ui: &mut Ui) {
         let now = ui.input(|i| i.time);
         let (mut asked, mut back) = (stickers::Asked::default(), false);
-        left_card(ui, bounds, ["markers", "Stickers and tags", "scan"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+        ui.scope(|ui| {
             back = back_button(ui);
             asked = stickers::list(ui, &self.markers, &self.status.scan.markers, &mut self.sheet, &mut self.first_tag, self.saving);
         });
@@ -2516,11 +2653,12 @@ impl Window {
         }
     }
 
-    /// The card with the open project. Returns what it leaves for the one below it.
-    fn project(&mut self, ui: &mut Ui, bounds: Rect) -> Rect {
-        let out = self.tree.show(ui, bounds, &mut self.settings_width, &self.status);
+    /// What the tree with the projects did by itself.
+    fn follow_tree(&mut self, ctx: &egui::Context, now: f64) {
+        let out = self.tree.follow(ctx, &self.status);
+        self.show_part(ctx, out.show);
         if let Some(why) = out.failed {
-            self.notice = Some((why, ui.input(|i| i.time) + 5.0, true));
+            self.notice = Some((why, now + 5.0, true));
             self.opened.refused();
         }
         if self.tree.bringing {
@@ -2529,28 +2667,36 @@ impl Window {
                 self.leave_editing();
             }
         }
-        match out.show {
-            Some(Show::Points) => self.act(&ui.ctx().clone(), "show points"),
-            Some(Show::Mesh) => self.act(&ui.ctx().clone(), "show mesh"),
-            None => {}
-        }
-        out.rest.unwrap_or(bounds)
     }
 
-    fn bring(&mut self, ui: &mut Ui, bounds: Rect) {
-        let out = self.tree.bring(ui, bounds, (&mut self.settings_width, &mut self.settings_height), &self.status);
+    fn show_part(&mut self, ctx: &egui::Context, part: Option<Show>) {
+        match part {
+            Some(Show::Points) => self.act(ctx, "show points"),
+            Some(Show::Mesh) => self.act(ctx, "show mesh"),
+            None => {}
+        }
+    }
+
+    /// The open project.
+    fn project(&mut self, ui: &mut Ui) {
+        let out = self.tree.show(ui, &self.status);
+        self.show_part(&ui.ctx().clone(), out.show);
+    }
+
+    fn bring(&mut self, ui: &mut Ui) {
+        let out = self.tree.bring(ui, &self.status);
         if let Some(id) = out.act {
             self.act(&ui.ctx().clone(), id);
         }
     }
 
-    /// The card with the saved scans.
-    fn chooser(&mut self, ui: &mut Ui, bounds: Rect) {
+    /// The saved scans.
+    fn chooser(&mut self, ui: &mut Ui) {
         let Some((folder, scans)) = &self.chooser else { return };
         let (mut chosen, mut back, mut exstar) = (None, false, None);
         let (mut project, mut fresh) = (None, false);
         let projects = [("from exstar", "Open its frames as a scan…"), ("show exstar", "Show its finished model…")].map(|(id, label)| (id, label, self.command(id)));
-        left_card(ui, bounds, ["chooser", "Open a saved scan", "folder"], (&mut self.settings_width, &mut self.settings_height), |ui| {
+        ui.scope(|ui| {
             back = back_button(ui);
             let kept = if scans.is_empty() { "No scans yet. Every scan will be kept in" } else { "Every scan is kept in" };
             ui_kit::status_line(ui, &format!("{kept} {}", folder.display()), StatusTone::Dim);
@@ -2754,8 +2900,9 @@ impl Window {
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, "The 3D view needs a graphics card", FontId::proportional(16.0), Tokens::get().text);
             return;
         };
+        let on_panel = self.panels.as_ref().is_some_and(|p| p.under_pointer(ui.ctx()));
         let on_compass = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| self.prefs.navigator().covers(compass, p));
-        let outline = self.view.handle(&response, rect, &d.scene, on_compass || Menu::any_open(ui.ctx()));
+        let outline = self.view.handle(&response, rect, &d.scene, on_compass || on_panel || Menu::any_open(ui.ctx()));
         if self.view.tool.is_some() {
             response.on_hover_cursor(egui::CursorIcon::Crosshair);
         }
@@ -2870,9 +3017,29 @@ pub fn section(ui: &mut Ui, title: &str) {
     ui_kit::section_heading(ui, title);
 }
 
-/// The place of a card that is `height` high, as far as there is room.
-fn snug(bounds: Rect, height: f32) -> Rect {
-    Rect::from_min_max(bounds.min, pos2(bounds.right(), bounds.bottom().min(bounds.top() + height)))
+/// What can be done in the panel that stands in for the one of the workspace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Task {
+    Calibrate,
+    Add,
+    Open,
+    Markers,
+    Bring,
+    Edit,
+}
+
+impl Task {
+    /// The title and the icon of the panel then.
+    fn face(self) -> [&'static str; 2] {
+        match self {
+            Task::Calibrate => ["Calibration", "target"],
+            Task::Add => ["Add another scan", "add"],
+            Task::Open => ["Open a saved scan", "folder"],
+            Task::Markers => ["Stickers and tags", "scan"],
+            Task::Bring => ["Bring a scan in", "add"],
+            Task::Edit => ["Edit mesh", "edit"],
+        }
+    }
 }
 
 /// A row with a choice of few. What was chosen, if that is another one now.
@@ -2880,12 +3047,6 @@ fn segments(ui: &mut Ui, label: &str, now: Option<usize>, names: &[&str], tip: &
     let mut at = now.unwrap_or(usize::MAX);
     ui_kit::with_row_label_tooltip(ui, tip, |ui| ui_kit::row(ui, label, |ui| ui_kit::segmented(ui, &mut at, names, Segments::default())));
     (Some(at) != now && at < names.len()).then_some(at)
-}
-
-/// A card where the settings are otherwise: its id, title and icon, and its width and height.
-pub fn left_card(ui: &mut Ui, bounds: Rect, [id, title, icon]: [&'static str; 3], (width, height): (&mut f32, &mut f32), add: impl FnOnce(&mut Ui)) {
-    let options = WorkspaceOptions { id, title, icon, bounds: snug(bounds, *height), fill_height: false, compact: false, editor: false, enabled: true, header_actions: None, move_command: "" };
-    Panel::workspace(ui, options, &mut "left".to_string(), width, |ui| fitted(ui, bounds, height, add));
 }
 
 /// A line that stays soft: a wide faint shade under a thin line, readable on black and white.
@@ -3002,17 +3163,6 @@ pub fn back_button(ui: &mut Ui) -> bool {
     ui_kit::text_button(ui, "‹ Back", true).clicked() || escaped(ui.ctx())
 }
 
-/// Shows what is in a card and notes how high the card must be for it; scrolls if it cannot be.
-fn fitted(ui: &mut Ui, bounds: Rect, height: &mut f32, add: impl FnOnce(&mut Ui)) {
-    let top = ui.cursor().top();
-    let shown = egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, add);
-    // The card keeps a margin inside, and a gap below.
-    let needed = (top - bounds.top() + shown.content_size.y + Tokens::get().space_12 + SHELL_GAP).ceil() + 3.0;
-    if needed != std::mem::replace(height, needed) {
-        ui.ctx().request_repaint();
-    }
-}
-
 /// Colours that run into each other from left to right.
 fn gradient(p: &egui::Painter, track: Rect, colors: &[Color32]) {
     let mut scale = egui::Mesh::default();
@@ -3123,6 +3273,9 @@ impl Window {
                 times.pop_front();
             }
         }
+        if let Some(panels) = &mut self.panels {
+            panels.begin(&ctx);
+        }
         self.preferences(&ctx, now);
         self.portrait();
         // The scanner's own button, a page or an agent may have begun something.
@@ -3156,8 +3309,14 @@ impl Window {
         let space = Rect::from_min_max(pos2(whole.left(), top), whole.max);
         let ribbon = Rect::from_min_size(space.min + vec2(SHELL_GAP, SHELL_GAP), vec2(space.width() - 2.0 * SHELL_GAP, RIBBON));
         let cards = Rect::from_min_max(pos2(space.left(), ribbon.bottom() + SHELL_GAP), pos2(space.right(), space.bottom() - STRIP - SHELL_GAP));
-        // What the cards leave free.
-        let free = Rect::from_min_max(cards.min + vec2(self.settings_width + 2.0 * SHELL_GAP, 0.0), cards.max - vec2(self.right_width() + 2.0 * SHELL_GAP, SHELL_GAP));
+        self.follow_tree(&ctx, now);
+        // What the panels leave free.
+        let free = if self.first.open {
+            self.place_panels(&ctx, space, space.shrink(SHELL_GAP), &[])
+        } else {
+            let room = Rect::from_min_max(cards.min + vec2(SHELL_GAP, 0.0), cards.max - vec2(SHELL_GAP, SHELL_GAP));
+            self.place_panels(&ctx, space, room, &[ribbon, Rect::from_min_max(pos2(space.left(), cards.bottom()), space.max)])
+        };
         let set = self.prefs.navigator();
         let (corner, half) = (set.corner, set.half());
         // At the bottom it stands above the bar there when there is no room beside that.
@@ -3194,15 +3353,14 @@ impl Window {
         }
         self.title_bar(ui, Rect::from_min_max(whole.min, pos2(whole.right(), top)));
         if self.first.open {
-            let mut room = space;
-            if self.chat.open {
-                room.max.x -= self.right_width() + 2.0 * SHELL_GAP;
-                self.assistant(ui, Rect::from_min_max(pos2(space.left(), space.top() + SHELL_GAP), pos2(space.right(), space.bottom() - SHELL_GAP)));
-            }
+            let room = Rect::from_x_y_ranges(free.left() - SHELL_GAP..=free.right() + SHELL_GAP, space.y_range());
             self.first_page(ui, room, now);
+            // After the page, which covers all of its room.
+            self.show_panels(ui);
             self.about(&ctx);
             self.keys(&ctx);
             self.leaving(&ctx, now);
+            self.finish_panels(ui, now);
             window_chrome::resize_zones(ui);
             return;
         }
@@ -3213,29 +3371,7 @@ impl Window {
         if self.desk.busy() {
             self.view.pressed = None;
         }
-        // What is open, and under it the card of what one does. Calibrating is about no scan.
-        let mut left = cards;
-        if !self.desk.busy() {
-            left = self.project(ui, cards);
-        }
-        match () {
-            () if self.desk.busy() => self.calibration(ui, cards),
-            () if self.adding.is_some() || self.status.scan.adding.is_some() => self.add(ui, left),
-            () if self.chooser.is_some() => self.chooser(ui, left),
-            () if self.ticking => self.ticks(ui, left),
-            () if self.tree.bringing => self.bring(ui, left),
-            () if self.calibrating => self.calibration(ui, left),
-            () if self.status.workspace == Workspace::Inspection && self.tabs.now(Workspace::Inspection) == "compare" => self.comparison(ui, left),
-            () if self.status.workspace == Workspace::Inspection => self.measures(ui, left),
-            () if self.editing => self.edit(ui, left),
-            () if self.status.workspace == Workspace::Processing => self.process(ui, left),
-            () => self.settings(ui, left),
-        }
-        if self.chat.open {
-            self.assistant(ui, cards);
-        } else if self.status.scanning() {
-            self.pictures(ui, cards);
-        }
+        self.show_panels(ui);
         if !guided {
             self.navigation(ui, free.center_bottom());
         }
@@ -3246,6 +3382,7 @@ impl Window {
         self.messages(ui, free.shrink2(vec2(0.0, 44.0)), now);
         self.keys(&ctx);
         self.leaving(&ctx, now);
+        self.finish_panels(ui, now);
         window_chrome::resize_zones(ui);
         navigator::settle(&ctx);
     }
@@ -3294,7 +3431,7 @@ mod tests {
             let size = json!({ "version": 1, "corners": 7, "triangles": 9 });
             let mesh = json!({ "settings": {}, "detail_mm": 1, "triangles": 9, "current": true, "shown": now.2 });
             let scan = json!({ "frames": 9, "model": size, "mesh": mesh, "edit": { "version": 1 }, "make": {}, "saved": { "name": "one", "bytes": 9 }, "saves": ["ply", "stl"] });
-            crate::Next { seq: now.0, state: json!({ "phase": "off", "workspace": now.1, "scan": scan }), pictures: Vec::new() }
+            crate::Next { seq: now.0, state: json!({ "phase": "off", "workspace": now.1, "scan": scan, "chat": {} }), pictures: Vec::new() }
         }
         fn send(&self, path: &str, query: &str, _: &[u8]) -> Result<(), String> {
             let mut now = self.0.lock().unwrap();
@@ -3368,5 +3505,120 @@ mod tests {
                 assert_eq!((window.tabs.now(window.status.workspace), window.editing), (*id, *id == "edit"), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn a_panel_is_dragged_over_the_view_closed_and_put_back() {
+        look::install();
+        let ctx = egui::Context::default();
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)))), ctx.clone(), None);
+        window.first.open = false;
+        let mut time = 0.0;
+        let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            time += 0.1;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(time), events, ..Default::default() };
+            let mut seen = Vec::new();
+            ctx.run_ui(raw, |ui| window.whole(ui)).shapes.iter().for_each(|s| words(&s.shape, &mut seen));
+            seen
+        };
+        let place = |window: &Window, which| window.panels.as_ref().unwrap().place(which);
+        let camera = |window: &Window| window.view.seen();
+        (0..8).for_each(|_| drop(frame(&mut window, Vec::new())));
+        let (began, wide) = (place(&window, Which::Project).unwrap(), window.view.free.width());
+        assert!(began.left() < 20.0 && place(&window, Which::Settings).unwrap().top() >= began.bottom(), "{began}");
+        assert!(wide < 900.0, "{wide}");
+
+        let (from, to, seen) = (began.left_top() + vec2(70.0, 14.0), pos2(700.0, 450.0), camera(&window));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut window, vec![egui::Event::PointerMoved(from)]);
+        frame(&mut window, vec![button(from, true)]);
+        for k in 1..=10 {
+            frame(&mut window, vec![egui::Event::PointerMoved(from + (to - from) * k as f32 / 10.0)]);
+        }
+        frame(&mut window, vec![button(to, false)]);
+        (0..8).for_each(|_| drop(frame(&mut window, Vec::new())));
+        let moved = place(&window, Which::Project).unwrap();
+        assert!(moved.contains(to) && (moved.width() - began.width()).abs() < 2.0, "{moved}");
+        assert_eq!(camera(&window), seen, "the view behind it was not turned");
+        assert!(window.prefs.panels.is_some(), "it is kept");
+
+        window.act(&ctx, "reset panels");
+        (0..8).for_each(|_| drop(frame(&mut window, Vec::new())));
+        assert!(place(&window, Which::Project).unwrap().left() < 20.0);
+        window.act(&ctx, "panel project");
+        (0..4).for_each(|_| drop(frame(&mut window, Vec::new())));
+        assert!(place(&window, Which::Project).is_none() && place(&window, Which::Settings).is_some());
+
+        // The buttons of its header: the menu, fold and close.
+        let mut click = |window: &mut Window, at: Pos2| {
+            for events in [vec![egui::Event::PointerMoved(at)], vec![button(at, true)], vec![button(at, false)]] {
+                frame(window, events);
+            }
+            (0..8).map(|_| frame(window, Vec::new())).last().unwrap()
+        };
+        let on = |window: &Window, which, k: f32| place(window, which).unwrap().right_top() + vec2(-16.0 - 28.0 * k, 16.0);
+        let header = |window: &Window, k: f32| on(window, Which::Settings, k);
+        let mut choose = |window: &mut Window, which, item: &str| {
+            // Where it is now, after what was done to it just before.
+            click(window, pos2(700.0, 880.0));
+            let at = on(window, which, 2.0);
+            let seen = click(window, at);
+            let item = seen.iter().find(|w| w.0 == item).unwrap_or_else(|| panic!("no {item} in {seen:?}")).1;
+            click(window, item);
+        };
+        let stood = place(&window, Which::Settings).unwrap().height();
+        // At the side of others it is as high as what is in it, and so are they.
+        window.act(&ctx, "panel project");
+        choose(&mut window, Which::Settings, "Right");
+        choose(&mut window, Which::Pictures, "Left");
+        choose(&mut window, Which::Settings, "Left");
+        let high = |window: &Window, which| place(window, which).unwrap().height();
+        assert!((high(&window, Which::Project) - began.height()).abs() < 2.0, "{} {}", high(&window, Which::Project), began.height());
+        assert!((high(&window, Which::Settings) - stood).abs() < 2.0 && high(&window, Which::Pictures) < 150.0);
+        window.act(&ctx, "panel project");
+        window.act(&ctx, "panel pictures");
+        choose(&mut window, Which::Settings, "Floating");
+        assert!((high(&window, Which::Settings) - stood).abs() < 2.0, "{} {stood}", high(&window, Which::Settings));
+        assert!(window.view.free.left() < 20.0, "nothing stands at the left: {}", window.view.free);
+        let high = place(&window, Which::Settings).unwrap().height();
+        for folded in [true, false] {
+            let at = header(&window, 1.0);
+            click(&mut window, at);
+            assert_eq!(place(&window, Which::Settings).unwrap().height() < 0.5 * high, folded);
+        }
+        let at = header(&window, 0.0);
+        click(&mut window, at);
+        assert!(place(&window, Which::Settings).is_none());
+        // The assistant stands under the pictures; its x closes it as its button does.
+        window.act(&ctx, "panel pictures");
+        window.act(&ctx, "assistant");
+        click(&mut window, pos2(700.0, 880.0));
+        let (pictures, chat) = (place(&window, Which::Pictures).unwrap(), place(&window, Which::Assistant).unwrap());
+        assert!(chat.height() > 300.0 && chat.width() > 250.0 && chat.bottom() < 900.0, "{pictures} {chat}");
+        click(&mut window, chat.right_top() + vec2(-16.0, 16.0));
+        assert!(!window.chat.open && place(&window, Which::Assistant).is_none());
+        window.act(&ctx, "assistant");
+        click(&mut window, pos2(700.0, 880.0));
+        assert!(window.chat.open && place(&window, Which::Assistant).is_some());
+        window.act(&ctx, "assistant");
+
+        // What is done stands in for the settings, and only for them.
+        window.act(&ctx, "panel own");
+        window.calibrating = true;
+        click(&mut window, pos2(700.0, 880.0));
+        assert!(place(&window, Which::Task).is_some() && place(&window, Which::Settings).is_none());
+
+        // The button that puts all of them back.
+        window.calibrating = false;
+        for name in ["View", "Reset"] {
+            let seen = click(&mut window, pos2(700.0, 880.0));
+            let at = seen.iter().find(|w| w.0.starts_with(name)).unwrap_or_else(|| panic!("no {name} in {seen:?}")).1;
+            click(&mut window, at);
+        }
+        for which in [Which::Project, Which::Settings] {
+            assert!(place(&window, which).unwrap().left() < 20.0);
+        }
+        assert!(place(&window, Which::Pictures).unwrap().right() > 1380.0);
     }
 }

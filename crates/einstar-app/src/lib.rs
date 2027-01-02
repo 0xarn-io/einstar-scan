@@ -20,6 +20,7 @@ mod measure;
 mod navigator;
 mod opened;
 mod pages;
+mod panels;
 mod pictures;
 mod prefs;
 mod scene;

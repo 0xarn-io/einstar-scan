@@ -48,6 +48,10 @@ const MASTERS: &[(&str, &str)] = &[
     ("box", "<path d='M32 6L56 20L56 46L32 59L8 46L8 20ZM32 32L32 59M8 20L32 32L56 20' stroke='Y' stroke-width='3.5'/>"),
     ("mesh", "<path d='M32 6L56 20L56 46L32 59L8 46L8 20Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='A'/><path d='M32 6L56 20L56 46L32 59L8 46L8 20ZM32 6L32 59M8 20L32 32L56 20M8 46L32 32L56 46' stroke='Y' stroke-width='3.5'/>"),
     // A brush over a surface.
+    // No lid and small holes, no lid, and closed all round.
+    ("type_open", "<path d='M8 20L32 32L32 59L8 46Z' fill='A'/><path d='M56 20L32 32L32 59L56 46Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='O' stroke='Y' stroke-width='3.5'/><circle cx='17' cy='33' r='4' fill='O'/><circle cx='25' cy='47' r='4' fill='O'/><circle cx='45' cy='40' r='4' fill='O'/>"),
+    ("type_cleaned", "<path d='M8 20L32 32L32 59L8 46Z' fill='A'/><path d='M56 20L32 32L32 59L56 46Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='O' stroke='Y' stroke-width='3.5'/>"),
+    ("type_watertight", "<path d='M8 20L32 32L32 59L8 46Z' fill='A'/><path d='M56 20L32 32L32 59L56 46Z' fill='B'/><path d='M32 6L56 20L32 32L8 20Z' fill='Y'/>"),
     ("edit", "<path d='M4 50L20 38L60 46L44 60Z' fill='B'/><path d='M12 48C18 40 30 40 34 48C28 54 18 54 12 48Z' fill='Y'/><path d='M24 34L48 4L58 12L32 40Z' fill='A'/><path d='M24 34L32 40L22 46Z' fill='Z'/>"),
     ("undo", "<path d='M12 24L38 24C60 24 60 52 38 52L22 52' %/><path d='M24 8L6 24L24 40Z' fill='L'/>"),
     ("redo", "<path d='M52 24L26 24C4 24 4 52 26 52L42 52' %/><path d='M40 8L58 24L40 40Z' fill='L'/>"),
@@ -73,6 +77,13 @@ const MASTERS: &[(&str, &str)] = &[
     ("axes", "<path d='M28 38L28 12M28 38L50 50M28 38L10 50' %/><path d='M19 16L28 3L37 16ZM44 56L60 56L52 42ZM8 42L0 56L16 56Z' fill='L'/>"),
     ("puck", "<path d='M14 24C14 14 50 14 50 24L46 40L18 40Z' fill='B'/><path d='M14 22C14 12 50 12 50 22C50 32 14 32 14 22Z' fill='A'/><path d='M8 46L56 46L60 56L4 56Z' fill='L'/>"),
     ("close", "<path d='M14 14L50 50M50 14L14 50' %/>"),
+    ("panel_dock_left", "<path d='M8 12L24 12L24 52L8 52Z' fill='Y'/><path d='M8 12L56 12L56 52L8 52Z' $/>"),
+    ("panel_dock_right", "<path d='M40 12L56 12L56 52L40 52Z' fill='Y'/><path d='M8 12L56 12L56 52L8 52Z' $/>"),
+    ("panel_dock_bottom", "<path d='M8 38L56 38L56 52L8 52Z' fill='Y'/><path d='M8 12L56 12L56 52L8 52Z' $/>"),
+    ("panel_float", "<path d='M8 12L56 12L56 52L8 52Z' $/><path d='M22 22L44 22L44 42L22 42Z' fill='Y'/>"),
+    ("panel_popout", "<path d='M34 12L10 12L10 54L52 54L52 30' $/><path d='M30 34L54 10M38 10L54 10L54 26' stroke='Y' stroke-width='5'/>"),
+    ("panel_reset_height", "<path d='M10 8L54 8M10 56L54 56' %/><path d='M32 16L32 48M24 24L32 16L40 24M24 40L32 48L40 40' stroke='Y' stroke-width='5'/>"),
+    ("list", "<path d='M10 16L54 16M10 32L54 32M10 48L54 48' %/>"),
     ("plus", "<path d='M32 10L32 54M10 32L54 32' %/>"),
     // Someone speaks, and a small star for what it can do.
     ("assistant", "<path d='M8 12L56 12L56 46L30 46L18 58L18 46L8 46Z' fill='A'/><path d='M32 17L35 26L44 29L35 32L32 41L29 32L20 29L29 26Z' fill='Y'/>"),

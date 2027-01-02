@@ -459,6 +459,14 @@ struct AllocationColumn<'a> {
     width: f32,
 }
 
+impl AllocationColumn<'_> {
+    /// Changed for Einstar Scan: panels under each other follow their content too, until
+    /// their shares are set by hand (then the weights differ).
+    fn follows_content(&self) -> bool {
+        self.members.windows(2).all(|pair| matches!(pair, [a, b] if (a.weight - b.weight).abs() <= 1e-4 * a.weight.max(b.weight)))
+    }
+}
+
 fn allocation_columns<'a>(layout: &'a Layout, registry: &PanelRegistry, env: &AllocationEnvironment) -> PanelResult<Vec<AllocationColumn<'a>>> {
     let mut columns = Vec::new();
     let mut limits = Vec::new();
@@ -497,15 +505,16 @@ pub fn allocation_measure_requests(
     env.validate()?;
     let mut requests = Vec::new();
     for column in allocation_columns(layout, registry, env)? {
-        if let Some(section) = column.members.first().filter(|_| column.members.len() == 1)
-            && !section.collapsed
-            && let Some(instance) = presented(section, env)
-        {
-            requests.push(ContentMeasureRequest {
-                instance: instance.clone(),
-                width: column.width,
-                chrome_height: env.header_height + env.footer_height,
-            });
+        for section in column.members.iter().filter(|_| column.follows_content()) {
+            if !section.collapsed
+                && let Some(instance) = presented(section, env)
+            {
+                requests.push(ContentMeasureRequest {
+                    instance: instance.clone(),
+                    width: column.width,
+                    chrome_height: env.header_height + env.footer_height,
+                });
+            }
         }
     }
     Ok(requests)
@@ -687,19 +696,19 @@ pub fn allocate_layout(layout: &Layout, registry: &PanelRegistry, env: &Allocati
         for section in &column.members {
             limits.push(section_height_limit(layout, registry, section, env)?);
         }
-        if column.members.len() == 1
-            && let (Some(section), Some(limit)) = (column.members.first(), limits.first_mut())
-            && !section.collapsed
-            && limit.preferred.is_none()
-            && let Some(instance) = presented(section, env)
-        {
-            let request =
-                ContentMeasureRequest { instance: instance.clone(), width: column.width, chrome_height: env.header_height + env.footer_height };
-            let measure = measure_for(env, &request)?;
-            // Without an explicit height, a sole panel follows content or fills the column.
-            limit.weight = 1.0;
-            if measure.policy == SideHeightPolicy::Content {
-                limit.max = measure.needed_height.clamp(limit.min, limit.max);
+        for (section, limit) in column.members.iter().zip(&mut limits).filter(|_| column.follows_content()) {
+            if !section.collapsed
+                && limit.preferred.is_none()
+                && let Some(instance) = presented(section, env)
+            {
+                let request =
+                    ContentMeasureRequest { instance: instance.clone(), width: column.width, chrome_height: env.header_height + env.footer_height };
+                let measure = measure_for(env, &request)?;
+                // Without an explicit height, a panel follows content or fills the column.
+                limit.weight = 1.0;
+                if measure.policy == SideHeightPolicy::Content {
+                    limit.max = measure.needed_height.clamp(limit.min, limit.max);
+                }
             }
         }
         let gaps = env.gap * column.members.len().saturating_sub(1) as f32;

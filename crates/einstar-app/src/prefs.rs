@@ -244,6 +244,8 @@ pub struct Prefs {
     kept: Value,
     /// The name of the scan that was open last.
     last: Option<String>,
+    /// How the panels are arranged, if not as in the beginning.
+    pub panels: Option<Value>,
     /// What was open beside it.
     pub tabs: Value,
     /// The scan to open again, until that was asked for.
@@ -589,6 +591,7 @@ impl Prefs {
     pub fn read(&mut self, kept: Value) {
         self.now.read(&kept);
         self.last = kept["last"].as_str().map(str::to_string);
+        self.panels = kept.get("panels").cloned();
         self.tabs = if self.now.reopen { kept["tabs"].clone() } else { Value::Null };
         self.again = self.last.clone().filter(|_| self.now.reopen && kept["opening"] != true);
         self.kept = kept;
@@ -630,7 +633,12 @@ impl Prefs {
 
     /// Only settings the program knows, and all of those.
     fn own_mesh(&self, set: make::Settings) -> make::Settings {
-        self.born.mesh.iter().map(|(key, usual)| (key.clone(), set.get(key).unwrap_or(usual).clone())).collect()
+        let mut own: make::Settings = self.born.mesh.iter().map(|(key, usual)| (key.clone(), set.get(key).unwrap_or(usual).clone())).collect();
+        // Chosen before the program had a name for it.
+        if own.contains_key("type") && !set.contains_key("type") && let Some(kind) = make::kind(&set) {
+            make::set_kind(&mut own, kind);
+        }
+        own
     }
 
     /// Something was set beside the 3D view: it counts from now on.
@@ -798,6 +806,9 @@ impl Prefs {
         if let Some(last) = &self.last {
             now.insert("last".into(), json!(last));
         }
+        if let Some(panels) = &self.panels {
+            now.insert("panels".into(), panels.clone());
+        }
         if self.now.reopen && self.tabs.as_array().is_some_and(|t| !t.is_empty()) {
             now.insert("tabs".into(), self.tabs.clone());
         }
@@ -920,6 +931,16 @@ mod tests {
     }
 
     #[test]
+    fn a_type_of_mesh_is_kept_from_before_it_had_a_name() {
+        let mut p = Prefs::default();
+        p.read(json!({ "mesh": { "holes": "small", "closed": true, "smooth": "off" } }));
+        let mut now = fresh();
+        now.scan.make = json!({ "type": "clean", "smooth": "light" }).as_object().cloned();
+        p.follow(&now);
+        assert_eq!(Value::Object(p.now.mesh.clone()), json!({ "type": "watertight", "smooth": "off" }));
+    }
+
+    #[test]
     fn leaves_what_makes_no_sense() {
         let mut p = Prefs::default();
         p.read(json!({ "view": 9, "save_as": "exe", "range_mm": "far", "look": 5, "grid": "yes", "last": "b", "reopen": true }));
@@ -1000,6 +1021,14 @@ mod tests {
         assert!(!p.open());
         assert_eq!(p.now.asks(&p.asked), [("/brightness", "0".to_string())]);
         assert_eq!(p.to_keep(), None);
+        // Not the panels: those are moved without this window.
+        p.toggle(&fresh());
+        p.panels = Some(json!({ "layout": 1 }));
+        p.toggle(&fresh());
+        assert_eq!(p.to_keep(), Some(&json!({ "panels": { "layout": 1 } })));
+        let mut next = Prefs::default();
+        next.read(json!({ "panels": { "layout": 1 } }));
+        assert_eq!(next.panels, p.panels);
         // A range that is none is not taken.
         p.now.range = [500.0, 100.0];
         assert!(prefs_window::Host::confirm(&mut p).is_err());

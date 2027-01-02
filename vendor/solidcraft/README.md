@@ -13,7 +13,10 @@ Changed here: the `Cargo.toml` files of the three workspaces, which name fewer c
 - `start_page.rs`, which draws no heading over samples when there are none,
 - `prefs_appearance_figures.rs`, whose example text is a scan,
 - `prefs_appearance_themes.rs`, one condition: a host that imports no themes (`theme_files_offered`) shows no filter for
-  imported ones.
+  imported ones;
+
+and in `crates/panel-layout/src/geometry.rs`: panels that stand under each other are as high as their content, like
+one that stands alone, until their shares are set by hand.
 
 Left out on purpose: SolidCraft's name, logo, app icon, brand kit and icon artwork. Those are
 under its `LICENSE-BRAND` and may not be used. The icons in `crates/einstar-app` are our own.

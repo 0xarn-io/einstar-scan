@@ -7,7 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-use egui::{pos2, Context, Id, Rect, Ui};
+use egui::{Context, Id, Ui};
 use serde_json::{json, Value};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit::browser::{Browser, BrowserState, Event, Node, NodeId, NodeMenu, Rename, Rows, Selectable, Style};
@@ -15,11 +15,9 @@ use solidcraft_ui_kit::{self as ui_kit, Item, Row, StatusTone};
 
 use crate::status::{count, scan_title, size, Status};
 use crate::opened::Tab;
-use crate::window::{back_button, left_card, list_row, section};
+use crate::window::{back_button, list_row, section};
 use crate::Host;
 
-/// The card takes no more than this share of the left side; longer lists scroll.
-const MOST: f32 = 0.45;
 /// So many bytes are not copied without asking.
 const MUCH: f64 = 5e8;
 const NO_MESH: &str = "Mesh, not made yet";
@@ -132,8 +130,6 @@ enum News {
 /// What the window does about a press here.
 #[derive(Default)]
 pub struct Out {
-    /// What the card leaves free below it.
-    pub rest: Option<Rect>,
     /// Why something was not done.
     pub failed: Option<String>,
     /// One of the window's own commands.
@@ -186,7 +182,6 @@ pub struct Tree {
     folds: HashMap<NodeId, bool>,
     going: Option<Going>,
     selected: Option<NodeId>,
-    height: f32,
     asking: Option<Ask>,
     /// The list of scans to bring in is open in place of the settings.
     pub bringing: bool,
@@ -240,7 +235,6 @@ impl Tree {
             folds: HashMap::new(),
             going: None,
             selected: None,
-            height: 120.0,
             asking: None,
             bringing: false,
         }
@@ -351,8 +345,9 @@ impl Tree {
         self.run(ctx, vec![("project.new", json!({}))]);
     }
 
-    /// Takes in what has changed. Returns why the last thing was not done.
-    fn follow(&mut self, ctx: &Context, status: &Status) -> Option<String> {
+    /// Takes in what has changed, and asks what is to be asked. For every picture, also while the
+    /// panel is closed.
+    pub fn follow(&mut self, ctx: &Context, status: &Status) -> Out {
         let mut failed = None;
         while let Ok(news) = self.news.1.try_recv() {
             match news {
@@ -380,13 +375,23 @@ impl Tree {
                 ctx.request_repaint();
             });
         }
-        failed
+        let mut out = Out { failed, ..Out::default() };
+        match self.going.as_ref().map(|g| g.there(status)) {
+            Some(Some(true)) if !self.working => out.show = self.going.take().map(|g| g.to),
+            Some(None) => self.going = None,
+            _ if out.failed.is_some() => self.going = None,
+            _ => {}
+        }
+        let project = status.scan.project.as_ref();
+        self.bringing &= project.is_some_and(|name| self.list.projects.iter().any(|p| p.name == *name));
+        self.question(ctx);
+        out
     }
 
-    /// The card. `bounds` is the left side, and `width` how wide its cards are.
-    pub fn show(&mut self, ui: &mut Ui, bounds: Rect, width: &mut f32, status: &Status) -> Out {
+    /// What is in the panel.
+    pub fn show(&mut self, ui: &mut Ui, status: &Status) -> Out {
         let ctx = ui.ctx().clone();
-        let mut out = Out { failed: self.follow(&ctx, status), ..Out::default() };
+        let mut out = Out::default();
         let project = status.scan.project.as_ref().and_then(|name| self.list.projects.iter().find(|p| p.name == *name)).cloned();
         let open = status.scan.saved.as_ref().map(|s| s.0.as_str());
         let alone = self.list.alone.iter().find(|s| Some(s.name.as_str()) == open).cloned().or_else(|| {
@@ -397,48 +402,36 @@ impl Tree {
         // Scans only come and go while nothing works on them.
         let waits = waits(status, self.working);
         let (rests, why) = (waits.is_none(), waits.unwrap_or_default());
-        match self.going.as_ref().map(|g| g.there(status)) {
-            Some(Some(true)) if !self.working => out.show = self.going.take().map(|g| g.to),
-            Some(None) => self.going = None,
-            _ if out.failed.is_some() => self.going = None,
-            _ => {}
-        }
-        let upper = Rect::from_min_max(bounds.min, pos2(bounds.right(), bounds.top() + bounds.height() * MOST));
-        let mut height = self.height;
         let mut events = Vec::new();
         let (mut begin, mut bring, mut gather, mut fresh, mut put) = (false, false, false, false, None);
-        left_card(ui, upper, ["project", "Project", "folder"], (width, &mut height), |ui| {
-            let t = Tokens::get();
-            if let Some(p) = &project {
-                events = self.rows(ui, p, open, status, rests, why);
-                if p.scans.is_empty() && open.is_none() {
-                    ui_kit::status_line(ui, "Nothing in it yet. Press Scan to begin, or bring a scan in.", StatusTone::Dim);
-                }
-                ui.add_space(t.space_6);
-                ui.horizontal(|ui| {
-                    begin = ui_kit::text_button(ui, "New Scan", rests).on_hover_text("Starts another scan in this project; the last one stays saved").clicked();
-                    ui.add_space(t.space_12);
-                    bring = ui_kit::text_button(ui, "Bring In\u{2026}", rests).on_hover_text("Copies a saved scan or a project of EXStar into this project").clicked();
-                    if let Some(next) = p.next(open) {
-                        ui.add_space(t.space_12);
-                        let tip = format!("Finds where \u{201c}{}\u{201d} lies, by tags, stickers or shape", next.title());
-                        put = ui_kit::text_button(ui, "Put in Place", rests).on_hover_text(tip).clicked().then(|| next.name.clone());
-                    }
-                });
-            } else if let Some(scan) = &alone {
-                events = self.row_alone(ui, scan, status);
-                ui.add_space(t.space_6);
-                if scan.bytes > 0.0 {
-                    ui_kit::status_line(ui, "This scan is in no project. A project puts several scans together, such as the parts of something big.", StatusTone::Dim);
-                    gather = ui_kit::text_button(ui, "New Project with a Copy of It", rests).on_hover_text(format!("Takes {} on the disk. This scan stays as it is", size(scan.bytes))).clicked();
-                }
-            } else {
-                ui_kit::status_line(ui, "No project is open. A project puts several scans together, such as the parts of something big.", StatusTone::Dim);
-                fresh = ui_kit::text_button(ui, "New Project", rests && !status.some()).clicked();
+        let t = Tokens::get();
+        if let Some(p) = &project {
+            events = self.rows(ui, p, open, status, rests, why);
+            if p.scans.is_empty() && open.is_none() {
+                ui_kit::status_line(ui, "Nothing in it yet. Press Scan to begin, or bring a scan in.", StatusTone::Dim);
             }
-        });
-        self.height = height;
-        out.rest = Some(Rect::from_min_max(pos2(bounds.left(), (bounds.top() + height).min(upper.bottom())), bounds.max));
+            ui.add_space(t.space_6);
+            ui.horizontal(|ui| {
+                begin = ui_kit::text_button(ui, "New Scan", rests).on_hover_text("Starts another scan in this project; the last one stays saved").clicked();
+                ui.add_space(t.space_12);
+                bring = ui_kit::text_button(ui, "Bring In\u{2026}", rests).on_hover_text("Copies a saved scan or a project of EXStar into this project").clicked();
+                if let Some(next) = p.next(open) {
+                    ui.add_space(t.space_12);
+                    let tip = format!("Finds where \u{201c}{}\u{201d} lies, by tags, stickers or shape", next.title());
+                    put = ui_kit::text_button(ui, "Put in Place", rests).on_hover_text(tip).clicked().then(|| next.name.clone());
+                }
+            });
+        } else if let Some(scan) = &alone {
+            events = self.row_alone(ui, scan, status);
+            ui.add_space(t.space_6);
+            if scan.bytes > 0.0 {
+                ui_kit::status_line(ui, "This scan is in no project. A project puts several scans together, such as the parts of something big.", StatusTone::Dim);
+                gather = ui_kit::text_button(ui, "New Project with a Copy of It", rests).on_hover_text(format!("Takes {} on the disk. This scan stays as it is", size(scan.bytes))).clicked();
+            }
+        } else {
+            ui_kit::status_line(ui, "No project is open. A project puts several scans together, such as the parts of something big.", StatusTone::Dim);
+            fresh = ui_kit::text_button(ui, "New Project", rests && !status.some()).clicked();
+        }
         if begin {
             self.run(&ctx, vec![("scan.new", json!({}))]);
         }
@@ -452,14 +445,12 @@ impl Tree {
             self.run(&ctx, vec![("project.new", json!({})), ("scan.import", json!({ "name": scan.name }))]);
         }
         self.bringing |= bring;
-        self.bringing &= project.is_some();
         let scans = project.as_ref().map_or(alone.as_slice(), |p| &p.scans);
         for event in events {
             if let Some(to) = self.pressed(&ctx, event, project.as_ref(), scans) {
                 out.show = Some(to);
             }
         }
-        self.question(&ctx);
         out
     }
 
@@ -659,34 +650,32 @@ impl Tree {
         }
     }
 
-    /// The card with the scans that can be brought into the open project.
-    pub fn bring(&mut self, ui: &mut Ui, bounds: Rect, sizes: (&mut f32, &mut f32), status: &Status) -> Out {
+    /// The scans that can be brought into the open project.
+    pub fn bring(&mut self, ui: &mut Ui, status: &Status) -> Out {
         let mut out = Out::default();
-        let (mut back, mut chosen) = (false, None);
+        let mut chosen = None;
         let here = status.scan.project.clone().unwrap_or_default();
-        left_card(ui, bounds, ["bring", "Bring a scan in", "add"], sizes, |ui| {
-            back = back_button(ui);
-            section(ui, "Project of EXStar");
-            if list_row(ui, "Its scans\u{2026}", "", "").clicked() {
-                out.act = Some("from exstar");
-            }
-            section(ui, "Saved scans");
-            ui_kit::status_line(ui, &format!("The project gets a copy, which takes its size on the disk again{}. The scan itself stays as it is.", self.free()), StatusTone::Dim);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            // Those of this project last: one of them twice is rare.
-            let (here, others): (Vec<_>, Vec<_>) = self.list.projects.iter().partition(|p| p.name == here);
-            let others = others.into_iter().chain(here).flat_map(|p| p.scans.iter().map(move |s| (s, p.title.as_str())));
-            let all: Vec<_> = self.list.alone.iter().map(|s| (s, "")).chain(others).collect();
-            if all.is_empty() {
-                ui_kit::status_line(ui, "There are no other scans.", StatusTone::Dim);
-            }
-            ui.add_enabled_ui(!self.working, |ui| {
-                for (scan, from) in all {
-                    if list_row(ui, &scan.title(), from, &size(scan.bytes)).clicked() {
-                        chosen = Some(scan.clone());
-                    }
+        let back = back_button(ui);
+        section(ui, "Project of EXStar");
+        if list_row(ui, "Its scans\u{2026}", "", "").clicked() {
+            out.act = Some("from exstar");
+        }
+        section(ui, "Saved scans");
+        ui_kit::status_line(ui, &format!("The project gets a copy, which takes its size on the disk again{}. The scan itself stays as it is.", self.free()), StatusTone::Dim);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        // Those of this project last: one of them twice is rare.
+        let (here, others): (Vec<_>, Vec<_>) = self.list.projects.iter().partition(|p| p.name == here);
+        let others = others.into_iter().chain(here).flat_map(|p| p.scans.iter().map(move |s| (s, p.title.as_str())));
+        let all: Vec<_> = self.list.alone.iter().map(|s| (s, "")).chain(others).collect();
+        if all.is_empty() {
+            ui_kit::status_line(ui, "There are no other scans.", StatusTone::Dim);
+        }
+        ui.add_enabled_ui(!self.working, |ui| {
+            for (scan, from) in all {
+                if list_row(ui, &scan.title(), from, &size(scan.bytes)).clicked() {
+                    chosen = Some(scan.clone());
                 }
-            });
+            }
         });
         match &chosen {
             Some(scan) if scan.bytes > MUCH => self.asking = Some(Ask::Copy(scan.clone())),

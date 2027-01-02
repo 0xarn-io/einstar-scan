@@ -461,7 +461,7 @@ impl Room {
     /// Draws it all, leaves room for the words above, and turns with the mouse.
     pub fn show(&mut self, ui: &mut Ui, whole: Rect, free: Rect, g: &Guide, now: f64) {
         let t = Tokens::view();
-        let response = ui.interact(whole, egui::Id::unique("room round the board"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+        let response = ui.interact(free, egui::Id::unique("room round the board"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
         if response.dragged() {
             let by = response.drag_delta();
             self.turn = Some(self.turn.unwrap_or(0.0) + f64::from(by.x) * 0.008);

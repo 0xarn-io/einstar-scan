@@ -292,9 +292,7 @@ pub struct Chat {
     /// This program has an assistant.
     pub there: bool,
     pub open: bool,
-    pub width: f32,
-    /// How wide it was when the program last kept that.
-    kept: f32,
+    width: f32,
     talk: Option<u64>,
     state: State,
     why: Option<String>,
@@ -398,7 +396,6 @@ impl Chat {
         if first {
             self.open = v["panel"]["open"] == true;
             self.width = v["panel"]["width"].as_f64().map_or(320.0, |w| w.clamp(240.0, 600.0) as f32);
-            self.kept = self.width;
         }
         let talk = v["talk"].as_u64();
         if self.talk != talk {
@@ -518,14 +515,8 @@ impl Chat {
         }
     }
 
-    /// Whether it is another width than the program knows.
-    pub fn moved(&self) -> bool {
-        (self.width - self.kept).abs() > 1.0
-    }
-
     /// Has the program keep how the card is left.
-    pub fn remember(&mut self, tell: Tell<'_>) {
-        self.kept = self.width;
+    fn remember(&mut self, tell: Tell<'_>) {
         tell("panel", json!({ "open": self.open, "width": self.width.round() }));
     }
 
@@ -586,16 +577,14 @@ impl Chat {
         }
     }
 
-    /// The two buttons at the end of the card's title.
-    pub fn buttons(&mut self, ui: &mut Ui) -> bool {
-        let (t, room) = (Tokens::get(), ui.max_rect());
-        let at = |k: f32| Rect::from_center_size(pos2(room.right() - t.form_close_size * (k + 0.5), room.center().y), vec2(t.form_close_size, t.form_close_size));
-        ui.add_enabled_ui(!self.items.is_empty(), |ui| {
-            if ui_kit::icon_button_at(ui, at(1.0), "fresh", "New conversation").clicked() {
-                self.clearing = Some(None);
-            }
-        });
-        ui_kit::icon_button_at(ui, at(0.0), "close", "Close the assistant").clicked()
+    /// Something was said in this conversation.
+    pub fn some(&self) -> bool {
+        !self.items.is_empty()
+    }
+
+    /// Asks whether to begin a new one.
+    pub fn clear(&mut self) {
+        self.clearing = Some(None);
     }
 
     pub fn panel(&mut self, ui: &mut Ui, tell: Tell<'_>) {

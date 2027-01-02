@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "einstar-app"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1080,6 +1080,7 @@ dependencies = [
  "pollster 1.0.3",
  "rfd",
  "serde_json",
+ "solidcraft-panel-layout",
  "solidcraft-theme",
  "solidcraft-ui-kit",
  "solidcraft-ui-text",
@@ -1091,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "einstar-probe"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anthropic",
  "ash",

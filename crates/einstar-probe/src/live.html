@@ -142,9 +142,8 @@
   <span class="group" data-in="scanning" title="Only what is this far from the scanner is used">Range <input type="number" id="nearest" min="0" max="990" step="10" value="0" aria-label="Nearest distance in mm">–<input type="number" id="farthest" min="10" max="1000" step="10" value="1000" aria-label="Farthest distance in mm"> mm</span>
   <button class="tool" data-in="scanning" id="markers" title="Which kinds of stickers and numbered tags the program looks for">Stickers and tags</button>
   <i></i>
-  <label data-in="processing" title="Which holes of the mesh are filled. Small ones are up to 40 mm around">Holes in the mesh <select id="makeHoles"><option value="keep">Keep</option><option value="small">Small</option><option value="all">All</option></select></label>
+  <label data-in="processing" title="Open: holes stay as they were scanned. Open, cleaned: small holes are filled, larger ones stay open. Watertight: one closed surface, every hole filled">Type of mesh <select id="makeType"><option value="open">Open</option><option value="clean">Open, cleaned</option><option value="watertight">Watertight</option></select></label>
   <label data-in="processing" title="Takes out the roughness of the scan. Fine shapes get softer, too">Smoothing <select id="makeSmooth"><option value="off">Off</option><option value="light">Light</option><option value="strong">More</option></select></label>
-  <label data-in="processing" title="Fills every hole, so that the mesh has an inside and an outside"><input type="checkbox" role="switch" id="makeClosed">Closed</label>
   <button class="tool" data-in="processing" id="make" title="Makes one clean surface of all that was scanned" disabled>Make mesh</button>
   <span data-in="processing" id="made"></span>
   <button class="tool" data-in="scanning" id="back" title="Forgets the last 3 seconds of the scan" disabled>Take back 3 s</button>
@@ -1468,6 +1467,9 @@ function showScan(scan) {
 }
 
 let make = {};
+const TYPES = { open: { holes: "keep", closed: false }, clean: { holes: "small", closed: false }, watertight: { holes: "small", closed: true } };
+// A program that has a name for it takes that, and nothing beside it.
+const typed = type => !type ? {} : "type" in make ? { type, holes: undefined, closed: undefined } : TYPES[type];
 const ABOUT = { scanning: "The scanner, and scanning", processing: "From the points to the finished mesh. Turns the lights off", inspection: "Looking at the result and measuring it. Turns the lights off" };
 // A link that is off has a reason to read, but leads nowhere.
 document.addEventListener("click", e => { if (e.target.closest?.("a[aria-disabled=true]")) e.preventDefault(); });
@@ -1489,7 +1491,7 @@ function showWorkspace({ workspace, scan }) {
   $("make").textContent = made ? "Make it again" : "Make mesh";
   $("made").textContent = !made || current ? "" : "The scan has changed since this mesh was made.";
   make = scan.make || {};
-  if (scan.make) { follow1("makeHoles", scan.make.holes); follow1("makeSmooth", scan.make.smooth); follow1("makeClosed", scan.make.closed, "checked"); }
+  if (scan.make) { follow1("makeType", scan.make.type || (scan.make.closed ? "watertight" : { keep: "open", small: "clean" }[scan.make.holes] || "")); follow1("makeSmooth", scan.make.smooth); }
   $("resultMesh").disabled = !current;
   follow1("result", meshShown ? "mesh" : scan.result);
   // A cut is made in the scan, not in the mesh.
@@ -1568,7 +1570,7 @@ $("sounds").addEventListener("change", e => send("/sounds?" + (e.target.checked 
 $("scan").addEventListener("click", e => send("/scan?" + (e.target.classList.contains("on") ? "off" : "on")));
 $("fresh").addEventListener("click", () => send("/scan?new"));
 for (const id of ["toScanning", "toProcessing", "toInspection"]) $(id).addEventListener("click", () => send("/workspace?" + id.slice(2).toLowerCase()));
-$("make").addEventListener("click", () => send("/mesh", { ...make, holes: $("makeHoles").value, smooth: $("makeSmooth").value, closed: $("makeClosed").checked }));
+$("make").addEventListener("click", () => send("/mesh", { ...make, ...typed($("makeType").value), smooth: $("makeSmooth").value }));
 $("result").addEventListener("change", e => send("/result?" + e.target.value));
 $("detail").addEventListener("change", e => send("/detail?" + e.target.value));
 for (const id of ["nearest", "farthest"]) $(id).addEventListener("change", async () => {

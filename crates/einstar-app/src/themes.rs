@@ -437,7 +437,8 @@ pub mod tests {
                         }
                         ui.vertical(|ui| {
                             ui.set_width(300.0);
-                            crate::make::panel(ui, &mut Default::default(), None, 1.0, true, None);
+                            let mut kind = json!({ "holes": "small", "closed": false }).as_object().cloned().unwrap();
+                            crate::make::panel(ui, &mut kind, None, 1.0, true, None);
                             crate::stickers::chosen(ui, &kinds, &[]);
                             crate::stickers::tiles(ui, &kinds, &["dot-3".into()]);
                         });
