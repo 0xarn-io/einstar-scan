@@ -55,11 +55,13 @@ pub struct Told {
     /// It is known how the device sits, so it helps.
     pub ready: bool,
     pub say: String,
+    /// Who sends, if anybody does.
+    pub from: Option<String>,
 }
 
 impl Told {
     pub fn json(&self) -> Value {
-        json!({ "on": self.on, "network": self.network, "rate": self.rate, "ready": self.ready, "say": self.say })
+        json!({ "on": self.on, "network": self.network, "rate": self.rate, "ready": self.ready, "say": self.say, "from": self.from })
     }
 }
 
@@ -179,8 +181,7 @@ impl Desk {
         all["left_mm"] = json!(i.left.map(|l| (l.0 * 10.0).round() / 10.0));
         all["left_deg"] = json!(i.left.map(|l| (l.1 * 100.0).round() / 100.0));
         all["helped"] = json!(i.helped);
-        let heard = i.from.filter(|(_, when)| now() - when < SILENT);
-        all["from"] = json!(heard.map(|(who, _)| who.map_or("this computer".into(), |ip| ip.to_string())));
+        all["from"] = json!(i.sends());
         all
     }
 
@@ -243,11 +244,16 @@ impl Desk {
             (.., Some(why)) => why.clone(),
             _ => "Sends its place. Scan something with a clear shape and turn the scanner about, to find out how it is fixed".into(),
         };
-        Told { on, network, rate, ready, say }
+        Told { on, network, rate, ready, say, from: i.sends().filter(|_| on) }
     }
 }
 
 impl Inner {
+    fn sends(&self) -> Option<String> {
+        let (who, _) = self.from.filter(|(_, when)| now() - when < SILENT)?;
+        Some(who.map_or("this computer".into(), |ip| ip.to_string()))
+    }
+
     fn belongs(&mut self, which: Which) {
         if self.which != which {
             self.which = which;

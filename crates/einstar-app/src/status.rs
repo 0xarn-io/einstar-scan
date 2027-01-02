@@ -3,7 +3,9 @@
 
 use serde_json::{Map, Value};
 
+use crate::outside;
 use crate::pictures::{thin, Thin};
+use crate::report::{self, Mark};
 
 /// The order pictures come in.
 pub const RIGHT: usize = 0;
@@ -35,6 +37,10 @@ pub struct Status {
     pub ask: Ask,
     pub color: bool,
     pub message: Option<String>,
+    /// How that is meant; see `meant`.
+    pub mark: Option<Mark>,
+    /// A phone or a tracker on the scanner.
+    pub outside: Option<outside::Told>,
     pub exposure_us: f64,
     pub brightness: i64,
     /// What computes the depth.
@@ -101,6 +107,8 @@ pub struct Scan {
     pub edit: Option<crate::edit::Edit>,
     /// Why the mesh that was edited, or its edits, could not be read.
     pub unread: Option<String>,
+    /// How many edits the mesh there is has, also when it is out of date and `edit` is not told.
+    pub edits: u64,
     /// The small pieces of the points that are marked.
     pub stray: Option<crate::edit::Stray>,
     /// The scanner lies still, so the scan waits by itself.
@@ -188,6 +196,11 @@ pub struct Ask {
 }
 
 impl Status {
+    /// How the message is meant. The program says it with each one.
+    pub fn meant(&self) -> Mark {
+        self.mark.unwrap_or(Mark::Bad)
+    }
+
     pub fn read(v: &Value) -> Self {
         let text = |v: &Value| v.as_str().map(str::to_string);
         let number = |v: &Value| v.as_f64().unwrap_or(0.0);
@@ -213,6 +226,8 @@ impl Status {
             },
             color: yes(&v["color"]),
             message: text(&v["message"]),
+            mark: Some(report::read_mark(&v["message_mark"])).filter(|m| *m != Mark::Unknown),
+            outside: outside::Told::read(&v["outside"]),
             exposure_us: number(&v["ir_exposure_us"]),
             brightness: v["brightness"].as_i64().unwrap_or(0),
             engine: text(&v["depth_on"]).unwrap_or_default(),
@@ -269,6 +284,7 @@ impl Status {
                 make: s["make"].as_object().cloned(),
                 edit: crate::edit::Edit::read(&s["edit"]),
                 unread: text(&s["unread"]),
+                edits: s["edits"].as_u64().unwrap_or(0),
                 stray: crate::edit::Stray::read(&s["stray"]),
                 inspect: crate::features::Inspect::read(&s["inspect"]),
                 mesh: s["mesh"].as_object().map(|m| Mesh {

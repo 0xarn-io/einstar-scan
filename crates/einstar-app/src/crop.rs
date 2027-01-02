@@ -5,7 +5,7 @@ use egui::Ui;
 use serde_json::{json, Value};
 use solidcraft_ui_kit::{self as ui_kit, Button, StatusTone};
 
-use crate::camera::{M4, V3};
+use crate::camera::{place, undone, M4, V3};
 use crate::edit::pair;
 use crate::Host;
 
@@ -27,7 +27,8 @@ pub struct Crop {
     outside: u64,
     version: u64,
     why: Option<String>,
-    /// Where the scan stood when it was laid: it does not go along when the scan is moved.
+    /// How the scan stood when it was laid, as the program levelled it and as it was moved then: the
+    /// box does not go along when that changes.
     pub stood: Option<M4>,
 }
 
@@ -46,6 +47,18 @@ impl Crop {
         }
         let turn = if below { 0.0 } else { told["box"]["turn_deg"].as_f64().unwrap_or(0.0) };
         Ok(Crop { sides, turn, below, counted: None, points: 0, outside: 0, version: 0, why: None, stood })
+    }
+
+    /// Whether the scan, which lies within these bounds, still stands as it did, or nearly: after
+    /// Refine the program may level it a little differently.
+    pub fn stays(&self, level: &M4, [a, b]: [V3; 2]) -> bool {
+        let Some(stood) = self.stood.filter(|s| s != level) else { return true };
+        let back = undone(level);
+        (0..8).all(|i| {
+            let now: V3 = std::array::from_fn(|k| [a, b][i >> k & 1][k]);
+            let then = place(&stood, place(&back, now));
+            (0..3).all(|k| (now[k] - then[k]).abs() < 1.0)
+        })
     }
 
     fn body(&self) -> Value {

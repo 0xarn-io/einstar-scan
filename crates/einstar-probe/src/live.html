@@ -44,6 +44,7 @@
   dd { margin: 0; min-width: 4.5em; font-variant-numeric: tabular-nums; }
   #message { padding: 8px 16px; background: #453628; border-bottom: 1px solid var(--line); }
   #message:empty { display: none; }
+  #message[data-mark=good] { background: #26402f; }
   main { flex: 1; min-height: 0; display: grid; gap: 8px; padding: 8px; grid-template-columns: minmax(0, 1fr) minmax(180px, 20vw); grid-template-rows: repeat(4, minmax(0, 1fr)); }
   .view { position: relative; display: flex; min-width: 0; min-height: 0; padding: 0; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: inherit; font: inherit; text-align: left; overflow: hidden; cursor: pointer; }
   .view.main { grid-column: 1; grid-row: 1 / -1; cursor: crosshair; }
@@ -1360,7 +1361,9 @@ function showState(s) {
   const running = phase === "on" || phase === "starting";
   $("toggle").textContent = running ? "Stop" : "Start";
   $("toggle").disabled = phase === "stopping" || !scanner;
-  $("message").textContent = performance.now() < refusal.until ? refusal.text : s.message || "";
+  const refused = performance.now() < refusal.until;
+  $("message").textContent = refused ? refusal.text : s.message || "";
+  $("message").dataset.mark = refused ? "" : s.message_mark || "";
   $("color").disabled = false;
   $("color").checked = s.color;
   $("sounds").checked = s.sounds;

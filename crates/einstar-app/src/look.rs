@@ -85,6 +85,7 @@ const MASTERS: &[(&str, &str)] = &[
     ("help", "<circle cx='32' cy='32' r='26' $/><path d='M23 25C23 13 41 13 41 25C41 33 32 32 32 40' %/><circle cx='32' cy='48' r='3.5' fill='L'/>"),
     // Three axes, and the cap of a 3D mouse on its foot.
     ("axes", "<path d='M28 38L28 12M28 38L50 50M28 38L10 50' %/><path d='M19 16L28 3L37 16ZM44 56L60 56L52 42ZM8 42L0 56L16 56Z' fill='L'/>"),
+    ("phone", "<path d='M16 5L48 5L48 59L16 59Z' $/><path d='M27 50L37 50' %/>"),
     ("puck", "<path d='M14 24C14 14 50 14 50 24L46 40L18 40Z' fill='B'/><path d='M14 22C14 12 50 12 50 22C50 32 14 32 14 22Z' fill='A'/><path d='M8 46L56 46L60 56L4 56Z' fill='L'/>"),
     ("close", "<path d='M14 14L50 50M50 14L14 50' %/>"),
     ("panel_dock_left", "<path d='M8 12L24 12L24 52L8 52Z' fill='Y'/><path d='M8 12L56 12L56 52L8 52Z' $/>"),

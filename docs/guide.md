@@ -76,6 +76,9 @@ pressed. Commands that have no button are found there, too.
 
 **File** > **What is new…** tells what each version brought, and marks what came since you last looked.
 
+Closing the window ends the program. When something would stop with it, such as work that still runs or an agent, it asks first,
+and Enter ends it. Only when a scan is not saved yet or a calibration runs does Enter stand for **Keep Running**.
+
 ## Scan
 
 ### Prepare
@@ -198,17 +201,25 @@ The tab **DFM** in Processing (design for manufacturing) gets the mesh ready for
 
 1. Choose under **Printed with** how it will be printed: filament, resin or powder. Each brings its usual numbers for the thinnest
    wall and the narrowest gap, and for resin and powder how wide an opening a hollow needs. They are guides: look up what your
-   printer and material can do, and change them. Then it says **My own numbers**.
+   printer and material can do, and change them. Then it says **My own numbers**. What you chose is there again the next time.
 2. Press **Make Printable**. It makes one closed body of the mesh, in which nothing runs through itself. The new surface lies on
    the scanned one and goes smoothly across what was not scanned. **Lower side** says what becomes of it below: flat where it stood
    on the table, always flat, or round.
 3. Read **What a print needs** in the card: closed, one piece, walls thick enough, something flat to stand on. Places that are
    too thin are marked on the mesh. **What was made** says how much of it is made up.
-4. Press **Save 3MF**, which keeps the colours of the scan, or **Save STL**. When the mesh is not ready, you are asked first.
+4. Press **Show Walls** to see how thick it is everywhere: from dark red to orange where it is thinner than the thinnest wall, then
+   yellow, and grey where it is thick enough. A second press brings the colours of before back. It needs a closed mesh, so it is
+   grey until Make Printable or Check has found one.
+5. Press **Save 3MF**, which keeps the colours of the scan, or **Save STL**. When the mesh is not ready, you are asked first.
+
+**Cut Flat** cuts the mesh along a plane and closes it there with a flat face, such as to give it something to stand on. Say
+which way the cut goes and which side stays, and drag the round handle on the model or type the height. What is hidden is what
+goes. Then press **Cut here**, and **Check** once more, because the mesh is another one now.
 
 What was not scanned is a guess, here as well. Look at holes that go through the object, above all from below: where the
-scanner saw too little in them, one can come out closed. **Undo** takes Make Printable back. **Check** alone looks at the mesh as it is
-and changes nothing.
+scanner saw too little in them, one can come out closed with a thin skin. Show Walls makes such a skin easy to see, and when it lies
+at the bottom, Cut Flat just above it opens the hole again. **Undo** takes back Make Printable and Cut Flat. **Check** alone looks
+at the mesh as it is and changes nothing.
 
 ## Save for a printer or for CAD
 
@@ -247,10 +258,17 @@ to draw over and to measure from.
   the list to add a dimension, with the size it should have and a tolerance. It says whether it is within the tolerance,
   out of it, or too close to the limit for this scanner to tell. **Save CSV** makes a table of them, and **Save PDF** pages
   to print.
+- **Datums**, for a part with a drawing: choose a shape in the list of Features and press **Make Datum A**, then the next ones for
+  B and C. **Line Up Scan** turns and moves the scan so that they lie on X, Y and Z, with the zero point where they meet. A is met
+  exactly, B and C as far as the ones before leave it open. Beside each you can choose which side or axis it becomes.
+  **Undo Line Up** takes it back. A hole through a thin plate is often too short to tell its direction by itself, so choose the
+  face it stands on before it.
 - **Compare**: choose a file of how the thing should be. STL, OBJ, PLY and 3MF always work; STEP files and SolidCraft's designs
   need SolidCraft on this computer. Cut away what does not belong to the object first. The colours show how far
   off each place is, the worst places are listed, and **Save Report** makes a PDF with the same list, and
-  with the features and dimensions measured on the scan.
+  with the features and dimensions measured on the scan. The file may also be of something much larger, of which you scanned one
+  detail. When all your datums are on the design, which has to be a STEP file or a SolidCraft design, Features shows **Lay Design
+  on Datums**: it lays the design on them instead of fitting all of it.
 
 A handheld scanner like this is good to about 0.1 mm at best, so this is no certified measurement.
 
@@ -303,8 +321,8 @@ saved a **Show**, which opens the folder.
 
 How much it may do alone in this program is up to you. It begins with **Make edits**: you are asked before the lights go on,
 before a file is written and before anything is replaced. With **Ask first** you are asked before every change, and with
-**Do everything** only before scans or projects are deleted. Some agents also have tools of their own, which this does not
-hold back; the panel says so. What you write goes to the maker of that agent,
+**Do everything** only before scans or projects are deleted or others on the network may send places. Some agents also have
+tools of their own, which this does not hold back; the panel says so. What you write goes to the maker of that agent,
 together with what the agent reads here, such as numbers and pictures of the scan. [More about agents](agents.md).
 
 ## Mouse and keys

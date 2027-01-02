@@ -500,12 +500,65 @@ fn through(kind: Kind, all: &[Dot], widest: f64) -> Option<(Form, [[f64; 6]; 6],
 /// Lays a shape through the scan at the places somebody pressed. Fails with why not, in
 /// words for a person.
 pub fn fit(dots: &[Dot], spacing: f64, ask: &Ask) -> Result<Fitted, String> {
+    laid(dots, spacing, ask, None)
+}
+
+const GONE: &str = "Nothing like it is there any more";
+/// Lost by a version that did not keep what it was: laid by its place alone it could be another one.
+pub const FORGOTTEN: &str = "Not known any more: lay it again";
+
+/// Lays a shape through the scan that is known from before, on another model of it. The places
+/// alone may lead to a larger one beside it, so it begins with the surface where the shape was.
+/// What is no longer like it is not it.
+pub fn again(dots: &[Dot], spacing: f64, ask: &Ask, was: &Fitted) -> Result<Fitted, String> {
+    let like = |f: &Fitted| alike(was, f);
+    if ask.grow && ask.near.is_none() && let Some(f) = laid(dots, spacing, ask, Some(was)).ok().filter(like) {
+        return Ok(f);
+    }
+    laid(dots, spacing, ask, None).and_then(|f| if like(&f) { Ok(f) } else { Err(GONE.into()) })
+}
+
+/// Whether the second can be the first one, seen better or worse.
+fn alike(was: &Fitted, now: &Fitted) -> bool {
+    /// How far it may have moved, in mm, as the parts of a scan do when it is refined. The next
+    /// face is often only a few mm away, and it is better not found than taken for another.
+    const MOVED: f64 = 1.0;
+    /// How much wider or narrower it may come out, in mm. Refining moves things, it does not make them larger.
+    const GROWN: f64 = 0.3;
+    let (a, b) = (&was.form, &now.form);
+    let (flat, sure) = (a.kind == Kind::Plane, was.sure + now.sure);
+    let same_way = a.kind == Kind::Sphere || {
+        let cos = dot(a.way, b.way);
+        // A plane that faces the other way is the other side of a wall.
+        (if flat { cos } else { cos.abs() }) >= (if flat { 5.0 } else { 20.0 } + was.sure_way + now.sure_way).min(60.0).to_radians().cos()
+    };
+    let apart = minus(a.at, b.at);
+    if flat {
+        // Each was held in the middle of what was seen of it: by the one whose direction is known better.
+        let off = dot(apart, a.way).abs().min(dot(apart, b.way).abs());
+        // The middle of a bent one lies elsewhere when less of it is seen.
+        return same_way && off <= MOVED + sure + was.most.min(1.0);
+    }
+    let beside = |way: Vec3| {
+        let up = if a.kind == Kind::Sphere { 0.0 } else { dot(apart, way) };
+        length(std::array::from_fn(|k| apart[k] - way[k] * up))
+    };
+    // At the height where the other one was measured, which counts for a cone.
+    let up = if a.kind == Kind::Sphere { 0.0 } else { dot(apart, b.way) };
+    let size = (a.radius - (b.radius + b.slope * up)).abs();
+    same_way && a.hollow == b.hollow && beside(a.way).min(beside(b.way)) <= MOVED + sure && size <= GROWN + sure
+}
+
+fn laid(dots: &[Dot], spacing: f64, ask: &Ask, was: Option<&Fitted>) -> Result<Fitted, String> {
     let widest = ask.within.unwrap_or(WIDEST);
+    // A little of it may have moved since. Of a small hole less, or all of it would count.
+    let was = was.map(|w| (w, if w.form.kind == Kind::Plane { 1.0 } else { (0.25 * w.form.radius).clamp(0.15, 1.0) }));
+    let there = |d: &Dot| was.is_none_or(|(w, band)| on(&w.form, d, band.max(widest)));
     // What was pressed lies on the surface only about.
     let mut surface = Surface { dots, side: (3.0 * spacing).max(0.6) as f32, at: Vec::new(), facing: Vec::new() };
     for p in &ask.at {
         let far = |d: &Dot| length(minus(d.place(), *p));
-        let found = dots.par_iter().map(|d| (far(d), d)).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|f| f.0 <= 10.0).ok_or(TOO_LITTLE)?.1;
+        let found = dots.par_iter().filter(|d| there(d)).map(|d| (far(d), d)).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|f| f.0 <= 10.0).ok_or(TOO_LITTLE)?.1;
         surface.at.push(found.place());
         // A single one follows the noise.
         let way = dots.par_iter().filter(|d| length(minus(d.place(), found.place())) < 3.0 * spacing && dot(d.way(), found.way()) > 0.0).map(Dot::way)
@@ -518,13 +571,15 @@ pub fn fit(dots: &[Dot], spacing: f64, ask: &Ask) -> Result<Fitted, String> {
         dot(d.way(), surface.facing[k]) > if ask.kind == Kind::Plane { 0.8 } else { 0.1 }
     };
     let least = (6.0 * spacing).max(3.0);
-    let starts = match ask.near {
-        Some(near) => vec![near],
-        None => vec![least, 2.5 * least, 6.0 * least, 15.0 * least],
+    let starts = match (was, ask.near) {
+        // From one end of it to the other.
+        (Some((w, _)), _) => vec![2.0 * (w.size[0] / 2.0).hypot(w.size[1] / 2.0).hypot(w.form.radius) + least],
+        (None, Some(near)) => vec![near],
+        (None, None) => vec![least, 2.5 * least, 6.0 * least, 15.0 * least],
     };
     let mut best: Option<(Form, [[f64; 6]; 6], Vec<Dot>, f64)> = None;
     for start in starts {
-        let begin = surface.around(start, front);
+        let begin = if was.is_some() { surface.around(start, there) } else { surface.around(start, front) };
         if begin.len() < FEWEST {
             continue;
         }
@@ -1050,6 +1105,147 @@ pub mod tests {
         let few = propose(&all, 0.5, 3, &|| false);
         assert!(few.len() == 3 && few.iter().filter(|f| f.form.kind == Kind::Cylinder).count() == 1, "{few:?}");
         assert!(propose(&all, 0.5, 20, &|| true).is_empty());
+    }
+
+    #[test]
+    fn a_known_shape_does_not_become_its_neighbour() {
+        let mut chance = Chance(21);
+        // A wide post on a plate, and a short hole beside it, as the scan shows them.
+        let up = [0.0, 0.0, 1.0];
+        let post = Form { kind: Kind::Cylinder, at: [0.0, 0.0, 25.0], way: up, radius: 21.0, slope: 0.0, hollow: false };
+        let hole = Form { at: [-35.0, 0.0, 4.5], radius: 6.45, hollow: true, ..post };
+        let scan = |by: f64, with: bool, chance: &mut Chance| {
+            let mut all = surface(&post, [-15.0, 15.0], [0.0, 1.0], 0.05);
+            if with {
+                all.extend(surface(&Form { at: [-35.0 + by, 0.0, 4.5], ..hole }, [-3.5, 3.5], [0.0, 1.0], 0.08));
+            }
+            for (x, y) in (-100..=60).flat_map(|i| (-60..=60).map(move |j| (f64::from(i) / 2.0, f64::from(j) / 2.0))) {
+                if x.hypot(y) > 22.0 && (x + 35.0 - by).hypot(y) > 7.0 {
+                    all.push(Dot { at: [x, y, 8.0 + chance.error(0.05)].map(|v| v as f32), facing: [0.0, 0.0, 1.0] });
+                }
+            }
+            all
+        };
+        let first = scan(0.0, true, &mut chance);
+        // The place nearest to the post, and only so much of it that it is the hole.
+        let at = [-35.0 + 6.45, 0.0, 4.5];
+        let was = fit(&first, 0.5, &Ask { near: Some(4.0), ..ask(Kind::Cylinder, at) }).unwrap();
+        assert!(was.form.hollow && (was.form.radius - 6.45).abs() < 0.1, "{was:?}");
+        // Moved a little by refining, it is the same hole.
+        for by in [0.0, 0.6] {
+            let now = again(&scan(by, true, &mut chance), 0.5, &ask(Kind::Cylinder, at), &was).unwrap();
+            assert!(now.form.hollow && (now.form.radius - 6.45).abs() < 0.1 && beside_axis([-35.0 + by, 0.0, 0.0], &now.form) < 0.3, "{now:?}");
+        }
+        // Gone, it is told so, kept in the file as what it was, and found when it is there again.
+        let without = scan(0.0, false, &mut chance);
+        assert!(again(&without, 0.5, &ask(Kind::Cylinder, at), &was).is_err());
+        let model = |version| crate::parts::Model::finished(crate::mesh::Mesh { corners: Vec::new(), triangles: Vec::new() }, 0.5, crate::track::Pose::default(), version);
+        let mut kept = crate::inspect::Kept::default();
+        kept.add(&model(1), &first, Ask { near: Some(4.0), ..ask(Kind::Cylinder, at) }, None).unwrap();
+        let sizes = |kept: &crate::inspect::Kept| kept.shapes[0].found.as_ref().map(|f| f.form.radius).ok();
+        kept.again(&model(2), &without);
+        assert_eq!(sizes(&kept), None);
+        let dir = std::env::temp_dir().join(format!("einstar-known-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        kept.save(&dir).unwrap();
+        let mut kept = crate::inspect::Kept::load(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A post where the hole was is still not the hole.
+        kept.again(&model(3), &surface(&Form { hollow: false, ..hole }, [-3.5, 3.5], [0.0, 1.0], 0.05));
+        assert_eq!(sizes(&kept), None);
+        kept.again(&model(4), &first);
+        assert!(sizes(&kept).is_some_and(|r| (r - 6.45).abs() < 0.1));
+    }
+
+    #[test]
+    fn a_face_that_is_gone_does_not_become_the_next_one() {
+        // A table, and a sheet of 3 mm on it with its edge at x = 0. Pressed was the table, near that edge.
+        let scan = |table: Option<(f64, f64)>, sheet: f64| {
+            let mut chance = Chance(31);
+            let mut all: Vec<Dot> = Vec::new();
+            for (x, y) in (-100..=100).flat_map(|i| (-50..=50).map(move |j| (f64::from(i) / 2.0, f64::from(j) / 2.0))) {
+                let z = match table { _ if x >= 0.0 => sheet, Some((z, until)) if x <= until => z, _ => continue };
+                all.push(Dot { at: [x, y, z + chance.error(0.05)].map(|v| v as f32), facing: normalize([chance.error(0.05), chance.error(0.05), 1.0]).map(|v| v as f32) });
+            }
+            all
+        };
+        let pressed = || ask(Kind::Plane, [-3.0, 0.0, 0.0]);
+        let was = fit(&scan(Some((0.0, -0.5)), 3.0), 0.5, &pressed()).unwrap();
+        assert!(was.form.at[2].abs() < 0.05 && was.form.at[0] < -20.0, "{was:?}");
+        // Hidden, it is gone, also where the sheet is thinner or the step goes down.
+        for sheet in [3.0, 2.0, -2.0, 4.5] {
+            let now = again(&scan(None, sheet), 0.5, &pressed(), &was);
+            assert!(now.is_err(), "{sheet}: {now:?}");
+        }
+        // Moved a little, or only a part of it left, it is the same face.
+        for (z, until) in [(0.0, -0.5), (0.8, -0.5), (-0.8, -0.5), (0.0, -35.0)] {
+            let from = Ask { at: vec![[if until < -30.0 { -36.0 } else { -3.0 }, 0.0, 0.0]], ..pressed() };
+            let now = again(&scan(Some((z, until)), 3.0), 0.5, &from, &was).unwrap();
+            assert!((now.form.at[2] - z).abs() < 0.05 && now.form.at[0] < -20.0, "{z} {until}: {now:?}");
+        }
+    }
+
+    #[test]
+    fn a_hole_that_is_gone_does_not_become_its_counterbore() {
+        let hole = Form { kind: Kind::Cylinder, at: [0.0, 0.0, -5.0], way: [0.0, 0.0, 1.0], radius: 5.0, slope: 0.0, hollow: true };
+        // Half the width of the hole and of the larger one above it, or beside it.
+        for (small, large, aside) in [(5.0, 6.0, 0.0), (5.0, 5.8, 0.0), (1.7, 3.0, 0.0), (12.0, 13.0, 0.0), (1.7, 1.7, 5.0)] {
+            let hole = Form { radius: small, ..hole };
+            let with = |by: f64| surface(&Form { at: [by, 0.0, -5.0], ..hole }, [-4.5, 4.5], [0.0, 1.0], 0.05);
+            let bore = surface(&Form { at: [aside, 0.0, 3.0], radius: large, ..hole }, [-2.5, 2.5], [0.0, 1.0], 0.05);
+            let both = |by: f64| [with(by), bore.clone()].concat();
+            let pressed = || ask(Kind::Cylinder, [small, 0.0, -2.0]);
+            let was = fit(&both(0.0), 0.5, &Ask { near: Some(3.0), ..pressed() }).unwrap();
+            assert!((was.form.radius - small).abs() < 0.1 && beside_axis([0.0; 3], &was.form) < 0.2, "{small}: {was:?}");
+            let now = again(&bore, 0.5, &pressed(), &was);
+            assert!(now.is_err(), "{small} became {now:?}");
+            // While it is there it stays what it was.
+            for by in [0.0, 0.1 * small.min(5.0)] {
+                let now = again(&both(by), 0.5, &pressed(), &was).unwrap();
+                assert!((now.form.radius - small).abs() < 0.1 && beside_axis([by, 0.0, 0.0], &now.form) < 0.2, "{small}: {now:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shape_lost_before_it_was_remembered_stays_lost() {
+        let all = part(&mut Chance(11));
+        let model = |version| crate::parts::Model::finished(crate::mesh::Mesh { corners: Vec::new(), triangles: Vec::new() }, 0.5, crate::track::Pose::default(), version);
+        let mut kept = crate::inspect::Kept::default();
+        kept.add(&model(1), &all, ask(Kind::Plane, [30.0, 10.0, 20.0]), None).unwrap();
+        kept.again(&model(2), &[]);
+        let dir = std::env::temp_dir().join(format!("einstar-lost-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        kept.save(&dir).unwrap();
+        // As 0.6.16 and older wrote it.
+        let file = dir.join("inspection.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(v["shapes"][0]["was"].is_object());
+        v["shapes"][0].as_object_mut().unwrap().remove("was");
+        std::fs::write(&file, v.to_string()).unwrap();
+        let mut old = crate::inspect::Kept::load(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        old.again(&model(3), &all);
+        assert!(old.shapes[0].found.as_ref().is_err_and(|why| why.contains("lay it again")), "{:?}", old.shapes[0].found);
+        // The same one laid now is found again, and one that is remembered comes back.
+        old.add(&model(3), &all, ask(Kind::Plane, [30.0, 10.0, 20.0]), None).unwrap();
+        old.again(&model(4), &all);
+        kept.again(&model(4), &all);
+        assert!(old.shapes[0].found.is_err() && old.shapes[1].found.is_ok() && kept.shapes[0].found.is_ok());
+    }
+
+    #[test]
+    fn a_shape_is_measured_again_as_it_was_found() {
+        let all = part(&mut Chance(11));
+        let found = propose(&all, 0.5, 20, &|| false);
+        // From any place on it, as the one that is kept may be next to something else.
+        for f in &found {
+            let on_it: Vec<&Dot> = all.iter().filter(|d| on(&f.form, d, f.scatter)).collect();
+            for d in on_it.iter().step_by(on_it.len() / 5) {
+                let now = again(&all, 0.5, &ask(f.form.kind, d.place()), f).unwrap();
+                assert!(now.points.abs_diff(f.points) * 20 < f.points && between(now.form.way, f.form.way) < 0.2 && (now.form.radius - f.form.radius).abs() < 0.05, "{f:?} became {now:?}");
+            }
+        }
     }
 
     #[test]

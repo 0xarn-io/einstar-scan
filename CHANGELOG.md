@@ -1,5 +1,44 @@
 # Changes
 
+## 0.6.17 (2 January 2027)
+
+- Joining two scans by three marked places refuses places where the object would be in the new scan twice, as when it
+  was moved on the table between the two scans and the places were marked on the table. Put in Place takes such places
+  as before, since nothing is joined there.
+- Make Mesh makes the mesh again without asking, also when the old one was edited: its edits go with it. Until now it asked,
+  and after the points had changed it could refuse with "those edits would be lost" and leave no way to make a mesh at all.
+  It still asks where the edits could not be read, as opening the scan again may bring them back.
+- Draw Around, among the mesh tools, chooses all that is inside the outline, also what lies behind: "Right through" is
+  ticked for it from the start. Until now it took only what could be seen, and left the rest. Paint still takes what you see.
+- Put in Place no longer takes a place that was given to it when only the two tables lie on each other there, as 0.6.16 did.
+- Add Another Scan looks for the place the same way as Put in Place. It finds more and asks less.
+- Fit All Together leaves an object where it lies on itself when it was moved among its tags. Until now what stood around pulled
+  it aside.
+- Only what went wrong has the red dot. News such as "All 3 scans fit together well" has a plain one, and what should be
+  looked at, such as "It fits roughly", a yellow one. For agents: `message_mark` beside `message` in the state.
+- The phone or tracker on the scanner has a page in Preferences: to switch it on and off, to see how it stands, and to forget how
+  it sits. Listening to the network is a switch of its own, which asks first and goes off when the program is closed.
+- A phone or tracker on the scanner: the program now also finds out how it sits when you only circle the object at the same
+  distance. Until now it asked for more turning, or got the place wrong by some centimetres. And when the device has found
+  itself anew after a while without a good place, its old place is no longer used.
+- The Assistant asks you before it lets others on the network send places for the phone or tracker, also with "Do everything".
+  Until now it did not ask there, and otherwise asked with the wrong words.
+- The first box of Keep Box holds all of the object, also a narrow part such as a post, which it cut off until now. It is
+  rather too large than too small: drag its sides to where you want them. With Hide Table first it begins close to the object.
+- The box of Keep Box and the height of Cut Below are taken away, and the window says so, also when the program has levelled the
+  scan anew. Until now only when you had moved it yourself.
+- Search finds more that is only in a card, not in the toolbar: Make Datum, Line Up Scan, Lay Design on Datums and Undo
+  Line Up in Features, and Split into Pieces, Save Chosen Part and Keep Only the Chosen Part in Edit.
+- Search puts the likeliest button first for plain words such as "print", "wall thickness", "crop" and "align".
+- Line Up Scan and Lay Design on Datums take short holes, such as the screw holes of a plate. Name the face they stand on
+  as a datum before them: it gives the direction, and the hole only its place. Until now they were refused.
+- Delete Unmeasured Shapes keeps the shapes that are datums, and says how many.
+- A shape found with Find All stays the same one when a scan is opened again, refined or meshed. Until now a small hole
+  could become the post beside it, under its old name, and a face could be told as not found. What is no longer like the
+  shape it was is now told as not found: a table after Hide Table does not become the thin sheet that lay on it, nor a hole
+  the wider one above it. Shapes that have changed already stay so, and shapes that were not found in an older version stay
+  not found: delete them, and press Find All or lay them again.
+
 ## 0.6.16 (2 January 2027)
 
 - Finish no longer gives up edits of the mesh that were made after its card was last open: making the mesh anew is

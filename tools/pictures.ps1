@@ -133,7 +133,7 @@ function Use-Viewer([scriptblock]$work) {
     finally {
         if (-not $running.HasExited) {
             [Win]::Close($window)
-            # It asks first, because this script is using it too. Enter would stand for Keep Running, so this presses End.
+            # It asks first, because this script is using it too. This presses End.
             Start-Sleep 2
             [Win]::Press($window, $Wide / 2 + 153, $High / 2 + 64)
             if (-not $running.WaitForExit(20000)) { $running.Kill(); $running.WaitForExit() }

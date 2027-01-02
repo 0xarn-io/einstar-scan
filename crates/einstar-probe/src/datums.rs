@@ -86,6 +86,29 @@ fn between(a: Vec3, b: Vec3, beside: Option<Vec3>) -> Option<Vec3> {
     Some(beyond(minus(b, a), beside.as_slice())).filter(|d| length(*d) >= APART)
 }
 
+/// A short hole tells well where it is and badly which way it goes. So what is not `sure` takes
+/// its direction from what comes before it: that of one of them, or square to two. Each keeps the
+/// middle of what was seen. `sure` is the give or take of each direction in degrees, None when
+/// that is good enough. Fails with the first that nothing before it gives a direction.
+pub fn steady(all: &mut [Form], sure: &[Option<f64>]) -> Result<(), usize> {
+    for (k, give) in sure.iter().enumerate() {
+        let Some(give) = give.filter(|_| all[k].kind != Kind::Sphere) else { continue };
+        let mut ways: Vec<Vec3> = all[..k].iter().filter(|f| f.kind != Kind::Sphere).map(|f| f.way).collect();
+        if let [a, b] = ways[..] {
+            ways.extend(Some(cross(a, b)).filter(|c| length(*c) > LEFT).map(normalize));
+        }
+        let along = |w: &Vec3| dot(*w, all[k].way);
+        let Some(way) = ways.into_iter().max_by(|a, b| along(a).abs().total_cmp(&along(b).abs())) else { return Err(k) };
+        // One that surely goes another way is not meant to be parallel.
+        if along(&way).abs() < (LEANS + give).to_radians().cos().max(ALIKE) {
+            return Err(k);
+        }
+        let sign = along(&way).signum();
+        all[k].way = way.map(|v| v * sign);
+    }
+    Ok(())
+}
+
 /// Lays the shapes `from` on the shapes `to`, one on the other. `start` is how it lies now.
 /// Fails with which of them does not fit, and why.
 pub fn lay(from: &[Form], to: &[Form], start: &Pose) -> Result<Laid, (usize, Why)> {
@@ -346,6 +369,36 @@ mod tests {
         // The hole counts where it meets the bottom, not at the middle of what was seen of it.
         let meets = at.apply([10.0 - 7.0 * 1f64.to_radians().tan(), 0.0, 0.0]);
         near(meets, [0.0; 3], 1e-9);
+    }
+
+    #[test]
+    fn a_short_hole_counts_with_its_place_alone() {
+        let lies = lying();
+        let mut all = block();
+        // The fit of both holes leans by 9 degrees, each another way, about the middle of what was seen.
+        let lean = 9f64.to_radians().tan();
+        (all[3].way, all[4].way) = (normalize([lean, 0.0, 1.0]), normalize([0.0, lean, -1.0]));
+        let moved = |all: &[Form; 8], which: &[usize]| which.iter().map(|k| all[*k].moved_by(&lies)).collect::<Vec<Form>>();
+        let unsure = Some(4.0);
+        let mut from = moved(&all, &[0, 3, 4]);
+        steady(&mut from, &[None, unsure, unsure]).unwrap();
+        let laid = lay(&from, &goals(&from, &[None; 3], &Pose::default()), &Pose::default()).unwrap();
+        assert!(laid.whole());
+        let at = laid.place.after(&lies);
+        near(at.apply([10.0, 10.0, 0.0]), [0.0; 3], 1e-9);
+        near(at.apply([50.0, 10.0, 18.0]), [40.0, 0.0, 18.0], 1e-9);
+        // Square to two faces is a direction, too.
+        all[5].way = normalize([1.0, lean, 0.0]);
+        let mut from = moved(&all, &[0, 1, 5]);
+        steady(&mut from, &[None, None, unsure]).unwrap();
+        near(from[2].way, mul(&lies.r, [1.0, 0.0, 0.0]), 1e-9);
+        // Nothing before it gives this one a direction: it is the first, beside a ball, or goes another way.
+        for (which, sure, k) in [(vec![3, 0], vec![unsure, None], 0), (vec![6, 3], vec![None, unsure], 1), (vec![0, 5], vec![None, unsure], 1)] {
+            assert_eq!(steady(&mut moved(&all, &which), &sure), Err(k), "{which:?}");
+        }
+        // A hole drilled at 25 degrees is no fault of the fit.
+        all[3].way = normalize([25f64.to_radians().tan(), 0.0, 1.0]);
+        assert_eq!(steady(&mut moved(&all, &[0, 3]), &[None, unsure]), Err(1));
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::check::{self, Found, Shot, Verdict};
 use crate::frames::time_name;
 use crate::guide::{self, Guide, Hint, Outcome};
 use crate::live::{Shared, State};
+use crate::said::Said;
 use crate::solve;
 
 /// Pictures a check takes, and the time between two, so that they show different things.
@@ -77,26 +78,26 @@ pub struct Store {
 
 impl Store {
     /// `scanner` tells this scanner from others. Also returns something to tell the user.
-    pub fn open(folder: &Path, scanner: &str, factory: Calibration) -> (Self, Option<String>) {
+    pub fn open(folder: &Path, scanner: &str, factory: Calibration) -> (Self, Option<Said>) {
         let name: String = scanner.chars().filter(char::is_ascii_alphanumeric).collect();
         let path = folder.join(format!("calibration-{name}.json"));
         let mut store = Store { path, factory, made: Vec::new(), used: None, locked: false };
         let news = match std::fs::read(&store.path) {
             _ if name.is_empty() => {
                 store.locked = true;
-                Some("The scanner did not tell its serial number, so corrections made here cannot be found or kept. Unplug it and start again.".into())
+                Some(Said::bad("The scanner did not tell its serial number, so corrections made here cannot be found or kept. Unplug it and start again."))
             }
             Ok(data) => store.fill(&data),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 store.locked = true;
-                Some(format!("{}: {e}. The scanner's own calibration is used.", store.path.display()))
+                Some(Said::bad(format!("{}: {e}. The scanner's own calibration is used.", store.path.display())))
             }
         };
         (store, news)
     }
 
-    fn fill(&mut self, data: &[u8]) -> Option<String> {
+    fn fill(&mut self, data: &[u8]) -> Option<Said> {
         let read = || {
             let v: Value = serde_json::from_slice(data).ok()?;
             let made = v["made"].as_array()?.iter().map(|m| Some(Made { calib: from_json(&m["calibration"])?, factory: m["factory"].clone(), at: m["at"].as_str()?.into(), about: m["about"].clone() }));
@@ -105,12 +106,12 @@ impl Store {
         let Some((made, v)) = read() else {
             // Kept, in case someone can still make sense of it.
             let _unused = std::fs::rename(&self.path, self.path.with_extension("damaged"));
-            return Some("The file with your calibrations is damaged. The scanner's own calibration is used.".into());
+            return Some(Said::bad("The file with your calibrations is damaged. The scanner's own calibration is used."));
         };
         self.made = made;
         let used = v["used"].as_u64().map(|n| n as usize).filter(|&n| n < self.made.len());
         if used.is_some_and(|n| !self.fits(n)) {
-            return Some("The scanner itself has been calibrated anew since, so its own calibration is used again. See Calibration.".into());
+            return Some(Said::look("The scanner itself has been calibrated anew since, so its own calibration is used again. See Calibration."));
         }
         self.used = used;
         None

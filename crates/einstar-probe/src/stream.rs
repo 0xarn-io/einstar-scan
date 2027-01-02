@@ -41,6 +41,7 @@ use crate::device::{Fit, Ready};
 use crate::frames::numbers;
 use crate::joiner;
 use crate::live::{self, Shared, Source, COLOR, DEPTH, UNWATCHED};
+use crate::said::Said;
 use crate::scan::{PICTURE, RANGE};
 use crate::track::Pose;
 
@@ -185,12 +186,12 @@ fn picture(file: &Path, size: (usize, usize)) -> Result<Vec<u8>, String> {
 }
 
 /// Why playing has to end now: for the reason in it, or because Stop was pressed.
-fn ends(shared: &Shared) -> Option<Option<String>> {
+fn ends(shared: &Shared) -> Option<Option<Said>> {
     let s = shared.lock();
     if !s.wanted || live::quitting() {
         return Some(None);
     }
-    s.unwatched().then(|| Some(UNWATCHED.into()))
+    s.unwatched().then(|| Some(Said::look(UNWATCHED)))
 }
 
 impl Source for Stream {
@@ -202,7 +203,7 @@ impl Source for Stream {
         self.device.clone()
     }
 
-    fn play(&mut self, shared: &Shared) -> Option<String> {
+    fn play(&mut self, shared: &Shared) -> Option<Said> {
         shared.update(|s| s.phase = "on");
         let (session, began) = (shared.lock().session, Instant::now());
         let engine = format!("the camera itself ({})", self.device);
@@ -210,7 +211,7 @@ impl Source for Stream {
         for (i, taken) in self.frames.iter().enumerate() {
             let (depth, color) = match self.read(taken) {
                 Ok(read) => read,
-                Err(e) => return Some(e),
+                Err(e) => return Some(Said::bad(e)),
             };
             loop {
                 if let Some(why) = ends(shared) {
@@ -247,7 +248,7 @@ impl Source for Stream {
             drop(shared.wait(shared.lock(), Duration::from_millis(50)));
         }
         // What went wrong meanwhile is more important.
-        shared.lock().message.is_none().then(|| "The recording has ended.".into())
+        shared.lock().message.is_none().then(|| Said::good("The recording has ended."))
     }
 }
 

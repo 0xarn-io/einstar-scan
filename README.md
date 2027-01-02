@@ -57,7 +57,8 @@ float, join as tabs or fold.
 - **Mesh tools.** Choose by painting, drawing around or by area. Erase and fill, bridge, repair all problems in one step,
   split into pieces, smooth, flatten, sharpen edges, more or fewer triangles, scale, a wall for an open surface, hollow for a closed one.
 - **Ready to print.** The tab DFM makes one closed body of the mesh and checks it for filament, resin or powder: walls that
-  are too thin, something flat to stand on, and how much of it is made up.
+  are too thin, something flat to stand on, and how much of it is made up. Show Walls colours the mesh by how thick it is, and
+  Cut Flat cuts it along a plane and closes it there.
 - **Save** as STL, 3MF with colours, OBJ, PLY, GLB with the colour photos on the surface, or plain points. Or press Open in
   SolidCraft to go on in CAD, if you have it.
 - **Pack for an Agent** makes a folder that an AI agent without this program understands: a light mesh, measured shapes,
@@ -74,6 +75,8 @@ float, join as tabs or fold.
 - **Features and dimensions.** Find All looks for flat faces, holes and round posts by itself. Or choose plane, cylinder, sphere
   or cone and press that place on the model. Dimensions between them have a tolerance and say right, wrong, or too close
   for this scanner to tell.
+- **Datums.** Choose up to three of those shapes as A, B and C of a drawing. The scan is then lined up by them, or a STEP file
+  is laid on them, so that the colours show what is off as seen from there.
 - **Measure** between two points, or cut across the model and save the outline as DXF. Look Inside hides half of the model
   to show what is in it. A report card says what was covered, where gaps are and how far the scan can be trusted.
 
@@ -90,7 +93,7 @@ down for other programs.
 
 ![The assistant: told to make the scan watertight, an agent does it and says what came out](docs/pictures/assistant.png)
 
-What the buttons do, an AI agent can do too, while you hold the scanner and watch: there are 135 commands for it. Write to
+What the buttons do, an AI agent can do too, while you hold the scanner and watch: there are 143 commands for it. Write to
 one in the Assistant panel (Claude Code or another agent, under your own sign-in, or an API key of your own), or connect
 one over MCP or from a script. In the panel, its commands here ask you before the lights go on, before a file is written and
 before anything is replaced, unless you choose otherwise. [docs/agents.md](docs/agents.md) says how to set one up, what it
@@ -142,6 +145,8 @@ the scanner to a file for the printer or for CAD.
 - **Made printable** does not mean as designed. What was not scanned is made up, and a hole that was seen badly can come out
   closed.
 - **Stickers and tags** are found with the colour light off, too, but fewer and less exactly.
+- **A phone or tracker on the scanner** can help to find the place again after it was lost. This is off at first, and nobody has
+  tried it with a real one yet: [docs/addon.md](docs/addon.md).
 - **STEP** files can be compared with, but not made: a scan does not become a solid with exact faces here.
 - **Setting up** the driver is done by hand. There is no installer.
 - **Agents.** Of those the panel knows, only Claude Code has been tried.

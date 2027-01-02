@@ -40,6 +40,8 @@ pub struct Shape {
     within: Option<f64>,
     /// What was found last, or why it is not there any more.
     pub found: Result<Fitted, String>,
+    /// While it is not there: what it was, to know it again.
+    was: Option<Fitted>,
     /// The face of a design it was made from, if it was compared with one.
     pub should: Option<Should>,
 }
@@ -83,6 +85,32 @@ fn moved(f: &Fitted, pose: &Pose) -> Fitted {
     Fitted { form: f.form.moved_by(pose), along: Pose { t: [0.0; 3], ..*pose }.apply(f.along), ..f.clone() }
 }
 
+/// A shape for the file, with every digit, and back.
+fn whole(f: &Fitted) -> Value {
+    json!({
+        "at": f.form.at, "way": f.form.way, "radius": f.form.radius, "slope": f.form.slope, "hollow": f.form.hollow, "points": f.points, "scatter": f.scatter,
+        "uneven": f.uneven, "most": f.most, "size": f.size, "along": f.along, "seen": f.seen, "sure": f.sure, "sure_way": f.sure_way,
+    })
+}
+
+fn list(v: &Value) -> Option<Vec<f64>> {
+    v.as_array()?.iter().map(Value::as_f64).collect()
+}
+
+fn place(v: &Value) -> Option<Vec3> {
+    list(v)?.try_into().ok()
+}
+
+fn read_whole(f: &Value, kind: Kind) -> Option<Fitted> {
+    let number = |name: &str| f[name].as_f64();
+    Some(Fitted {
+        form: Form { kind, at: place(&f["at"])?, way: place(&f["way"])?, radius: number("radius")?, slope: number("slope")?, hollow: f["hollow"] == true },
+        points: f["points"].as_u64()? as usize, scatter: number("scatter")?, most: number("most")?, size: list(&f["size"])?.try_into().ok()?,
+        along: place(&f["along"])?, seen: number("seen")?, sure: number("sure")?, sure_way: number("sure_way")?,
+        uneven: [f["uneven"][0].as_f64(), f["uneven"][1].as_f64()],
+    })
+}
+
 impl Shape {
     fn ask(&self, level: &Pose) -> Ask {
         Ask { kind: self.kind, at: self.places.iter().map(|p| level.apply(*p)).collect(), near: self.near, grow: self.grow, within: self.within }
@@ -112,33 +140,17 @@ impl Shape {
     fn kept(&self) -> Value {
         json!({
             "id": self.id, "name": self.name, "kind": self.kind.name(), "places": self.places, "near_mm": self.near, "grow": self.grow, "within_mm": self.within,
-            "found": self.found.as_ref().ok().map(|f| json!({
-                "at": f.form.at, "way": f.form.way, "radius": f.form.radius, "slope": f.form.slope, "hollow": f.form.hollow, "points": f.points, "scatter": f.scatter,
-                "uneven": f.uneven, "most": f.most, "size": f.size, "along": f.along, "seen": f.seen, "sure": f.sure, "sure_way": f.sure_way,
-            })),
+            "found": self.found.as_ref().ok().map(whole), "was": self.was.as_ref().map(whole),
             "lost": self.found.as_ref().err(), "design": self.should.as_ref().map(Should::kept),
         })
     }
 
     fn read(v: &Value) -> Option<Self> {
-        let list = |v: &Value| -> Option<Vec<f64>> { v.as_array()?.iter().map(Value::as_f64).collect() };
-        let place = |v: &Value| -> Option<Vec3> { list(v)?.try_into().ok() };
         let kind = Kind::named(v["kind"].as_str()?)?;
-        let f = &v["found"];
-        let found = if f.is_object() {
-            let number = |name: &str| f[name].as_f64();
-            Ok(Fitted {
-                form: Form { kind, at: place(&f["at"])?, way: place(&f["way"])?, radius: number("radius")?, slope: number("slope")?, hollow: f["hollow"] == true },
-                points: f["points"].as_u64()? as usize, scatter: number("scatter")?, most: number("most")?, size: list(&f["size"])?.try_into().ok()?,
-                along: place(&f["along"])?, seen: number("seen")?, sure: number("sure")?, sure_way: number("sure_way")?,
-                uneven: [f["uneven"][0].as_f64(), f["uneven"][1].as_f64()],
-            })
-        } else {
-            Err(v["lost"].as_str()?.to_string())
-        };
+        let found = if v["found"].is_object() { Ok(read_whole(&v["found"], kind)?) } else { Err(v["lost"].as_str()?.to_string()) };
         Some(Shape {
             id: v["id"].as_u64()?, name: v["name"].as_str()?.into(), kind, places: v["places"].as_array()?.iter().map(place).collect::<Option<_>>()?,
-            near: v["near_mm"].as_f64(), grow: v["grow"] != false, within: v["within_mm"].as_f64(), found,
+            near: v["near_mm"].as_f64(), grow: v["grow"] != false, within: v["within_mm"].as_f64(), found, was: read_whole(&v["was"], kind),
             should: if v["design"].is_object() { Some(Should::read(&v["design"], kind)?) } else { None },
         })
     }
@@ -414,12 +426,17 @@ impl Kept {
     pub fn again(&mut self, model: &Model, dots: &[Dot]) -> bool {
         let (back, mut changed) = (model.level.inverse(), false);
         for s in &mut self.shapes {
-            let found = shapes::fit(dots, model.spacing, &s.ask(&model.level)).map(|f| moved(&f, &back));
+            let (ask, was) = (s.ask(&model.level), s.found.as_ref().ok().or(s.was.as_ref()).map(|f| moved(f, &model.level)));
+            let found = match &was {
+                Some(was) => shapes::again(dots, model.spacing, &ask, was),
+                None => Err(shapes::FORGOTTEN.into()),
+            }.map(|f| moved(&f, &back));
             let same = match (&s.found, &found) {
                 (Ok(a), Ok(b)) => a.points == b.points && (a.form.radius - b.form.radius).abs() < 1e-6 && (0..3).all(|k| (a.form.at[k] - b.form.at[k]).abs() < 1e-6),
                 (a, b) => a == b,
             };
             if !same {
+                s.was = found.is_err().then(|| was.map(|f| moved(&f, &back))).flatten();
                 s.found = found;
                 // Where it lay on the design was told of what it was before.
                 if let Some(d) = &mut s.should {
@@ -449,7 +466,7 @@ impl Kept {
         });
         self.shapes.push(Shape {
             id: self.next, name, kind: ask.kind, places: ask.at.iter().map(|p| back.apply(*p)).collect(), near: ask.near, grow: ask.grow, within: ask.within,
-            found: Ok(moved(&found, &back)), should: None,
+            found: Ok(moved(&found, &back)), was: None, should: None,
         });
         (self.of, self.version) = (Some(model.version), self.version + 1);
     }

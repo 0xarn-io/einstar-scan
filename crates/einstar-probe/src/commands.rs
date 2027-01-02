@@ -1349,7 +1349,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         id: "model.box",
         label: "Box",
-        doc: "Says how much of the model lies outside of a box, before model.cut takes that away. Without a box it gives one to begin with, round what was seen best, turned as that lies. Changes nothing.",
+        doc: "Says how much of the model lies outside of a box, before model.cut takes that away. Without a box it gives one to begin with, round all that hangs together with what was seen best. It is rather too large than too small. Changes nothing.",
         mark: Mark::Reads,
         takes: || object(json!({ "box": block("The box; its numbers stand along its own sides") }), &[]),
         gives: || at_least(json!({ "box": { "type": "object" }, "points": { "type": "integer" }, "outside": typed("integer", "How many of the points would go"), "version": { "type": "integer" } })),
@@ -2105,7 +2105,8 @@ fn state_schema() -> Value {
         "scanner": typed("boolean", "There is something to scan with"),
         "watched": typed("boolean", "Someone watches, without which the lights cannot be on"),
         "ready": typed("boolean", "No work on a saved scan is left and the model shows all that was scanned and chosen"),
-        "message": { "type": ["string", "null"], "description": "What went wrong last" },
+        "message": { "type": ["string", "null"], "description": "What was said last: news, or what went wrong" },
+        "message_mark": { "type": ["string", "null"], "description": "Of the message: good, look when there is something to know about what was done, or bad when it was not done or something is wrong" },
         "seen": { "type": ["object", "null"], "description": "How many stickers and tags are in view, and how many of them the scan knows. Null when they are not looked for, as with no kind ticked in markers.list. While the scanner is lost, a tag that is half in view may count as stickers" },
         "outside": outside::told(),
         "scan": at_least(json!({
@@ -2316,7 +2317,7 @@ fn boxed(env: &Env, p: &Value) -> Answer {
     };
     let Some(model) = model.filter(|m| !m.mesh().corners.is_empty()) else { return no(Kind::Conflict, EMPTY, EMPTY_HINT) };
     let points: Vec<(Vec3, u32)> = model.mesh().corners.par_iter().map(|c| (model.level.apply(position(c, model.spacing)), c[3] & 0xff)).collect();
-    let Some(block) = given.or_else(|| Block::round(&points)) else { return no(Kind::Conflict, "There is too little of the scan for a box", "") };
+    let Some(block) = given.or_else(|| Block::round(&points, model.spacing)) else { return no(Kind::Conflict, "There is too little of the scan for a box", "") };
     let outside = points.par_iter().filter(|p| block.hides(p.0)).count();
     Ok(json!({ "box": block.json(), "points": points.len(), "outside": outside, "version": model.version }))
 }
@@ -3189,7 +3190,8 @@ impl Command {
             // Switching something off never waits for anybody.
             (_, "scanner.color_light") => Some("when on is true"),
             (Mark::Lights | Mark::Overwrites, _) => Some("always"),
-            (_, "model.export" | "model.save_section" | "dimension.export" | "tags.sheet" | "calibration.sheet" | "project.save_file") => Some("when overwrite is true"),
+            (_, "model.export" | "model.save_section" | "dimension.export" | "tags.sheet" | "calibration.sheet" | "project.save_file" | "mesh.save_chosen" | "compare.report") => Some("when overwrite is true"),
+            (_, "outside.use") => Some("when network is true"),
             (_, "model.uncut") => Some("when all is true"),
             (_, "calibration.use") => Some("unless which is factory"),
             (_, "model.mesh") => Some("when lose_edits is true"),

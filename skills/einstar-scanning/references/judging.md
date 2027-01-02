@@ -47,7 +47,7 @@ more, and call it again when the time is up.
   Compare with `apart_before_mm` and `together_before`: little change means that it was already well joined.
   Refining also finds places for frames that had none, so `frames` can grow a little.
   A much larger `apart_mm` that refining does not bring down means that something moved: scan again.
-- `message`: what went wrong last. "This scan got too big for ..." means that the whole
+- `message`: what was said last, with `message_mark`: `good`, `look` (done, but there is something to know) or `bad` (not done, or wrong). "This scan got too big for ..." means that the whole
   model is now at coarser detail and scanning goes on; "is getting too big" comes before that.
 
 ## Pictures

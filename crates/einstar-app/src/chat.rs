@@ -41,12 +41,12 @@ const INSTRUCTIONS: usize = 8000;
 const ASKS: [(&str, &str, &str); 3] = [
     ("ask", "Ask first", "Asks before every change"),
     ("edits", "Make edits", "Changes settings freely, asks before lights, files and replacing"),
-    ("all", "Do everything", "Asks only before deleting scans and projects"),
+    ("all", "Do everything", "Asks only before deleting scans and projects, or opening to the network"),
 ];
 /// Stands under "Do everything" wherever that is chosen.
-const WARNING: &str = "The agent can switch the scanner's bright and infrared lights on, and overwrite, export and replace, without asking you. It asks only before it deletes a scan or a project. Use it only with an agent you trust.";
+const WARNING: &str = "The agent can switch the scanner's bright and infrared lights on, and overwrite, export and replace, without asking you. It asks only before it deletes a scan or a project, or lets others on the network send places. Use it only with an agent you trust.";
 /// The same once a conversation needs the room.
-const WARNED: &str = "Asks only before deleting a scan or a project: it switches the bright and infrared lights on, overwrites, exports and replaces by itself.";
+const WARNED: &str = "Asks only before deleting a scan or a project, or letting others on the network send places: it switches the bright and infrared lights on, overwrites, exports and replaces by itself.";
 
 /// What the person set about the card itself. Kept with the other preferences.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -161,8 +161,8 @@ The person has steps 1 to 4 in one press: Finish, beside Scan. If it is running,
    sides afterwards. To keep one thing and nothing else, draw around it and add `"keep": true`: one cut instead
    of four. Where something to keep lies behind, add `"only_seen": true`: only the front goes. `model.uncut` takes the
    last one back.
-   When much of the room round the object was scanned, begin with a box instead: `model.box {}` gives one round what was seen
-   best, and how many points lie outside. Change its numbers if need be, ask again with `{"box": {...}}`, take a
+   When much of the room round the object was scanned, begin with a box instead: `model.box {}` gives one round all that
+   hangs together with what was seen best, rather too large, and how many points lie outside. Hide the table first, or it is in the box. Make it smaller, ask again with `{"box": {...}}`, take a
    `screenshot` to see how the object lies, and then `model.cut {"box": {...}}`.
    For crumbs and lone points `model.stray {"mm": 5}` lists and marks all pieces under 5 mm that lie apart. See that
    nothing of the object is among them, then `model.delete_stray {}`; it counts as a cut. For a rough surface
@@ -255,6 +255,7 @@ how well the scan and the design were laid together, so do not tell it as the er
 When a drawing names datums A, B and C, fit those shapes first. `scan.align {"datums": [{"shape": 1, "face": "bottom"},
 {"shape": 2}, {"shape": 3}]}` turns and moves the scan so that they lie on the axes and the zero point where they meet.
 `leaning_degrees` tells how far B and C are from square to the ones before, and `open` what none of them sets.
+A short hole counts with its place alone, once a face before it gives the direction; its `leaning_degrees` is null then.
 They are kept as the datums, and the person sees them in Features. `scan.position_undo` takes the move back.
 `compare.datums {}` then lays the design on them instead of fitting all of it; then everything that is
 off shows where it is off, seen from the datums. Small datums make that worse, not better: an error of 0.1 mm over a

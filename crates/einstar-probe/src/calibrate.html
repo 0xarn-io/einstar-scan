@@ -32,6 +32,7 @@
   #lights.unknown::before { background: var(--bad); }
   #message { padding: 8px 16px; background: #453628; border-bottom: 1px solid var(--line); }
   #message:empty { display: none; }
+  #message[data-mark=good] { background: #26402f; }
   main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 440px); }
   #picture { position: relative; min-height: 0; margin: 8px 0 8px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); overflow: hidden; }
   #picture canvas { width: 100%; height: 100%; object-fit: contain; }
@@ -564,6 +565,7 @@ function show(state) {
       canvas.style.visibility = on ? "visible" : "hidden";
       if (refusal && performance.now() > refusal.until) refusal = null;
       $("message").textContent = refusal ? refusal.text : head.message || "";
+      $("message").dataset.mark = refusal ? "" : head.message_mark || "";
       show(await (await fetch("/calibrate/state")).json());
     } catch (e) {
       console.error(e);

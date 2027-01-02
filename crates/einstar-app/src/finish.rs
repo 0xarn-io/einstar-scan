@@ -117,7 +117,7 @@ fn about(step: Step, s: &Status) -> String {
         Step::Table => "Leaves out the flat surface the object stands on.".into(),
         Step::Pieces => format!("What lies apart and is smaller than {SMALL} mm. Undo Cut brings it back."),
         Step::Mesh if s.scan.unread.is_some() => "Your edits of the mesh could not be read. Opening the scan again may help. Making the mesh again loses them.".into(),
-        Step::Mesh => match s.scan.edit.as_ref().map_or(0, |e| e.done) {
+        Step::Mesh => match edits(s) {
             0 => "One clean surface of all that was scanned.".into(),
             n => format!("You edited the mesh there is. Making it again loses {n} step{}.", if n == 1 { "" } else { "s" }),
         },
@@ -218,9 +218,10 @@ impl Work {
                 let s = self.ready()?;
                 let Some(mesh) = s.scan.mesh.as_ref().filter(|m| m.current) else { return Err(s.message.unwrap_or("No mesh came out of it".into())) };
                 let said = format!("{} triangles", count(mesh.triangles));
+                let bad = s.meant() == Mark::Bad;
                 // What was left out of it, or filled, is for a person to know.
                 Ok(match s.message.filter(|m| before.message.as_ref() != Some(m)) {
-                    Some(more) => End { mark: Mark::Look, say: format!("{said}. {more}"), cut: None },
+                    Some(more) => End { mark: if bad { Mark::Bad } else { Mark::Look }, say: format!("{said}. {more}"), cut: None },
                     None => End { mark: Mark::Good, say: said, cut: None },
                 })
             }
@@ -262,6 +263,12 @@ impl Work {
     }
 }
 
+/// How many edits the mesh there is has. The state tells them also when the mesh is out of date, as after a
+/// cut: the engine counts them then, too, and would refuse to make the mesh anew.
+fn edits(s: &Status) -> u64 {
+    s.scan.edits.max(s.scan.edit.as_ref().map_or(0, |e| e.done))
+}
+
 impl Finish {
     pub fn runs(&self) -> bool {
         self.run.as_ref().is_some_and(|r| !r.over)
@@ -293,7 +300,7 @@ impl Finish {
 
     /// Whether the mesh of this scan has edits, also ones that could not be read.
     fn edited(s: &Status) -> bool {
-        s.scan.unread.is_some() || s.scan.edit.as_ref().is_some_and(|e| e.done > 0)
+        s.scan.unread.is_some() || edits(s) > 0
     }
 
     /// What is safe and makes sense for this scan.
@@ -327,7 +334,7 @@ impl Finish {
         let mut settings = make.clone();
         // Making the mesh is not ticked then until someone does so, beside the words that the edits go.
         // Only when the ticks were set knowing of the edits: otherwise the engine refuses, which loses nothing.
-        let told = self.edited && if status.scan.unread.is_some() { self.unread } else { status.scan.edit.as_ref().is_some_and(|e| e.done > 0) };
+        let told = self.edited && if status.scan.unread.is_some() { self.unread } else { edits(status) > 0 };
         if told {
             settings.insert("lose_edits".into(), Value::Bool(true));
         }

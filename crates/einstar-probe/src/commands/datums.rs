@@ -7,11 +7,11 @@ use super::inspecting::{design, look, no_design, work, NO_SHAPE};
 use super::position::{self, FACES};
 use super::*;
 use crate::compare::{Ask, Told};
-use crate::datums::{goals, lay, Laid, Why};
+use crate::datums::{goals, lay, steady, Laid, Why};
 use crate::inspect::{Datum, Kept};
 use crate::shapes::{Fitted, Form, Kind as Shape};
 
-/// A direction less sure than this, in degrees, is none to lay anything by.
+/// A direction less sure than this, in degrees, is none to lay anything by. One before it has to give it.
 const SURE: f64 = 1.0;
 const NO_DATUMS: &str = "No shape is named as a datum yet";
 const NO_DATUMS_HINT: &str = "Say which, or name them with shape.datums";
@@ -95,7 +95,7 @@ pub fn align_gives() -> Value {
     let mut gives = position::gives();
     gives["properties"]["datums"] = json!({ "type": "array", "items": at_least(json!({
         "name": { "type": "string" },
-        "leaning_degrees": { "type": ["number", "null"], "description": "How far it is from square or parallel to the ones before it. It was not bent to fit, so this is an error of the part, or of the scan" },
+        "leaning_degrees": { "type": ["number", "null"], "description": "How far it is from square or parallel to the ones before it. It was not bent to fit, so this is an error of the part, or of the scan. null for a sphere, and for a hole or face too small to tell its own direction: that counts with its place alone" },
     })) });
     gives["properties"]["open"] = json!({ "type": "array", "items": { "type": "string" }, "description": "What no datum sets, so that it stayed as it was: shifts along x, y, z, and turn" });
     gives
@@ -110,28 +110,42 @@ fn twice(ids: &[u64]) -> Result<(), Refusal> {
     if (1..ids.len()).any(|k| ids[..k].contains(&ids[k])) { no(Kind::Bad, "One of them is there twice", "Choose different shapes") } else { Ok(()) }
 }
 
-fn told(laid: &Laid, names: &[String]) -> Value {
-    json!(names.iter().zip(&laid.leaning).map(|(name, leans)| json!({ "name": name, "leaning_degrees": leans.map(round) })).collect::<Vec<_>>())
+fn told(laid: &Laid, chosen: &[Chosen]) -> Value {
+    json!(chosen.iter().zip(&laid.leaning).map(|(c, leans)| json!({ "name": c.name, "leaning_degrees": leans.filter(|_| c.sure).map(round) })).collect::<Vec<_>>())
 }
 
-fn refused<T>((k, why): (usize, Why), names: &[String]) -> Result<T, Refusal> {
-    let name = &names[k];
+fn refused<T>((k, why): (usize, Why), chosen: &[Chosen]) -> Result<T, Refusal> {
+    let name = &chosen[k].name;
     match why {
         Why::Leans(degrees) => no(Kind::Conflict, format!("{name} is {degrees:.0}° away from how it would have to stand beside the ones before it"), "Choose what is square or parallel to them, or another face or axis"),
         Why::Nothing => no(Kind::Conflict, format!("{name} sets nothing that the ones before it do not set already"), "Leave it out, or choose a shape that faces another way"),
     }
 }
 
+struct Chosen {
+    name: String,
+    fitted: Fitted,
+    /// It tells its own direction. Otherwise that is from those before it.
+    sure: bool,
+}
+
 /// These shapes as they were found, in this order.
-fn chosen(kept: &Kept, ids: &[u64], base: &Pose) -> Result<Vec<(String, Fitted)>, Refusal> {
-    ids.iter().map(|id| {
+fn chosen(kept: &Kept, ids: &[u64], base: &Pose) -> Result<Vec<Chosen>, Refusal> {
+    let mut all = ids.iter().map(|id| {
         let Some(s) = kept.shapes.iter().find(|s| s.id == *id) else { return no(Kind::Missing, NO_SHAPE, "shape.list gives the numbers") };
         let f = s.fitted(base).or_else(|_| no(Kind::Conflict, format!("{} is not found any more", s.name), "shape.list tells why"))?;
-        if f.form.kind != Shape::Sphere && f.sure_way > SURE {
-            return no(Kind::Conflict, format!("Too little of {} was scanned to tell its direction", s.name), "Choose a larger face or a longer hole");
-        }
-        Ok((s.name.clone(), f))
-    }).collect()
+        Ok(Chosen { name: s.name.clone(), sure: f.form.kind == Shape::Sphere || f.sure_way <= SURE, fitted: f })
+    }).collect::<Result<Vec<_>, _>>()?;
+    let mut forms: Vec<Form> = all.iter().map(|c| c.fitted.form).collect();
+    let give: Vec<Option<f64>> = all.iter().map(|c| Some(c.fitted.sure_way).filter(|_| !c.sure)).collect();
+    if let Err(k) = steady(&mut forms, &give) {
+        let hint = if forms[k].kind == Shape::Plane { "Choose a larger face" } else { "Name the face it stands on before it, or choose a longer one" };
+        return no(Kind::Conflict, format!("Too little of {} was scanned to tell its direction", all[k].name), hint);
+    }
+    for (c, form) in all.iter_mut().zip(forms) {
+        c.fitted.form = form;
+    }
+    Ok(all)
 }
 
 /// Lines the scan up by shapes: one more step on top of where it stands.
@@ -148,22 +162,22 @@ pub fn align(env: &Env, p: &Value) -> Answer {
         (shapes, base) = (chosen(kept, &ids, &model.base)?, model.base);
         Ok(Value::Null)
     })?;
-    let asks = asks(&datums, &shapes.iter().map(|(name, f)| (name.clone(), f.form.kind)).collect::<Vec<_>>())?;
-    let (names, from): (Vec<String>, Vec<Form>) = shapes.into_iter().map(|(name, f)| (name, f.form)).unzip();
+    let asks = asks(&datums, &shapes.iter().map(|c| (c.name.clone(), c.fitted.form.kind)).collect::<Vec<_>>())?;
+    let from: Vec<Form> = shapes.iter().map(|c| c.fitted.form).collect();
     let found = Mutex::new(None);
-    let what = format!("Lined up by {}", names.join(", "));
+    let what = format!("Lined up by {}", shapes.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "));
     let mut answer = position::found(env, &what, |_, _, now, _| {
         // Refining puts it upright anew, and then these shapes lie elsewhere.
         if env.shared.lock().joining.model.as_ref().is_none_or(|m| m.base != base) {
             return no(Kind::Conflict, "The scan was changed meanwhile. Try again", "");
         }
-        let laid = lay(&from, &goals(&from, &asks, now), now).or_else(|why| refused(why, &names))?;
+        let laid = lay(&from, &goals(&from, &asks, now), now).or_else(|why| refused(why, &shapes))?;
         let place = laid.place;
         *found.lock().unwrap_or_else(PoisonError::into_inner) = Some(laid);
         Ok(place)
     })?;
     if let Some(laid) = found.into_inner().unwrap_or_else(PoisonError::into_inner) {
-        (answer["datums"], answer["open"]) = (told(&laid, &names), json!(open(&laid)));
+        (answer["datums"], answer["open"]) = (told(&laid, &shapes), json!(open(&laid)));
     }
     if given.is_some() {
         work(env, |kept, _, _| {
@@ -206,16 +220,16 @@ pub fn lay_design(env: &Env, p: &Value) -> Answer {
             let name = kept.shapes.iter().find(|s| s.id == id).map_or("", |s| s.name.as_str());
             return no(Kind::Conflict, format!("{name}: {}{}", why[..1].to_lowercase(), &why[1..]), "Choose shapes that are on the design. shape.to_design tells which are");
         }
-        for (id, (name, f)) in ids.iter().zip(shapes) {
+        for (id, c) in ids.iter().zip(shapes) {
             let Some(should) = kept.shapes.iter().find(|s| s.id == *id).and_then(|s| s.should.as_ref()) else { return no(Kind::Missing, NO_SHAPE, "") };
-            all.0.push(name);
-            all.1.push(should.moved_by(&model.base).ideal(&f).form);
-            all.2.push(f.form);
+            all.1.push(should.moved_by(&model.base).ideal(&c.fitted).form);
+            all.2.push(c.fitted.form);
+            all.0.push(c);
         }
         Ok(Value::Null)
     })?;
-    let (names, from, to) = all;
-    let laid = lay(&from, &to, &Pose::default()).or_else(|why| refused(why, &names))?;
+    let (shapes, from, to) = all;
+    let laid = lay(&from, &to, &Pose::default()).or_else(|why| refused(why, &shapes))?;
     let mut answer = no(Kind::Conflict, "The comparison was closed or changed meanwhile. Try again", "");
     env.shared.update(|s| {
         // Somebody else may have laid it otherwise, or begun another.
@@ -227,7 +241,7 @@ pub fn lay_design(env: &Env, p: &Value) -> Answer {
         }
     });
     let mut answer = answer?;
-    (answer["datums"], answer["whole"]) = (told(&laid, &names), json!(laid.whole()));
+    (answer["datums"], answer["whole"]) = (told(&laid, &shapes), json!(laid.whole()));
     Ok(answer)
 }
 
@@ -248,8 +262,15 @@ mod tests {
     }
 
     /// The top of a block at z 20, its front at y 0, and two holes of 8 mm in it at x 10 and 50,
-    /// y 15; all of it leans. Returns how it lies.
-    fn block(rig: &Rig) -> Pose {
+    /// y 15; all of it leans. Of the holes only so much was seen, in mm from z 1 up, and it is
+    /// so `rough`. Returns how it lies.
+    fn block(rig: &Rig, deep: f64, rough: f64) -> Pose {
+        let steps = (deep * 2.0) as i32;
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (f64::from(seed >> 16) / 32768.0 - 1.0) * rough
+        };
         let mut all = Vec::new();
         for (a, b) in (0..140).flat_map(|a| (0..60).map(move |b| (f64::from(a) / 2.0, f64::from(b) / 2.0))) {
             if [10.0, 50.0].iter().all(|x| (a - x).hypot(b - 15.0) > 4.5) {
@@ -259,9 +280,10 @@ mod tests {
                 all.push(corner([a, 0.0, b], [0.0, -1.0, 0.0]));
             }
         }
-        for (x, z, k) in [10.0, 50.0].into_iter().flat_map(|x| (0..36).flat_map(move |z| (0..60).map(move |k| (x, z, k)))) {
+        for (x, z, k) in [10.0, 50.0].into_iter().flat_map(|x| (0..steps).flat_map(move |z| (0..60).map(move |k| (x, z, k)))) {
             let (s, c) = (f64::from(k) * 6.0).to_radians().sin_cos();
-            all.push(corner([x + 4.0 * c, 15.0 + 4.0 * s, 1.0 + f64::from(z) / 2.0], [-c, -s, 0.0]));
+            let r = 4.0 + noise();
+            all.push(corner([x + r * c, 15.0 + r * s, 1.0 + f64::from(z) / 2.0], [-c, -s, 0.0]));
         }
         let lies = turn(0, 7.0, [0.0; 3]).after(&turn(2, 20.0, [0.0; 3])).after(&shift([30.0, -12.0, 5.0]));
         let mut m = Model::finished(Mesh { corners: all, triangles: Vec::new() }, 1.0, lies.after(&shift([-200.0; 3])), next_version());
@@ -271,8 +293,8 @@ mod tests {
     }
 
     /// Fits the top, the two holes and the front, which get the numbers 1 to 4.
-    fn fitted(rig: &Rig, lies: &Pose) {
-        for (kind, at) in [("plane", [30.0, 15.0, 20.0]), ("cylinder", [14.0, 15.0, 10.0]), ("cylinder", [54.0, 15.0, 10.0]), ("plane", [30.0, 0.0, 10.0])] {
+    fn fitted(rig: &Rig, lies: &Pose, high: f64) {
+        for (kind, at) in [("plane", [30.0, 15.0, 20.0]), ("cylinder", [14.0, 15.0, high]), ("cylinder", [54.0, 15.0, high]), ("plane", [30.0, 0.0, 10.0])] {
             let found = rig.run("shape.fit", json!({ "kind": kind, "points": [lies.apply(at)] }), false).unwrap();
             assert_eq!(found["kind"], kind, "{found}");
         }
@@ -290,8 +312,8 @@ mod tests {
     #[test]
     fn a_scan_is_lined_up_by_its_shapes() {
         let rig = Rig::new("lined-up");
-        let lies = block(&rig);
-        fitted(&rig, &lies);
+        let lies = block(&rig, 18.0, 0.0);
+        fitted(&rig, &lies, 10.0);
         let run = |id: &str, p: Value| rig.run(id, p, false);
         let found = run("scan.align", json!({ "datums": [{ "shape": 1, "face": "top" }, { "shape": 2 }, { "shape": 3, "along": "x" }] })).unwrap();
         assert!(found["placed"] == true && found["open"] == json!([]) && found["undo"] == "Lined up by Plane 1, Cylinder 1, Cylinder 2", "{found}");
@@ -348,6 +370,27 @@ mod tests {
         assert_eq!(run("scan.align", json!({})).unwrap_err().why, NO_DATUMS);
         rig.shared.lock().joining.on = true;
         assert_eq!(run("scan.align", json!({ "datums": [{ "shape": 1 }] })).unwrap_err().hint, "scan.pause");
+    }
+
+    #[test]
+    fn two_short_holes_say_where_they_are() {
+        let rig = Rig::new("short-holes");
+        let lies = block(&rig, 3.0, 0.15);
+        fitted(&rig, &lies, 2.0);
+        let run = |id: &str, p: Value| rig.run(id, p, false);
+        let shapes = run("shape.list", json!({})).unwrap();
+        for k in [1, 2] {
+            assert!(shapes["shapes"][k]["direction_give_or_take_degrees"].as_f64().unwrap() > SURE, "{shapes}");
+        }
+        let found = run("scan.align", json!({ "datums": [{ "shape": 1, "face": "top" }, { "shape": 2 }, { "shape": 3, "along": "x" }] })).unwrap();
+        assert!(found["open"] == json!([]) && found["datums"][0]["leaning_degrees"].is_number() && found["datums"][1]["leaning_degrees"].is_null(), "{found}");
+        near(at(&rig, [10.0, 15.0, 20.0]), [0.0; 3], 0.1);
+        near(at(&rig, [50.0, 15.0, 20.0]), [40.0, 0.0, 0.0], 0.1);
+        near(at(&rig, [50.0, 0.0, 0.0]), [40.0, -15.0, -20.0], 0.2);
+        run("scan.position_undo", json!({})).unwrap();
+        // First of all, it would have to tell the direction itself.
+        let refused = run("scan.align", json!({ "datums": [{ "shape": 2 }, { "shape": 1 }] })).unwrap_err();
+        assert!(refused.why == "Too little of Cylinder 1 was scanned to tell its direction" && refused.hint.starts_with("Name the face"), "{}", refused.why);
     }
 
     #[test]

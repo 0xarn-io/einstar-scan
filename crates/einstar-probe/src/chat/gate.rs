@@ -60,6 +60,11 @@ fn deletes(command: &Command) -> bool {
     command.id.ends_with(".delete") && command.mark == Mark::Overwrites
 }
 
+/// That others on the network can send something is asked about whatever the person allowed.
+fn opens(command: &Command, params: &Value) -> bool {
+    command.id == "outside.use" && command.unsure(params)
+}
+
 /// Which lights are on.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Lit {
@@ -78,7 +83,7 @@ impl Lit {
 /// What the person has to say yes to before this runs.
 /// `always`: the person has allowed this command for good.
 pub fn asks(command: &Command, params: &Value, level: Level, always: bool) -> Option<About> {
-    if level == Level::All && !deletes(command) || command.mark == Mark::Reads || ENDS.contains(&command.id) {
+    if level == Level::All && !deletes(command) && !opens(command, params) || command.mark == Mark::Reads || ENDS.contains(&command.id) {
         return None;
     }
     let about = match command.mark {
@@ -127,13 +132,15 @@ pub fn question(who: &str, steps: &[(&'static Command, &Value)], level: Level, l
     // All of it is said, the most serious first: a yes to the lights is not one to losing something.
     let some = |good: &dyn Fn(About, &Command) -> bool| asked.iter().any(|(a, c)| good(*a, c));
     let calibrates = |c: &Command| c.id == "calibration.use";
+    let network = |c: &Command| c.id == "outside.use";
     let what = [
         (some(&|a, c| a == About::Lights && !lit.has(c)), "The scanner's lights go on: do not look into them.".to_string()),
         (some(&|a, _| a == About::Lights) && !some(&|a, c| a == About::Lights && !lit.has(c)), "The scanner's lights are on already.".into()),
         (some(&|a, c| a == About::Replaces && calibrates(c)), "Everything is measured with another calibration from now on.".into()),
+        (some(&|a, c| a == About::Replaces && network(c)), "Anybody on the same network can then send places to the program, without a password.".into()),
         // What goes when something is deleted is said by whoever asks; it is not the open scan.
         (some(&|a, c| a == About::Replaces && !calibrates(c) && !deletes(c) && c.mark == Mark::Overwrites), format!("This changes {scan} for good.")),
-        (some(&|a, c| a == About::Replaces && !calibrates(c) && c.mark != Mark::Overwrites), "This replaces or loses something, and there is no way back.".into()),
+        (some(&|a, c| a == About::Replaces && !calibrates(c) && !network(c) && c.mark != Mark::Overwrites), "This replaces or loses something, and there is no way back.".into()),
         (some(&|a, _| a == About::Files), "This writes to your disk.".into()),
     ];
     let what = what.into_iter().filter(|w| w.0).map(|w| w.1).collect::<Vec<_>>().join(" ");
@@ -206,6 +213,18 @@ mod tests {
         assert_eq!(q.always, ["model.table"]);
         let q = question("x", &[(find("scan.refine").unwrap(), &none)], Level::Edits, Lit::default(), &|_| true, Some("cup")).unwrap();
         assert!(q.text.contains("the scan cup for good"), "{}", q.text);
+    }
+
+    #[test]
+    fn opening_the_network_is_always_asked_about() {
+        let (addon, open, here) = (find("outside.use").unwrap(), json!({ "on": true, "network": true }), json!({ "on": true }));
+        for level in [Level::Ask, Level::Edits, Level::All] {
+            let q = question("x", &[(addon, &open)], level, Lit::default(), &|_| true, None).unwrap();
+            assert!(q.text.contains("Anybody on the same network") && !q.text.contains("no way back") && q.always.is_empty(), "{}", q.text);
+        }
+        assert!(question("x", &[(addon, &here)], Level::Edits, Lit::default(), &|_| false, None).is_none());
+        // Going back to this computer only, or off, waits for nobody.
+        assert!(question("x", &[(addon, &json!({ "on": false, "network": true }))], Level::All, Lit::default(), &|_| false, None).is_none());
     }
 
     #[test]

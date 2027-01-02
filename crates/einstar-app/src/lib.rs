@@ -25,6 +25,7 @@ mod finish;
 mod measure;
 mod navigator;
 mod opened;
+mod outside;
 mod packs;
 mod pages;
 mod panels;

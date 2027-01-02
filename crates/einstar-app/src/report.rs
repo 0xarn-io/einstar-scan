@@ -33,15 +33,19 @@ struct Line {
     mend: Option<String>,
 }
 
-fn lines(v: &Value) -> Vec<Line> {
-    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-    let mark = |v: &Value| match v.as_str() {
+/// Good, look or bad, as the program says it.
+pub fn read_mark(v: &Value) -> Mark {
+    match v.as_str() {
         Some("good") => Mark::Good,
         Some("look") => Mark::Look,
         Some("bad") => Mark::Bad,
         _ => Mark::Unknown,
-    };
-    v["lines"].as_array().into_iter().flatten().map(|l| Line { id: text(&l["id"]), mark: mark(&l["mark"]), title: text(&l["title"]), say: text(&l["say"]), mend: l["mend"].as_str().map(str::to_string) }).collect()
+    }
+}
+
+fn lines(v: &Value) -> Vec<Line> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    v["lines"].as_array().into_iter().flatten().map(|l| Line { id: text(&l["id"]), mark: read_mark(&l["mark"]), title: text(&l["title"]), say: text(&l["say"]), mend: l["mend"].as_str().map(str::to_string) }).collect()
 }
 
 /// Not a command: only the person can scan more.

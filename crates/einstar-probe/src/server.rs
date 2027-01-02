@@ -17,6 +17,7 @@ use crate::live::{Shared, State, DEPTH, VIEWS};
 use crate::make::Make;
 use crate::parts::{Model, Part};
 use crate::refine::between;
+use crate::said::Said;
 
 /// Longest text sent along with a request: an outline of `Cut::MOST_POINTS` points.
 pub const LONGEST: usize = 64 * 1024;
@@ -44,7 +45,8 @@ pub fn state_json(s: &State) -> Value {
         "color": s.color,
         // As the scanner confirmed it; null when that failed, and it may be on.
         "floodlight": s.floodlight,
-        "message": s.message,
+        "message": s.message.as_ref().map(|m| &m.text),
+        "message_mark": s.message.as_ref().map(|m| m.mark.name()),
         "ir_exposure_us": s.exposure,
         "brightness": s.brightness,
         "sounds": s.sounds,
@@ -105,6 +107,8 @@ pub fn state_json(s: &State) -> Value {
             "mesh": j.made.as_ref().map(|m| m.json(j.mesh_current(), j.show_mesh && j.mesh_current())),
             // Why the mesh that was edited, or its edits, could not be read. Making it anew loses them.
             "unread": j.editing.trouble,
+            // How many edits the mesh there is has, also when it is out of date: making it anew loses them.
+            "edits": j.editing.done(),
             "edit": j.made.as_ref().filter(|_| j.mesh_current()).map(|m| { let mut v = j.editing.json(); v["print"] = j.editing.print(Some(m)); v["processes"] = crate::dfm::processes(); v["walls"] = j.editing.walls(Some(m)).map_or(Value::Null, |w| w.1.clone()); v }),
         },
         "chat": s.chat,
@@ -387,7 +391,7 @@ fn model(shared: &Shared, scans: &Path, path: &str, query: &str) -> Answer {
         "/model.glb" | "/model.3mf" => match export::filed(shared, scans, &m, &path["/model.".len()..], None, &name, &commands::never) {
             Ok((mut files, told)) => {
                 if let Some(why) = told["without_photos"].as_str() {
-                    shared.update(|s| s.message = Some(format!("The file has no photos in it. {why}")));
+                    shared.update(|s| s.message = Some(Said::look(format!("The file has no photos in it. {why}"))));
                 }
                 files.remove(0).1
             }

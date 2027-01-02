@@ -29,6 +29,16 @@ pub const KINDS: [(&str, &str, &str); 4] = [
 const FACES: [&str; 8] = ["Nearest side", "Bottom", "Top", "Front", "Back", "Left", "Right", "Not a datum"];
 const AXES: [&str; 5] = ["Nearest axis", "X", "Y", "Z", "Not a datum"];
 const LETTERS: [&str; 3] = ["A", "B", "C"];
+const LINE_UP: &str = "Turns and moves the scan so that these faces and axes lie on X, Y and Z, and the zero point where they meet. A button below takes it back";
+
+/// The buttons of the card that the search finds as well: what the window calls them, their names
+/// and their icons.
+pub const DATUMS: [(&str, &str, &str); 4] = [
+    ("make datum", "Make Datum", "plane"),
+    ("datums line up", "Line Up Scan", "axes"),
+    ("datums design", "Lay Design on Datums", "target"),
+    ("datums undo", "Undo Line Up", "undo"),
+];
 
 /// The program's word for what this becomes, and all that it can be.
 fn becomes(s: &Shape) -> (&'static str, &'static [&'static str]) {
@@ -348,6 +358,8 @@ pub struct Features {
     /// The datums as they were chosen here, and as the program told them last.
     datums: Vec<(u64, usize)>,
     told: Vec<(u64, usize)>,
+    /// What to say when the program has done what was asked for last.
+    done: Option<String>,
     /// How many things the program still has to do, and the last shape there is.
     waits: usize,
     newest: u64,
@@ -375,7 +387,7 @@ impl Features {
                 ctx.request_repaint();
             }
         });
-        Features { kind: 0, chosen: Vec::new(), dimension: None, what: 0, typed: Default::default(), datums: Vec::new(), told: Vec::new(), waits: 0, newest: 0, pick: false, again: None, checked: None, out, back }
+        Features { kind: 0, chosen: Vec::new(), dimension: None, what: 0, typed: Default::default(), datums: Vec::new(), told: Vec::new(), done: None, waits: 0, newest: 0, pick: false, again: None, checked: None, out, back }
     }
 
     /// Another scan: what was chosen is not in it.
@@ -398,18 +410,73 @@ impl Features {
         self.waits > 0
     }
 
+    /// The datums as they count now: this may be asked before the card was drawn.
+    fn datums_now<'a>(&'a self, now: &'a Inspect) -> &'a [(u64, usize)] {
+        if self.told == now.datums { &self.datums } else { &now.datums }
+    }
+
+    /// The chosen shapes that are no datums yet, with the letters they get, if they can be some.
+    fn to_datums(&self, now: &Inspect) -> Option<(Vec<u64>, &'static [&'static str])> {
+        let datums = self.datums_now(now);
+        let new: Vec<u64> = self.chosen.iter().copied().filter(|id| datums.iter().all(|d| d.0 != *id)).collect();
+        let found = self.chosen.iter().all(|id| now.shape(*id).is_some_and(|s| s.lost.is_none()));
+        let letters = LETTERS.get(datums.len()..datums.len() + new.len())?;
+        (!new.is_empty() && found).then_some((new, letters))
+    }
+
+    /// Whether one of `DATUMS` can be pressed, and what it does or why not.
+    pub fn can(&self, id: &str, now: &Inspect, lined_up: bool) -> (bool, &'static str) {
+        let datums = self.datums_now(now);
+        let of = |id: u64| now.shape(id);
+        match id {
+            _ if self.waits > 0 => (false, "Still measuring"),
+            "make datum" if datums.len() >= LETTERS.len() => (false, "A, B and C are chosen already"),
+            "make datum" if self.to_datums(now).is_none() => (false, "Choose one or two shapes in the list of Features first"),
+            "make datum" => (true, "Makes the chosen shapes the next of A, B and C of the drawing"),
+            "datums undo" if !lined_up => (false, "The last move of the scan was no Line Up"),
+            "datums undo" => (true, "Lays the scan where it was before Line Up Scan"),
+            _ if datums.is_empty() => (false, "Make one to three shapes in Features the datums first"),
+            "datums line up" => (true, LINE_UP),
+            _ if now.design.is_none() => (false, "Compare the scan with a STEP file or a SolidCraft design first"),
+            _ if !datums.iter().all(|d| of(d.0).is_some_and(|s| s.design.is_some())) => (false, "Not every datum is on the design"),
+            _ => (true, "Lays the design on these shapes instead of fitting all of it"),
+        }
+    }
+
+    /// One of `DATUMS` was pressed, here or in the search.
+    pub fn press_datums(&mut self, id: &str, now: &Inspect) {
+        if self.told != now.datums {
+            (self.datums, self.told) = (now.datums.clone(), now.datums.clone());
+        }
+        match id {
+            "make datum" => {
+                if let Some((new, _)) = self.to_datums(now) {
+                    self.datums.extend(new.into_iter().map(|id| (id, 0)));
+                    self.chosen.clear();
+                    self.ask("/shape/datums", line_up(&self.datums, now));
+                }
+            }
+            "datums line up" => self.ask("/scan/align", line_up(&self.datums, now)),
+            "datums undo" => self.ask("/scan/position_undo", json!({})),
+            "datums design" => self.ask("/compare/datums", json!({ "shapes": self.datums.iter().map(|d| d.0).collect::<Vec<_>>() })),
+            _ => {}
+        }
+    }
+
     /// The model was pressed.
     pub fn press(&mut self, at: V3) {
         self.pick = true;
         self.ask("/shape/fit", json!({ "kind": KINDS[self.kind].0, "points": [at] }));
     }
 
-    /// Takes what the program answered. Returns why something did not work. `version`: of the
-    /// model that is shown, while it can be measured.
-    pub fn follow(&mut self, now: &Inspect, version: Option<u64>) -> Option<String> {
-        let mut why = None;
+    /// Takes what the program answered. Returns why something did not work, with true, or what
+    /// was done. `version`: of the model that is shown, while it can be measured.
+    pub fn follow(&mut self, now: &Inspect, version: Option<u64>) -> Option<(String, bool)> {
+        let (mut why, mut done) = (None, None);
         while let Ok(answer) = self.back.try_recv() {
             self.waits = self.waits.saturating_sub(1);
+            // It was asked for while nothing else was, so this is the answer to it.
+            done = self.done.take().filter(|_| answer.is_ok()).or(done);
             why = answer.err().or(why);
         }
         self.chosen.retain(|id| now.shape(*id).is_some());
@@ -435,7 +502,7 @@ impl Features {
                 self.checked = now.design;
             }
         }
-        why
+        why.map(|w| (w, true)).or(done.map(|d| (d, false)))
     }
 
     #[cfg(test)]
@@ -485,9 +552,14 @@ impl Features {
         self.measures(ui, now);
         self.datum_card(ui, now, lined_up);
         // What was found by itself may be more than one wants.
-        let unused: Vec<u64> = now.shapes.iter().map(|s| s.id).filter(|id| !now.dimensions.iter().any(|d| d.of.contains(id))).collect();
+        let (unused, datums) = unused(now, &self.datums);
         if self.chosen.is_empty() && unused.len() > 2 && button(ui, "delete unused", "Delete Unmeasured Shapes", self.waits == 0) {
             self.ask("/shape/delete", json!({ "ids": unused }));
+            self.done = Some(match datums {
+                0 => format!("{} shapes deleted", unused.len()),
+                1 => format!("{} shapes deleted. 1 is a datum and was kept", unused.len()),
+                _ => format!("{} shapes deleted. {datums} are datums and were kept", unused.len()),
+            });
         }
         if !now.dimensions.is_empty() {
             ui.add_space(t.space_6);
@@ -540,15 +612,10 @@ impl Features {
             self.ask("/dimension/add", body);
             self.typed = Default::default();
         }
-        let new: Vec<u64> = self.chosen.iter().copied().filter(|id| self.datums.iter().all(|d| d.0 != *id)).collect();
-        let first = self.datums.len();
-        if !new.is_empty() && chosen.iter().all(|s| s.lost.is_none()) && let Some(letters) = LETTERS.get(first..first + new.len()) {
+        if let Some((_, letters)) = self.to_datums(now) {
             let label = if let [a, b] = letters { format!("Make Datums {a} and {b}") } else { format!("Make Datum {}", letters[0]) };
             if button(ui, "make datum", &label, free) {
-                self.datums.extend(new.into_iter().map(|id| (id, 0)));
-                self.chosen.clear();
-                self.ask("/shape/datums", line_up(&self.datums, now));
-                return;
+                return self.press_datums("make datum", now);
             }
         }
         if button(ui, "delete shape", if chosen.len() > 1 { "Delete These Shapes" } else { "Delete Shape" }, free) {
@@ -574,21 +641,21 @@ impl Features {
         ui_kit::status_line(ui, "A is met exactly, B and C as far as the ones before leave it open.", StatusTone::Dim);
         ui.add_space(t.space_6);
         let free = self.waits == 0;
-        let lay = ("datums line up", "Line Up Scan", free, Button::Primary, "Turns and moves the scan so that these faces and axes lie on X, Y and Z, and the zero point where they meet. A button below takes it back");
+        let lay = ("datums line up", "Line Up Scan", free, Button::Primary, LINE_UP);
         match pair(ui, [("datums clear", "Clear", true, Button::Normal, "Forgets which shapes are datums. The shapes stay"), lay]) {
             Some(0) => self.datums.clear(),
-            Some(_) => self.ask("/scan/align", line_up(&self.datums, now)),
+            Some(_) => self.press_datums("datums line up", now),
             None => {}
         }
         if self.datums != before {
             self.ask("/shape/datums", line_up(&self.datums, now));
         }
         if lined_up && button(ui, "datums undo", "Undo Line Up", free) {
-            self.ask("/scan/position_undo", json!({}));
+            self.press_datums("datums undo", now);
         }
         let on_design = now.design.is_some() && self.datums.iter().all(|(id, _)| now.shape(*id).is_some_and(|s| s.design.is_some()));
         if on_design && button(ui, "datums design", "Lay Design on Datums", free) {
-            self.ask("/compare/datums", json!({ "shapes": self.datums.iter().map(|d| d.0).collect::<Vec<_>>() }));
+            self.press_datums("datums design", now);
         }
     }
 
@@ -628,6 +695,13 @@ impl Features {
         }
         write(p, &labels);
     }
+}
+
+/// The shapes nothing needs, and how many without a dimension are kept because they are datums.
+fn unused(now: &Inspect, datums: &[(u64, usize)]) -> (Vec<u64>, usize) {
+    let free = now.shapes.iter().map(|s| s.id).filter(|id| !now.dimensions.iter().any(|d| d.of.contains(id)));
+    let (datums, unused): (Vec<u64>, Vec<u64>) = free.partition(|id| datums.iter().any(|d| d.0 == *id));
+    (unused, datums.len())
 }
 
 /// What the program is asked to line the scan up by.
@@ -787,6 +861,14 @@ pub mod tests {
     }
 
     #[test]
+    fn datums_are_not_deleted_as_unmeasured() {
+        let now = Inspect::read(&told()).unwrap();
+        // The bore has a dimension.
+        assert_eq!(unused(&now, &[]), (vec![1, 4], 0));
+        assert_eq!(unused(&now, &[(1, 0), (2, 0)]), (vec![4], 1));
+    }
+
+    #[test]
     fn datums_say_what_they_become() {
         let now = Inspect::read(&told()).unwrap();
         assert_eq!(line_up(&[(1, 0), (2, 3), (4, 0)], &now), json!({ "datums": [{ "shape": 1 }, { "shape": 2, "along": "z" }, { "shape": 4 }] }));
@@ -795,6 +877,30 @@ pub mod tests {
         let mut v = told();
         v["datums"] = json!([{ "shape": 1, "face": "bottom" }, { "shape": 9 }, { "shape": 2, "along": "z" }, { "shape": 4 }]);
         assert_eq!(Inspect::read(&v).unwrap().datums, [(1, 1), (2, 3), (4, 0)]);
+    }
+
+    #[test]
+    fn datums_can_be_pressed_before_the_card_was_drawn() {
+        let mut v = told();
+        let (out, asked) = channel();
+        let mut f = Features { kind: 0, chosen: Vec::new(), dimension: None, what: 0, typed: Default::default(), datums: Vec::new(), told: Vec::new(), done: None, waits: 0, newest: 0, pick: false, again: None, checked: None, out, back: channel().1 };
+        let now = Inspect::read(&v).unwrap();
+        for (id, ..) in DATUMS {
+            let (can, why) = f.can(id, &now, false);
+            assert!(!can && !why.is_empty(), "{id}");
+        }
+        f.chosen = vec![2];
+        assert!(f.can("make datum", &now, false).0 && f.can("datums undo", &now, true).0);
+        // Those that were kept with the scan count at once, and the next one goes behind them.
+        v["datums"] = json!([{ "shape": 1, "face": "bottom" }]);
+        let now = Inspect::read(&v).unwrap();
+        assert!(f.can("datums line up", &now, false).0 && f.can("make datum", &now, false).0);
+        f.press_datums("make datum", &now);
+        assert_eq!(asked.recv().unwrap(), ("/shape/datums", json!({ "datums": [{ "shape": 1, "face": "bottom" }, { "shape": 2 }] })));
+        assert_eq!(f.can("datums line up", &now, false), (false, "Still measuring"));
+        f.waits = 0;
+        f.press_datums("datums line up", &now);
+        assert_eq!(asked.recv().unwrap().0, "/scan/align");
     }
 
     #[test]

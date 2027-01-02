@@ -144,6 +144,9 @@ impl Way {
         let Some(last) = self.fixes.back().copied() else {
             // While it has no idea, neither its place nor its number means anything.
             if fix.sure > 0.0 {
+                // It had no idea for so long that none of its places is left, but the last frame
+                // that was placed may still be held to one of them.
+                self.jumps += u32::from(fix.space != self.told);
                 self.told = fix.space;
                 self.fixes.push_back(Fix { space: self.jumps, ..fix });
             }
@@ -315,6 +318,8 @@ const TURNED: f64 = 8.0;
 /// Times between two frames that are compared, in seconds. Longer ones would measure the drift.
 const APART: [f64; 3] = [0.3, 0.7, 1.5];
 const LATEST: f64 = 0.4;
+/// How much it counts that the scale has to be about 1.
+const LEAN: f64 = 10.0;
 
 fn vector(p: &Pose) -> Vec3 {
     let (_, deg) = p.distance(&Pose::default());
@@ -455,7 +460,7 @@ fn solve_mount(all: &[(Pose, Pose)]) -> Result<(Pose, f64, f64, f64, usize), Str
     let off_turn = middle(all.iter().map(|(a, b)| { let [x, y] = [matmul(&turn.r, &a.r), matmul(&b.r, &turn.r)]; Pose { r: x, t: [0.0; 3] }.distance(&Pose { r: y, t: [0.0; 3] }).1 }).collect());
     // Then the place x and the scale s: (R_B - 1) x + s t_B = R_X t_A.
     let mut weights = vec![1.0; all.len()];
-    let (mut place, mut scale, mut left) = ([0.0; 3], 1.0, f64::INFINITY);
+    let (mut place, mut scale, mut left) = ([0.0; 3], 1.0, 1.0_f64);
     for _ in 0..8 {
         let (mut m, mut v): ([Six; 6], Six) = ([[0.0; 6]; 6], [0.0; 6]);
         for ((a, b), w) in all.iter().zip(&weights) {
@@ -465,6 +470,12 @@ fn solve_mount(all: &[(Pose, Pose)]) -> Result<(Pose, f64, f64, f64, usize), Str
                 (0..4).for_each(|i| { (0..4).for_each(|j| m[i][j] += w * row[i] * row[j]); v[i] += w * row[i] * want[k] });
             }
         }
+        // Who only circles one point always at the same distance cannot tell a larger scale from
+        // another place. A device that sends metres is close to 1, so that counts for a little:
+        // nothing against movements that do tell, all where only the trembling would decide.
+        let pull = LEAN * 3.0 * weights.iter().sum::<f64>() * (left.max(0.05) / 100.0).powi(2);
+        m[3][3] += pull;
+        v[3] += pull * 100.0;
         (4..6).for_each(|i| m[i][i] = 1.0);
         let x = solve(&m, &v).ok_or(STILL)?;
         (place, scale) = ([x[0], x[1], x[2]], x[3] / 100.0);
@@ -629,6 +640,19 @@ pub mod tests {
     }
 
     #[test]
+    fn finds_how_it_sits_also_when_the_scanner_only_circles_one_point() {
+        // Always 350 mm in front of it: a larger scale would do as well as another place.
+        let known: Vec<(f64, Pose)> = waved(15.0).into_iter().map(|(t, p)| (t, Pose { t: mul(&p.r, [0.0, 0.0, -350.0]), ..p })).collect();
+        for seed in 0..5 {
+            let phone = Pretend { drift: 10.0, turn: 0.5, shake: [1.0, 0.1], seed, jump: 0.0 };
+            let found = mount(&known, &way(phone.speaks(&known, &held()))).unwrap();
+            let (mm, deg) = found.mount.pose.distance(&held().pose);
+            println!("{mm:.1} mm, {deg:.2} degrees, scale {:.3}", found.mount.scale);
+            assert!(mm < 45.0 && deg < 0.5 && (found.mount.scale - 1.0).abs() < 0.06, "{found:?}");
+        }
+    }
+
+    #[test]
     fn says_when_the_scanner_was_not_turned_enough_or_the_space_is_mirrored() {
         let known: Vec<(f64, Pose)> = waved(15.0).into_iter().map(|(t, p)| (t, Pose { r: rotation([0.0, 0.5 * (1.3 * t).sin(), 0.0]), ..p })).collect();
         let phone = Pretend { drift: 0.0, turn: 0.0, shake: [0.5, 0.05], seed: 1, jump: 0.0 };
@@ -701,6 +725,38 @@ pub mod tests {
         assert!(lead.guess(known[50].0).is_none());
         lead.placed(known[50].0, &known[50].1);
         assert!(lead.guess(known[52].0).unwrap().pose.distance(&known[52].1).0 < 1.0);
+    }
+
+    #[test]
+    fn a_new_space_is_noticed_also_when_its_first_places_are_unsure() {
+        let (truth, known) = (held(), waved(40.0));
+        let said = Pretend { drift: 0.0, turn: 0.0, shake: [0.0, 0.0], seed: 5, jump: 0.0 }.speaks(&known, &truth);
+        // Good places, then a new number with places it is not sure of, then good ones 40 cm off.
+        // After 25 s without a good one none of the first are left.
+        for unsure in [1.0, 25.0] {
+            let mut lead = Lead { mount: Some(truth), ..Lead::default() };
+            let (from, until) = (3.0, 3.0 + unsure);
+            let mut said = said.iter().peekable();
+            let mut hear = |lead: &mut Lead, t: f64| {
+                while let Some(f) = said.next_if(|f| f.t < t) {
+                    let new = f.t > from;
+                    let pose = Pose { t: [f.pose.t[0] + if new { 400.0 } else { 0.0 }, f.pose.t[1], f.pose.t[2]], ..f.pose };
+                    lead.way.push(Fix { pose, space: u32::from(new), sure: if new && f.t < until { 0.0 } else { 1.0 }, ..*f });
+                }
+            };
+            hear(&mut lead, 2.9);
+            lead.placed(known[20].0, &known[20].1);
+            assert!(lead.guess(known[25].0).is_some());
+            let back = known.iter().position(|k| k.0 > until + 1.0).unwrap();
+            hear(&mut lead, known[back + 10].0);
+            assert!(lead.guess(known[back].0).is_none(), "unsure for {unsure} s");
+            lead.placed(known[back].0, &known[back].1);
+            assert!(lead.guess(known[back + 2].0).unwrap().pose.distance(&known[back + 2].1).0 < 1.0);
+        }
+        // Unsure from the start: nothing is kept of it.
+        let mut way = Way::default();
+        way.push(Fix { t: 0.0, pose: Pose::default(), sure: 0.0, space: 0 });
+        assert!(way.last().is_none());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::{keys, themes};
 pub const KEY: &str = "Ctrl+K";
 
 /// Which command of the program a button stands for: what is said of that one counts as well.
-const SAME: [(&str, &str); 62] = [
+const SAME: [(&str, &str); 72] = [
     ("start", "scanner.start"),
     ("scan", "scan.start"),
     ("back", "scan.back"),
@@ -75,10 +75,20 @@ const SAME: [(&str, &str); 62] = [
     ("below", "model.cut"),
     ("dfm make", "mesh.make_printable"),
     ("dfm check", "mesh.check_print"),
+    ("dfm flat", "mesh.cut_flat"),
+    ("dfm walls", "mesh.show_walls"),
+    ("save table pdf", "dimension.export"),
+    ("split", "mesh.pieces"),
+    ("save part", "mesh.save_chosen"),
+    ("keep part", "mesh.keep"),
+    ("make datum", "shape.datums"),
+    ("datums line up", "scan.align"),
+    ("datums design", "compare.datums"),
+    ("datums undo", "scan.position_undo"),
 ];
 
 /// Other words one may look for.
-const WORDS: [(&str, &str); 75] = [
+const WORDS: [(&str, &str); 89] = [
     ("start", "lights lamp on off connect"),
     ("scan", "record capture pause continue"),
     ("gaps", "holes missing coverage"),
@@ -147,13 +157,41 @@ const WORDS: [(&str, &str); 75] = [
     ("stl", "export 3d print printer slicer"),
     ("3mf", "export 3d print printer slicer"),
     ("box", "crop trim inside outside room around"),
-    ("below", "crop trim height floor"),
+    ("below", "crop trim height floor bottom ground"),
     ("dfm make", "3d print watertight closed solid fdm resin sls"),
     ("dfm check", "3d print wall thickness fdm resin sls"),
+    ("dfm walls", "thickness thin thick weak 3d print"),
+    ("dfm flat", "foot base bottom stand level plane trim 3d print"),
+    ("dfm 3mf", "export 3d print printer slicer"),
+    ("dfm stl", "export 3d print printer slicer"),
+    ("repair_all", "fix mend heal clean holes"),
+    ("split", "separate parts bodies loose list"),
+    ("save part", "export separate piece"),
+    ("keep part", "isolate delete others rest"),
+    ("make datum", "reference drawing zero"),
+    ("datums line up", "align datum axes drawing reference zero level"),
+    ("datums design", "align datum compare step cad"),
+    ("datums undo", "align datum back"),
+    ("mesh.scale", "resize size bigger smaller shrink percent"),
     ("prefs:page:Appearance", "theme themes dark light colours colors background size scale accent"),
     ("prefs:page:Keys", "shortcuts keyboard mouse wheel"),
     ("prefs:page:Navigation", "axes cube solid corner view"),
+    ("prefs:page:Tracker", "add-on addon imu android arcore network lost place outside"),
     ("prefs:page:Files", "folder where scans are saved"),
+];
+
+/// Words that many things have, and the one that is mostly meant by them alone.
+const FIRST: [(&str, &str); 10] = [
+    ("print", "dfm make"),
+    ("3d print", "dfm make"),
+    ("thin", "dfm walls"),
+    ("thickness", "dfm walls"),
+    ("wall thickness", "dfm walls"),
+    ("crop", "box"),
+    ("pieces", "split"),
+    ("align", "datums line up"),
+    ("floor", "table"),
+    ("ground", "table"),
 ];
 
 /// What is asked for a value of a command.
@@ -398,6 +436,10 @@ impl Window {
                     // Tools that are only in the card of this tab.
                     if tab == "edit" {
                         found.extend(rework::TOOLS.iter().filter(|t| rework::BODY.contains(&t.id)).map(|t| entry(t.id, t.name, t.icon, &format!("{} › {name}", p.name), w.command(t.id))));
+                        found.extend(split::BUTTONS.iter().map(|b| entry(b.0, b.1, b.2, &format!("{} › {name}, Pieces", p.name), w.command(b.0))));
+                    }
+                    if tab == "features" {
+                        found.extend(features::DATUMS.iter().map(|d| entry(d.0, d.1, d.2, &format!("{} › {name}, Datums", p.name), w.command(d.0))));
                     }
                     let (can, why) = if tab == "edit" && !w.editing { w.command("edit") } else { (true, "") };
                     // Without a mesh to edit, that is why.
@@ -484,6 +526,11 @@ impl Window {
             .collect();
         let mut ids = self.host.found(&list, &text);
         ids.sort_by_key(|id| !all.iter().any(|e| e.id == *id && named(&e.label, &text)));
+        let plain = text.to_lowercase();
+        if let Some((_, first)) = FIRST.iter().find(|f| f.0 == plain && all.iter().any(|e| e.id == f.1)) {
+            ids.retain(|id| id != first);
+            ids.insert(0, first.to_string());
+        }
         self.search.fits = Some((text, ids.clone()));
         ids
     }
@@ -789,6 +836,14 @@ mod tests {
         for (label, text, first) in [("Make One Scan", "make one", true), ("Make Mesh", "make one", false), ("Cut", "cut", true), ("Scanning", "scan", false)] {
             assert_eq!(named(label, text), first, "{label}, {text}");
         }
+    }
+
+    #[test]
+    fn words_are_given_once() {
+        let once = |ids: Vec<&str>| ids.iter().enumerate().find(|(k, id)| ids[..*k].contains(id)).map(|(_, id)| id.to_string());
+        assert_eq!(once(SAME.iter().map(|s| s.0).collect()), None);
+        assert_eq!(once(WORDS.iter().map(|w| w.0).collect()), None);
+        assert_eq!(once(FIRST.iter().map(|f| f.0).collect()), None);
     }
 
     #[test]

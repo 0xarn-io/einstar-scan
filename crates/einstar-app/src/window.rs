@@ -74,6 +74,8 @@ const PICTURES: [(usize, &str); 4] = [(DEPTH, "Depth"), (COLOR, "Colour"), (LEFT
 /// What surfaces can be coloured by.
 const COLOURS: [(Colours, &str, &str); 4] =
     [(Colours::Plain, "Plain", "plain"), (Colours::Camera, "Camera colour", "camera"), (Colours::Quality, "Scan quality", "quality"), (Colours::Distance, "Distance (live)", "distance")];
+/// Said by the window when it took the box away. It has the mark of something to know.
+const BOX_GONE: &str = "The scan stands differently now, so the box round it is gone. Lay a new one";
 const DETAILS: [f64; 3] = [0.5, 1.0, 2.0];
 const HOLES: [&str; 3] = ["keep", "small", "all"];
 
@@ -1079,8 +1081,7 @@ impl Window {
             }
             "box" | "below" => {
                 let below = what == "below";
-                let stands = self.status.scan.stands.place;
-                let same = self.view.crop.as_ref().is_some_and(|c| c.below == below && c.stood == stands);
+                let same = self.view.crop.as_ref().is_some_and(|c| c.below == below);
                 // As it was when the button was pressed: a card over it may have been closed just now.
                 if same && self.view.boxing {
                     self.view.crop = None;
@@ -1097,7 +1098,7 @@ impl Window {
                     }
                     // One that waited is as it was left.
                     if !same {
-                        match Crop::begin(&*self.host, below, stands) {
+                        match Crop::begin(&*self.host, below, self.level()) {
                             Ok(crop) => self.view.crop = Some(crop),
                             Err(why) => self.notice = Some((why, now + 8.0, true)),
                         }
@@ -1130,6 +1131,20 @@ impl Window {
                     panels.unfold(Which::Measure);
                 }
             }
+            _ if features::DATUMS.iter().any(|d| d.0 == what) => {
+                let now = self.status.scan.inspect.clone().unwrap_or_default();
+                self.features.press_datums(what, &now);
+                self.bring_up(Which::Measure);
+            }
+            "split" => {
+                self.tools.split.show(true);
+                self.bring_up(Which::Task);
+            }
+            "save part" => {
+                let host = self.host.clone();
+                self.store_as(ctx, format!("{} part", self.scan_name()), &split::KINDS, "", move |path| split::save(&*host, path));
+            }
+            "keep part" => self.tools.send(edit::Press::Rework(("/edit/keep", json!({})))),
             "save table" | "save table pdf" => {
                 let host = self.host.clone();
                 let format = if what == "save table" { "csv" } else { "pdf" };
@@ -1195,9 +1210,11 @@ impl Window {
                 }
             }
             "make mesh" => {
-                let edits = self.status.scan.edit.as_ref().map_or(0, |e| e.done);
-                if edits > 0 || self.status.scan.unread.is_some() {
-                    // The card asks first, and only its own button says yes: a double press must not.
+                // Whoever presses Make Mesh wants the new mesh, and the edits of the old one go with it as the rest
+                // of it does: no question, and no refusal that leaves no way on. Only where the edits could
+                // not even be read does the card ask first, as opening the scan again may bring them back.
+                if self.status.scan.unread.is_some() {
+                    // Only the card's own button says yes: a double press must not.
                     self.leave_editing();
                     (self.chooser, self.ticking, self.calibrating, self.adding, self.losing) = (None, false, false, None, true);
                     // Nothing may lie over the question.
@@ -1206,7 +1223,7 @@ impl Window {
                     self.tabs.open(Workspace::Processing, "mesh");
                     return;
                 }
-                self.make_mesh(now, false);
+                self.make_mesh(now, true);
             }
             "edit" if self.editing => self.leave_editing(),
             "edit" => {
@@ -1440,7 +1457,7 @@ impl Window {
             "position reset" => when(can(Do::Position), "Puts the scan back to how the program levelled it"),
             "stray" => when(can(Do::Stray), "Marks all small pieces of the points that lie apart, to look at before you delete them. Press again to hide the marks"),
             "noise" => when(can(Do::Stray), "Marks points that stick out of the surface around them and were seen little, to look at before you delete them. Press again to hide the marks"),
-            "box" => when(can(Do::Stray), "Lays a box round the object. What is outside is red, and goes when you press Cut outside"),
+            "box" => when(can(Do::Stray), "Lays a box round the object. What is outside is red, and goes when you press Cut outside. Press Hide Table first if there is a table: then the box begins close to the object"),
             "below" => when(can(Do::Stray), "Cuts away all that lies below a height, which you drag in the view"),
             "table" if !s.table && s.frames > 0 && !self.status.shown() => (s.no_table, "No table was found under this scan, so there is nothing to leave out"),
             "table" => when(can(Do::Table), if s.no_table { "Shows the flat surface the object stands on again" } else { "Leaves out the flat surface the object stands on" }),
@@ -1460,6 +1477,10 @@ impl Window {
             "fit cone" => when(can(Do::Measure) && !s.on, "For a cone or a countersink: its angle, its diameter and its axis"),
             "find shapes" if self.features.busy() => (false, "Still measuring"),
             "find shapes" => when(can(Do::Measure) && !s.on, "Finds the largest flat faces, holes and round posts by itself. Takes up to a minute"),
+            _ if features::DATUMS.iter().any(|d| d.0 == id) => match when(can(Do::Measure) && !s.on, "") {
+                (true, _) => self.features.can(id, s.inspect.as_ref().unwrap_or(&features::Inspect::default()), self.lined_up()),
+                off => off,
+            },
             "save table" | "save table pdf" if !s.inspect.as_ref().is_some_and(features::Inspect::some) => (false, "Lay a shape through the scan first"),
             "save table" => when(can(Do::Measure) && !s.on && !self.saving, "Saves the shapes and dimensions as a table (CSV) for a spreadsheet"),
             "save table pdf" => when(can(Do::Measure) && !s.on && !self.saving, "Saves the shapes and dimensions as pages to print (PDF)"),
@@ -1498,7 +1519,7 @@ impl Window {
             "mesh undo" | "mesh redo" if self.status.workspace != Workspace::Processing => (false, "The mesh is edited in Processing"),
             "mesh undo" => when(can(Do::Edit) && s.edit.as_ref().is_some_and(|e| e.done > 0), "Takes back the last edit of the mesh (Ctrl+Z)"),
             "mesh redo" => when(can(Do::Edit) && s.edit.as_ref().is_some_and(|e| e.undone > 0), "Does it again (Ctrl+Y)"),
-            "mesh delete" | "erase" | "flatten" | "sharpen" if self.editing && !s.edit.as_ref().is_some_and(|e| e.chosen > 0) => (false, "Choose a part of the mesh first"),
+            "mesh delete" | "erase" | "flatten" | "sharpen" | "save part" | "keep part" if self.editing && !s.edit.as_ref().is_some_and(|e| e.chosen > 0) => (false, "Choose a part of the mesh first"),
             "mesh delete" => when(self.editing && can(Do::Edit), "Takes what is chosen out of the mesh, which leaves a hole (Del)"),
             "erase" => when(self.editing && can(Do::Edit), "Takes what is chosen away and lets the surface around it go on there"),
             "find" => when(self.editing && can(Do::Edit), "Marks every hole, bad spot and loose bit on the mesh. Press again to hide the marks"),
@@ -1507,6 +1528,7 @@ impl Window {
             "with area" => when(self.editing && can(Do::Edit), "Press a flat place to choose all of it"),
             "with piece" => when(self.editing && can(Do::Edit), "Press a loose piece to choose all of it"),
             _ if rework::tip(id).is_some() => when(self.editing && can(Do::Edit), rework::tip(id).unwrap_or_default()),
+            "split" | "save part" | "keep part" => when(self.editing && can(Do::Edit), split::BUTTONS.iter().find(|b| b.0 == id).map_or("", |b| b.3)),
             "bridge" => when(self.editing && can(Do::Edit), "Lays a strip across a long hole, which leaves two smaller ones"),
             "cut" => when(can(Do::Cut), "Draw around what should go"),
             "uncut" if self.status.workspace != Workspace::Processing => (false, "Cuts are undone in Processing"),
@@ -2504,8 +2526,8 @@ impl Window {
         let scan = &self.status.scan;
         let none = features::Inspect::default();
         let version = scan.model.filter(|m| m.corners > 0 && !scan.on && scan.job.is_none()).map(|m| m.version);
-        if let Some(why) = self.features.follow(scan.inspect.as_ref().unwrap_or(&none), version) {
-            self.notice = Some((why, ctx.input(|i| i.time) + 8.0, true));
+        if let Some((text, bad)) = self.features.follow(scan.inspect.as_ref().unwrap_or(&none), version) {
+            self.notice = Some((text, ctx.input(|i| i.time) + 8.0, bad));
         }
         if self.view.tool == Some(Tool::Fit) && let Some(at) = self.view.pressed.take() && version.is_some() && self.task().is_none() {
             self.features.press(at);
@@ -2551,6 +2573,11 @@ impl Window {
         }
     }
 
+    /// Whether the last move of the scan was by the datums.
+    fn lined_up(&self) -> bool {
+        self.status.scan.stands.undo.as_ref().is_some_and(|u| u.starts_with("Lined up by"))
+    }
+
     /// Shapes and dimensions.
     fn features(&mut self, ui: &mut Ui) {
         let in_hand = self.view.tool == Some(Tool::Fit);
@@ -2561,7 +2588,7 @@ impl Window {
                 ui_kit::status_line(ui, "Pause the scan to measure it.", StatusTone::Dim);
             } else {
                 let none = features::Inspect::default();
-                let lined_up = self.status.scan.stands.undo.as_ref().is_some_and(|u| u.starts_with("Lined up by"));
+                let lined_up = self.lined_up();
                 self.features.panel(ui, self.status.scan.inspect.as_ref().unwrap_or(&none), in_hand, lined_up);
             }
         });
@@ -2679,10 +2706,7 @@ impl Window {
             self.view.pick_up(tool);
         }
         match press {
-            Some(edit::Press::SavePart) => {
-                let host = self.host.clone();
-                self.store_as(&ui.ctx().clone(), format!("{} part", self.scan_name()), &split::KINDS, "", move |path| split::save(&*host, path));
-            }
+            Some(edit::Press::SavePart) => self.act(&ui.ctx().clone(), "save part"),
             Some(press) => self.tools.send(press),
             None => {}
         }
@@ -3225,6 +3249,7 @@ impl Window {
         if was {
             self.prefs.facts.spacing = self.status.scan.spacing;
             self.prefs.facts.calibration = self.desk.in_use();
+            self.prefs.outside.told.clone_from(&self.status.outside);
         }
         if std::mem::take(&mut self.chat.wants) {
             self.prefs.show_assistant(&self.status);
@@ -3235,6 +3260,11 @@ impl Window {
         std::mem::swap(&mut self.chat, &mut self.prefs.chat);
         for (what, with) in std::mem::take(&mut self.prefs.told) {
             tell(&*self.host, &mut self.notice, now, &what, with);
+        }
+        for (id, with) in std::mem::take(&mut self.prefs.outside.asks) {
+            if let Err(why) = self.host.command(id, &with) {
+                self.notice = Some((why, now + 8.0, true));
+            }
         }
         // Also when another page is shown, however one got there.
         let (host, notice) = (self.host.clone(), &mut self.notice);
@@ -3442,19 +3472,23 @@ impl Window {
             self.closed = None;
         }
         let urgent = unwritten.is_some() && self.closed != unwritten;
-        let (text, bad) = match (self.notice.as_ref().filter(|n| n.2 || !urgent), own.clone().filter(|m| self.closed.as_ref() != Some(m))) {
+        let (text, lead) = match (self.notice.as_ref().filter(|n| n.2 || !urgent), own.clone().filter(|m| self.closed.as_ref() != Some(m))) {
             (Some((text, until, bad)), _) => {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.05)));
-                (text.clone(), *bad)
+                (text.clone(), if text == BOX_GONE { toast::Lead::Look } else { toast::Lead::Dot(*bad) })
             }
             (None, Some(message)) => {
-                let bad = urgent || is_bad(&message);
-                (message, bad)
+                let lead = match self.status.meant() {
+                    _ if urgent => toast::Lead::Dot(true),
+                    report::Mark::Look => toast::Lead::Look,
+                    mark => toast::Lead::Dot(mark == report::Mark::Bad),
+                };
+                (message, lead)
             }
             (None, None) => return self.hint(ui, free, now),
         };
         let extras = toast::Extras { close: Some("message"), ..Default::default() };
-        if toast::show(ui, free, toast::Place::Corner, text, toast::Lead::Dot(bad), &[], extras).is_some_and(|s| s.closed) && self.notice.take().is_none_or(|n| urgent && !n.2) {
+        if toast::show(ui, free, toast::Place::Corner, text, lead, &[], extras).is_some_and(|s| s.closed) && self.notice.take().is_none_or(|n| urgent && !n.2) {
             self.closed = own;
         }
     }
@@ -3486,10 +3520,10 @@ impl Window {
         if let Some(n) = &self.notice {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((n.1 - now).max(0.05)));
         }
-        // Only what went wrong, and was not closed yet.
+        // Only what went wrong or should be known, and was not closed yet.
         let (scan, notice) = (self.scan_name(), self.notice.as_ref().filter(|n| n.2).map(|n| n.0.clone()));
         let unwritten = self.status.scan.unwritten.as_deref();
-        let message = unwritten.or(self.status.message.as_deref().filter(|m| is_bad(m))).filter(|m| self.closed.as_deref() != Some(*m));
+        let message = unwritten.or(self.status.message.as_deref().filter(|_| self.status.meant() != report::Mark::Good)).filter(|m| self.closed.as_deref() != Some(*m));
         let can = |id: &str| self.command(id).0;
         let facts = start::Facts {
             scan: Some(scan.as_str()).filter(|_| self.status.some()),
@@ -3904,13 +3938,19 @@ impl Window {
             && self.status.scan.stray.is_none() && self.task().is_none() && !self.to_mesh() && !self.to_print() && self.panels.as_ref().is_none_or(|p| p.is_open(Which::Process))
     }
 
+    /// How the scan that is shown stands.
+    fn level(&self) -> Option<M4> {
+        self.drawing.as_ref().and_then(|d| d.scene.model.as_ref()).map(|m| m.level)
+    }
+
     /// While something else is done the box waits, unseen: its sides were set by hand. When the scan
-    /// was moved meanwhile it would be round the wrong place.
-    fn attend_box(&mut self, now: f64) {
+    /// stands differently now, moved by a person or levelled anew by the program, it would be round
+    /// the wrong place.
+    fn attend_box(&mut self, now: f64, level: Option<M4>) {
         let mut boxing = self.boxing();
-        if boxing && self.view.crop.as_ref().is_some_and(|c| c.stood != self.status.scan.stands.place) {
+        if boxing && let Some(((crop, level), bounds)) = self.view.crop.as_ref().zip(level).zip(self.view.bounds()) && !crop.stays(&level, bounds) {
             (self.view.crop, boxing) = (None, false);
-            self.notice = Some(("The scan was moved, so the box round it is gone. Lay a new one".into(), now + 8.0, false));
+            self.notice = Some((BOX_GONE.into(), now + 8.0, false));
         }
         self.view.dirty |= boxing != self.view.boxing;
         self.view.boxing = boxing;
@@ -4571,13 +4611,6 @@ fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     done
 }
 
-/// Whether what the program says is about something that went wrong.
-fn is_bad(message: &str) -> bool {
-    // What only fits roughly stays marked, as it is worth a look.
-    let placed = [" It fits well: ", " fit together well: ", " already lay as well as they can, "];
-    !["Saved for EXStar", "Made one scan of", "Everything is saved", "The recording has ended"].iter().any(|good| message.starts_with(good)) && !placed.iter().any(|good| message.contains(good))
-}
-
 impl App for Window {
     fn on_exit(&mut self) {
         self.chat.instruct(&mut |what, with| self.host.chat_do(what, with).is_ok());
@@ -4722,7 +4755,7 @@ impl Window {
         self.attend_features(ui.ctx());
         self.attend_places(ui.ctx());
         self.attend_print(ui.ctx());
-        self.attend_box(ui.input(|i| i.time));
+        self.attend_box(ui.input(|i| i.time), self.level());
         self.show_panels(ui);
         if !guided {
             self.navigation(ui, free.center_bottom());
@@ -4921,12 +4954,12 @@ mod tests {
         window.status = Status::read(&json!({ "workspace": "processing", "scan": { "frames": 5, "model": { "version": 1, "corners": 9 } } }));
         assert!(window.status.can(Do::Stray));
         window.view.crop = Crop::begin(&*window.host, false, None).ok();
-        let mut time = 0.0;
+        let (mut time, level) = (0.0, std::cell::Cell::new(UPRIGHT));
         let mut frame = |window: &mut Window, events: Vec<egui::Event>| {
             time += 0.1;
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), events, ..Default::default() };
             let _ = ctx.run_ui(raw, |ui| {
-                window.attend_box(time);
+                window.attend_box(time, Some(level.get()));
                 window.box_handles(ui);
             });
         };
@@ -4956,8 +4989,14 @@ mod tests {
         window.status.scan.job = None;
         frame(&mut window, Vec::new());
         assert!(window.grips.len() == 6 && window.view.boxing && same(&window));
-        // Round a scan that was moved it would be in the wrong place.
-        window.status.scan.stands.place = Some([1.0; 16]);
+        // Levelled anew by less than a millimetre it stays. Round a scan that was moved it would be in
+        // the wrong place.
+        window.view.crop.as_mut().unwrap().stood = Some(UPRIGHT);
+        let aside = |mm| level.set(std::array::from_fn(|i| if i == 12 { mm } else { UPRIGHT[i] }));
+        aside(0.5);
+        frame(&mut window, Vec::new());
+        assert!(window.view.boxing && same(&window));
+        aside(30.0);
         frame(&mut window, Vec::new());
         assert!(window.view.crop.is_none() && window.grips.is_empty() && window.notice.is_some());
     }
@@ -5161,14 +5200,14 @@ mod tests {
         window.act(&ctx, "position");
         assert!(matches!(window.task(), Some(Task::Position)));
         window.act(&ctx, "box");
-        window.attend_box(0.0);
+        window.attend_box(0.0, None);
         assert!(window.task().is_none() && window.view.boxing);
         // It waits under the card of the other, and its button brings it back.
         window.act(&ctx, "position");
-        window.attend_box(0.0);
+        window.attend_box(0.0, None);
         assert!(matches!(window.task(), Some(Task::Position)) && !window.view.boxing && window.view.crop.is_some());
         window.act(&ctx, "box");
-        window.attend_box(0.0);
+        window.attend_box(0.0, None);
         assert!(window.task().is_none() && window.view.boxing);
         window.act(&ctx, "box");
         assert!(window.view.crop.is_none());
@@ -5177,12 +5216,12 @@ mod tests {
             window.act(&ctx, "box");
             window.tree.bringing = true;
             window.act(&ctx, what);
-            window.attend_box(0.0);
+            window.attend_box(0.0, None);
             assert!(window.task().is_some_and(|t| t.face() == card.face()) && !window.view.boxing && window.view.crop.is_some(), "{what}");
             (window.losing, window.tree.bringing) = (true, true);
             window.panels.as_mut().unwrap().set_open(Which::Process, false);
             window.act(&ctx, "box");
-            window.attend_box(0.0);
+            window.attend_box(0.0, None);
             assert!(window.task().is_none() && window.view.boxing && !window.to_mesh(), "{what}");
             window.act(&ctx, "box");
             assert!(window.view.crop.is_none());
@@ -5191,11 +5230,6 @@ mod tests {
         // Getting the mesh ready for printing has its own card as well.
         window.tabs.open(Workspace::Processing, "dfm");
         assert!(window.task().is_none());
-    }
-
-    #[test]
-    fn good_news_is_not_an_error() {
-        assert!(!is_bad("The recording has ended.") && is_bad("The scanner was unplugged"));
     }
 
     /// Without its edits the mesh is only made anew once somebody said so.
@@ -5269,6 +5303,12 @@ mod tests {
                 }
             }
         }
+        // Those that stand only in a card have a place of their own there.
+        for id in features::DATUMS.iter().map(|d| d.0).chain(split::BUTTONS.iter().map(|b| b.0)) {
+            if window.command(id).1.is_empty() || !all.iter().any(|e| e.id == id && e.home.is_some()) {
+                missing.push(format!("{id} has no hint or is not found"));
+            }
+        }
         assert!(missing.is_empty(), "{missing:?}");
     }
 
@@ -5304,13 +5344,13 @@ mod tests {
             // As soon as they are marked the box waits.
             window.status.scan.stray = edit::Stray::read(&json!({ "pieces": 2, "points": 5, "mm": 3.0, "what": what }));
             assert!(window.status.scan.stray.is_some());
-            window.attend_box(0.0);
+            window.attend_box(0.0, None);
             assert!(!window.view.boxing && !window.boxing() && window.view.crop.is_some(), "{what}");
             // Its button puts the marks away, and it is back.
             window.act(&ctx, "box");
             assert!(sent(true) && window.view.crop.is_some(), "{what}");
             window.status.scan.stray = None;
-            window.attend_box(0.0);
+            window.attend_box(0.0, None);
             assert!(window.view.boxing, "{what}");
         }
     }
@@ -5364,6 +5404,10 @@ mod tests {
         // One whose name was typed comes before one that only has the words.
         find(&mut window, "what is new");
         assert!(window.versions.take().is_some());
+        // One that stands only in the card of its tab. Here it opens the list, which the card can hide.
+        window.tabs.open(Workspace::Processing, "points");
+        find(&mut window, "split into pieces");
+        assert!(window.editing && window.tools.split.open());
         // In a tab of the same one; the mesh that was shown makes way for the points.
         find(&mut window, "cut");
         assert_eq!((window.tabs.now(Workspace::Processing), window.editing, window.view.tool), ("points", false, Some(Tool::Cut)));
@@ -5694,10 +5738,25 @@ mod tests {
         assert!(place(&window, Which::Pictures).unwrap().right() > 1380.0);
     }
 
+    /// The mark comes from where the message is made, and not from its words.
     #[test]
-    fn one_scan_made_of_many_is_no_trouble() {
-        assert!(!is_bad("Made one scan of both") && !is_bad("Made one scan of 3, which are all still there") && is_bad("There is not enough room on the disk"));
-        assert!(!is_bad("Put in place by the surfaces. It fits well: 61 % of what both show lies together, 0.17 mm apart") && !is_bad("Both scans fit together well: 0.06 mm apart where they meet, 0.49 before."));
-        assert!(is_bad("Put in place by the surfaces. It does not fit well: one shows surfaces where the other saw nothing. 40 %") && is_bad("Put in place by the surfaces. It fits roughly: 36 %"));
+    fn only_what_went_wrong_has_the_dot_of_an_error() {
+        look::install();
+        let ctx = egui::Context::default();
+        let mut window = Window::new(Arc::new(Fake(Mutex::new((1, "scanning".into(), false)), Mutex::default())), ctx.clone(), None);
+        let space = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0));
+        let t = Tokens::get();
+        for (mark, color) in [("good", t.text), ("look", t.warning), ("bad", t.error)] {
+            window.status = Status::read(&json!({ "message": "All of it", "message_mark": mark }));
+            let raw = egui::RawInput { screen_rect: Some(space), time: Some(1.0), ..Default::default() };
+            let out = ctx.run_ui(raw, |ui| window.messages(ui, space, 1.0));
+            let dots: Vec<_> = out.shapes.iter().filter_map(|s| if let Shape::Circle(c) = &s.shape { Some(c.fill) } else { None }).collect();
+            assert!(dots.contains(&color), "{mark}: {dots:?}");
+        }
+        // That the box went is worth a look, though it is the window that says so.
+        window.notice = Some((BOX_GONE.into(), 9.0, false));
+        let raw = egui::RawInput { screen_rect: Some(space), time: Some(1.0), ..Default::default() };
+        let out = ctx.run_ui(raw, |ui| window.messages(ui, space, 1.0));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill == t.warning)));
     }
 }

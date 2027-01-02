@@ -26,13 +26,8 @@ for AR", a USB cable that carries data, and `adb` from Google's
 1. Fix the phone firmly to the scanner, without covering the scanner's cameras, lights or buttons. The phone's back camera has to
    look into the room, not at the object and not at a bare wall. The object has to stand still in the room: on a turntable this
    cannot work.
-2. Start Einstar Scan and switch this on. There is no button for it yet: open PowerShell in the folder of the program and run
-   the line below, or ask your [agent](agents.md) for the command `outside.use` with `{"on": true}`.
-
-```powershell
-.\einstar-probe.exe --call outside.use --with on=true
-```
-
+2. Start Einstar Scan, open **Preferences** > **Phone or tracker** and tick **Phone or tracker on the scanner**. Without the
+   window the command `outside.use` with `{"on": true}` does the same.
 3. Switch on USB debugging in the phone's developer options, connect it, and allow this computer when the phone asks. Then run the
    next line, again each time the cable was out:
 
@@ -44,11 +39,12 @@ adb reverse tcp:8327 tcp:8327
    where the phone is, no pictures.
 5. Scan something with a clear shape for about ten seconds, and turn the scanner to and fro, sideways and about its own
    axis. The program finds out by itself how the phone sits. Then the page on the phone should say "Helps to find the place".
-   `outside.read` tells more.
+   The page in Preferences says the same, and `outside.read` tells more.
 
-When you are done, run the line of step 2 with `on=false`, and switch USB debugging off again if you do not need it.
+When you are done, take away the tick of step 2, and switch USB debugging off again if you do not need it.
 
-Took the phone off, or turned it on its holder? Run `outside.forget` and do step 5 again.
+Took the phone off, or turned it on its holder? Press **Forget how it sits** on the same page (`outside.forget`) and do step 5
+again.
 
 **iPhone:** Safari does not tell web pages where the phone is, and there is no app for this from us. Somebody would have to write
 one that sends places in the form below.
@@ -76,13 +72,13 @@ The program finds out how the device sits, its delay, and a scale that is a litt
 
 While it is on, port 8327 is open for this computer only. A phone on the cable counts as this computer.
 
-`outside.use` with `"network": true` opens it for UDP from **everybody who can reach the computer**, on all its networks,
-without a password. An agent has to ask you first. It is off again when you switch the add-on off or start the program anew,
-and Windows may ask whether to let the program through. Use it only in a network you trust. Someone there cannot give
-commands, switch lights, or read or change a file. But they can:
+**Also from the network**, on the same page, or `outside.use` with `"network": true`, opens it for UDP from **everybody who can
+reach the computer**, on all its networks, without a password. The window asks before, and an agent has to ask you first. It is
+off again when you switch the add-on off or start the program anew, and Windows may ask whether to let the program through. Use
+it only in a network you trust. Someone there cannot give commands, switch lights, or read or change a file. But they can:
 
 - keep your device from helping, or make the program look anew for how it sits;
 - while the place is lost, send the program to a wrong place that looks the same, on things with equal parts such as ribs or
   two like ends. Frames can then be added in the wrong spot.
 
-`outside.read` tells in `from` who is sending.
+While it is open, the page says who is sending, as `outside.read` does in `from`.

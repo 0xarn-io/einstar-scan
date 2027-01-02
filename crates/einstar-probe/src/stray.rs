@@ -236,25 +236,14 @@ impl Extent {
 
 type Cubes = Vec<[i32; 3]>;
 
-fn small(corners: &[Corner], spacing: f64, level: &Pose, under: f64, wide: u32) -> Option<(Vec<Piece>, Cubes, Cubes)> {
-    let place = |i: u32| level.apply(position(&corners[i as usize], spacing));
-    let mut at: Vec<(u64, u32)> = (0..corners.len() as u32).into_par_iter().filter_map(|i| Some((number(cube(place(i), wide)?), i))).collect();
-    at.par_sort_unstable();
-    let inside: Vec<(u64, Extent)> = at
-        .par_chunk_by(|a, b| a.0 == b.0)
-        .map(|same| {
-            let one = |a: &(u64, u32)| { let p = place(a.1); Extent { points: 1, low: p, high: p } };
-            (same[0].0, same[1..].iter().fold(one(&same[0]), |sum, a| sum.with(one(a))))
-        })
-        .collect();
-    drop(at);
-    let find = |n: u64| inside.binary_search_by_key(&n, |c| c.0).ok();
+/// For each of these cubes, which are in order, the first one of the piece that it is of.
+fn together(inside: &[u64]) -> Vec<u32> {
     // Each with those before it; the others find it.
     let beside: Vec<(u32, u32)> = (0..inside.len())
         .into_par_iter()
         .flat_map_iter(|i| {
-            let c = cube_of(inside[i].0);
-            around(c).take(13).filter_map(move |o| find(number(o)).map(|k| (i as u32, k as u32)))
+            let c = cube_of(inside[i]);
+            around(c).take(13).filter_map(move |o| inside.binary_search(&number(o)).ok().map(|k| (i as u32, k as u32)))
         })
         .collect();
     let mut first: Vec<u32> = (0..inside.len() as u32).collect();
@@ -269,8 +258,36 @@ fn small(corners: &[Corner], spacing: f64, level: &Pose, under: f64, wide: u32) 
         let (a, b) = (root(&mut first, a), root(&mut first, b));
         first[a.max(b) as usize] = a.min(b);
     }
+    (0..inside.len() as u32).map(|i| root(&mut first, i)).collect()
+}
+
+/// For each point the number of its piece, when what is nearer than this, in mm, hangs together.
+/// None for one that is too far away to be of anything.
+pub fn pieces(points: &[Vec3], near: f64) -> Vec<Option<u32>> {
+    let wide = (near * 1000.0) as u32;
+    let of: Vec<Option<u64>> = points.par_iter().map(|p| cube(*p, wide).map(number)).collect();
+    let mut inside: Vec<u64> = of.iter().flatten().copied().collect();
+    inside.par_sort_unstable();
+    inside.dedup();
+    let first = together(&inside);
+    of.par_iter().map(|n| n.and_then(|n| inside.binary_search(&n).ok()).map(|i| first[i])).collect()
+}
+
+fn small(corners: &[Corner], spacing: f64, level: &Pose, under: f64, wide: u32) -> Option<(Vec<Piece>, Cubes, Cubes)> {
+    let place = |i: u32| level.apply(position(&corners[i as usize], spacing));
+    let mut at: Vec<(u64, u32)> = (0..corners.len() as u32).into_par_iter().filter_map(|i| Some((number(cube(place(i), wide)?), i))).collect();
+    at.par_sort_unstable();
+    let inside: Vec<(u64, Extent)> = at
+        .par_chunk_by(|a, b| a.0 == b.0)
+        .map(|same| {
+            let one = |a: &(u64, u32)| { let p = place(a.1); Extent { points: 1, low: p, high: p } };
+            (same[0].0, same[1..].iter().fold(one(&same[0]), |sum, a| sum.with(one(a))))
+        })
+        .collect();
+    drop(at);
+    let find = |n: u64| inside.binary_search_by_key(&n, |c| c.0).ok();
     let mut all: HashMap<u32, Extent> = HashMap::new();
-    let of: Vec<u32> = (0..inside.len() as u32).map(|i| root(&mut first, i)).collect();
+    let of = together(&inside.iter().map(|c| c.0).collect::<Vec<_>>());
     for (piece, (_, extent)) in of.iter().zip(&inside) {
         all.entry(*piece).and_modify(|e| *e = e.with(*extent)).or_insert(*extent);
     }

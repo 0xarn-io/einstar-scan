@@ -73,7 +73,7 @@ those marked with *b*; when one step is refused, none of it is done.
 | `model.holes` *b* | changes | The same for the quick surface: fills no holes, small ones or all |
 | `model.cut` *b* | changes | Cuts away what is inside an outline, or with `keep` what is outside, through the whole depth or with `only_seen` only what is in front; or with `strokes` only what is within `radius_mm` of a line, as a brush does; or with `box` all that is outside of it |
 | `model.uncut` *b* | changes | Takes back the last cut; `all` needs `confirm: true`, and there is no redo |
-| `model.box` | reads | How many points lie outside of a `box` (`low_mm`, `high_mm`, `turn_deg`); without one, a box to begin with, round what was seen best |
+| `model.box` | reads | How many points lie outside of a `box` (`low_mm`, `high_mm`, `turn_deg`); without one, a box to begin with, round all that hangs together with what was seen best |
 | `model.stray` | changes | Finds and marks the pieces of the points under `mm` (5) across that lie apart, lone points too, to look at before `model.delete_stray`; `hide` takes the marks off. With `what: "noise"` instead the points that stick out of the surface by more than `mm` (half the detail) and were seen little |
 | `model.delete_stray` *b* | changes | Deletes those. It counts as a cut: `model.uncut` takes it back |
 | `mesh.select` | changes | Chooses triangles of the made mesh: near points, in a box, inside an outline, a whole loose piece, a flat or a smooth area, what has the colour of a place, sharp bends, or all; replaces, adds or removes |

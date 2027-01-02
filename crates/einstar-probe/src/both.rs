@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::align;
+use crate::align::{self, Lies};
 use crate::calibration::{mul, transpose, Vec3};
 use crate::exstar;
 use crate::finish::Finish;
@@ -17,11 +17,10 @@ use crate::parts::{next_version, Model, ASIDE};
 use crate::planes::{cross, normalize};
 use crate::project;
 use crate::refine::{between, together, Half, Progress, STOPPED};
-use crate::same;
 use crate::scan::RANGE;
 use crate::shape::{Fit, Pair};
-use crate::stickers::Board;
 use crate::thing::{Dot, Thing};
+use crate::said::Said;
 use crate::track::{solve_rigid, Pose, Surface};
 use crate::volume::GRID;
 
@@ -29,8 +28,6 @@ use crate::volume::GRID;
 const ALIKE: f64 = 0.7;
 /// So do those where what is near each other lies together this much as well.
 const CLEAN: f64 = 0.85;
-/// What fits by its markers still has to look right, but far less has to lie together.
-const SOME: f64 = 0.01;
 
 /// How the second scan is laid on the first one.
 #[derive(Clone, Debug)]
@@ -79,11 +76,6 @@ impl Side {
 
     fn markers(&self) -> Ticked {
         self.notes.markers.clone().unwrap_or_else(Ticked::all)
-    }
-
-    /// The stickers and tags on the object.
-    fn board(&self, progress: Progress) -> Result<Board, String> {
-        same::learn(&self.recording, &self.notes, Some(&self.thing), progress)
     }
 }
 
@@ -150,7 +142,7 @@ pub struct Placed {
     /// To choose between places against several scans: the higher, the surer.
     pub rank: f64,
     /// How well it fits, in a sentence or two for whoever asked.
-    pub say: String,
+    pub say: Said,
 }
 
 pub enum Laid {
@@ -168,24 +160,20 @@ pub fn place(first: &Path, second: &Path, told: Option<&(Place, [Pose; 2])>, pro
 /// Makes a new scan of both if it is sure how they fit, or else what someone needs to tell.
 /// `told` is what they did tell, and how the two stood then.
 pub fn add(first: &Path, second: &Path, told: Option<&(Place, [Pose; 2])>, scans: &Path, progress: Progress) -> Result<Added, String> {
-    if let Some((place @ Place::Own(_), _)) = told {
-        return join(first, second, place, scans, progress).map(|(dir, told)| Added::Joined(dir, told));
-    }
-    let (one, other) = open(first, second, progress)?;
-    if let Some((place, levels)) = told {
-        return lay(&one, &other, place, *levels, scans, progress).map(|(dir, told)| Added::Joined(dir, told));
-    }
-    let found = ways(&one, &other, progress)?;
-    let why = match found.doubt {
-        Some(doubt) => doubt.into(),
+    differ(first, second)?;
+    // Both already in place belong together with all they show.
+    let found = align::lies(first, second, told, !matches!(told, Some((Place::Own(_), _))), progress)?;
+    let why = match &found.sure {
+        Err(why) => why.clone(),
         // Someone may still see how they fit where this cannot.
-        None => match finish(&one, &other, &found, scans, progress) {
+        Ok(_) => match finish(&found, scans, progress) {
             Ok((dir, told)) => return Ok(Added::Joined(dir, told)),
-            Err(e) if e == STOPPED => return Err(e),
+            Err(e) if e == STOPPED || told.is_some() => return Err(e),
             Err(e) => e,
         },
     };
-    ask(&one, &other, [first, second], &found, why, progress).map(|a| Added::Unsure(Box::new(a)))
+    let [one, other] = &found.sides;
+    ask(one, other, [first, second], &found.ways, why, progress).map(|a| Added::Unsure(Box::new(a)))
 }
 
 /// What someone needs to see to tell how they fit.
@@ -224,34 +212,8 @@ pub fn drawing(lists: &[(&[Dot], Pose, Option<[u8; 3]>)], apart: f64) -> Arc<Mod
 
 /// How the second of two saved scans can lie on the first one.
 pub fn fit(first: &Path, second: &Path, progress: Progress) -> Result<Value, String> {
-    let (one, other) = (Side::open(first, progress)?, Side::open(second, progress)?);
-    Ok(tell(&one, &other, &ways(&one, &other, progress)?))
-}
-
-fn ways(first: &Side, second: &Side, progress: Progress) -> Result<Ways, String> {
-    let (one, other) = (first.board(progress)?, second.board(progress)?);
-    if !progress("Finding how they fit", 0.0) {
-        return Err(STOPPED.into());
-    }
-    let pair = Pair::new(&first.thing, &second.thing);
-    let tags = other.within(&one);
-    if let Some((pose, ..)) = tags.filter(|t| t.1 > 1) {
-        // The tags were read well if the surfaces lie together then.
-        if let Some(fit) = pair.at(pose, 2.0).filter(|f| f.tight > SOME && f.against < 0.15) {
-            return Ok(Ways { fits: vec![fit], how: "tags", doubt: None });
-        }
-    }
-    // One tag alone is no proof, it may have been moved.
-    let plain: Vec<_> = other.known().into_iter().filter(|s| s.code.is_none()).collect();
-    let dots = one.recognise(&plain).and_then(|(pose, _)| pair.at(pose, 2.0)).filter(|f| f.tight > 5.0 * SOME && f.against < 0.05);
-    if let Some(fit) = dots {
-        return Ok(Ways { fits: vec![fit], how: "stickers", doubt: None });
-    }
-    let found = by_shape(&pair, [&first.thing, &second.thing], tags.map(|t| t.0));
-    if !progress("Finding how they fit", 1.0) {
-        return Err(STOPPED.into());
-    }
-    Ok(found)
+    differ(first, second)?;
+    align::lies(first, second, None, true, progress).map(|found| tell(&found))
 }
 
 /// By the surfaces alone. Where only one tag says it, `tag`, that decides between ways that fit.
@@ -322,10 +284,10 @@ fn shown(first: &Side, second: &Side, pose: &Pose) -> Pose {
 }
 
 /// What a fit looks like to whoever asked.
-fn tell(first: &Side, second: &Side, ways: &Ways) -> Value {
+fn tell(Lies { sides: [first, second], ways, sure }: &Lies) -> Value {
     let round = |v: f64| (v * 1000.0).round() / 1000.0;
     json!({
-        "sure": ways.doubt.is_none(), "how": ways.how, "why": ways.doubt,
+        "sure": sure.is_ok(), "how": ways.how, "why": sure.as_ref().err(),
         "ways": ways.fits.iter().map(|f| json!({ "place": shown(first, second, &f.pose).columns(), "overlap": round(f.near), "apart_mm": round(f.apart) })).collect::<Vec<_>>(),
     })
 }
@@ -335,49 +297,20 @@ fn differ(first: &Path, second: &Path) -> Result<(), String> {
     if same { Err("Two different scans are needed".into()) } else { Ok(()) }
 }
 
-fn open(first: &Path, second: &Path, progress: Progress) -> Result<(Side, Side), String> {
-    differ(first, second)?;
-    Ok((Side::open(first, progress)?, Side::open(second, progress)?))
-}
-
-/// Makes a new scan of both. The two stay as they are.
+/// Makes a new scan of both. The two stay as they are, and a place goes by how they stand now.
 pub fn join(first: &Path, second: &Path, place: &Place, scans: &Path, progress: Progress) -> Result<(PathBuf, Value), String> {
-    if let Place::Own(pose) = place {
-        // Where nothing was moved in between, all of both belongs into the new one.
-        differ(first, second)?;
-        let (one, other, found) = align::laid(first, second, *pose, progress)?;
-        return finish(&one, &other, &found, scans, progress);
+    differ(first, second)?;
+    let stands = |dir: &Path| Notes::load(dir).map(|n| n.stands());
+    let found = align::lies(first, second, Some(&(place.clone(), [stands(first)?, stands(second)?])), !matches!(place, Place::Own(_)), progress)?;
+    match &found.sure {
+        Ok(_) => finish(&found, scans, progress),
+        Err(why) => Err(why.clone()),
     }
-    let (one, other) = open(first, second, progress)?;
-    lay(&one, &other, place, [one.level(), other.level()], scans, progress)
 }
 
-/// The same with both read, and with how they stood when the place was chosen.
-fn lay(one: &Side, other: &Side, place: &Place, levels: [Pose; 2], scans: &Path, progress: Progress) -> Result<(PathBuf, Value), String> {
-    let found = chosen(one, other, place, levels, progress)?;
-    if let Some(doubt) = found.doubt {
-        return Err(doubt.into());
-    }
-    finish(one, other, &found, scans, progress)
-}
-
-/// How they lie together by what someone told, settled on the surfaces.
-fn chosen(one: &Side, other: &Side, place: &Place, [a, b]: [Pose; 2], progress: Progress) -> Result<Ways, String> {
-    let a = a.inverse();
-    let given = match place {
-        Place::Found | Place::Tags | Place::Stickers | Place::Shape => None,
-        Place::At(pose) => Some((a.after(pose).after(&b), 2.0)),
-        Place::Own(pose) => Some((*pose, 2.0)),
-        Place::Points(points) => Some((by_points(&points.iter().map(|p| (a.apply(p.0), b.inverse().apply(p.1))).collect::<Vec<_>>())?, 6.0)),
-    };
-    let Some((pose, off)) = given else { return ways(one, other, progress) };
-    let fit = Pair::new(&one.thing, &other.thing).at(pose, off).filter(|f| f.tight > SOME && f.against < 0.3 && f.pose.distance(&pose).1 < 20.0);
-    Ok(Ways { fits: vec![fit.ok_or("The two scans do not lie on each other there")?], how: "chosen", doubt: None })
-}
-
-fn finish(one: &Side, other: &Side, found: &Ways, scans: &Path, progress: Progress) -> Result<(PathBuf, Value), String> {
-    let (dir, seam, frames) = write(one, other, &found.fits[0].pose, scans, progress)?;
-    Ok((dir.clone(), json!({ "scan": dir, "fit": tell(one, other, found), "frames": frames, "apart_before_mm": seam[0], "apart_after_mm": seam[1] })))
+fn finish(found: &Lies, scans: &Path, progress: Progress) -> Result<(PathBuf, Value), String> {
+    let (dir, seam, frames) = write(&found.sides[0], &found.sides[1], &found.ways.fits[0].pose, scans, progress)?;
+    Ok((dir.clone(), json!({ "scan": dir, "fit": tell(found), "frames": frames, "apart_before_mm": seam[0], "apart_after_mm": seam[1] })))
 }
 
 /// Refines both together, with the second one laid on the first by `fit`, and writes what
@@ -641,6 +574,10 @@ pub mod tests {
         std::env::temp_dir().join(format!("einstar-both-{name}-{}", std::process::id()))
     }
 
+    fn ways(a: &Path, b: &Path) -> Ways {
+        align::lies(a, b, None, true, &mut |_, _| true).unwrap().ways
+    }
+
     /// How far a place is from the right one, from the second scan's space to the first one's.
     pub fn off(pose: &Pose, low: f64, high: f64) -> f64 {
         let ([a, b], [s, t]) = (lying(low, high), spaces());
@@ -655,7 +592,7 @@ pub mod tests {
         let [a, b] = two(&scans, "thing");
         let before = [&a, &b].map(|d| std::fs::read(d.join("scan.json")).unwrap());
         let (one, two) = (Side::open(&a, &mut |_, _| true).unwrap(), Side::open(&b, &mut |_, _| true).unwrap());
-        let found = ways(&one, &two, &mut |_, _| true).unwrap();
+        let found = ways(&a, &b);
         let (dir, report) = join(&a, &b, &Place::Found, &scans, &mut |_, _| true).unwrap();
         // The same places on both, clicked not quite exactly.
         let [lies, spaces] = [lying(30.0, 46.0), spaces()];
@@ -721,7 +658,7 @@ pub mod tests {
         // Without the ball it fits in more than one way.
         let fit = {
             let [one, two] = [0, 1].map(|k| Side::open(&dirs[k], &mut |_, _| true).unwrap());
-            let fit = ways(&one, &two, &mut |_, _| true).unwrap().fits[0].pose;
+            let fit = ways(&dirs[0], &dirs[1]).fits[0].pose;
             one.level().after(&fit).after(&two.level().inverse())
         };
         let left = || {
@@ -756,7 +693,7 @@ pub mod tests {
         // Next to nothing to go by is a question, too, and no error.
         let (one, mut two) = (Side::open(&a, &mut |_, _| true).unwrap(), Side::open(&b, &mut |_, _| true).unwrap());
         two.thing.spots.truncate(1);
-        let nothing = ways(&one, &two, &mut |_, _| true).unwrap();
+        let nothing = by_shape(&Pair::new(&one.thing, &two.thing), [&one.thing, &two.thing], None);
         assert!(nothing.fits.is_empty() && nothing.doubt.is_some());
         let Laid::Unsure(asked) = super::place(&a, &b, None, &mut |_, _| true).unwrap() else { panic!("it fits in more than one way") };
         assert!(asked.why == refused && asked.models.len() == asked.ways.len() + 2);
@@ -781,8 +718,7 @@ pub mod tests {
     fn tags_on_it_leave_no_doubt() {
         let scans = folder("tags");
         let [a, b] = two(&scans, "tagged");
-        let (one, two) = (Side::open(&a, &mut |_, _| true).unwrap(), Side::open(&b, &mut |_, _| true).unwrap());
-        let found = ways(&one, &two, &mut |_, _| true).unwrap();
+        let found = ways(&a, &b);
         std::fs::remove_dir_all(&scans).unwrap();
         let by = off(&found.fits[0].pose, 20.0, 20.0);
         println!("{} {by:.2} mm off", found.how);
@@ -794,8 +730,7 @@ pub mod tests {
         for (kind, sure) in [("one tag", true), ("moved tag", false)] {
             let scans = folder(kind);
             let [a, b] = two(&scans, kind);
-            let (one, two) = (Side::open(&a, &mut |_, _| true).unwrap(), Side::open(&b, &mut |_, _| true).unwrap());
-            let found = ways(&one, &two, &mut |_, _| true).unwrap();
+            let found = ways(&a, &b);
             std::fs::remove_dir_all(&scans).unwrap();
             let by = off(&found.fits[0].pose, 20.0, 20.0);
             println!("{kind}: {} {:?} {} ways, {by:.2} mm off", found.how, found.doubt, found.fits.len());

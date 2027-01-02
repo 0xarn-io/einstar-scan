@@ -17,7 +17,7 @@ use solidcraft_ui_kit::{self as ui_kit, theme_files, BackingTooltipExt as _, But
 
 use crate::chat::{Chat, Wishes};
 use crate::status::Status;
-use crate::{make, navigator, pages, spacemouse, stickers, themes, Marker, ENDING};
+use crate::{make, navigator, outside, pages, spacemouse, stickers, themes, Marker, ENDING};
 
 /// Where the labels of a page begin their fields.
 const LABELS: f32 = 150.0;
@@ -283,6 +283,8 @@ pub struct Prefs {
     /// The assistant, while the window is drawn, and what was pressed on its page.
     pub chat: Chat,
     pub told: Vec<(String, Value)>,
+    /// A phone or a tracker on the scanner. None of it is kept here.
+    pub outside: outside::Page,
     /// The theme that is on.
     worn: Option<(String, AppearanceSettings, BTreeMap<String, themes::Chosen>, Vec<theme_files::ThemeFile>, usize, Option<[u8; 3]>)>,
     /// What the system's own frame of the window was last told to look like.
@@ -428,6 +430,7 @@ const PAGES: &[Page<Prefs>] = &[
     page("target", "einstar.markers", None, "prefs:page:Markers", markers, |p| p.now.markers = p.facts.markers.iter().filter(|k| k.usual).map(|k| k.id.clone()).collect()),
     page("mesh", "einstar.mesh", None, "prefs:page:Mesh", mesh, |p| p.now.mesh = p.born.mesh.clone()),
     page("lamp", "einstar.light", Some("einstar.scanner"), "prefs:page:Light", light, |p| (p.now.color, p.now.brightness) = (p.born.color, p.born.brightness)),
+    page("phone", "einstar.outside", None, TRACKER, |ui, p| p.outside.draw(ui, LABELS), |p| p.outside.usual()),
     page("keys", "einstar.keys", Some("prefs.input"), "prefs:page:Keys", keys, |p| p.now.wheel_back = p.born.wheel_back),
     page("axes", "einstar.navigation", None, "prefs:page:Navigation", navigation, |p| {
         // The scan that was kept for it stays, to choose it again.
@@ -442,6 +445,7 @@ const PAGES: &[Page<Prefs>] = &[
         p.told.extend(p.chat.usual_permissions());
     }),
 ];
+const TRACKER: &str = "prefs:page:Tracker";
 const ASSISTANT: &str = "prefs:page:Assistant";
 
 fn assistant(ui: &mut Ui, p: &mut Prefs) {
@@ -775,6 +779,9 @@ impl Prefs {
         let pages = if self.chat.there { PAGES } else { &PAGES[..PAGES.len() - 1] };
         self.window.section = self.window.section.min(pages.len() - 1);
         prefs_window::show(ctx, self, pages, &options, |_| ());
+        if !self.window.open || !matches!(pages.get(self.window.section), Some(Page::Host(p)) if p.handle == TRACKER) {
+            self.outside.left();
+        }
         let mut ask = self.ask.take();
         // That leaves the window, which has to agree with what is set.
         if ask == Some(Ask::Calibrate) && prefs_window::press(self, PAGES, prefs_window::Button::Ok).is_err() {
@@ -1094,6 +1101,7 @@ mod tests {
         // So that all there is to set can be read.
         p.now.navigator.solid = true;
         p.cap.device = Some(((0x256f, 0xc63a), "made up".into()));
+        p.outside.told = outside::Told::read(&json!({ "on": true, "network": true, "rate": 30, "say": "Helps to find the place", "from": "this computer" }));
         let (mut lost, mut seen) = (Vec::new(), std::collections::BTreeSet::new());
         for theme in themes::tests::all().chain(["system"]) {
             p.now.look.theme = theme.into();

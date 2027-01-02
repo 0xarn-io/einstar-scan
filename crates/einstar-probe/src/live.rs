@@ -38,6 +38,7 @@ use crate::others::{self, Others};
 use crate::refine::Report;
 use crate::stray::Stray;
 use crate::thin::{self, Thin};
+use crate::said::Said;
 use crate::track::Pose;
 use crate::{depth, outside_device, scan, server, Link};
 
@@ -388,7 +389,7 @@ pub struct State {
     pub floodlight: Option<bool>,
     pub phase: &'static str,
     /// Why the last session ended, when it was not the Stop button, and other news.
-    pub message: Option<String>,
+    pub message: Option<Said>,
     pub exposure: u32,
     /// Tells with sounds how the scan goes.
     pub sounds: bool,
@@ -748,7 +749,7 @@ fn expose<T: BulkOrInterrupt>(link: &mut Link<T>, shared: &Shared, exposure: u32
     shared.update(|s| {
         s.exposure = exposure;
         if let Some(e) = errors.first() {
-            s.message = Some(format!("exposure: {e}"));
+            s.message = Some(Said::bad(format!("exposure: {e}")));
         }
     });
 }
@@ -811,7 +812,7 @@ const FLOODLIGHT: &str = "EINSTAR_FLOODLIGHT";
 
 /// Runs the scanner until Stop, a closed page, or a fault. Returns why it ended, if it
 /// was not Stop.
-fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In>, handle: &mut Handle, shared: &Shared) -> Option<String> {
+fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In>, handle: &mut Handle, shared: &Shared) -> Option<Said> {
     let mut auto = AutoExposure::new(2000);
     auto.want(wish(shared.lock().brightness));
     let mut color = shared.lock().color;
@@ -823,7 +824,7 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
         shared.update(|s| s.floodlight = None);
     }
     if let Err(e) = if board { capture::start_board(link) } else { capture::start(link, auto.exposure, color) } {
-        return Some(format!("The scanner did not start: {e}"));
+        return Some(Said::bad(format!("The scanner did not start: {e}")));
     }
     shared.update(|s| {
         s.phase = "on";
@@ -831,7 +832,7 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
         s.floodlight = Some(board);
     });
     let session = shared.lock().session;
-    let mut reason = Some("The scanner stopped sending images.".to_string());
+    let mut reason = Some(Said::bad("The scanner stopped sending images."));
     let mut last_frame = Instant::now();
     let mut lies: Option<Instant> = None;
     let mut held: [Option<Frame>; 2] = [None, None];
@@ -872,11 +873,11 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
             return false;
         }
         if unwatched {
-            reason = Some(UNWATCHED.into());
+            reason = Some(Said::look(UNWATCHED));
             return false;
         }
         if lies.is_some_and(|t| t.elapsed() > LEFT) {
-            reason = Some(FORGOTTEN.into());
+            reason = Some(Said::look(FORGOTTEN));
             return false;
         }
         if resting != lies.is_some() {
@@ -907,7 +908,7 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
                 Ok(()) => lit = light,
                 // It was tried three times. The end of a session turns everything off and checks that.
                 Err(e) if !light => {
-                    reason = Some(format!("The infrared floodlight could not be switched off: {e}"));
+                    reason = Some(Said::bad(format!("The infrared floodlight could not be switched off: {e}")));
                     return false;
                 }
                 // Part of it may be on, so it is switched off next, and not tried again in this session.
@@ -926,7 +927,7 @@ fn stream<T: BulkOrInterrupt>(link: &mut Link<T>, images: &mut Endpoint<Bulk, In
             // about something else.
             shared.update(|s| match result {
                 Ok(()) => drop(s.message.take_if(|m| m.starts_with("Colour light: "))),
-                Err(e) => s.message = Some(format!("Colour light: {e}")),
+                Err(e) => s.message = Some(Said::bad(format!("Colour light: {e}"))),
             });
         }
         last_frame.elapsed() < STREAM_TIMEOUT
@@ -1004,13 +1005,13 @@ pub trait Source {
     }
 
     /// Why there is nothing, if that should be told.
-    fn trouble(&self) -> Option<String> {
+    fn trouble(&self) -> Option<Said> {
         None
     }
 
     /// Sends images until they are no longer wanted. Returns why it ended, if it was not
     /// Stop.
-    fn play(&mut self, shared: &Shared) -> Option<String>;
+    fn play(&mut self, shared: &Shared) -> Option<Said>;
 
     /// Everything off. Returns what went wrong and whether the lights are off.
     fn rest(&mut self) -> (Vec<String>, bool) {
@@ -1045,7 +1046,7 @@ impl<T: BulkOrInterrupt> Source for Scanner<'_, T> {
         self.link.serial().unwrap_or_default()
     }
 
-    fn play(&mut self, shared: &Shared) -> Option<String> {
+    fn play(&mut self, shared: &Shared) -> Option<Said> {
         stream(self.link, &mut self.images, &mut self.handle, shared)
     }
 
@@ -1087,7 +1088,7 @@ impl Replay {
 }
 
 impl Source for Replay {
-    fn play(&mut self, shared: &Shared) -> Option<String> {
+    fn play(&mut self, shared: &Shared) -> Option<Said> {
         shared.update(|s| s.phase = "on");
         let (session, n) = (shared.lock().session, self.frames.len());
         for k in (0..n).chain((1..n.saturating_sub(1)).rev()).cycle() {
@@ -1100,7 +1101,7 @@ impl Source for Replay {
                 return None;
             }
             if unwatched {
-                return Some(UNWATCHED.into());
+                return Some(Said::look(UNWATCHED));
             }
             self.next_id += 1;
             let make = |camera: usize| Frame::new(camera as u8, self.next_id, self.frames[k][camera].clone());
@@ -1127,12 +1128,12 @@ impl Source for Absent {
         false
     }
 
-    fn trouble(&self) -> Option<String> {
-        self.0.clone()
+    fn trouble(&self) -> Option<Said> {
+        self.0.clone().map(Said::bad)
     }
 
-    fn play(&mut self, _: &Shared) -> Option<String> {
-        Some("There is no scanner.".into())
+    fn play(&mut self, _: &Shared) -> Option<Said> {
+        Some(Said::bad("There is no scanner."))
     }
 }
 
@@ -1151,7 +1152,7 @@ fn spawn(shared: &Arc<Shared>, name: &'static str, work: impl FnOnce(&Shared) + 
                 s.desk.stop();
                 s.joining.job = None;
                 s.joining.unavailable = Some(format!("the {name} part of the program failed"));
-                s.message = Some(format!("The {name} part of the program failed. Start it again; the frames scanned so far are saved."));
+                s.message = Some(Said::bad(format!("The {name} part of the program failed. Start it again; the frames scanned so far are saved.")));
             });
         }
         let _unused = done.send(());
@@ -1255,7 +1256,7 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
         sessions += 1;
         // Whatever happens in there, the lights go off below.
         let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.play(&shared)));
-        let reason = played.unwrap_or_else(|_| Some("The scanner part of the program failed. If it happens again, start the program again.".into()));
+        let reason = played.unwrap_or_else(|_| Some(Said::bad("The scanner part of the program failed. If it happens again, start the program again.")));
         shared.update(|s| s.phase = "stopping");
         (errors, lights_off) = source.rest();
         tried = Instant::now();
@@ -1270,7 +1271,7 @@ pub fn run(source: &mut dyn Source, calib: Option<Calibration>, port: u16, scans
             s.phase = if lights_off { "off" } else { "unknown" };
             s.floodlight = lights_off.then_some(false);
             s.message = match errors.first() {
-                Some(e) => Some(format!("Could not confirm that everything is off: {e}")),
+                Some(e) => Some(Said::bad(format!("Could not confirm that everything is off: {e}"))),
                 None => reason.or(s.message.take()),
             };
         });
@@ -1306,7 +1307,7 @@ mod tests {
         /// Answers only after some tries.
         struct Deaf(usize);
         impl Source for Deaf {
-            fn play(&mut self, _: &Shared) -> Option<String> {
+            fn play(&mut self, _: &Shared) -> Option<Said> {
                 None
             }
             fn rest(&mut self) -> (Vec<String>, bool) {

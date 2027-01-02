@@ -13,9 +13,12 @@ use crate::refine::{Progress, STOPPED};
 use crate::same;
 use crate::shape::{Fit, Pair, Skin};
 use crate::stickers::{distance, frame, Board, Sticker, PATTERN, SURE};
+use crate::said::Said;
 use crate::thing::{Split, Spot, Thing, FINE};
 use crate::track::{dot, solve_rigid, Pose};
 
+/// Why a place someone gave is not taken.
+const NOT_THERE: &str = "The two scans do not lie on each other there";
 /// Markers that lie right may still have surfaces that disagree by this much.
 const AGAINST: f64 = 0.15;
 /// With less of the surfaces together than this they say nothing about the place.
@@ -123,15 +126,48 @@ impl<'a> Pairs<'a> {
         self.moved(pose).map_or_else(|| !self.object.as_ref().is_some_and(elsewhere), |moved| !moved)
     }
 
+    /// Whether the markers all around lie together there.
+    fn marked(&self, pose: &Pose) -> bool {
+        let [a, b] = self.scans.map(|s| s.markers(false));
+        let tags = Board::of(&b).within(&Board::of(&a)).filter(|t| t.1 > 2).map(|t| t.0);
+        let dots = || pattern(&a, &b).filter(|p| p.2 && p.1 > SURE).map(|p| p.0);
+        tags.or_else(dots).is_some_and(|p| self.whole.between(&p, pose) < SETTLE)
+    }
+
+    /// Whether the objects have nothing in common there, if both scans have one: what is around them
+    /// may still lie together.
+    fn apart(&self, pose: &Pose) -> bool {
+        let Some(object) = &self.object else { return false };
+        self.moved(pose).unwrap_or_else(|| object.there(*pose).tight < SOME)
+    }
+
     /// Nothing but the object stands on the table in both.
     fn alone(&self) -> bool {
         self.scans.iter().all(|s| s.thing(true).zip(s.above.as_ref()).is_some_and(|(o, a)| o.spots.len() == a.spots.len()))
     }
 }
 
+/// How two scans lie, with what of them belongs together then.
+pub struct Lies {
+    pub sides: [Side; 2],
+    pub ways: Ways,
+    /// The place, or why someone has to choose.
+    pub sure: Result<Placed, String>,
+}
+
 pub fn place(first: &Path, second: &Path, told: Option<&(Place, [Pose; 2])>, progress: Progress) -> Result<Laid, String> {
+    let Lies { sides: [one, other], ways, sure } = lies(first, second, told, false, progress)?;
+    match sure {
+        Ok(placed) => Ok(Laid::Sure(placed)),
+        Err(why) => ask(&one, &other, [first, second], &ways, why, progress).map(|a| Laid::Unsure(Box::new(a))),
+    }
+}
+
+/// Finds how the second scan lies on the first one, or takes what was `told`, which goes by how
+/// both stood then. With `bare` what the object stood on is not wanted, also where it was not moved.
+pub fn lies(first: &Path, second: &Path, told: Option<&(Place, [Pose; 2])>, bare: bool, progress: Progress) -> Result<Lies, String> {
     let (place, levels) = told.map_or((&Place::Found, [Pose::default(); 2]), |t| (&t.0, t.1));
-    let markers = matches!(place, Place::Found | Place::Tags | Place::Stickers | Place::Shape);
+    let markers = !matches!(place, Place::Own(_) | Place::Points(_));
     let (one, other) = (Scan::open(first, markers, progress)?, Scan::open(second, markers, progress)?);
     if !progress("Finding how they fit", 0.0) {
         return Err(STOPPED.into());
@@ -158,26 +194,28 @@ pub fn place(first: &Path, second: &Path, told: Option<&(Place, [Pose; 2])>, pro
                     let why = either(fits.len(), by);
                     fits.push(fit);
                     let ways = Ways { fits, how: "shape", doubt: None };
-                    return ask(&one.whole, &other.whole, [first, second], &ways, why, progress).map(|a| Laid::Unsure(Box::new(a)));
+                    return Ok(Lies { sides: [one.whole, other.whole], ways, sure: Err(why) });
                 }
                 (found, _) => found?,
             }
         }
     };
-    if let Some(doubt) = found.ways.doubt {
-        let (one, other) = (one.side(found.object), other.side(found.object));
-        return ask(&one, &other, [first, second], &found.ways, doubt.into(), progress).map(|a| Laid::Unsure(Box::new(a)));
+    // One scan of an object must not have it twice, unless someone chose that for the markers' sake.
+    let given = match place {
+        Place::Points(_) => true,
+        Place::At(pose) => !pairs.marked(&a.after(pose).after(&levels[1])),
+        _ => false,
+    };
+    if bare && given && !found.object && pairs.apart(&found.ways.fits[0].pose) {
+        return Err(NOT_THERE.into());
     }
-    let fit = found.ways.fits[0];
-    Ok(Laid::Sure(Placed { pose: fit.pose, how: found.ways.how, overlap: fit.near, apart: fit.apart, rank: rank(&found, &fit), say: say(&found, &fit) }))
-}
-
-/// Both scans with what of them belongs together when the second one lies at `pose`, for
-/// making one of them.
-pub fn laid(first: &Path, second: &Path, pose: Pose, progress: Progress) -> Result<(Side, Side, Ways), String> {
-    let (one, other) = (Scan::open(first, false, progress)?, Scan::open(second, false, progress)?);
-    let found = told_to(&Pairs::new(&one, &other), pose, 2.0, true)?;
-    Ok((one.side(found.object), other.side(found.object), found.ways))
+    let sure = match (found.ways.doubt, found.ways.fits.first()) {
+        (None, Some(fit)) => Ok(Placed { pose: fit.pose, how: found.ways.how, overlap: fit.near, apart: fit.apart, rank: rank(&found, fit), say: say(&found, fit) }),
+        (doubt, _) => Err(doubt.unwrap_or("The two scans have nothing in common").into()),
+    };
+    let bare = bare && pairs.object.is_some() && found.ways.fits.first().is_none_or(|f| pairs.moved(&f.pose) != Some(true));
+    let object = found.object || bare;
+    Ok(Lies { sides: [one.side(object), other.side(object)], ways: found.ways, sure })
 }
 
 /// What to choose between when markers all around have the object elsewhere than it is: so many
@@ -205,7 +243,7 @@ fn rank(found: &Found, fit: &Fit) -> f64 {
 }
 
 /// How well it fits, in plain words.
-fn say(found: &Found, fit: &Fit) -> String {
+fn say(found: &Found, fit: &Fit) -> Said {
     let by = match found.ways.how {
         "tags" if found.tags == 1 => "Put in place by the surfaces and one numbered tag.".into(),
         "tags" => format!("Put in place by {} numbered tags.", found.tags),
@@ -214,16 +252,17 @@ fn say(found: &Found, fit: &Fit) -> String {
         _ => String::from("Put in place as you showed."),
     };
     let share = format!("{:.0} % of what both show lies together, {:.2} mm apart", 100.0 * fit.near, fit.apart);
-    let well = if fit.near < 0.02 {
-        "Hardly any surface is in both, so nothing shows whether that is exact".into()
+    // It is in place in any case; how well is for a person to know.
+    let (well, mark): (_, fn(String) -> Said) = if fit.near < 0.02 {
+        ("Hardly any surface is in both, so nothing shows whether that is exact".into(), Said::look)
     } else if fit.against > AGAINST {
-        format!("It does not fit well: one shows surfaces where the other saw nothing. {share}")
+        (format!("It does not fit well: one shows surfaces where the other saw nothing. {share}"), Said::look)
     } else if fit.clean() > 0.6 {
-        format!("It fits well: {share}")
+        (format!("It fits well: {share}"), Said::good)
     } else {
-        format!("It fits roughly: {share}")
+        (format!("It fits roughly: {share}"), Said::look)
     };
-    format!("{by} {well}")
+    mark(format!("{by} {well}"))
 }
 
 /// What becomes of a place someone told, which is right to about `off` mm. A place they
@@ -241,16 +280,16 @@ fn told_to(pairs: &Pairs, pose: Pose, off: f64, by_hand: bool) -> Result<Found, 
     if let Some(fit) = all.filter(|f| f.tight > 5.0 * SOME && f.hold > 0.0005 && (f.against < AGAINST || own.is_none())) {
         return Ok(Found { ways: Ways { fits: vec![fit], how: "chosen", doubt: None }, object: false, tags: 0, stickers: 0 });
     }
+    // Two bare tables lie on each other in many places. That tells nothing about the object.
+    let all = all.filter(|f| by_hand || f.hold > 0.0005 || pairs.moved(&f.pose).is_some() || pairs.marked(&pose));
     let fits = [own.map(|f| (f, true)), all.map(|f| (f, false))];
     let best = fits.into_iter().flatten().max_by(|a, b| a.0.score().total_cmp(&b.0.score()));
     // Someone may want all around it to lie together, though the object was moved.
-    let best = best.or(any.filter(|f| whole.between(&f.pose, &pose) < near).map(|f| (f, false)));
-    let there = whole.there(pose);
-    let twice = there.tight > 5.0 * SOME && there.against < 0.3 && moved(&there);
+    let best = best.or_else(|| any.filter(|f| whole.between(&f.pose, &pose) < near && (by_hand || pairs.marked(&pose))).map(|f| (f, false)));
     let (fit, object) = match best {
         Some(best) => best,
-        None if by_hand || twice => (there, false),
-        None => return Err("The two scans do not lie on each other there".into()),
+        None if by_hand || pairs.marked(&pose) => (whole.there(pose), false),
+        None => return Err(NOT_THERE.into()),
     };
     Ok(Found { ways: Ways { fits: vec![fit], how: "chosen", doubt: None }, object, tags: 0, stickers: 0 })
 }
@@ -262,17 +301,28 @@ fn closer(pairs: &Pairs, found: Found) -> Found {
         return found;
     }
     let mut ends: Vec<Found> = Vec::new();
+    // Those that would not be taken when chosen.
+    let mut refused: Vec<bool> = Vec::new();
     for fit in &found.ways.fits {
-        let end = told_to(pairs, fit.pose, 2.0, false).ok().filter(|e| e.object || e.ways.fits[0].against < AGAINST);
+        let told = told_to(pairs, fit.pose, 2.0, false);
+        let not = told.is_err();
+        let end = told.ok().filter(|e| e.object || e.ways.fits[0].against < AGAINST);
         let end = end.unwrap_or(Found { ways: Ways { fits: vec![*fit], ..found.ways }, ..found });
         // Nor is it one of its own when the object slides from there to where it lies better.
         let slid = pairs.object.as_ref().and_then(|o| o.at(fit.pose, 2.0)).map(|f| f.pose);
         let same = |e: &Found| [Some(end.ways.fits[0].pose), slid].iter().flatten().any(|p| pairs.whole.between(&e.ways.fits[0].pose, p) < SAME);
         if !ends.iter().any(same) {
             ends.push(end);
+            refused.push(not);
         }
     }
-    let doubt = found.ways.doubt.filter(|_| ends.len() > 1 || found.ways.fits.len() < 2);
+    // With fewer ways to show it is no surer than before.
+    let fewer = refused.contains(&true) && refused.contains(&false);
+    if fewer {
+        let mut not = refused.iter();
+        ends.retain(|_| !not.next().unwrap());
+    }
+    let doubt = found.ways.doubt.filter(|_| fewer || ends.len() > 1 || found.ways.fits.len() < 2);
     let object = ends.first().map_or(found.object, |e| e.object);
     Found { ways: Ways { fits: ends.iter().map(|e| e.ways.fits[0]).collect(), how: "shape", doubt }, object, ..found }
 }
@@ -580,6 +630,39 @@ mod tests {
                 println!("{} {:.2} mm off", placed.say, off(&placed.pose, right, &at));
                 assert!(placed.how == "chosen" && off(&placed.pose, right, &at) < 0.5);
             }
+            // Three places on the sheet lay that on itself. It is enough to put a scan in place, but
+            // one scan of both would have the thing twice. Three on the thing are right for both.
+            let shown = |right: &Pose, on: [Vec3; 3]| {
+                let [to, from] = asked.levels;
+                (Place::Points(on.map(|p| (to.apply(right.apply(from.inverse().apply(p))), p)).to_vec()), asked.levels)
+            };
+            let sheet = shown(&by_sheet, [[-80.0, -80.0, 0.0], [80.0, -80.0, 0.0], [-80.0, 80.0, 0.0]]);
+            assert!(off(&sure(tell(Some(&sheet))).pose, &by_sheet, &at) < 0.5);
+            let before = crate::frames::list(&scans).len();
+            let added = crate::both::add(&a, &b, Some(&sheet), &scans, &mut |_, _| true).err();
+            let joined = crate::both::join(&a, &b, &sheet.0, &scans, &mut |_, _| true).err();
+            assert!([added, joined].iter().all(|e| e.as_deref() == Some(NOT_THERE)) && crate::frames::list(&scans).len() == before);
+            let mut spots: Vec<Vec3> = at.iter().map(|p| asked.levels[1].apply(*p)).collect();
+            spots.sort_by(|p, q| p[0].total_cmp(&q[0]));
+            let side = spots.iter().copied().max_by(|p, q| p[1].total_cmp(&q[1])).unwrap();
+            let thing = shown(&by_thing, [spots[0], spots[spots.len() - 1], side]);
+            let (_, told) = crate::both::join(&a, &b, &thing.0, &scans, &mut |_, _| true).unwrap();
+            println!("by places on the thing {} mm apart", told["apart_after_mm"]);
+            // One scan of both has the thing alone where that was laid on itself.
+            let of = |way: usize| {
+                let told = (Place::At(asked.ways[way].0), asked.levels);
+                let Ok(crate::both::Added::Joined(dir, _)) = crate::both::add(&a, &b, Some(&told), &scans, &mut |_, _| true) else { panic!("not joined") };
+                Scan::open(&dir, false, &mut |_, _| true).unwrap().whole.thing.spots.len()
+            };
+            let (one_thing, all) = (of(0), of(1));
+            println!("{one_thing} spots, and {all} by the tags");
+            assert!(one_thing * 5 < all);
+            // Nor is the object pulled aside by what stood around it.
+            let all = crate::settle::together(&[(&a, Pose::default()), (&b, by_thing)], &mut |_, _| true).unwrap();
+            println!("{} {:.2} mm off", all.say(&["A", "B"].map(String::from)), off(&all.poses[1], &by_thing, &at));
+            assert!(off(&all.poses[1], &by_thing, &at) < 0.3 && all.after < 0.3);
+            let nowhere = Pose { t: [500.0, 0.0, 0.0], ..asked.ways[1].0 };
+            assert!(place(&a, &b, Some(&(Place::At(nowhere), asked.levels)), &mut |_, _| true).is_err());
             // By the tags alone there is only theirs.
             let Laid::Unsure(asked) = tell(Some(&(Place::Tags, [Pose::default(); 2]))) else { panic!("it was not asked") };
             assert!(asked.ways.len() == 1 && asked.why.contains("Here the tags"));

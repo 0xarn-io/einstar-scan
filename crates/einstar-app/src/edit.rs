@@ -235,6 +235,9 @@ pub struct Tools {
     pub tool: Tool,
     pub radius: f64,
     through: bool,
+    /// The same for an outline, which takes all that is inside unless told otherwise: whoever draws
+    /// round something means all of it, also its back.
+    through_outline: bool,
     degrees: f64,
     out: Sender<Ask>,
     /// Why something did not work.
@@ -255,7 +258,7 @@ pub struct Tools {
     wide: f64,
     pub begun: Option<V3>,
     pub rework: crate::rework::Rework,
-    split: crate::split::Split,
+    pub split: crate::split::Split,
     /// What the brush does, as in `BRUSH`, and how far it pushes.
     pub brush: usize,
     push: f64,
@@ -307,7 +310,7 @@ impl Tools {
                 }
             }
         });
-        Tools { tool: Tool::Brush, radius: 5.0, through: false, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, noise: 0.0, asked: 0.0, follow: 0, most: 100.0, wide: 3.0, begun: None, rework: Default::default(), split, brush: 0, push: 0.5, went: Vec::new(), down: None, area: 0, bend: 8.0, colour: 10.0 }
+        Tools { tool: Tool::Brush, radius: 5.0, through: false, through_outline: true, degrees: 15.0, out, refused, strokes: 0, last: None, small: 5.0, noise: 0.0, asked: 0.0, follow: 0, most: 100.0, wide: 3.0, begun: None, rework: Default::default(), split, brush: 0, push: 0.5, went: Vec::new(), down: None, area: 0, bend: 8.0, colour: 10.0 }
     }
 
     /// Marks small pieces of the points no longer.
@@ -410,7 +413,7 @@ impl Tools {
     pub fn round(&self, outline: &Outline, version: Option<u64>, away: bool) {
         let corners: Vec<&[f64]> = outline.points.chunks_exact(2).collect();
         let how = if away { "remove" } else { "add" };
-        self.ask("/edit/select", json!({ "by": "outline", "how": how, "view": outline.view, "outline": corners, "version": version, "through": self.through }), 0);
+        self.ask("/edit/select", json!({ "by": "outline", "how": how, "view": outline.view, "outline": corners, "version": version, "through": self.through_outline }), 0);
     }
 
     pub fn press(&mut self, tool: Tool, at: V3, away: bool) {
@@ -546,7 +549,8 @@ pub fn panel(ui: &mut Ui, tools: &mut Tools, edit: &Edit, tool: &mut Option<Tool
         _ => {}
     }
     if tools.tool == Tool::Lasso || tools.tool == Tool::Brush && tools.brush == 0 {
-        ui_kit::checkbox(ui, "Right through", &mut tools.through).backing_on_hover_text("Also what is behind. Otherwise only what you see");
+        let through = if tools.tool == Tool::Lasso { &mut tools.through_outline } else { &mut tools.through };
+        ui_kit::checkbox(ui, "Right through", through).backing_on_hover_text("Also what is behind. Otherwise only what you see");
     }
     ui.add_space(t.space_6);
     ui_kit::section_heading(ui, "Chosen");

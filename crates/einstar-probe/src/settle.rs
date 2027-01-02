@@ -13,6 +13,7 @@ use crate::refine::{Progress, STOPPED};
 use crate::same;
 use crate::shape::{moved, rests, Pull, Room, Skin};
 use crate::stickers::{distance, Sticker};
+use crate::said::Said;
 use crate::thing::{Split, Spot, Thing, FINE};
 use crate::track::{dot, Pose};
 
@@ -128,11 +129,11 @@ impl Settled {
     }
 
     /// How well all of it fits, in plain words.
-    pub fn say(&self, names: &[String]) -> String {
+    pub fn say(&self, names: &[String]) -> Said {
         let alone: Vec<&str> = (0..names.len()).filter(|&i| self.scans[i].with.is_empty()).map(|i| names[i].as_str()).collect();
         let met = names.len() - alone.len();
         if met == 0 {
-            return "The scans have no surface in common, so all stay where they were".into();
+            return Said::look("The scans have no surface in common, so all stay where they were");
         }
         let who = if names.len() == 2 { "Both scans".into() } else if met == names.len() { format!("All {met} scans") } else { format!("{met} of {} scans", names.len()) };
         let mut say = match (self.better, self.after < 0.3) {
@@ -148,7 +149,8 @@ impl Settled {
             [one] => say += &format!(" {one} has no surface in common with the others and stays where it was."),
             _ => say += &format!(" {} have no surface in common with the others and stay where they were.", alone.join(", ")),
         }
-        say
+        // That nothing could be made better does not say that it is good. One that met no other may lie anywhere.
+        if alone.is_empty() && self.after < 0.3 { Said::good(say) } else { Said::look(say) }
     }
 }
 
@@ -228,13 +230,28 @@ fn meeting(parts: &[Part], rough: &[[Option<Skin>; 2]], poses: &[Pose]) -> Vec<L
         if distance(pose.apply(b.middle()), a.middle()) > 1.8 * (a.reach() + b.reach()) {
             return None;
         }
-        let object = a.object.is_some() && b.object.is_some() && moved(&a.room, &b.room, &pose);
+        let object = a.object.is_some() && b.object.is_some() && (moved(&a.room, &b.room, &pose) || elsewhere(a, b, of.map(|i| &rough[i]), &pose));
         let marks = common(&a.marks[usize::from(object)], &b.marks[usize::from(object)], &pose);
         let link = Link { of, object, marks };
         let met = meet(rough, &link, &pose, 1.5 * LEVELS[0].0, |_, _, _| {});
         // Corners of two tags hold without surfaces, too.
         (met >= LEAST || link.marks.len() >= 8).then_some(link)
     }).collect()
+}
+
+/// Whether the tags all around lie elsewhere while the object lies on itself: then it was moved
+/// among them, which the surfaces alone hardly tell where much else stands around.
+fn elsewhere(a: &Part, b: &Part, skins: [&[Option<Skin>; 2]; 2], pose: &Pose) -> bool {
+    /// Corners of three tags.
+    const TAGS: usize = 12;
+    let both = b.marks[0].iter().filter(|s| s.code.is_some() && a.marks[0].iter().any(|k| k.code == s.code)).count();
+    let there = common(&a.marks[0], &b.marks[0], pose).len();
+    let ([_, Some(x)], [_, Some(y)]) = (skins[0], skins[1]) else { return false };
+    let lies = || {
+        let on = y.samples.iter().filter(|s| x.meets(pose.apply(s.at), mul(&pose.r, s.facing)).is_some_and(|m| m.0.abs() < NEAR)).count();
+        on * 2 > x.samples.len().min(y.samples.len())
+    };
+    both >= TAGS && there * 4 < both && lies()
 }
 
 /// The stickers and tag corners that are in both when the second scan lies at `pose`.
@@ -387,6 +404,7 @@ fn judge(skins: &[[Option<Skin>; 2]], links: &[Link], poses: &[Pose]) -> Vec<Met
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::said::Mark;
     use crate::both::tests::{block, off, round, row, two};
     use crate::depth::rotation;
 
@@ -396,6 +414,19 @@ mod tests {
             let (i, k) = (f64::from(i), f64::from(i * 7 % 5));
             block(p, [-90.0 + 70.0 * i, -8.0 - 4.0 * k, 12.0 * k - 30.0], [10.0 + 3.0 * k, 8.0 + 4.0 * k, 24.0 - 3.0 * k])
         }).fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn only_what_lies_close_together_is_good_news() {
+        let names = ["a".to_string(), "b".into()];
+        let mark = |better: bool, after: f64, with: [Vec<usize>; 2]| {
+            let scans = with.map(|with| One { apart: after, with }).into();
+            Settled { poses: vec![Pose::default(); 2], scans, before: 0.6, after, better }.say(&names).mark
+        };
+        let both = || [vec![1], vec![0]];
+        assert_eq!([mark(true, 0.1, both()), mark(false, 0.1, both())], [Mark::Good; 2]);
+        // It can lie as well as it can and still be wrong.
+        assert_eq!([mark(true, 0.49, both()), mark(false, 0.49, both()), mark(false, 0.1, [vec![], vec![]])], [Mark::Look; 3]);
     }
 
     #[test]

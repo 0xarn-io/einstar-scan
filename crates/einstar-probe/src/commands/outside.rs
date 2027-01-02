@@ -13,6 +13,7 @@ pub fn told() -> Value {
         "rate": typed("integer", "Places per second lately"),
         "ready": typed("boolean", "It is known how the device is fixed to the scanner, so its places help"),
         "say": typed("string", "How it stands, in words"),
+        "from": { "type": ["string", "null"], "description": "Who sends: this computer, which a phone on its cable counts as, or an address in the network. Null while nobody does" },
     }))
 }
 
@@ -32,6 +33,7 @@ pub fn use_it(s: &mut State, _: &Path, p: &Value) -> Answer {
     if !s.outside.on {
         (s.outside.rate, s.outside.ready) = (0, false);
         s.outside.say.clear();
+        s.outside.from = None;
     }
     Ok(s.outside.json())
 }
@@ -43,7 +45,6 @@ pub fn read_gives() -> Value {
         "mount": { "type": ["object", "null"], "description": "How the device sits: its place from the scanner's view as nine numbers of a rotation, row by row, and a shift in mm, how many seconds late it speaks, and its scale. Null while that is not known" },
         "left_mm": { "type": ["number", "null"], "description": "What is typically left between the scanner's and the device's movement" },
         "left_deg": { "type": ["number", "null"], "description": "The same for turns" },
-        "from": { "type": ["string", "null"], "description": "Who sends: this computer, which a phone on its cable counts as, or an address in the network. Null while nobody does" },
         "helped": typed("integer", "Times the place was found again because of it since the program started"),
     });
     for (name, v) in more.as_object().into_iter().flatten() {
